@@ -635,6 +635,97 @@ test('ChatWebviewProvider - live updates from current session are streamed immed
 	t.falsy(replayUpdate, 'replayed chunk from target session must not be posted on failed resume');
 });
 
+test('ChatWebviewProvider - resumeSession cancels the running turn and waits for it before swapping the transcript', async (t) => {
+	const {provider, acpClient, getPostedMessages, resetPostedMessages} = makeStubs();
+	const events: string[] = [];
+	let settlePrompt: (response: unknown) => void = () => {};
+	(acpClient as any).prompt = () =>
+		new Promise(resolve => {
+			events.push('prompt');
+			settlePrompt = resolve;
+		});
+	(acpClient as any).cancel = async () => {
+		events.push('cancel');
+	};
+	(acpClient as any).resumeSession = async () => {
+		events.push('resume');
+		return true;
+	};
+
+	(provider as any)._handleSubmit('msg-running', 'long task');
+	await new Promise(resolve => setImmediate(resolve));
+	t.deepEqual(events, ['prompt']);
+
+	resetPostedMessages();
+	const resumed = provider.resumeSession('session-other');
+	await new Promise(resolve => setImmediate(resolve));
+	t.deepEqual(events, ['prompt', 'cancel'], 'must not resume while the cancelled prompt is still in flight');
+
+	settlePrompt({stopReason: 'cancelled'});
+	t.true(await resumed);
+	t.deepEqual(events, ['prompt', 'cancel', 'resume']);
+
+	const messages = getPostedMessages();
+	const responseIdx = messages.findIndex(
+		m => m.type === 'acpUpdate' && m.update?.sessionUpdate === 'prompt_response',
+	);
+	const clearIdx = messages.findIndex(m => m.type === 'clear');
+	t.is(messages[responseIdx]?.update.outcome, 'cancelled');
+	t.true(responseIdx < clearIdx, 'the old turn must finish before the resumed transcript is drawn');
+	t.false((provider as any)._queue.turnActive, 'the next prompt must not queue behind the abandoned turn');
+});
+
+test('ChatWebviewProvider - a message sent while a resume waits for the old turn is not run', async (t) => {
+	const {provider, acpClient, getPostedMessages} = makeStubs();
+	const prompts: string[] = [];
+	let settlePrompt: (response: unknown) => void = () => {};
+	(acpClient as any).prompt = (text: string) =>
+		new Promise(resolve => {
+			prompts.push(text);
+			settlePrompt = resolve;
+		});
+	(acpClient as any).cancel = async () => {};
+	(acpClient as any).resumeSession = async () => true;
+
+	(provider as any)._handleSubmit('msg-running', 'long task');
+	await new Promise(resolve => setImmediate(resolve));
+	const resumed = provider.resumeSession('session-other');
+	await new Promise(resolve => setImmediate(resolve));
+
+	(provider as any)._handleSubmit('msg-late', 'typed during the switch');
+	settlePrompt({stopReason: 'cancelled'});
+	t.true(await resumed);
+	await new Promise(resolve => setImmediate(resolve));
+
+	t.deepEqual(prompts, ['long task'], 'the late message must not run in the old session');
+	t.false(getPostedMessages().some(m => m.type === 'promptQueued' && m.id === 'msg-late'));
+});
+
+test('ChatWebviewProvider - updates from the session switched away from are dropped', async (t) => {
+	const {provider, acpClient, getPostedMessages, resetPostedMessages} = makeStubs();
+	(acpClient as any).sessionId = 'session-old';
+	(acpClient as any).resumeSession = async (id: string) => {
+		(acpClient as any).sessionId = id;
+		return true;
+	};
+
+	t.true(await provider.resumeSession('session-new'));
+	resetPostedMessages();
+	acpClient.onSessionUpdate?.({
+		sessionId: 'session-old',
+		update: {sessionUpdate: 'agent_message_chunk', content: {text: 'stale chunk'}},
+	});
+	acpClient.onSessionUpdate?.({
+		sessionId: 'session-new',
+		update: {sessionUpdate: 'agent_message_chunk', content: {text: 'live chunk'}},
+	});
+
+	const texts = getPostedMessages()
+		.filter(m => m.type === 'acpUpdate')
+		.map(m => m.update.update.content.text);
+	t.deepEqual(texts, ['live chunk']);
+});
+
 test('ChatWebviewProvider - _initializeSessionIfReady exercises resumeSession end-to-end on reconnection', async (t) => {
 	const {provider, acpClient, getPostedMessages, resetPostedMessages} = makeStubs();
 	(provider as any)._isWebviewReady = true;
