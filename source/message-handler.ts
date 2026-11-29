@@ -70,6 +70,7 @@ export async function processToolUse(
 		return {...createCancellationResults([toolCall])[0], isError: true};
 	}
 
+	let handlerStarted = false;
 	try {
 		const toolRegistry =
 			options?.toolManager?.getToolRegistry() ?? toolRegistryGetter?.();
@@ -105,6 +106,7 @@ export async function processToolUse(
 			return {...createCancellationResults([toolCall])[0], isError: true};
 		}
 
+		handlerStarted = true;
 		const result = await handler(parsedArgs, options);
 		// Image bytes stay off `content` so truncation cannot chew them up
 		// and the model receives them as image parts, not a base64 blob.
@@ -173,7 +175,7 @@ export async function processToolUse(
 			...(failed ? {isError: true} : {}),
 		};
 	} catch (error) {
-		if (options?.abortSignal?.aborted) {
+		if (!handlerStarted && options?.abortSignal?.aborted) {
 			return {...createCancellationResults([toolCall])[0], isError: true};
 		}
 		// Convert exceptions (including an unknown tool, validation failures

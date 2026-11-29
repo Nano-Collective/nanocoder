@@ -765,7 +765,7 @@ test('processToolUse - does not run a tool once the turn is cancelled', async t 
 	t.regex(String(result.content), /cancelled by the user/i);
 });
 
-test('processToolUse - reports cancellation when an abort-aware handler stops', async t => {
+test('processToolUse - preserves an abort-aware handler error', async t => {
 	let handlerStarted!: () => void;
 	const started = new Promise<void>(resolve => {
 		handlerStarted = resolve;
@@ -792,7 +792,8 @@ test('processToolUse - reports cancellation when an abort-aware handler stops', 
 	const result = await pending;
 
 	t.true(result.isError);
-	t.regex(String(result.content), /cancelled by the user/i);
+	t.regex(String(result.content), /aborted/i);
+	t.notRegex(String(result.content), /cancelled by the user/i);
 });
 
 test('processToolUse - reports an in-flight handler result after cancellation', async t => {
@@ -811,15 +812,51 @@ test('processToolUse - reports an in-flight handler result after cancellation', 
 		},
 	}));
 	const controller = new AbortController();
+	let settled = false;
 	const pending = processToolUse(createMockToolCall('slow_tool', {}), {
 		abortSignal: controller.signal,
+	}).then(result => {
+		settled = true;
+		return result;
 	});
 
 	await started;
 	controller.abort();
+	await new Promise<void>(resolve => setImmediate(resolve));
+	t.false(settled, 'waits for a non-abort-aware in-flight handler to finish');
 	finishHandler('completed after cancellation');
 	const result = await pending;
 
 	t.is(result.isError, undefined);
 	t.is(result.content, 'completed after cancellation');
+});
+
+test('processToolUse - preserves a handler failure after cancellation', async t => {
+	let failHandler!: (error: Error) => void;
+	let handlerStarted!: () => void;
+	const started = new Promise<void>(resolve => {
+		handlerStarted = resolve;
+	});
+	const handlerResult = new Promise<string>((_resolve, reject) => {
+		failHandler = reject;
+	});
+	setToolRegistryGetter(() => ({
+		write_tool: async () => {
+			handlerStarted();
+			return await handlerResult;
+		},
+	}));
+	const controller = new AbortController();
+	const pending = processToolUse(createMockToolCall('write_tool', {}), {
+		abortSignal: controller.signal,
+	});
+
+	await started;
+	controller.abort();
+	failHandler(new Error('write failed after side effect'));
+	const result = await pending;
+
+	t.true(result.isError);
+	t.regex(String(result.content), /write failed after side effect/);
+	t.notRegex(String(result.content), /cancelled by the user/i);
 });
