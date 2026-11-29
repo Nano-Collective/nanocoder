@@ -25,6 +25,7 @@ import {
 	buildSystemPrompt,
 	setLastBuiltPrompt,
 } from '@/conversation/prompt-builder';
+import {settleUnansweredToolCalls} from '@/conversation/settle-tool-calls';
 import {buildProjectContextSection} from '@/memory/project-context';
 import {SemanticMemoryManager} from '@/memory/semantic-memory-manager';
 import {
@@ -61,7 +62,7 @@ import type {JsonSchemaDocument} from '@/tools/runtime/schema-validate';
 import {getTuneToolMode} from '@/types/config';
 import type {DevelopmentMode, Message} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
-import {setMessageQueueSink} from '@/utils/message-queue-core';
+import {notifyWarning, setMessageQueueSink} from '@/utils/message-queue-core';
 import {getShutdownManager} from '@/utils/shutdown';
 import {appendTurnContext} from '@/utils/turn-context';
 
@@ -337,10 +338,23 @@ export async function runPlainShell(
 				const resolved = await deps.resolveSession(
 					continueRequested ? 'last' : resumeArg,
 					process.cwd(),
-					{manager: deps.sessionManager},
+					// "last" and an index only see sessions a run saved, never a
+					// TUI chat that may be open (and autosaving) right now.
+					{manager: deps.sessionManager, source: 'run'},
 				);
 				if (resolved.ok) resumedSession = resolved.session;
 				else if (!continueRequested) throw new Error(resolved.message);
+				// A raw id can name a session from another project. This run reads,
+				// edits and trusts the current directory, so the session moves here.
+				if (
+					resumedSession &&
+					path.resolve(resumedSession.workingDirectory) !==
+						path.resolve(process.cwd())
+				) {
+					notifyWarning(
+						`Session ${resumedSession.id} was saved in ${resumedSession.workingDirectory}. This run works in ${process.cwd()}, and the session now belongs to this directory.`,
+					);
+				}
 			}
 		} catch (error) {
 			const message = formatError(error);
@@ -363,7 +377,8 @@ export async function runPlainShell(
 		}
 	}
 	const initialMessages: Message[] = [
-		...(resumedSession?.messages ?? []),
+		// A session the TUI saved mid-batch can end on unanswered calls too.
+		...settleUnansweredToolCalls(resumedSession?.messages ?? []),
 		{
 			role: 'user',
 			content: appendTurnContext(
@@ -470,9 +485,17 @@ export async function runPlainShell(
 		await cleanupArtifacts();
 	}
 
+	// Set only once the session is on disk: an ephemeral run, or one whose
+	// save failed, has no id a later --resume could load.
+	let savedSessionId: string | undefined;
 	if (persistSession) {
 		try {
-			const messages = outcome.messages ?? initialMessages;
+			// A run stopped for approval, an abort or a repeated-call guard has
+			// already stored the model's tool calls without their results. Answer
+			// them so the next --continue/--resume sends a history providers accept.
+			const messages = settleUnansweredToolCalls(
+				outcome.messages ?? initialMessages,
+			);
 			const title =
 				resumedSession?.title ??
 				deriveTitleFromFirstMessage(prompt) ??
@@ -484,6 +507,7 @@ export async function runPlainShell(
 					messageCount: messages.length,
 					provider,
 					model,
+					workingDirectory: process.cwd(),
 					lastAccessedAt: new Date().toISOString(),
 				});
 			} else {
@@ -495,8 +519,10 @@ export async function runPlainShell(
 					model,
 					workingDirectory: process.cwd(),
 					messages,
+					source: 'run',
 				});
 			}
+			savedSessionId = sessionId;
 		} catch (error) {
 			outcome = {
 				kind: 'error',
@@ -534,7 +560,7 @@ export async function runPlainShell(
 
 		// Build report with validated fields
 		const report = {
-			sessionId,
+			...(savedSessionId && {sessionId: savedSessionId}),
 			kind: outcome.kind,
 			exitCode,
 			finalText: outcome.finalText || '',

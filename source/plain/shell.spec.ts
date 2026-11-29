@@ -17,7 +17,7 @@ import { setProjectRoot } from "@/services/session-cwd";
 import type { HooksConfig } from "@/types/config";
 import { TOOL_APPROVAL_REQUIRED_KIND } from "@/constants";
 import type { ToolManager } from "@/tools/tool-manager";
-import type { DevelopmentMode, LLMClient } from "@/types/core";
+import type { DevelopmentMode, LLMClient, Message } from "@/types/core";
 import { notifyError, notifyWarning } from "@/components/message-queue";
 import { ShutdownManager } from "@/utils/shutdown";
 import type { PlainConversationOutcome } from "./conversation.js";
@@ -450,6 +450,240 @@ test.serial("saved run resumes through the real session store", async t => {
 		t.deepEqual(stored?.messages.map(message => message.role), ["user", "assistant", "user", "assistant", "user", "assistant"]);
 	} finally {
 		rmSync(root, {recursive: true, force: true});
+	}
+});
+
+test.serial("--continue skips a newer TUI session and resumes the last run session", async t => {
+	const root = mkdtempSync(join(tmpdir(), "nanocoder-run-source-"));
+	const manager = new SessionManager(join(root, "sessions"));
+	let received: Message[] = [];
+	const run = async (prompt: string, sessionOptions: {saveSession?: boolean; continueRequested?: boolean}) => {
+		const stdout = capturingStdout();
+		try {
+			await runPlainShell({
+				prompt, developmentMode: "yolo", trustDirectory: true, outputFormat: "json",
+				...sessionOptions,
+				deps: baseDeps({
+					initializePlain: makeFakeInitializePlain(),
+					sessionManager: manager,
+					runPlainConversation: async options => {
+						received = options.initialMessages;
+						return {kind: "success", finalText: "done", reasoning: null, steps: 1, toolCalls: [],
+							messages: [...options.initialMessages, {role: "assistant", content: "done"}]};
+					},
+				}),
+			});
+			return JSON.parse(stdout.get()) as {sessionId: string};
+		} finally {
+			stdout.restore();
+		}
+	};
+	try {
+		const first = await run("first step", {saveSession: true});
+		// A TUI chat in the same folder, used more recently than the run.
+		const tui = await manager.createSession({
+			title: "live chat", messageCount: 1, provider: "p", model: "m",
+			workingDirectory: process.cwd(), messages: [{role: "user", content: "my chat"}],
+		});
+		await manager.saveSession({...(await manager.readSession(tui.id))!, lastAccessedAt: new Date(Date.now() + 60_000).toISOString()});
+
+		const second = await run("second step", {continueRequested: true});
+		t.is(second.sessionId, first.sessionId);
+		t.false(received.some(message => message.content === "my chat"));
+		t.is((await manager.readSession(tui.id))?.messages.length, 1);
+	} finally {
+		rmSync(root, {recursive: true, force: true});
+	}
+});
+
+test.serial("an ephemeral run leaves sessionId out of its JSON report", async t => {
+	const stdout = capturingStdout();
+	try {
+		await runPlainShell({
+			prompt: "one-off", developmentMode: "yolo", trustDirectory: true, outputFormat: "json",
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				runPlainConversation: makeFakeRunPlainConversation({
+					kind: "success", finalText: "done", reasoning: null, steps: 1, toolCalls: [],
+				}),
+			}),
+		});
+		const report = JSON.parse(stdout.get());
+		t.is(report.kind, "success");
+		t.false("sessionId" in report);
+	} finally {
+		stdout.restore();
+	}
+});
+
+test.serial("a run whose session fails to save leaves sessionId out of its JSON report", async t => {
+	const stdout = capturingStdout();
+	try {
+		await runPlainShell({
+			prompt: "first step", developmentMode: "yolo", trustDirectory: true,
+			outputFormat: "json", saveSession: true,
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				runPlainConversation: makeFakeRunPlainConversation({
+					kind: "success", finalText: "done", reasoning: null, steps: 1, toolCalls: [],
+				}),
+				sessionManager: {
+					initialize: async () => undefined,
+					createSession: async () => {throw new Error("disk full");},
+				} as unknown as SessionManager,
+			}),
+		});
+		const report = JSON.parse(stdout.get());
+		t.is(report.kind, "error");
+		t.regex(report.message, /Failed to save session: .*disk full/);
+		t.false("sessionId" in report);
+	} finally {
+		stdout.restore();
+	}
+});
+
+test.serial("resuming a session from another directory warns and moves it here", async t => {
+	const stdout = capturingStdout();
+	let saved: Session | undefined;
+	const elsewhere: Session = {
+		id: "33333333-3333-4333-8333-333333333333", title: "Other project",
+		createdAt: new Date().toISOString(), lastAccessedAt: new Date().toISOString(),
+		messageCount: 1, provider: "old", model: "old", workingDirectory: "/somewhere/else",
+		messages: [{role: "user", content: "earlier"}], source: "run",
+	};
+	try {
+		await runPlainShell({
+			prompt: "next step", developmentMode: "yolo", trustDirectory: true,
+			outputFormat: "json", resumeArg: elsewhere.id,
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				resolveSession: async () => ({ok: true, session: elsewhere}),
+				runPlainConversation: makeFakeRunPlainConversation({
+					kind: "success", finalText: "done", reasoning: null, steps: 1, toolCalls: [],
+				}),
+				sessionManager: {
+					initialize: async () => undefined,
+					saveSession: async session => {saved = session;},
+				} as unknown as SessionManager,
+			}),
+		});
+		const report = JSON.parse(stdout.get());
+		t.true(report.warnings.some((w: string) => w.includes("/somewhere/else")));
+		t.is(saved?.workingDirectory, process.cwd());
+		t.is(report.sessionId, elsewhere.id);
+	} finally {
+		stdout.restore();
+	}
+});
+
+test.serial("resuming a session from this directory does not warn", async t => {
+	const stdout = capturingStdout();
+	const here: Session = {
+		id: "44444444-4444-4444-8444-444444444444", title: "Here",
+		createdAt: new Date().toISOString(), lastAccessedAt: new Date().toISOString(),
+		messageCount: 1, provider: "old", model: "old", workingDirectory: process.cwd(),
+		messages: [{role: "user", content: "earlier"}], source: "run",
+	};
+	try {
+		await runPlainShell({
+			prompt: "next step", developmentMode: "yolo", trustDirectory: true,
+			outputFormat: "json", resumeArg: here.id,
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				resolveSession: async () => ({ok: true, session: here}),
+				runPlainConversation: makeFakeRunPlainConversation({
+					kind: "success", finalText: "done", reasoning: null, steps: 1, toolCalls: [],
+				}),
+				sessionManager: {initialize: async () => undefined, saveSession: async () => undefined} as unknown as SessionManager,
+			}),
+		});
+		t.deepEqual(JSON.parse(stdout.get()).warnings, []);
+	} finally {
+		stdout.restore();
+	}
+});
+
+test.serial("a run stopped for approval resumes with its held tool call answered", async t => {
+	const root = mkdtempSync(join(tmpdir(), "nanocoder-run-approval-"));
+	const manager = new SessionManager(join(root, "sessions"));
+	const seen: Message[][] = [];
+	const heldCall = {id: "call-held", function: {name: "execute_bash", arguments: {command: "rm -rf build"}}};
+	const run = async (prompt: string, sessionOptions: {saveSession?: boolean; continueRequested?: boolean}, stopForApproval: boolean) => {
+		const stdout = capturingStdout();
+		try {
+			await runPlainShell({
+				prompt,
+				developmentMode: "normal", trustDirectory: true, outputFormat: "json",
+				...sessionOptions,
+				deps: baseDeps({
+					initializePlain: makeFakeInitializePlain(),
+					sessionManager: manager,
+					runPlainConversation: async options => {
+						seen.push(options.initialMessages);
+						// The engine appends the assistant's tool calls before the
+						// approval gate stops the run, so the held call has no result.
+						return stopForApproval
+							? {kind: TOOL_APPROVAL_REQUIRED_KIND, toolNames: ["execute_bash"], autoAcceptWouldRun: false,
+								finalText: "", reasoning: null, steps: 1, toolCalls: [],
+								messages: [...options.initialMessages, {role: "assistant", content: "", tool_calls: [heldCall]}]}
+							: {kind: "success", finalText: "done", reasoning: null, steps: 1, toolCalls: [],
+								messages: [...options.initialMessages, {role: "assistant", content: "done"}]};
+					},
+				}),
+			});
+			return JSON.parse(stdout.get()) as {sessionId: string; exitCode: number};
+		} finally {
+			stdout.restore();
+		}
+	};
+	try {
+		const first = await run("clean the build", {saveSession: true}, true);
+		t.is(first.exitCode, 2);
+		const stored = await manager.readSession(first.sessionId);
+		t.deepEqual(stored?.messages.map(message => message.role), ["user", "assistant", "tool"]);
+		t.is(stored?.messages[2].tool_call_id, "call-held");
+
+		await run("ok, go ahead", {continueRequested: true}, false);
+		const resumed = seen[1];
+		t.deepEqual(resumed.map(message => message.role), ["user", "assistant", "tool", "user"]);
+		t.is(resumed[2].tool_call_id, "call-held");
+		t.regex(String(resumed[2].content), /^Error:/);
+		t.is(resumed[3].content, "ok, go ahead");
+	} finally {
+		rmSync(root, {recursive: true, force: true});
+	}
+});
+
+test.serial("resuming a session that ends on unanswered tool calls answers them first", async t => {
+	const stdout = capturingStdout();
+	let received: Message[] = [];
+	const interrupted: Session = {
+		id: "22222222-2222-4222-8222-222222222222", title: "Interrupted",
+		createdAt: new Date().toISOString(), lastAccessedAt: new Date().toISOString(),
+		messageCount: 2, provider: "old", model: "old", workingDirectory: process.cwd(),
+		messages: [
+			{role: "user", content: "read it"},
+			{role: "assistant", content: "", tool_calls: [{id: "call-open", function: {name: "read_file", arguments: {path: "a.ts"}}}]},
+		],
+	};
+	try {
+		await runPlainShell({
+			prompt: "next step", developmentMode: "yolo", trustDirectory: true,
+			outputFormat: "json", resumeArg: interrupted.id,
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				resolveSession: async () => ({ok: true, session: interrupted}),
+				runPlainConversation: async options => {
+					received = options.initialMessages;
+					return {kind: "success", finalText: "done", reasoning: null, steps: 1, toolCalls: []};
+				},
+				sessionManager: {initialize: async () => undefined, saveSession: async () => undefined} as unknown as SessionManager,
+			}),
+		});
+		t.deepEqual(received.map(message => message.role), ["user", "assistant", "tool", "user"]);
+		t.is(received[2].tool_call_id, "call-open");
+	} finally {
+		stdout.restore();
 	}
 });
 

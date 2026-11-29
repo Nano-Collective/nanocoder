@@ -35,6 +35,10 @@ export interface Session {
 	/** Set by a client that still references this session. Retention (age and
 	 * count limits) leaves it alone; an explicit delete still removes it. */
 	pinned?: boolean;
+	/** `run` when `nanocoder run` created the session. `run --continue` and
+	 * `run --resume last|<index>` only pick such sessions, so a script never
+	 * takes over a chat the TUI may have open. The TUI clears it on save. */
+	source?: 'run';
 }
 
 export interface SessionMetadata {
@@ -49,6 +53,7 @@ export interface SessionMetadata {
 	titleManuallySet?: boolean;
 	titleGenerated?: boolean;
 	pinned?: boolean;
+	source?: 'run';
 }
 
 /**
@@ -160,6 +165,7 @@ function toSessionMetadata(session: Session): SessionMetadata {
 		titleManuallySet: session.titleManuallySet,
 		titleGenerated: session.titleGenerated,
 		pinned: session.pinned,
+		source: session.source,
 	};
 }
 
@@ -255,6 +261,7 @@ export class SessionManager {
 					? existing.titleGenerated
 					: sessionData.titleGenerated,
 				pinned: sessionData.pinned ?? existing?.pinned,
+				source: sessionData.source,
 			};
 
 			await this.writeSessionLocked(created, sessions);

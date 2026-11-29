@@ -898,10 +898,26 @@ async function main(): Promise<void> {
 		);
 		process.exit(1);
 	}
+	// Saving and resuming a run lives in the plain shell, which marks run
+	// sessions and only continues those. The Ink runtime autosaves like the
+	// TUI, so it would pick up (and overwrite) a chat the TUI has open.
+	const runSessionRequested =
+		isRunCommand &&
+		(continueRequested || resumeRequested || saveSessionRequested);
+	if (runSessionRequested && noPlainRequested) {
+		console.error(
+			'Error: --continue, --resume and --save-session with `run` need the plain shell and cannot be combined with --no-plain.',
+		);
+		process.exit(1);
+	}
 	const plainForJson = outputFormat === 'json' && isRunCommand;
 	const plainForSchema = jsonSchema !== undefined && isRunCommand;
 	const plainMode =
-		plainRequested || plainAuto || plainForJson || plainForSchema;
+		plainRequested ||
+		plainAuto ||
+		plainForJson ||
+		plainForSchema ||
+		runSessionRequested;
 
 	// Non-TTY, CI, and --output-format json run the review without Ink.
 	// A TTY without JSON still opens the interactive review.

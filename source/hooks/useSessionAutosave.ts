@@ -253,6 +253,9 @@ export function useSessionAutosave({
 						}
 						session.provider = capturedProvider;
 						session.model = capturedModel;
+						// The TUI has this session open now, so `run --continue`
+						// must stop treating it as a run session it may take.
+						session.source = undefined;
 						// Every autosave is real activity — bump it so "last used"
 						// reflects actual use, not just create/resume time.
 						session.lastAccessedAt = new Date().toISOString();
