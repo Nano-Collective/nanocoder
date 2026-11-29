@@ -6,6 +6,7 @@ import {type PlaceholderContent, PlaceholderType} from '../types/hooks.js';
 import {
 	handleFileMention,
 	parseLineRangeFromMention,
+	replaceMentionText,
 } from './file-mention-handler.js';
 
 console.log(`\nfile-mention-handler.spec.ts`);
@@ -197,6 +198,30 @@ test('handles multiple mentions in display value', async t => {
 
 	t.truthy(result2);
 	t.is(result2!.displayValue, `Compare [@${testPath}] and [@${appPath}]`);
+});
+
+test('replaces the mention at mentionStart, not an earlier match inside a placeholder', async t => {
+	const filePath = join(testDir, 'app.tsx');
+	const display = '[@app.tsx] and @app';
+	const result = await handleFileMention(
+		filePath,
+		display,
+		{},
+		'@app',
+		undefined,
+		display.lastIndexOf('@app'),
+	);
+
+	t.truthy(result);
+	t.is(result!.displayValue, `[@app.tsx] and [@${filePath}]`);
+});
+
+test('replaceMentionText falls back to the first match when mentionStart does not point at the mention', t => {
+	t.is(replaceMentionText('see @a and @a', '@a', '[@a]', 11), 'see @a and [@a]');
+	t.is(replaceMentionText('see @a and @a', '@a', '[@a]', 2), 'see [@a] and @a');
+	t.is(replaceMentionText('see @a and @a', '@a', '[@a]'), 'see [@a] and @a');
+	// `$&` in a placeholder is literal text, not a replacement pattern.
+	t.is(replaceMentionText('@a', '@a', '[@$&]'), '[@$&]');
 });
 
 test('stores absolute path in placeholder', async t => {
