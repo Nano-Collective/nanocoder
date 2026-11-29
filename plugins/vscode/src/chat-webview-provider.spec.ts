@@ -675,6 +675,38 @@ test('ChatWebviewProvider - resumeSession cancels the running turn and waits for
 	t.false((provider as any)._queue.turnActive, 'the next prompt must not queue behind the abandoned turn');
 });
 
+test('ChatWebviewProvider - resumeSession goes ahead when the cancelled turn never ends', async (t) => {
+	const {provider, acpClient, getPostedMessages} = makeStubs();
+	(provider as any)._cancelTurnTimeoutMs = 20;
+	const events: string[] = [];
+	(acpClient as any).prompt = () => {
+		events.push('prompt');
+		return new Promise(() => {});
+	};
+	(acpClient as any).cancel = async () => {
+		events.push('cancel');
+	};
+	(acpClient as any).resumeSession = async () => {
+		events.push('resume');
+		return true;
+	};
+
+	(provider as any)._handleSubmit('msg-hung', 'hung task');
+	await new Promise(resolve => setImmediate(resolve));
+
+	t.true(await provider.resumeSession('session-other'));
+	t.deepEqual(events, ['prompt', 'cancel', 'resume']);
+	t.false((provider as any)._isResumingSession, 'sends must not stay blocked');
+	t.true(getPostedMessages().some(m => m.type === 'sessionLoaded'));
+
+	(acpClient as any).resumeSession = async () => {
+		events.push('resume-again');
+		return true;
+	};
+	t.true(await provider.resumeSession('session-third'), 'a later resume must not be ignored');
+	t.true(events.includes('resume-again'));
+});
+
 test('ChatWebviewProvider - a message sent while a resume waits for the old turn is not run', async (t) => {
 	const {provider, acpClient, getPostedMessages} = makeStubs();
 	const prompts: string[] = [];
