@@ -8,7 +8,10 @@ export interface AcpInitContext {
 	customCommandLoader: CustomCommandLoader;
 	provider: string;
 	model: string;
-	/** Starting mode of every session (`--mode`); `auto-accept` when unset. */
+	/**
+	 * Starting mode of every session (`--mode`). When unset, a session starts
+	 * in its folder's `nanocoder.defaultMode`, then `auto-accept`.
+	 */
 	initialMode?: DevelopmentMode;
 	/**
 	 * The directory the server was started in, after its own trust check

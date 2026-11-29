@@ -691,7 +691,9 @@ function clientWithSettingsListener(t: import('ava').ExecutionContext, connectio
 	client.currentModel = 'llama';
 	const changeModelSetting = () =>
 		listener?.({affectsConfiguration: key => key === 'nanocoder.model'});
-	return {client, changeModelSetting};
+	const changeModeSetting = () =>
+		listener?.({affectsConfiguration: key => key === 'nanocoder.mode'});
+	return {client, changeModelSetting, changeModeSetting};
 }
 
 test('NanocoderAcpClient - a model setting change the agent rejects is reported', async t => {
@@ -727,6 +729,118 @@ test('NanocoderAcpClient - a model setting change without a session waits for th
 
 	t.is(calls, 0);
 	t.deepEqual(shown(), []);
+});
+
+// ── applying the nanocoder.mode setting ────────────────────
+
+type ExplicitModeSetting = {
+	globalValue?: string;
+	workspaceValue?: string;
+	workspaceFolderValue?: string;
+};
+
+/**
+ * Stand in for `nanocoder.mode` as VS Code reports it: `get` always has a
+ * value because the manifest declares a default, while `inspect` shows which
+ * scopes the user actually set.
+ */
+function useModeSetting(t: import('ava').ExecutionContext, explicit: ExplicitModeSetting = {}) {
+	const stub = (vscode as any).__test;
+	stub.configuration = (_section: string, key: string, fallback: unknown) =>
+		key === 'mode'
+			? (explicit.workspaceFolderValue ?? explicit.workspaceValue ?? explicit.globalValue ?? 'auto-accept')
+			: fallback;
+	stub.inspectConfiguration = (_section: string, key: string) =>
+		key === 'mode' ? {key: 'nanocoder.mode', defaultValue: 'auto-accept', ...explicit} : undefined;
+	t.teardown(() => stub.reset());
+}
+
+/** A connection whose new sessions start in `plan`, the mode the agent resolved for the folder. */
+function modeSessionConnection() {
+	const modeCalls: string[] = [];
+	const connection = {
+		newSession: async () => ({
+			sessionId: 'session-new',
+			modes: {
+				currentModeId: 'plan',
+				availableModes: ['normal', 'auto-accept', 'yolo', 'plan', 'architect'].map(id => ({id})),
+			},
+		}),
+		setSessionMode: async ({modeId}: {modeId: string}) => {
+			modeCalls.push(modeId);
+		},
+	};
+	return {connection, modeCalls};
+}
+
+test('NanocoderAcpClient - a new session keeps the agent\'s mode when nanocoder.mode is not set', async t => {
+	useModeSetting(t);
+	const {connection, modeCalls} = modeSessionConnection();
+	const client = makeConnectedClient(connection);
+
+	await client.getOrCreateSession('/cwd');
+
+	t.is(client.currentMode, 'plan');
+	t.deepEqual(modeCalls, [], 'the manifest default must not override the configured defaultMode');
+});
+
+test('NanocoderAcpClient - an explicitly set nanocoder.mode overrides the agent\'s mode', async t => {
+	useModeSetting(t, {globalValue: 'yolo'});
+	const {connection, modeCalls} = modeSessionConnection();
+	const client = makeConnectedClient(connection);
+
+	await client.getOrCreateSession('/cwd');
+
+	t.is(client.currentMode, 'yolo');
+	t.deepEqual(modeCalls, ['yolo']);
+});
+
+test('NanocoderAcpClient - a workspace nanocoder.mode outranks the user one', async t => {
+	useModeSetting(t, {globalValue: 'yolo', workspaceValue: 'normal'});
+	const {connection, modeCalls} = modeSessionConnection();
+	const client = makeConnectedClient(connection);
+
+	await client.getOrCreateSession('/cwd');
+
+	t.is(client.currentMode, 'normal');
+	t.deepEqual(modeCalls, ['normal']);
+});
+
+test('NanocoderAcpClient - an unknown nanocoder.mode leaves the agent\'s mode in place', async t => {
+	useModeSetting(t, {globalValue: 'chat'});
+	const {connection, modeCalls} = modeSessionConnection();
+	const client = makeConnectedClient(connection);
+
+	await client.getOrCreateSession('/cwd');
+
+	t.is(client.currentMode, 'plan');
+	t.deepEqual(modeCalls, []);
+});
+
+test('NanocoderAcpClient - setting nanocoder.mode switches the open session', async t => {
+	useModeSetting(t, {globalValue: 'yolo'});
+	const {connection, modeCalls} = modeSessionConnection();
+	const {client, changeModeSetting} = clientWithSettingsListener(t, connection);
+	client.currentMode = 'plan';
+
+	changeModeSetting();
+	await settle();
+
+	t.deepEqual(modeCalls, ['yolo']);
+	t.is(client.currentMode, 'yolo');
+});
+
+test('NanocoderAcpClient - clearing nanocoder.mode does not switch the open session', async t => {
+	useModeSetting(t);
+	const {connection, modeCalls} = modeSessionConnection();
+	const {client, changeModeSetting} = clientWithSettingsListener(t, connection);
+	client.currentMode = 'plan';
+
+	changeModeSetting();
+	await settle();
+
+	t.deepEqual(modeCalls, [], 'the manifest default is not a choice the user made');
+	t.is(client.currentMode, 'plan');
 });
 
 test('NanocoderAcpClient - failed resumeSession retains existing _sessionId and returns false', async (t) => {

@@ -69,7 +69,7 @@ import {appendToolDefinitionsToPrompt} from '@/ai-sdk-client/tools/system-prompt
 import {artifactManager} from '@/artifacts/artifact-manager';
 import {isInternalWalkthroughMessage} from '@/artifacts/walkthrough-lifecycle';
 import {createLLMClient} from '@/client-factory';
-import {getAppConfig} from '@/config/index';
+import {getAppConfig, loadDefaultMode} from '@/config/index';
 import {
 	getLastUsedModel,
 	getProjectContextPreferences,
@@ -1463,7 +1463,9 @@ export class AcpAgent implements Agent {
 			cwd,
 			conn: this.conn,
 			clientCapabilities: this.clientCapabilities,
-			initialMode: this.initContext.initialMode,
+			// Called inside the session's context, so this reads the session
+			// folder's defaultMode, not the launch directory's.
+			initialMode: this.initContext.initialMode ?? loadDefaultMode(),
 			context,
 		});
 		session.disabledTools = disabledTools;
