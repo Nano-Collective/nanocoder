@@ -1,5 +1,5 @@
 import {spawnSync} from 'node:child_process';
-import {resolveBinaryOnPath} from '@/tools/git/utils';
+import {resolveBinaryOnPath} from '@/utils/resolve-binary-on-path';
 
 /** The editor ran but exited abnormally (as opposed to failing to launch). */
 export class EditorExitError extends Error {
