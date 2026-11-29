@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type ExecutionContext } from "ava";
@@ -21,6 +21,7 @@ import type { DevelopmentMode, LLMClient } from "@/types/core";
 import { notifyError, notifyWarning } from "@/components/message-queue";
 import { ShutdownManager } from "@/utils/shutdown";
 import type { PlainConversationOutcome } from "./conversation.js";
+import { type Session, SessionManager } from "@/session/session-manager";
 import { runPlainShell } from "./shell.js";
 import type { RunPlainShellDeps } from "./shell.js";
 
@@ -277,6 +278,179 @@ test.serial("plain shell marks and cleans its ephemeral artifact session", async
 		`mark:${conversationSessionId}`,
 		`delete:${conversationSessionId}`,
 	]);
+});
+
+test.serial("saved plain run keeps its history and reports a reusable session id", async t => {
+	const stdout = capturingStdout();
+	let saved: Session | undefined;
+	const calls: string[] = [];
+	try {
+		await runPlainShell({
+			prompt: "first step",
+			developmentMode: "yolo",
+			trustDirectory: true,
+			outputFormat: "json",
+			saveSession: true,
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				runPlainConversation: async options => ({
+					kind: "success", finalText: "done", reasoning: null, steps: 1, toolCalls: [],
+					messages: [...options.initialMessages, {role: "assistant", content: "done"}],
+				}),
+				sessionManager: {
+					initialize: async () => undefined,
+					createSession: async data => {
+						saved = {...data, id: data.id!, createdAt: new Date().toISOString(), lastAccessedAt: new Date().toISOString()};
+						return saved;
+					},
+				} as SessionManager,
+				artifacts: {
+					cleanupStaleEphemeralSessions: async () => {calls.push("sweep");},
+					markEphemeralSession: async () => {calls.push("mark");},
+					deleteSessionArtifacts: async () => {calls.push("delete");},
+				},
+			}),
+		});
+		const report = JSON.parse(stdout.get());
+		t.is(report.sessionId, saved?.id);
+		t.deepEqual(saved?.messages.map(message => message.role), ["user", "assistant"]);
+		t.deepEqual(calls, ["sweep"]);
+	} finally {
+		stdout.restore();
+	}
+});
+
+test.serial("resumed plain run sends prior history and updates the same session", async t => {
+	const stdout = capturingStdout();
+	const original: Session = {
+		id: "11111111-1111-4111-8111-111111111111", title: "Earlier work",
+		createdAt: new Date().toISOString(), lastAccessedAt: new Date().toISOString(),
+		messageCount: 2, provider: "old", model: "old", workingDirectory: process.cwd(),
+		messages: [{role: "user", content: "first"}, {role: "assistant", content: "finding"}],
+	};
+	let saved: Session | undefined;
+	let received: string[] = [];
+	try {
+		await runPlainShell({
+			prompt: "next step", developmentMode: "yolo", trustDirectory: true,
+			outputFormat: "json", resumeArg: original.id,
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				resolveSession: async () => ({ok: true, session: original}),
+				runPlainConversation: async options => {
+					received = options.initialMessages.map(message => message.content);
+					return {kind: "success", finalText: "done", reasoning: null, steps: 1,
+						toolCalls: [], messages: [...options.initialMessages, {role: "assistant", content: "done"}]};
+				},
+				sessionManager: {
+					initialize: async () => undefined,
+					saveSession: async session => {saved = session;},
+				} as SessionManager,
+			}),
+		});
+		t.deepEqual(received.slice(0, 2), ["first", "finding"]);
+		t.is(received[2], "next step");
+		t.is(saved?.id, original.id);
+		t.is(saved?.messageCount, 4);
+		t.is(JSON.parse(stdout.get()).sessionId, original.id);
+	} finally {
+		stdout.restore();
+	}
+});
+
+test.serial("--continue starts and saves a new session when none exists", async t => {
+	const stdout = capturingStdout();
+	let created = false;
+	try {
+		await runPlainShell({
+			prompt: "first step", developmentMode: "yolo", trustDirectory: true,
+			outputFormat: "json", continueRequested: true,
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				resolveSession: async () => ({ok: false, reason: "empty", message: "No sessions found."}),
+				runPlainConversation: makeFakeRunPlainConversation({
+					kind: "success", finalText: "done", reasoning: null, steps: 1, toolCalls: [],
+				}),
+				sessionManager: {
+					initialize: async () => undefined,
+					createSession: async data => {
+						created = true;
+						return {...data, id: data.id!, createdAt: "now", lastAccessedAt: "now"};
+					},
+				} as SessionManager,
+			}),
+		});
+		t.true(created);
+		t.is(JSON.parse(stdout.get()).kind, "success");
+	} finally {
+		stdout.restore();
+	}
+});
+
+test.serial("--resume reports a missing session before running the conversation", async t => {
+	const stdout = capturingStdout();
+	let conversationCalled = false;
+	try {
+		await runPlainShell({
+			prompt: "next step", developmentMode: "yolo", trustDirectory: true,
+			outputFormat: "json", resumeArg: "last",
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				resolveSession: async () => ({ok: false, reason: "empty", message: "No sessions found."}),
+				runPlainConversation: async () => {
+					conversationCalled = true;
+					return {kind: "success", finalText: "done", reasoning: null, steps: 1, toolCalls: []};
+				},
+				sessionManager: {initialize: async () => undefined} as SessionManager,
+			}),
+		});
+		t.false(conversationCalled);
+		t.is(JSON.parse(stdout.get()).exitCode, 1);
+	} finally {
+		stdout.restore();
+	}
+});
+
+test.serial("saved run resumes through the real session store", async t => {
+	const root = mkdtempSync(join(tmpdir(), "nanocoder-run-resume-"));
+	const manager = new SessionManager(join(root, "sessions"));
+	const seen: string[][] = [];
+	const run = async (prompt: string, sessionOptions: {saveSession?: boolean; resumeArg?: string; continueRequested?: boolean}) => {
+		const stdout = capturingStdout();
+		try {
+			await runPlainShell({
+				prompt,
+				developmentMode: "yolo", trustDirectory: true, outputFormat: "json",
+				...sessionOptions,
+				deps: baseDeps({
+					initializePlain: makeFakeInitializePlain(),
+					sessionManager: manager,
+					runPlainConversation: async options => {
+						seen.push(options.initialMessages.map(message => message.content));
+						return {kind: "success", finalText: "done", reasoning: null, steps: 1,
+							toolCalls: [], messages: [...options.initialMessages, {role: "assistant", content: "done"}]};
+					},
+				}),
+			});
+			return JSON.parse(stdout.get()) as {sessionId: string};
+		} finally {
+			stdout.restore();
+		}
+	};
+	try {
+		const first = await run("first step", {saveSession: true});
+		const second = await run("second step", {resumeArg: first.sessionId});
+		const third = await run("third step", {continueRequested: true});
+		const stored = await manager.readSession(first.sessionId);
+		t.is(second.sessionId, first.sessionId);
+		t.is(third.sessionId, first.sessionId);
+		t.deepEqual(seen[1], ["first step", "done", "second step"]);
+		t.deepEqual(seen[2], ["first step", "done", "second step", "done", "third step"]);
+		t.is(stored?.messageCount, 6);
+		t.deepEqual(stored?.messages.map(message => message.role), ["user", "assistant", "user", "assistant", "user", "assistant"]);
+	} finally {
+		rmSync(root, {recursive: true, force: true});
+	}
 });
 
 test.serial("plain shell reports a conversation that throws and still cleans its ephemeral session", async (t) => {

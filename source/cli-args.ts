@@ -25,6 +25,7 @@ const FLAGS_WITHOUT_VALUES = new Set([
 	...RUN_FLAGS_STANDALONE,
 	'--continue',
 	'--resume',
+	'--save-session',
 	'--acp',
 	'-c',
 	'-r',
