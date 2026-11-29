@@ -1,5 +1,13 @@
-import {mkdtempSync, mkdirSync, rmSync, symlinkSync} from 'node:fs';
-import {tmpdir} from 'node:os';
+import {
+	existsSync,
+	mkdtempSync,
+	mkdirSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from 'node:fs';
+import {homedir, tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
 import {createSessionContext, runInSessionContext} from './session-context';
@@ -9,9 +17,10 @@ import {
 	getWorkingDirectories,
 	resolveWorkingPath,
 	assertWritablePath,
+	prepareWorkingDirectory,
 } from './working-directories';
 
-const parent = mkdtempSync(join(tmpdir(), 'nano-roots-'));
+const parent = realpathSync(mkdtempSync(join(tmpdir(), 'nano-roots-')));
 const primary = join(parent, 'primary');
 const extra = join(parent, 'extra');
 const outside = join(parent, 'outside');
@@ -127,13 +136,16 @@ test.serial(
 );
 
 test.serial(
-	'mentions fail safely outside active roots and read added files',
+	'explicit mentions read outside active roots and added files',
 	async t => {
 		const {writeFileSync} = await import('node:fs');
 		const {loadFileContent} = await import('../input/file-content-loader');
 		writeFileSync(join(extra, 'mention.txt'), 'reference');
-		const denied = await loadFileContent(join(extra, 'mention.txt'));
-		t.false(denied.success);
+		const absolute = await loadFileContent(join(extra, 'mention.txt'));
+		t.true(absolute.success);
+		const relative = await loadFileContent('../extra/mention.txt');
+		t.true(relative.success);
+		t.true(relative.content?.includes('reference'));
 		addWorkingDirectory({path: extra, mode: 'read-only'}, true);
 		const loaded = await loadFileContent(join(extra, 'mention.txt'));
 		t.true(loaded.success);
@@ -271,17 +283,75 @@ test.serial(
 	},
 );
 
-test.serial(
-	'adding the primary root does not duplicate it or upgrade read-only access',
-	t => {
-		addWorkingDirectory({path: primary}, true);
-		t.is(getWorkingDirectories().length, 1);
-		addWorkingDirectory({path: primary, mode: 'read-only'}, true);
-		const repeated = addWorkingDirectory({path: primary}, true);
-		t.is(repeated.mode, 'read-only');
-		t.deepEqual(getWorkingDirectories(), [{path: primary, mode: 'read-only'}]);
-		t.throws(() => assertWritablePath(join(primary, 'new.txt')), {
-			message: /read-only/,
-		});
+test.serial('read-only parents cannot silently lock a writable project', t => {
+	t.throws(() => addWorkingDirectory({path: parent, mode: 'read-only'}, true), {
+		message: /read-only.*read-write/,
+	});
+	t.deepEqual(getWorkingDirectories(), [{path: primary, mode: 'read-write'}]);
+	t.notThrows(() => assertWritablePath(join(primary, 'new.txt')));
+});
+
+test.serial('read-write additions inside a read-only reference are rejected', t => {
+	const child = join(extra, 'writable-child');
+	mkdirSync(child);
+	addWorkingDirectory({path: extra, mode: 'read-only'}, true);
+	t.throws(() => addWorkingDirectory({path: child}, true), {
+		message: /read-write.*read-only/,
+	});
+	t.is(getWorkingDirectories().length, 2);
+});
+
+test.serial('read-only additions containing an active writable reference are rejected', t => {
+	const child = join(outside, 'writable-child');
+	mkdirSync(child);
+	addWorkingDirectory({path: child}, true);
+	t.throws(() => addWorkingDirectory({path: outside, mode: 'read-only'}, true), {
+		message: /read-only.*read-write/,
+	});
+	t.is(getWorkingDirectories().length, 2);
+});
+
+test.serial('adding the primary root deduplicates it and rejects read-only access', t => {
+	addWorkingDirectory({path: primary}, true);
+	t.is(getWorkingDirectories().length, 1);
+	t.throws(() => addWorkingDirectory({path: primary, mode: 'read-only'}, true), {
+		message: /read-only.*read-write/,
+	});
+	t.deepEqual(getWorkingDirectories(), [{path: primary, mode: 'read-write'}]);
+});
+
+test.serial('repeated additions cannot upgrade a read-only reference', t => {
+	addWorkingDirectory({path: extra, mode: 'read-only'}, true);
+	t.is(addWorkingDirectory({path: extra}, true).mode, 'read-only');
+});
+
+test.serial('working directory preparation expands the home shorthand', t => {
+	t.is(prepareWorkingDirectory({path: '~'}).path, realpathSync(homedir()));
+	t.is(prepareWorkingDirectory({path: '~/'}).path, realpathSync(homedir()));
+});
+
+const caseProbe = join(extra, 'case-probe');
+mkdirSync(caseProbe);
+const caseInsensitive = existsSync(join(extra, 'CASE-PROBE'));
+(caseInsensitive ? test.serial : test.serial.skip)(
+	'read-only roots reject writes and deletes through differently cased paths',
+	async t => {
+		const vendor = join(primary, 'vendor');
+		mkdirSync(vendor);
+		writeFileSync(join(vendor, 'v.txt'), 'keep');
+		addWorkingDirectory({path: vendor, mode: 'read-only'}, true);
+		const {validatePath} = await import('../tools/file-ops/path-validators');
+		const {fileOpTool} = await import('../tools/file-ops/file-op');
+		const {writeFileTool} = await import('../tools/file-ops/write-file');
+		for (const filePath of [
+			'Vendor/v.txt',
+			'VENDOR/new.txt',
+			'VENDOR/sub/new.txt',
+		]) {
+			t.throws(() => assertWritablePath(filePath), {message: /read-only/});
+			t.false(validatePath(filePath).valid);
+		}
+		t.false((await fileOpTool.validator!({operation: 'delete', path: 'Vendor/v.txt'})).valid);
+		t.false((await writeFileTool.validator!({path: 'VENDOR/new.txt', content: 'blocked'})).valid);
 	},
 );

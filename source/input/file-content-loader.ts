@@ -2,9 +2,7 @@ import {readFile, stat} from 'node:fs/promises';
 import {extname, resolve} from 'node:path';
 import {BINARY_FILE_EXTENSIONS, MAX_FILE_TAG_SIZE_BYTES} from '@/constants.js';
 import {getProjectRoot} from '@/services/session-cwd';
-import {getWorkingRoots} from '@/services/working-directories';
 import {formatError} from '@/utils/error-formatter';
-import {resolveFilePath} from '@/utils/fs/path-validation';
 import {estimateTokens} from '@/utils/token-calculator';
 
 interface FileContentResult {
@@ -30,11 +28,7 @@ export async function loadFileContent(
 	lineRange?: {start: number; end?: number},
 ): Promise<FileContentResult> {
 	try {
-		const absPath = resolveFilePath(
-			filePath,
-			getProjectRoot(),
-			getWorkingRoots(),
-		);
+		const absPath = resolve(getProjectRoot(), filePath);
 
 		// Check if file exists and get stats
 		const fileStats = await stat(absPath);
@@ -174,7 +168,7 @@ export async function loadFileContent(
 			},
 		};
 	} catch (error) {
-		// Metadata must remain available even when containment rejected the path.
+		// Preserve metadata when the explicitly mentioned file cannot be loaded.
 		const absPath = resolve(getProjectRoot(), filePath);
 		return {
 			success: false,

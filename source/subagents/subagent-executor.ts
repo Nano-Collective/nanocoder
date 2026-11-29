@@ -1,4 +1,3 @@
-import {formatWorkingDirectoriesContext} from '@/services/working-directories';
 /**
  * Subagent Executor
  *
@@ -45,6 +44,7 @@ import {
 	updateSubagentSessionMessages,
 	updateSubagentSessionStreaming,
 } from '@/services/subagent-session-store';
+import {formatWorkingDirectoriesContext} from '@/services/working-directories';
 import {resolveToolApproval} from '@/tools/approval-policy';
 import {
 	clearReadContentScope,

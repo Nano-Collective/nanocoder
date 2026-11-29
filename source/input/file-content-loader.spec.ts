@@ -1,3 +1,4 @@
+import {createSessionContext, runInSessionContext} from '@/services/session-context';
 import {setProjectRoot, resetSessionCwd} from '@/services/session-cwd';
 import {mkdir, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -177,3 +178,15 @@ test('allows large files when line range is specified', async t => {
 	t.true(result.content!.startsWith('Path:'));
 });
 
+
+
+test('explicit mentions can load absolute and parent-relative files outside the project', async t => {
+	await runInSessionContext(createSessionContext(join(testDir, 'nested')), async () => {
+		for (const path of [join(testDir, 'test.txt'), '../test.txt']) {
+			const result = await loadFileContent(path);
+			t.true(result.success);
+			t.true(result.content?.includes('Line 1'));
+			t.is(result.metadata.absolutePath, join(testDir, 'test.txt'));
+		}
+	});
+});

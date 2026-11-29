@@ -324,9 +324,8 @@ export function realResolvedPrefix(target: string): string {
 		try {
 			isLink = lstatSync(next).isSymbolicLink();
 		} catch {
-			// Missing (or not inspectable): fail safe to the lexical remainder so
-			// the caller's lexical containment check stays authoritative.
-			return path.join(next, ...pending);
+			// Keep the on-disk spelling of the existing prefix for new files too.
+			return path.join(realpathSync.native(real), segment, ...pending);
 		}
 		if (!isLink) {
 			real = next;
@@ -346,7 +345,8 @@ export function realResolvedPrefix(target: string): string {
 			pending.unshift(...splitSegments(linkTarget));
 		}
 	}
-	return real;
+	// Native realpath also restores on-disk casing on case-insensitive volumes.
+	return realpathSync.native(real);
 }
 
 // Matches Linux's MAXSYMLINKS.

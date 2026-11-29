@@ -1,4 +1,4 @@
-import {mkdtempSync, mkdirSync, rmSync} from 'node:fs';
+import {mkdtempSync, mkdirSync, realpathSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
@@ -13,7 +13,7 @@ import {addDirCommand} from './add-dir';
 test.serial(
 	'/add-dir accepts quoted paths and grants nothing until confirmed',
 	async t => {
-		const root = mkdtempSync(join(tmpdir(), 'nano-add-command-'));
+		const root = realpathSync(mkdtempSync(join(tmpdir(), 'nano-add-command-')));
 		const extra = join(root, 'shared library');
 		mkdirSync(extra);
 		const previous = process.env.NANOCODER_CONFIG_DIR;
@@ -63,7 +63,7 @@ test.serial(
 test.serial(
 	'/add-dir cancellation leaves the active roots unchanged',
 	async t => {
-		const root = mkdtempSync(join(tmpdir(), 'nano-add-cancel-'));
+		const root = realpathSync(mkdtempSync(join(tmpdir(), 'nano-add-cancel-')));
 		const previous = process.env.NANOCODER_CONFIG_DIR;
 		process.env.NANOCODER_CONFIG_DIR = join(root, 'config');
 		resetPreferencesCache();

@@ -69,19 +69,22 @@ const executeSearchFileContents = async (
 			return `Error: Invalid path "${args.path}"`;
 		}
 		try {
-			searchPath = await realpath(resolveFilePath(args.path, cwd, root));
+			searchPath = resolveFilePath(args.path, cwd, root);
 		} catch {
 			return `Error: Path escapes project directory: ${args.path}`;
 		}
+		try {
+			searchPath = await realpath(searchPath);
+		} catch (error) {
+			return `Error: Cannot access path "${args.path}": ${formatError(error)}`;
+		}
 	}
-
-	// Default search root when no path is given: clamp to the project so a `cd`
-	// outside it (e.g. `cd /etc`) can't grep the whole filesystem.
-	const searchRoot = getContainedSessionCwd();
 
 	const contextLines = Math.min(args.contextLines ?? 0, MAX_CONTEXT_LINES);
 
 	try {
+		// Use on-disk paths consistently for searches, ignore rules and exclusions.
+		const searchRoot = await realpath(getContainedSessionCwd());
 		const matches: {file: string; line: number; content: string}[] = [];
 		let truncated = false;
 		const seen = new Set<string>();
@@ -96,7 +99,8 @@ const executeSearchFileContents = async (
 						.slice(1)
 						.map(directory => directory.path),
 				];
-		for (const root of roots) {
+		for (const workingRoot of roots) {
+			const root = await realpath(workingRoot);
 			const ownsPath = createWorkingDirectoryFilter(root);
 			const result = await searchProjectContents(
 				args.query,

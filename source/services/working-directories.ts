@@ -1,4 +1,5 @@
 import {realpathSync, statSync} from 'node:fs';
+import {homedir} from 'node:os';
 import {relative, resolve} from 'node:path';
 import {
 	ensureDirectoryTrust,
@@ -51,11 +52,15 @@ export function getWorkingRoots(): string[] {
 export function prepareWorkingDirectory(
 	directory: WorkingDirectory,
 ): WorkingDirectory {
-	const absolute = resolve(getProjectRoot(), directory.path);
+	const path = directory.path.replace(/^~(?=$|[/\\])/, () => homedir());
+	const absolute = resolve(getProjectRoot(), path);
 	if (!directory.path.trim() || !statSync(absolute).isDirectory()) {
 		throw new Error(`Not a directory: ${directory.path}`);
 	}
-	return {path: realpathSync(absolute), mode: directory.mode ?? 'read-write'};
+	return {
+		path: realpathSync.native(absolute),
+		mode: directory.mode ?? 'read-write',
+	};
 }
 
 /** Only called by startup or a user command, never by a model tool. */
@@ -65,22 +70,52 @@ export function addWorkingDirectory(
 	checkTrust: typeof ensureDirectoryTrust = ensureDirectoryTrust,
 ): WorkingDirectory {
 	const prepared = prepareWorkingDirectory(directory);
+	const active = getWorkingDirectories();
+	const existing = active.find(
+		entry =>
+			normalizeForCompare(realResolvedPrefix(entry.path)) ===
+			normalizeForCompare(prepared.path),
+	);
+	// A repeated read-write request keeps the existing read-only grant.
+	if (existing?.mode !== 'read-only' || prepared.mode === 'read-only') {
+		for (const entry of active) {
+			const root = realResolvedPrefix(entry.path);
+			if (
+				prepared.mode === 'read-only' &&
+				entry.mode === 'read-write' &&
+				isPathInside(root, prepared.path)
+			) {
+				throw new Error(
+					`Cannot add read-only directory ${prepared.path}: it contains read-write directory ${entry.path}`,
+				);
+			}
+			if (
+				prepared.mode === 'read-write' &&
+				entry.mode === 'read-only' &&
+				isPathInside(prepared.path, root)
+			) {
+				throw new Error(
+					`Cannot add read-write directory ${prepared.path}: it is inside read-only directory ${entry.path}`,
+				);
+			}
+		}
+	}
 	const trust = checkTrust(prepared.path, bypass);
 	if (!trust.trusted)
 		throw new Error(untrustedDirectoryMessage(prepared.path, trust.recheck));
 	const directories = additionalDirectories.get() ?? [];
-	const existing = directories.find(
+	const added = directories.find(
 		entry =>
 			normalizeForCompare(entry.path) === normalizeForCompare(prepared.path),
 	);
 	// Repeated additions cannot silently upgrade a read-only grant.
-	if (existing) {
-		if (prepared.mode === 'read-only') existing.mode = 'read-only';
+	if (added) {
+		if (prepared.mode === 'read-only') added.mode = 'read-only';
 	} else {
 		directories.push(prepared);
 	}
 	additionalDirectories.set(directories);
-	return existing ?? prepared;
+	return added ?? prepared;
 }
 
 export function resolveWorkingPath(filePath: string): string {

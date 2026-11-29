@@ -1,6 +1,7 @@
 import {existsSync} from 'fs';
 import {Box, Text} from 'ink';
 import {memo} from 'react';
+
 import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
 import {confDirMap} from '@/config/index';
 import {getThemeColors, themes} from '@/config/themes';
@@ -253,7 +254,6 @@ export default memo(function Status({
 						<Text bold={true}>Theme: </Text>
 						{themes[theme].displayName}
 					</Text>
-
 					{gitStatus && (
 						<Text color={colors.primary}>
 							<Text bold={true}>Git: </Text>

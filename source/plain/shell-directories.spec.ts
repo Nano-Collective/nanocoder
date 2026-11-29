@@ -1,4 +1,4 @@
-import {mkdtempSync, rmSync} from 'node:fs';
+import {mkdtempSync, realpathSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
@@ -16,7 +16,7 @@ import {runPlainShell, type RunPlainShellDeps} from './shell';
 test.serial(
 	'plain startup refuses an untrusted addition before initializing tools',
 	async t => {
-		const extra = mkdtempSync(join(tmpdir(), 'nano-plain-extra-'));
+		const extra = realpathSync(mkdtempSync(join(tmpdir(), 'nano-plain-extra-')));
 		const original = process.stdout.write;
 		const trustEnv = process.env.NANOCODER_TRUST_DIRECTORY;
 		delete process.env.NANOCODER_TRUST_DIRECTORY;

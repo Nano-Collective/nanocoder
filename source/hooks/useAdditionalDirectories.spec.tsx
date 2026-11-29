@@ -1,4 +1,4 @@
-import {mkdtempSync, mkdirSync, rmSync} from 'node:fs';
+import {mkdtempSync, mkdirSync, realpathSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
@@ -19,7 +19,7 @@ const flush = () => new Promise(resolve => setTimeout(resolve, 30));
 test.serial(
 	'startup gates every added root and persists each fingerprint separately',
 	async t => {
-		const root = mkdtempSync(join(tmpdir(), 'nano-add-startup-'));
+		const root = realpathSync(mkdtempSync(join(tmpdir(), 'nano-add-startup-')));
 		const extra = join(root, 'extra');
 		const docs = join(root, 'docs');
 		mkdirSync(extra);

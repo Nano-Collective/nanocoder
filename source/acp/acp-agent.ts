@@ -1341,7 +1341,11 @@ export class AcpAgent implements Agent {
 				...loadAdditionalDirectoriesConfig(),
 				...cliDirectories,
 			]) {
-				addWorkingDirectory(directory);
+				addWorkingDirectory(
+					directory,
+					this.initContext.trustDirectory ?? false,
+					(cwd, bypass) => this.requireDirectoryTrust(cwd, bypass),
+				);
 			}
 		});
 	}
@@ -1356,8 +1360,13 @@ export class AcpAgent implements Agent {
 		if (launchDirectory === undefined) return;
 		const resolved = path.resolve(cwd);
 		if (resolved === path.resolve(launchDirectory)) return;
-		const trust = ensureDirectoryTrust(resolved, false);
-		if (trust.trusted) return;
+		this.requireDirectoryTrust(resolved);
+	}
+
+	private requireDirectoryTrust(cwd: string, bypass = false) {
+		const resolved = path.resolve(cwd);
+		const trust = ensureDirectoryTrust(resolved, bypass);
+		if (trust.trusted) return trust;
 		const status =
 			trust.recheck === 'changed'
 				? 'changed'

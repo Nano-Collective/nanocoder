@@ -1,4 +1,4 @@
-import {mkdtempSync, rmSync} from 'node:fs';
+import {mkdtempSync, realpathSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {spawnSync} from 'node:child_process';
@@ -376,7 +376,7 @@ test('run --help or run -h with nothing else still prints the help', t => {
 
 for (const beforeRun of [true, false]) {
 	test(`additional directory flags reach startup ${beforeRun ? 'before' : 'after'} run`, t => {
-		const root = mkdtempSync(join(tmpdir(), 'nano-cli-directories-'));
+		const root = realpathSync(mkdtempSync(join(tmpdir(), 'nano-cli-directories-')));
 		t.teardown(() => rmSync(root, {recursive: true, force: true}));
 		const options = ['--add-dir', root, `--add-dir-ro=${root}`];
 		const result = runCli(beforeRun ? [...options, 'run', 'inspect files'] : ['run', 'inspect files', ...options]);

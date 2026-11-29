@@ -4,6 +4,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	writeFileSync,
 } from 'node:fs';
@@ -11,6 +12,10 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
 import type {McpServer} from '@agentclientprotocol/sdk';
+import {RequestError} from '@agentclientprotocol/sdk';
+import {ACP_TRUST_REQUIRED_ERROR_CODE} from '@/acp/acp-capabilities';
+import {runInSessionContext} from '@/services/session-context';
+import {getWorkingRoots, setCliDirectories} from '@/services/working-directories';
 import {artifactManager} from '@/artifacts/artifact-manager';
 import {AcpAgent} from '@/acp/acp-agent';
 import type {AcpInitContext} from '@/acp/acp-types';
@@ -3959,3 +3964,62 @@ test.serial('AcpAgent - a session in another project starts on that project\'s p
 		}
 	});
 });
+
+for (const source of ['config', 'cli'] as const) {
+	for (const operation of ['new', 'load', 'resume'] as const) {
+		test.serial(
+			`AcpAgent - ${operation} reports trust errors and honors the bypass for ${source} additional directories`,
+			async t => {
+				const launch = realpathSync(freshDir('additional-launch'));
+				const additional = realpathSync(freshDir('additional-untrusted'));
+				const writer = trustAgent(launch);
+				let reader: AcpAgent | undefined;
+				try {
+					const {sessionId} = await writer.newSession({cwd: launch});
+					await writer.prompt({
+						sessionId,
+						prompt: [{type: 'text', text: 'hi'}],
+					});
+					if (source === 'config') {
+						writeFileSync(
+							join(launch, 'agents.config.json'),
+							JSON.stringify({
+								nanocoder: {additionalDirectories: [{path: additional}]},
+							}),
+						);
+					} else {
+						setCliDirectories([{path: additional}]);
+					}
+					const context = createMockInitContext();
+					context.launchDirectory = launch;
+					reader = new AcpAgent(context, createMockConn());
+					const open = () =>
+						operation === 'new'
+							? reader!.newSession({cwd: launch})
+							: operation === 'load'
+								? reader!.loadSession({sessionId, cwd: launch, mcpServers: []})
+								: reader!.resumeSession({sessionId, cwd: launch});
+					const error = await t.throwsAsync(open(), {instanceOf: RequestError});
+					t.is((error as RequestError).code, ACP_TRUST_REQUIRED_ERROR_CODE);
+					t.deepEqual((error as RequestError).data, {
+						'nanocoder/trustRequired': {cwd: additional, status: 'not-trusted'},
+					});
+					context.trustDirectory = true;
+					const result = await open();
+					const openedId = 'sessionId' in result ? result.sessionId : sessionId;
+					const session = (reader as any).sessions.get(openedId);
+					t.deepEqual(runInSessionContext(session.context, getWorkingRoots), [
+						launch,
+						additional,
+					]);
+				} finally {
+					setCliDirectories([]);
+					await reader?.endAllSessions();
+					await writer.endAllSessions();
+					rmSync(launch, {recursive: true, force: true});
+					rmSync(additional, {recursive: true, force: true});
+				}
+			},
+		);
+	}
+}
