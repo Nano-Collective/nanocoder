@@ -19,10 +19,8 @@ import {useQueuedMessageSelection} from '@/components/composer/useQueuedMessageS
 import {useReverseSearch} from '@/components/composer/useReverseSearch';
 import {useShortcutsOverlay} from '@/components/composer/useShortcutsOverlay';
 import {StatusBar, type VoiceIndicatorInfo} from '@/components/status-bar';
-import TextInput, {
-	type TextInputHandle,
-	useRawInput,
-} from '@/components/text-input';
+import TextInput, {type TextInputHandle} from '@/components/text-input';
+import {useBackgroundJobCount} from '@/hooks/useBackgroundJobCount';
 import {useInputState} from '@/hooks/useInputState';
 import {useResponsiveTerminal, useTerminalRows} from '@/hooks/useTerminalWidth';
 import {useTheme} from '@/hooks/useTheme';
@@ -156,6 +154,7 @@ export default function UserInput({
 	const {isFocused, focus} = useFocus({autoFocus: !disabled, id: 'user-input'});
 	const effectiveFocus = forceFocus || isFocused;
 	const {colors} = useTheme();
+	const backgroundJobCount = useBackgroundJobCount();
 	const inputState = useInputState();
 	const uiState = useUIStateContext();
 	const {isNarrow, actualWidth, truncate} = useResponsiveTerminal();
@@ -566,8 +565,6 @@ export default function UserInput({
 		}
 	}, [currentState.displayValue, updateMentionWarning]);
 
-	const rawInputRef = useRawInput();
-
 	useInput((inputChar, key) => {
 		// Ink's App resets the active focus id on every Escape, and TextInput only
 		// accepts keys while focused. Every Escape that leaves the composer on
@@ -747,7 +744,7 @@ export default function UserInput({
 		// offset, so the newline lands where the caret is. Bail out here before
 		// any of the Enter handling below, since ESC+CR and the kitty CSI-u
 		// encoding of Shift+Enter both arrive with `key.return` set.
-		if (isNewlineKey(inputChar, key, rawInputRef.current)) {
+		if (isNewlineKey(inputChar, key)) {
 			return;
 		}
 
@@ -833,6 +830,7 @@ export default function UserInput({
 					taskInfo={taskInfo}
 					isSaving={isSaving}
 					voice={voice}
+					backgroundJobCount={backgroundJobCount}
 				/>
 			</Box>
 		);
@@ -972,6 +970,7 @@ export default function UserInput({
 					taskInfo={taskInfo}
 					isSaving={isSaving}
 					voice={voice}
+					backgroundJobCount={backgroundJobCount}
 				/>
 			</Box>
 		</>

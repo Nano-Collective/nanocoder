@@ -142,7 +142,7 @@ export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
 		takesValue: true,
 		valueName: 'limit',
 		description:
-			'Set maximum context length in tokens (supports k/K suffix, e.g. 128k)',
+			'Set maximum context length in tokens (supports k/K and m/M suffixes, e.g. 128k or 1m)',
 	},
 	{
 		name: 'mode',
@@ -157,7 +157,8 @@ export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
 	{
 		name: 'trust-directory',
 		takesValue: false,
-		description: 'Skip the first-run directory trust prompt (run mode only)',
+		description:
+			'Skip the first-run directory trust prompt (run, review, daemon start)',
 	},
 	{
 		name: 'plain',
@@ -198,14 +199,22 @@ export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
 	{
 		name: 'json',
 		takesValue: false,
-		description: 'Output execution results as JSON (run mode only)',
+		description: 'Output execution results as JSON (run and review only)',
 	},
 	{
 		name: 'output-format',
 		takesValue: true,
 		valueName: 'format',
 		values: ['text', 'json'],
-		description: "Specify stdout format ('text' or 'json', run mode only)",
+		description:
+			"Specify stdout format ('text' or 'json', run and review only)",
+	},
+	{
+		name: 'json-schema',
+		takesValue: true,
+		valueName: 'file|json',
+		description:
+			'Validate the run answer against a JSON Schema (file or inline JSON)',
 	},
 	{
 		name: 'acp',
