@@ -22,7 +22,12 @@ import {createTokenizer} from '@/tokenization/index';
 import type {Command} from '@/types/commands';
 import type {TuneConfig} from '@/types/config';
 import {getTuneToolMode} from '@/types/config';
-import type {ApiUsageSnapshot, DevelopmentMode, Message} from '@/types/core';
+import type {
+	ApiCallRecord,
+	ApiUsageSnapshot,
+	DevelopmentMode,
+	Message,
+} from '@/types/core';
 import type {CostBreakdown} from '@/types/usage';
 import {
 	calculateTokenBreakdown,
@@ -32,6 +37,114 @@ import {calculateUsageCost} from '@/usage/response-usage';
 import {generateKey} from '@/utils/key-generator';
 import {estimateTokens} from '@/utils/token-calculator';
 import {isLocalURL} from '@/utils/url-utils';
+
+interface CostTally {
+	known: number; // Sum of the calls whose cost is known
+	pricedHosted: boolean; // A hosted call had a price
+	unpriced: boolean; // A call had no known price
+}
+
+// Unknown when an unpriced call has nothing but free local calls beside it:
+// $0.00 would say the hosted call was free. Partial when it leaves calls out.
+function settle(tally: CostTally): {value: number; partial: boolean} {
+	if (tally.unpriced && !tally.pricedHosted)
+		return {value: NaN, partial: false};
+	return {value: tally.known, partial: tally.unpriced};
+}
+
+/** Session and per-provider spend, priced call by call from the history. */
+async function historyCost(
+	history: ApiCallRecord[],
+): Promise<Omit<CostBreakdown, 'currentContext'>> {
+	if (history.length === 0) return {cumulativeSession: NaN};
+
+	// Local calls are free unless the provider has an explicit configured rate.
+	const providers = getAppConfig().providers ?? [];
+	const configuredPricing = (record: ApiCallRecord) =>
+		record.pricingOverride ??
+		providers.find(p => p.name === record.provider)?.pricing?.[record.model];
+	const isLocalCall = (r: ApiCallRecord) =>
+		Boolean(
+			r.baseURL &&
+				isLocalURL(r.baseURL) &&
+				!isValidModelPricingOverride(configuredPricing(r)),
+		);
+	const pricedCalls = [
+		...new Map(
+			history
+				.filter(r => !isLocalCall(r))
+				.map(record => [`${record.provider}\0${record.model}`, record]),
+		).values(),
+	];
+	const pricing = new Map(
+		await Promise.all(
+			pricedCalls.map(async record => {
+				const key = `${record.provider}\0${record.model}`;
+				const override = configuredPricing(record);
+				return [
+					key,
+					[
+						await getModelPricing(record.model, override),
+						isValidModelPricingOverride(override),
+					],
+				] as const;
+			}),
+		),
+	);
+
+	const session: CostTally = {known: 0, pricedHosted: false, unpriced: false};
+	const byProvider = new Map<string, CostTally>();
+	const sessionPricingSources = new Set<'configured' | 'estimated'>();
+	for (const record of history) {
+		const local = isLocalCall(record);
+		const pricingResult = pricing.get(`${record.provider}\0${record.model}`);
+		const recordPricing = pricingResult?.[0];
+		const callCost = local
+			? 0
+			: recordPricing
+				? (calculateUsageCost(record, recordPricing) ?? 0)
+				: NaN;
+		const provider = byProvider.get(record.provider) ?? {
+			known: 0,
+			pricedHosted: false,
+			unpriced: false,
+		};
+		byProvider.set(record.provider, provider);
+		for (const tally of [session, provider]) {
+			if (!Number.isFinite(callCost)) {
+				tally.unpriced = true;
+				continue;
+			}
+			tally.known += callCost;
+			if (!local) {
+				tally.pricedHosted = true;
+				sessionPricingSources.add(
+					pricingResult?.[1] ? 'configured' : 'estimated',
+				);
+			}
+		}
+	}
+
+	// No prototype, so a provider named __proto__ or constructor is kept.
+	const perProvider: Record<string, number> = Object.create(null);
+	const partialProviders: string[] = [];
+	for (const [name, tally] of byProvider) {
+		const {value, partial} = settle(tally);
+		perProvider[name] = value;
+		if (partial) partialProviders.push(name);
+	}
+	const total = settle(session);
+	return {
+		cumulativeSession: total.value,
+		cumulativeSessionSource:
+			sessionPricingSources.size > 1
+				? 'mixed'
+				: (sessionPricingSources.values().next().value ?? 'estimated'),
+		sessionPartial: total.partial,
+		perProvider: byProvider.size > 1 ? perProvider : undefined,
+		partialProviders,
+	};
+}
 
 export const usageCommand: Command = {
 	name: 'usage',
@@ -203,8 +316,8 @@ export const usageCommand: Command = {
 				!isValidModelPricingOverride(activePricingOverride)
 					? null
 					: await getModelPricing(model, activePricingOverride);
+			let currentContext = NaN;
 			if (pricing) {
-				// ---- Current-context cost (same as Phase 2) ----
 				const snapshot = metadata.lastApiUsage;
 				const isSnapshotFresh =
 					snapshot && snapshot.atMessageCount >= messages.length;
@@ -212,93 +325,24 @@ export const usageCommand: Command = {
 				const reportedContextCost = isSnapshotFresh
 					? calculateUsageCost(snapshot, pricing)
 					: undefined;
-				const currentContextCost =
+				currentContext =
 					reportedContextCost ?? (pricing.input * breakdown.total) / 1_000_000;
-				const currentContextSource = isValidModelPricingOverride(
-					activePricingOverride,
-				)
-					? 'configured'
-					: 'estimated';
-
-				// ---- Cumulative session + per-provider (from history) ----
-				const history = metadata.apiCallHistory ?? [];
-				let cumulativeSession = 0;
-				const perProvider: Record<string, number> = {};
-				const pricingCache = new Map<string, typeof pricing>();
-				const sessionPricingSources = new Set<'configured' | 'estimated'>();
-
-				// Calls made earlier on a local server stay free while a hosted
-				// provider is active.
-				const isLocalCall = (r: (typeof history)[number]) =>
-					Boolean(
-						r.baseURL &&
-							isLocalURL(r.baseURL) &&
-							!isValidModelPricingOverride(
-								r.pricingOverride ??
-									config.providers?.find(p => p.name === r.provider)?.pricing?.[
-										r.model
-									],
-							),
-					);
-				const uniqueCalls = [
-					...new Map(
-						history
-							.filter(r => !isLocalCall(r))
-							.map(record => [`${record.provider}\0${record.model}`, record]),
-					).values(),
-				];
-				const pricings = await Promise.all(
-					uniqueCalls.map(async record => {
-						const override =
-							record.pricingOverride ??
-							config.providers?.find(p => p.name === record.provider)
-								?.pricing?.[record.model];
-						const p = await getModelPricing(record.model, override);
-						return [
-							`${record.provider}\0${record.model}`,
-							p ?? {input: NaN, output: NaN},
-							isValidModelPricingOverride(override)
-								? 'configured'
-								: 'estimated',
-						] as const;
-					}),
-				);
-				const sourceByCall = new Map<string, 'configured' | 'estimated'>();
-				for (const [key, p, source] of pricings) {
-					pricingCache.set(key, p);
-					sourceByCall.set(key, source);
-				}
-
-				for (const record of history) {
-					const callKey = `${record.provider}\0${record.model}`;
-					const recordPricing = pricingCache.get(callKey) ?? {
-						input: NaN,
-						output: NaN,
-					};
-					const pricingSource = sourceByCall.get(callKey);
-					if (pricingSource) sessionPricingSources.add(pricingSource);
-
-					const callCost = isLocalCall(record)
-						? 0
-						: (calculateUsageCost(record, recordPricing) ?? 0);
-
-					cumulativeSession += callCost;
-					perProvider[record.provider] =
-						(perProvider[record.provider] ?? 0) + callCost;
-				}
-
-				cost = {
-					currentContext: currentContextCost,
-					cumulativeSession: history.length === 0 ? NaN : cumulativeSession,
-					currentContextSource,
-					cumulativeSessionSource:
-						sessionPricingSources.size > 1
-							? 'mixed'
-							: (sessionPricingSources.values().next().value ?? 'estimated'),
-					perProvider:
-						Object.keys(perProvider).length > 1 ? perProvider : undefined,
-				};
 			}
+			// The history is priced call by call, so it does not depend on
+			// whether the active model has a price.
+			cost = {
+				currentContext,
+				...(Number.isFinite(currentContext)
+					? {
+							currentContextSource: isValidModelPricingOverride(
+								activePricingOverride,
+							)
+								? ('configured' as const)
+								: ('estimated' as const),
+						}
+					: {}),
+				...(await historyCost(metadata.apiCallHistory ?? [])),
+			};
 		} catch {
 			// Best-effort: already initialized to NaN — display will show "—"
 		}

@@ -36,4 +36,6 @@ export interface CostBreakdown {
 	currentContextSource?: 'configured' | 'estimated';
 	cumulativeSessionSource?: 'configured' | 'estimated' | 'mixed';
 	perProvider?: Record<string, number>; // Per-provider subtotals
+	sessionPartial?: boolean; // cumulativeSession leaves out calls with no known price
+	partialProviders?: string[]; // Providers whose subtotal leaves out such calls
 }
