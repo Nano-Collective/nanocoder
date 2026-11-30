@@ -543,6 +543,8 @@ Set the initial development mode for all new interactive sessions. Without this 
 
 The `--mode` CLI flag always takes precedence over this config value. Non-interactive runs (`nanocoder run ...`) always default to `auto-accept` regardless of this setting.
 
+Editor sessions over [ACP](../features/acp.md), including the VS Code sidebar chat, also start in `defaultMode`, falling back to `auto-accept` when it is not set. In VS Code, a `nanocoder.mode` value set in your VS Code settings takes precedence.
+
 ### Mode Providers
 
 Use a different provider and model per development mode, for example a fast, cheap model for plan mode. When you switch into a mode listed here (or start in one), Nanocoder switches to its provider and model; switching into a mode that is not listed restores your normal provider and model.

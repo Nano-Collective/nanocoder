@@ -3091,6 +3091,70 @@ test('AcpAgent - sessions start in the init context mode on new, load and resume
 	}
 });
 
+/** A project folder whose agents.config.json sets `nanocoder.defaultMode`. */
+const projectWithDefaultMode = (defaultMode: string): string => {
+	const dir = join(tmpdir(), `nanocoder-acp-mode-${randomUUID()}`);
+	mkdirSync(dir, {recursive: true});
+	writeFileSync(
+		join(dir, 'agents.config.json'),
+		JSON.stringify({nanocoder: {defaultMode}}),
+	);
+	return dir;
+};
+
+test.serial("AcpAgent - sessions start in the project's defaultMode on new, load and resume", async t => {
+	const projectDir = projectWithDefaultMode('plan');
+	const agent = new AcpAgent(createMockInitContext(), createMockConn());
+	const created = await agent.newSession({cwd: projectDir});
+
+	try {
+		await agent.prompt({
+			sessionId: created.sessionId,
+			prompt: [{type: 'text', text: 'Persist this session.'}],
+		});
+		const restarted = new AcpAgent(createMockInitContext(), createMockConn());
+		const params = {sessionId: created.sessionId, cwd: projectDir};
+		const loaded = await restarted.loadSession({...params, mcpServers: []});
+		const resumed = await restarted.resumeSession(params);
+
+		t.is(created.modes?.currentModeId, 'plan');
+		t.is(loaded.modes?.currentModeId, 'plan');
+		t.is(resumed.modes?.currentModeId, 'plan');
+	} finally {
+		await agent.deleteSession({sessionId: created.sessionId});
+		rmSync(projectDir, {recursive: true, force: true});
+	}
+});
+
+test.serial('AcpAgent - a --mode flag outranks the project defaultMode', async t => {
+	const projectDir = projectWithDefaultMode('plan');
+	const agent = new AcpAgent(
+		{...createMockInitContext(), initialMode: 'yolo'},
+		createMockConn(),
+	);
+	const created = await agent.newSession({cwd: projectDir});
+
+	try {
+		t.is(created.modes?.currentModeId, 'yolo');
+	} finally {
+		await agent.deleteSession({sessionId: created.sessionId});
+		rmSync(projectDir, {recursive: true, force: true});
+	}
+});
+
+test.serial('AcpAgent - an unknown project defaultMode falls back to auto-accept', async t => {
+	const projectDir = projectWithDefaultMode('smurf');
+	const agent = new AcpAgent(createMockInitContext(), createMockConn());
+	const created = await agent.newSession({cwd: projectDir});
+
+	try {
+		t.is(created.modes?.currentModeId, 'auto-accept');
+	} finally {
+		await agent.deleteSession({sessionId: created.sessionId});
+		rmSync(projectDir, {recursive: true, force: true});
+	}
+});
+
 // ============================================================================
 // Client-supplied MCP servers
 // ============================================================================
