@@ -92,7 +92,7 @@ export function setRenameSyncForTests(impl?: RenameSyncFn): void {
  * Rename `from` onto `to`, retrying a bounded number of times when the
  * filesystem reports a transient sharing violation.
  */
-async function renameWithRetry(from: string, to: string): Promise<void> {
+export async function renameWithRetry(from: string, to: string): Promise<void> {
 	for (let attempt = 0; ; attempt++) {
 		try {
 			await renameImpl(from, to);
