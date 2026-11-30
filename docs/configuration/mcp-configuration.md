@@ -88,9 +88,32 @@ Before enabling a memory server, review its documentation and configuration:
 
 Both are loaded together. When the same server name exists in both, the project-level config takes precedence.
 
+### Named Profiles
+
+In `agents.config.json`, add a `mcpServers` object inside a [named profile](index.md#named-configuration-profiles). Use the same object keyed by server name as in `.mcp.json`:
+
+```json
+{
+  "nanocoder": {
+    "profiles": {
+      "review": {
+        "mcpServers": {
+          "docs": {
+            "transport": "http",
+            "url": "https://example.com/mcp"
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+When the profile is active (for example, with `--profile review`), its servers replace same-named servers from either `.mcp.json` file. Servers with different names remain available. Use `NANOCODER_PROFILE=review nanocoder config show mcpServers.docs` to inspect the source without connecting to the server.
+
 ### Environment Variable Overrides
 
-You can also define MCP servers via environment variables. These take **highest precedence**, overriding both project and global configs when the same server name exists.
+You can also define MCP servers via environment variables. These take **highest precedence**, replacing any same-named server from the active profile or a `.mcp.json` file.
 
 | Variable | Description |
 |----------|-------------|
@@ -117,7 +140,7 @@ export NANOCODER_MCPSERVERS='{"mcpServers":{"my-server":{"transport":"http","url
 export NANOCODER_MCPSERVERS_FILE=/path/to/mcp-servers.json
 ```
 
-**Precedence order:** Environment variables > Project `.mcp.json` > Global `.mcp.json`
+**Precedence order:** Environment variables > Active profile > Project `.mcp.json` > Global `.mcp.json`
 
 ## Transport Types
 
@@ -167,6 +190,47 @@ Connects to remote servers using the MCP StreamableHTTP protocol.
       "Authorization": "Bearer $GITHUB_TOKEN"
     },
     "timeout": 30000
+  }
+}
+```
+
+#### OAuth login for remote servers
+
+Many hosted MCP servers protect their endpoint with OAuth instead of a static
+API key. When an `http` server answers with an OAuth challenge, Nanocoder does
+not fail silently: the server is listed under **Authentication required** in
+`/mcp`, and you sign in once with:
+
+```
+/mcp login <server-name>
+```
+
+Nanocoder discovers the authorization server, registers itself as a client
+when the server supports dynamic registration, opens your browser (the URL is
+also printed in case it does not open), and receives the authorization code on
+a loopback redirect (`http://127.0.0.1:<random port>/callback`). The flow uses
+PKCE and a public client, so no client secret is stored.
+
+Tokens are saved per server URL in `mcp-oauth-credentials.json` inside your
+Nanocoder config directory with owner-only permissions (`0600`), never in the
+project. They are refreshed automatically on later starts, so you only sign in
+again when the refresh token expires or is revoked, or after:
+
+```
+/mcp logout <server-name>
+```
+
+which deletes the stored tokens and disconnects the server. Logout only
+applies to servers with stored OAuth credentials; servers that use static
+`headers` are left connected. No `headers` entry
+is needed for OAuth servers; if you set an `Authorization` header as well, it
+is sent until the server rejects it, after which the OAuth flow takes over.
+
+```json
+{
+  "notion": {
+    "transport": "http",
+    "url": "https://mcp.notion.com/mcp"
   }
 }
 ```
@@ -333,6 +397,8 @@ Run `/settings mcp` for interactive configuration with:
 **Remote servers (HTTP/WebSocket):**
 - _Connection failed_ — Verify the URL is accessible. Test with `curl` for HTTP servers.
 - _Authentication errors_ — For HTTP or WebSocket, use `headers` with a Bearer token or API key. Use `https://` or `wss://` when sending credentials and ensure env vars are set.
+- _Authentication required_ — The server uses OAuth. Run `/mcp login <server-name>` and finish the sign-in in your browser; `/mcp logout <server-name>` clears a bad token. See [OAuth login for remote servers](#oauth-login-for-remote-servers).
+- _Browser did not open_ — Copy the URL printed by `/mcp login` into any browser on the same machine; the redirect goes to `127.0.0.1`, so the browser must run where Nanocoder runs (use SSH port forwarding otherwise).
 
 **General:**
 - _Transport type mismatch_ — Ensure `transport` matches your server (`stdio` for local commands, `http`/`websocket` for remote URLs).

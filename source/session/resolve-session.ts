@@ -12,6 +12,9 @@ export interface ResolveSessionOptions {
 	all?: boolean;
 	/** Injectable manager for tests; defaults to the app singleton. Caller must have already called `initialize()`. */
 	manager?: SessionManager;
+	/** Only consider sessions with this source for "last" and an index. A raw
+	 * session id is an explicit choice and still loads any session. */
+	source?: Session['source'];
 }
 
 /**
@@ -40,7 +43,10 @@ export async function resolveSession(
 ): Promise<ResolveSessionResult> {
 	const manager = opts?.manager ?? sessionManager;
 	const listOptions = opts?.all ? undefined : {workingDirectory};
-	const sessions = await manager.listSessions(listOptions);
+	const listed = await manager.listSessions(listOptions);
+	const sessions = opts?.source
+		? listed.filter(session => session.source === opts.source)
+		: listed;
 	const sorted = [...sessions].sort(
 		(a, b) =>
 			new Date(b.lastAccessedAt).getTime() -

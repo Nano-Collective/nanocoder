@@ -23,7 +23,10 @@ import {
 	recordToolOutcome,
 	takeEvidenceRejection,
 } from '@/services/completion-ledger';
-import {resolveToolApproval} from '@/tools/approval-policy';
+import {
+	getFileMutationCheckpointWarning,
+	resolveToolApproval,
+} from '@/tools/approval-policy';
 import type {JsonSchemaDocument} from '@/tools/runtime/schema-validate';
 import type {ToolManager} from '@/tools/tool-manager';
 import {getTuneToolMode, type TuneConfig} from '@/types/config';
@@ -98,6 +101,7 @@ export type PlainConversationOutcome =
 			toolCalls: ToolCallLog[];
 			steps: number;
 			usage?: PlainConversationUsage;
+			messages?: Message[];
 	  }
 	| {
 			kind: 'tool-approval-required';
@@ -112,6 +116,7 @@ export type PlainConversationOutcome =
 			toolCalls: ToolCallLog[];
 			steps: number;
 			usage?: PlainConversationUsage;
+			messages?: Message[];
 	  }
 	| {
 			kind: 'error';
@@ -121,6 +126,7 @@ export type PlainConversationOutcome =
 			toolCalls: ToolCallLog[];
 			steps: number;
 			usage?: PlainConversationUsage;
+			messages?: Message[];
 	  };
 
 // What a run that stopped on a call needing approval reports, on top of the
@@ -150,16 +156,14 @@ export async function runPlainConversation(
 ): Promise<PlainConversationOutcome> {
 	const {client, initialMessages, model} = options;
 
-	// Lifetime /stats: count each initial user prompt in this headless run.
+	// Initial messages may include a resumed session's history. Only the last
+	// user message is the prompt submitted by this run.
 	try {
 		const {recordUserPrompt} = await import('@/stats/record');
 		const provider = client.getProviderConfig().name;
 		const modelName = model ?? client.getCurrentModel();
-		for (const msg of initialMessages) {
-			if (msg.role === 'user') {
-				recordUserPrompt(provider, modelName);
-			}
-		}
+		if (initialMessages.some(msg => msg.role === 'user'))
+			recordUserPrompt(provider, modelName);
 	} catch {
 		// Stats must never fail the plain loop.
 	}
@@ -521,6 +525,13 @@ async function runPlainConversationBody(
 						developmentMode,
 					);
 					if (needsApproval) {
+						if (!isJson && developmentMode === 'architect') {
+							const warning = getFileMutationCheckpointWarning(
+								toolCall.function.name,
+								toolCall.function.arguments,
+							);
+							if (warning) writeError(warning);
+						}
 						toolsNeedingApproval.push(toolCall);
 					} else {
 						toolsToExecute.push(toolCall);
@@ -590,6 +601,7 @@ async function runPlainConversationBody(
 
 	// The report fields every outcome carries.
 	const snapshot = () => ({
+		messages,
 		finalText: accumulatedFinalText,
 		reasoning: accumulatedReasoning || null,
 		toolCalls: toolCallsLog,

@@ -1,3 +1,4 @@
+import {resolve} from 'node:path';
 import test from "ava";
 import { dropOrphanedToolResults } from "@/ai-sdk-client/converters/message-converter";
 import { getAppConfig, reloadAppConfig } from "@/config/index";
@@ -131,6 +132,7 @@ test("returns success when model emits content and no tool calls", async (t) => 
 
 	t.is(outcome.kind, "success");
 	t.is(outcome.steps, 1);
+	t.deepEqual(outcome.messages?.map(message => message.role), ["user", "assistant"]);
 });
 
 test("tune's XML tool mode asks the client not to send native tools", async (t) => {
@@ -265,6 +267,9 @@ test("executes a tool call that does not need approval and recurses to success",
 	// One step issued the tool call, the next produced the answer.
 	t.is(outcome.steps, 2);
 	t.is(outcome.toolCalls.length, 1);
+	t.deepEqual(outcome.messages?.map(message => message.role), [
+		"user", "assistant", "tool", "assistant",
+	]);
 });
 
 test("returns tool-approval-required when a tool needs approval and mode is not yolo", async (t) => {
@@ -3064,3 +3069,17 @@ test.serial(
 		}
 	},
 );
+
+
+test('architect stops before external mutations even when always allowed', async t => {
+	const call: ToolCall = {
+		id: 'external-write',
+		function: {name: 'write_file', arguments: {path: resolve(process.cwd(), '../external.txt'), content: 'change'}},
+	};
+	const client = makeFakeClient({responses: [{choices: [{message: {role: 'assistant', content: '', tool_calls: [call]}}]}]});
+	const toolManager = makeFakeToolManager({knownTools: new Set(['write_file']), needsApprovalByName: {write_file: false}});
+	const outcome = await runPlainConversation({client, toolManager, systemMessage: SYSTEM, initialMessages: [USER], developmentMode: 'architect', nonInteractiveAlwaysAllow: ['write_file'], abortSignal: new AbortController().signal});
+	t.is(outcome.kind, TOOL_APPROVAL_REQUIRED_KIND);
+	t.is(outcome.toolCalls.length, 0);
+	if (outcome.kind === TOOL_APPROVAL_REQUIRED_KIND) t.deepEqual(outcome.toolNames, ['write_file']);
+});
