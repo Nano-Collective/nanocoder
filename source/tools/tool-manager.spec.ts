@@ -331,12 +331,19 @@ test('ToolManager keeps a recovered MCP server in the catalog in discovery mode'
 	t.true(manager.getMcpCatalog().has(toolName));
 	t.false(manager.getToolNames().includes(toolName));
 
+	// The entry stays through the outage: the catalog renders into the system
+	// prompt, so dropping and re-adding it would break the cached prefix twice
+	// for a server that is expected back (#1574). The tool is reported
+	// unavailable instead, and load_tool_schema refuses it for as long as that
+	// holds.
 	healthListener?.({serverName: 'discovery-server', status: 'unhealthy'});
-	t.false(manager.getMcpCatalog().has(toolName));
+	t.true(manager.getMcpCatalog().has(toolName));
+	t.true(manager.isUnavailableMcpTool(toolName));
 
-	// Back in the catalog for load_tool_schema, still not eagerly registered.
+	// Usable again on recovery, and still not eagerly registered.
 	healthListener?.({serverName: 'discovery-server', status: 'connected'});
 	t.true(manager.getMcpCatalog().has(toolName));
+	t.false(manager.isUnavailableMcpTool(toolName));
 	t.false(manager.getMcpCatalog().isLoaded(toolName));
 	t.false(manager.getToolNames().includes(toolName));
 });
@@ -352,7 +359,7 @@ function fakeMCPServers(toolsByServer: Record<string, string[]>) {
 	let healthListener:
 		| ((change: {serverName: string; status: 'unhealthy' | 'connected'}) => void)
 		| undefined;
-	const serverTools = Object.entries(toolsByServer);
+	let serverTools = Object.entries(toolsByServer);
 	const client = {
 		onHealthChange(listener: typeof healthListener) {
 			healthListener = listener;
@@ -406,6 +413,25 @@ function fakeMCPServers(toolsByServer: Record<string, string[]>) {
 				.filter(([, servers]) => servers.length > 1)
 				.map(([tool, servers]) => ({tool, servers, active: servers.at(-1)}));
 		},
+		async logoutFromServer(serverName: string) {
+			if (!serverTools.some(([name]) => name === serverName)) {
+				throw new Error(`Unknown MCP server "${serverName}".`);
+			}
+			// `dropServer` announces the status change while the mapping is
+			// still intact and only then forgets the server, the same order an
+			// outage uses — which is exactly why a logout arrives looking like
+			// one and the manager has to be told apart from here.
+			healthListener?.({serverName, status: 'unhealthy'});
+			serverTools = serverTools.filter(([name]) => name !== serverName);
+		},
+		async loginToServer(serverName: string) {
+			if (serverTools.some(([name]) => name === serverName)) return;
+			const tools = toolsByServer[serverName];
+			if (!tools) throw new Error(`Unknown MCP server "${serverName}".`);
+			// A fresh connection emits no health change; the manager restores
+			// the tools itself.
+			serverTools = [...serverTools, [serverName, tools]];
+		},
 		disconnect: async () => {},
 	};
 	return {
@@ -444,6 +470,115 @@ async function captureChatWarnings(fn: () => Promise<unknown>) {
 	}
 	return warnings;
 }
+
+// ============================================================================
+// /mcp logout (#2027) — a deliberate sign-out is not an outage
+// ============================================================================
+
+test('logout unregisters the signed-out server tools and leaves others alone', async t => {
+	const {manager, servers} = fakeMCPServers({
+		'oauth-server': ['oauth_read', 'oauth_write'],
+		'local-server': ['local_tool'],
+	});
+	await manager.initializeMCP(servers, undefined, undefined, {
+		mcpDiscovery: 'disabled',
+	});
+	t.true(manager.hasTool('oauth_read'));
+	t.true(manager.getMcpCatalog().has('oauth_read'));
+
+	await manager.logoutFromMCPServer('oauth-server');
+
+	// Gone rather than masked. Masking is for a server expected back, where
+	// holding the tools keeps the cached prefix (#1574); a sign-out brings
+	// nothing back without another /mcp login, so keeping them would offer
+	// the model tools it can never call.
+	t.false(manager.hasTool('oauth_read'));
+	t.false(manager.hasTool('oauth_write'));
+	t.false(manager.getMcpCatalog().has('oauth_read'));
+	t.false(manager.getMCPToolInfo('oauth_read').isMCPTool);
+	// And nothing is left claiming the server is reconnecting.
+	t.false(manager.isUnavailableMcpTool('oauth_read'));
+
+	// The server that was not signed out keeps everything.
+	t.true(manager.hasTool('local_tool'));
+	t.deepEqual(manager.getMCPToolInfo('local_tool'), {
+		isMCPTool: true,
+		serverName: 'local-server',
+	});
+	await manager.disconnectMCP();
+});
+
+test('a call to a signed-out tool is unknown, not "reconnecting"', async t => {
+	const {manager, servers} = fakeMCPServers({
+		'oauth-server': ['oauth_read'],
+		'local-server': ['local_tool'],
+	});
+	await manager.initializeMCP(servers, undefined, undefined, {
+		mcpDiscovery: 'disabled',
+	});
+	await manager.logoutFromMCPServer('oauth-server');
+
+	const call = {id: 'call_1', function: {name: 'oauth_read', arguments: {}}};
+	const offered = manager.getAvailableToolNames(undefined, 'normal', []);
+	t.false(offered.includes('oauth_read'));
+	for (const partition of [
+		filterValidToolCalls([call], manager, offered),
+		partitionUnknownToolCalls([call], manager, offered),
+	]) {
+		t.is(partition.validToolCalls.length, 0);
+		const content = String(partition.errorResults[0]?.content);
+		// The outage wording would be a lie here: it is not coming back on its
+		// own, and telling the model to wait makes it retry a dead name.
+		t.false(content.includes('reconnecting'), content);
+	}
+	await manager.disconnectMCP();
+});
+
+test('discovery mode: logout stops advertising the tool in the catalog', async t => {
+	const {manager, servers} = fakeMCPServers({
+		'oauth-server': ['oauth_read'],
+		'local-server': ['local_tool'],
+	});
+	await manager.initializeMCP(servers, undefined, undefined, {
+		mcpDiscovery: 'always',
+	});
+	t.true(manager.getMcpCatalog().has('oauth_read'));
+	t.regex(manager.getMcpCatalog().formatCatalogSection(), /oauth_read/);
+
+	await manager.logoutFromMCPServer('oauth-server');
+
+	// The catalog renders into the system prompt. An outage leaves the entry
+	// there so the prompt does not churn while the server reconnects; a
+	// sign-out has to take it out, or the model keeps being told to load the
+	// schema of a tool it can never reach.
+	t.false(manager.getMcpCatalog().has('oauth_read'));
+	t.false(manager.loadMcpTool('oauth_read'));
+	t.notRegex(manager.getMcpCatalog().formatCatalogSection(), /oauth_read/);
+	t.regex(manager.getMcpCatalog().formatCatalogSection(), /local_tool/);
+	await manager.disconnectMCP();
+});
+
+test('logging back in re-registers the tools a logout gave up', async t => {
+	const {manager, servers} = fakeMCPServers({
+		'oauth-server': ['oauth_read'],
+		'local-server': ['local_tool'],
+	});
+	await manager.initializeMCP(servers, undefined, undefined, {
+		mcpDiscovery: 'disabled',
+	});
+	await manager.logoutFromMCPServer('oauth-server');
+	t.false(manager.hasTool('oauth_read'));
+
+	await manager.loginToMCPServer('oauth-server');
+
+	t.true(manager.hasTool('oauth_read'));
+	t.deepEqual(manager.getMCPToolInfo('oauth_read'), {
+		isMCPTool: true,
+		serverName: 'oauth-server',
+	});
+	t.true(manager.getMcpCatalog().has('oauth_read'));
+	await manager.disconnectMCP();
+});
 
 test('initializeMCP - skips an MCP tool named like a built-in and keeps the built-in', async t => {
 	const {manager, servers} = fakeMCPServer('fs', ['write_file', 'fs_stat']);

@@ -592,6 +592,34 @@ export class ToolManager {
 	}
 
 	/**
+	 * Give up a server's tools for good: unregister them, drop them from the
+	 * catalog and forget who owned them.
+	 *
+	 * An unreachable server's tools are only masked, because it is expected
+	 * back and rewriting the request's tool schemas costs every later turn its
+	 * cached prefix (#1574). Signing out is the opposite case: nothing returns
+	 * without a fresh `/mcp login`, so masking would leave the model holding
+	 * tools it can never call and being told a server is reconnecting when it
+	 * is not. One prefix break, at the moment the user asked for it, is the
+	 * honest trade.
+	 *
+	 * The client has already forgotten the server by now, so the retained
+	 * owner map is what still knows which tools were its.
+	 */
+	private removeServerTools(serverName: string): void {
+		const owned = [...this.mcpToolOwners]
+			.filter(([, mapping]) => mapping.serverName === serverName)
+			.map(([name]) => name);
+		this.unregisterMCPTools(owned);
+		for (const name of owned) {
+			this.mcpCatalog.remove(name);
+			this.mcpToolOwners.delete(name);
+		}
+		// Nothing of this server's is offered any more, so there is nothing left
+		// for the unavailable mark to refuse.
+		this.mcpUnavailableServers.delete(serverName);
+	}
+	/**
 	 * This manager's MCP mapping for a tool, or undefined when the name
 	 * belongs to a tool the MCP client did not register. An on-demand tool
 	 * still in the catalog counts as MCP's: no other tool has its name.
@@ -1042,12 +1070,20 @@ export class ToolManager {
 		this.restoreServerTools(serverName);
 	}
 
-	/** Forget stored OAuth tokens for an HTTP MCP server and disconnect it. */
+	/**
+	 * Forget stored OAuth tokens for an HTTP MCP server, disconnect it and
+	 * stop offering its tools.
+	 */
 	async logoutFromMCPServer(serverName: string): Promise<void> {
 		if (!this.mcpClient) {
 			throw new Error('No MCP servers are configured.');
 		}
+		// Throws before anything is dropped when there is nothing to sign out
+		// of, so the tools are only given up on a logout that happened.
 		await this.mcpClient.logoutFromServer(serverName);
+		// On its way out the client marks the server unhealthy, which masks its
+		// tools for an outage it expects to end. This one does not end.
+		this.removeServerTools(serverName);
 	}
 
 	onMCPHealthChange(listener: (change: MCPHealthChange) => void): () => void {

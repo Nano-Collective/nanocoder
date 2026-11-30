@@ -173,6 +173,17 @@ export class MCPToolCatalog {
 	}
 
 	/**
+	 * Drops one entry from this layer, reporting whether it held one.
+	 *
+	 * A server that has only gone unreachable keeps its entries, so the
+	 * prompt's catalog section does not churn while it reconnects (#1574).
+	 * This is for the other case: a tool the session has deliberately given
+	 * up, which should stop being advertised to the model at all.
+	 */
+	remove(name: string): boolean {
+		return this.entries.delete(name);
+	}
+	/**
 	 * Clears this layer's catalog entries without modifying the parent catalog.
 	 */
 	clear(): void {

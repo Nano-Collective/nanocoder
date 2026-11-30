@@ -224,3 +224,26 @@ test('MCPToolCatalog layering: session catalog clear does not wipe parent catalo
 	t.true(parent.has('base_tool_1'));
 	t.true(parent.has('base_tool_2'));
 });
+
+test('remove drops this layer entry and never reaches into the parent', t => {
+	const parent = new MCPToolCatalog();
+	parent.add('base_server', {
+		name: 'base_tool',
+		description: 'Base tool',
+		serverName: 'base_server',
+	});
+	const session = new MCPToolCatalog(parent);
+	session.add('session_server', {
+		name: 'session_tool',
+		description: 'Session tool',
+		serverName: 'session_server',
+	});
+
+	// A tool the session signed out of goes; the shared one is not the
+	// session's to take away, so `remove` reports that it held nothing.
+	t.true(session.remove('session_tool'));
+	t.false(session.has('session_tool'));
+	t.false(session.remove('base_tool'));
+	t.true(session.has('base_tool'));
+	t.true(parent.has('base_tool'));
+});
