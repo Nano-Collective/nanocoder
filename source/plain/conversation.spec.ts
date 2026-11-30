@@ -131,6 +131,7 @@ test("returns success when model emits content and no tool calls", async (t) => 
 
 	t.is(outcome.kind, "success");
 	t.is(outcome.steps, 1);
+	t.deepEqual(outcome.messages?.map(message => message.role), ["user", "assistant"]);
 });
 
 test("tune's XML tool mode asks the client not to send native tools", async (t) => {
@@ -265,6 +266,9 @@ test("executes a tool call that does not need approval and recurses to success",
 	// One step issued the tool call, the next produced the answer.
 	t.is(outcome.steps, 2);
 	t.is(outcome.toolCalls.length, 1);
+	t.deepEqual(outcome.messages?.map(message => message.role), [
+		"user", "assistant", "tool", "assistant",
+	]);
 });
 
 test("returns tool-approval-required when a tool needs approval and mode is not yolo", async (t) => {
