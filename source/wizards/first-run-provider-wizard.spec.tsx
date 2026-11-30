@@ -13,16 +13,34 @@ import React from 'react';
 import {renderWithTheme} from '@/test-utils/render-with-theme';
 import {FirstRunProviderWizard} from './first-run-provider-wizard';
 
-function useTempConfig(t: ExecutionContext) {
+const platformConfigVariable =
+	process.platform === 'win32'
+		? 'APPDATA'
+		: process.platform === 'darwin'
+			? 'NANOCODER_CONFIG_DIR'
+			: 'XDG_CONFIG_HOME';
+
+function useTempConfig(
+	t: ExecutionContext,
+	configVariable = 'NANOCODER_CONFIG_DIR',
+) {
 	const dir = mkdtempSync(join(tmpdir(), 'nanocoder-provider-wizard-'));
-	const previous = process.env.NANOCODER_CONFIG_DIR;
-	process.env.NANOCODER_CONFIG_DIR = dir;
+	const previous = {
+		NANOCODER_CONFIG_DIR: process.env.NANOCODER_CONFIG_DIR,
+		[configVariable]: process.env[configVariable],
+	};
+	delete process.env.NANOCODER_CONFIG_DIR;
+	process.env[configVariable] = dir;
 	t.teardown(() => {
-		if (previous === undefined) delete process.env.NANOCODER_CONFIG_DIR;
-		else process.env.NANOCODER_CONFIG_DIR = previous;
+		for (const [key, value] of Object.entries(previous)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
 		rmSync(dir, {recursive: true, force: true});
 	});
-	return {dir, configPath: join(dir, 'agents.config.json')};
+	const configDir =
+		configVariable === 'NANOCODER_CONFIG_DIR' ? dir : join(dir, 'nanocoder');
+	return {dir, configPath: join(configDir, 'agents.config.json')};
 }
 
 async function waitFor(predicate: () => boolean) {
@@ -35,9 +53,9 @@ async function waitFor(predicate: () => boolean) {
 }
 
 test.serial(
-	'first-run setup shows key names and saves the generated config only after selection',
+	'first-run setup marks detected keys as unverified and selects the user config first',
 	async t => {
-		const {dir, configPath} = useTempConfig(t);
+		const {dir, configPath} = useTempConfig(t, platformConfigVariable);
 		let completedPath: string | undefined;
 		const {lastFrame, stdin, unmount} = renderWithTheme(
 			<FirstRunProviderWizard
@@ -60,6 +78,13 @@ test.serial(
 		);
 		t.teardown(unmount);
 		await waitFor(() => lastFrame()?.includes('GROQ_API_KEY set') === true);
+		const frame = lastFrame() ?? '';
+		t.true(frame.includes('GROQ_API_KEY set (unverified)'));
+		if (platformConfigVariable !== 'NANOCODER_CONFIG_DIR') {
+			const user = frame.indexOf('Use detected providers in the user config');
+			const project = frame.indexOf('Use detected providers for this project');
+			t.true(user >= 0 && project > user);
+		}
 		t.false(existsSync(configPath));
 		stdin.write('\r');
 		await waitFor(() => completedPath !== undefined);

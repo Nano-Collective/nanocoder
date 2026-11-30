@@ -17,6 +17,10 @@ import {buildProviderConfigObject} from './validation';
 const CONFIG_FILE = 'agents.config.json';
 const PROBE_TIMEOUT_MS = 500;
 const MAX_PROBE_RESPONSE_BYTES = 1024 * 1024;
+const NON_CHAT_MODEL_MARKER =
+	/(?:^|[-_.])(?:embed|embeddings?|rerank(?:er|ing)?)(?:$|[-_.])/i;
+const EMBEDDING_MODEL_FAMILY =
+	/^(?:all-minilm|all-mpnet|bge-(?:small|base|large|m3)|(?:multilingual-)?e5-(?:small|base|large)|gte-(?:small|base|large))(?:$|[-_.])/i;
 
 const LOCAL_TEMPLATES = [
 	{id: 'ollama', api: 'ollama'},
@@ -99,6 +103,13 @@ function detectHostedProviders(env: NodeJS.ProcessEnv): DetectedProvider[] {
 	});
 }
 
+function isKnownNonChatModel(id: string): boolean {
+	// Catalogs can return just IDs. Match recognizable names and keep custom
+	// aliases eligible. Registry namespaces and tags don't describe the model.
+	const name = id.slice(id.lastIndexOf('/') + 1).split(':', 1)[0];
+	return NON_CHAT_MODEL_MARKER.test(name) || EMBEDDING_MODEL_FAMILY.test(name);
+}
+
 export async function detectFirstRunProviders(
 	env: NodeJS.ProcessEnv,
 	signal: AbortSignal,
@@ -133,7 +144,13 @@ export async function detectFirstRunProviders(
 							}),
 					});
 					if (!response.success) continue;
-					const models = [...new Set(response.models.map(model => model.id))];
+					const models = [
+						...new Set(
+							response.models
+								.map(model => model.id)
+								.filter(id => !isKnownNonChatModel(id)),
+						),
+					];
 					if (!models.length) continue;
 					return {
 						config: {

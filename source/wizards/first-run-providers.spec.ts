@@ -108,6 +108,47 @@ test('discovery falls back to IPv6 and uses the address that answered', async t 
 	);
 });
 
+test('first-run discovery keeps chat models and filters known embedding and reranking models', async t => {
+	const models = [
+		'all-minilm:latest',
+		'BAAI/bge-m3',
+		'Qwen/Qwen3-Embedding-0.6B',
+		'BAAI/bge-reranker-v2-m3',
+		'qwen3:8b',
+		'embed-labs/custom-chat:latest',
+		'custom/reembedded-chat:v1',
+	];
+	const providers = await detectFirstRunProviders(
+		{},
+		new AbortController().signal,
+		async address =>
+			address === 'http://127.0.0.1:11434/v1'
+				? {success: true, models: models.map(id => ({id, name: id}))}
+				: unavailable,
+	);
+	t.deepEqual(providers.map(({config}) => config.models), [
+		['qwen3:8b', 'embed-labs/custom-chat:latest', 'custom/reembedded-chat:v1'],
+	]);
+});
+
+test('first-run discovery skips local servers with only embedding and reranking models', async t => {
+	const providers = await detectFirstRunProviders(
+		{},
+		new AbortController().signal,
+		async (address, api) =>
+			new URL(address).port === '1234' && api === 'openai-compatible'
+				? {
+						success: true,
+						models: [
+							{id: 'nomic-embed-text', name: 'Nomic'},
+							{id: 'gte-rerank', name: 'GTE reranker'},
+						],
+					}
+				: unavailable,
+	);
+	t.deepEqual(providers, []);
+});
+
 async function startServer(
 	t: ExecutionContext,
 	listener: RequestListener,

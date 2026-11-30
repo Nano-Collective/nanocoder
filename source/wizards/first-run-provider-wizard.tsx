@@ -75,15 +75,15 @@ function DetectedProviderSetup({
 
 	const choices: {label: string; value: ConfigLocation | 'manual'}[] = [];
 	if (providers.length) {
-		if (paths.project)
-			choices.push({
-				label: 'Use detected providers for this project',
-				value: 'project',
-			});
 		if (paths.global)
 			choices.push({
 				label: 'Use detected providers in the user config',
 				value: 'global',
+			});
+		if (paths.project)
+			choices.push({
+				label: 'Use detected providers for this project',
+				value: 'project',
 			});
 	}
 	choices.push({label: 'Configure manually', value: 'manual'});
@@ -101,7 +101,7 @@ function DetectedProviderSetup({
 					<Text key={config.name} color={colors.text} wrap="truncate-end">
 						{config.name} ·{' '}
 						{keyVariable
-							? `${keyVariable} set`
+							? `${keyVariable} set (unverified)`
 							: `${config.models.length} local ${config.models.length === 1 ? 'model' : 'models'}`}
 					</Text>
 				))
