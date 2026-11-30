@@ -10,13 +10,16 @@
  * `tune.includeAgentsMd` (and the nano profile), as before.
  *
  * The instruction file comes from the repository, so it is untrusted input.
- * Every candidate is checked like an `@path` import in AGENTS.md: it must be a
- * regular file inside the project root after symlinks, it must not live under
- * `.git` or match the project's ignore rules, and its contents are capped at
- * the tool-output limit. A fallback is skipped rather than reported when it
- * fails a check, so a later candidate can still supply the guidance.
+ * Every candidate must be a regular file inside the project root after
+ * symlinks and must not live under `.git`. Ignore rules apply to symlink
+ * targets — a link into a gitignored `.env` must not enter the prompt — while a
+ * regular file at the candidate path is accepted even when the project
+ * gitignores it: ignoring a personal AGENTS.md is a normal setup. Contents are
+ * capped at the tool-output limit with an instruction-specific marker. A
+ * rejected candidate or a capped file produces one warning naming the file
+ * and why, so a change in behaviour is never silent.
  */
-import {readFileSync, realpathSync, statSync} from 'node:fs';
+import {lstatSync, readFileSync, realpathSync, statSync} from 'node:fs';
 import {isAbsolute, relative, resolve, sep} from 'node:path';
 import {getAppConfig} from '@/config/index';
 import {MAX_TOOL_RESULT_CHARS} from '@/constants';
@@ -29,6 +32,7 @@ import {
 } from '@/types/config';
 import {loadGitignore} from '@/utils/fs/gitignore-loader';
 import {isPathInside} from '@/utils/fs/path-validation';
+import {notifyWarning} from '@/utils/message-queue-core';
 
 export {DEFAULT_INSTRUCTION_FILES};
 
@@ -88,41 +92,70 @@ export function loadProjectInstructionFile(
 	projectRoot: string,
 ): ProjectInstructionFileContent | null {
 	const root = resolve(projectRoot);
+	const realRoot = safeRealPath(root);
 	let ignore: ReturnType<typeof loadGitignore> | undefined;
 
 	for (const name of getInstructionFileNames()) {
-		const path = eligiblePath(name, root);
-		if (path === null) continue;
-
-		const realRoot = safeRealPath(root);
-		const realPath = safeRealPath(path);
-		if (realRoot === null || realPath === null) continue;
-
-		ignore ??= loadGitignore(root);
-		const relativePath = relative(realRoot, realPath);
-		if (
-			!relativePath ||
-			relativePath.startsWith('..') ||
-			isAbsolute(relativePath)
-		) {
-			continue;
-		}
-		try {
-			if (ignore.ignores(toPosix(relativePath))) continue;
-		} catch {
-			// Fail closed: an unparsable path must not bypass the ignore rules.
+		const candidate = inspectCandidate(name, root, realRoot);
+		if (candidate.status === 'missing') continue;
+		if (candidate.status === 'rejected') {
+			reportWarning(root, `${name} was not loaded (${candidate.reason})`);
 			continue;
 		}
 
+		// A regular file at the candidate path is trusted as project guidance
+		// even if git ignores it. Only a symlink can redirect us to an ignored
+		// secret, so that is where the project's ignore rules must be checked.
+		if (candidate.viaSymlink) {
+			if (realRoot === null) continue;
+			const relativePath = relative(realRoot, candidate.realPath);
+			if (
+				!relativePath ||
+				relativePath.startsWith('..') ||
+				isAbsolute(relativePath)
+			) {
+				reportWarning(
+					root,
+					`${name} was not loaded (symlink target is outside the project root)`,
+				);
+				continue;
+			}
+			ignore ??= loadGitignore(root);
+			let ignored = false;
+			try {
+				ignored = ignore.ignores(toPosix(relativePath));
+			} catch {
+				// Fail closed: an unparsable symlink target must not bypass the
+				// ignore rules.
+				reportWarning(
+					root,
+					`${name} was not loaded (symlink target could not be checked against the project ignore rules)`,
+				);
+				continue;
+			}
+			if (ignored) {
+				reportWarning(
+					root,
+					`${name} was not loaded (symlink target is excluded by the project ignore rules)`,
+				);
+				continue;
+			}
+		}
+
 		try {
-			const raw = readFileSync(path, 'utf-8');
-			return {
-				name,
-				path,
-				content: truncateToolResult(raw, MAX_TOOL_RESULT_CHARS),
-			};
+			const raw = readFileSync(candidate.path, 'utf-8');
+			const marker = `\n... [Instruction file truncated: ${raw.length.toLocaleString()} characters total; the middle was omitted] ...\n`;
+			const content = truncateToolResult(raw, MAX_TOOL_RESULT_CHARS, marker);
+			if (content !== raw) {
+				reportWarning(
+					root,
+					`${name} was truncated at ${MAX_TOOL_RESULT_CHARS.toLocaleString()} characters (the middle was omitted)`,
+				);
+			}
+			return {name, path: candidate.path, content};
 		} catch {
 			// Try the next fallback instead of failing the whole system prompt.
+			reportWarning(root, `${name} was not loaded (could not be read)`);
 		}
 	}
 
@@ -140,39 +173,89 @@ export function findProjectInstructionFile(
 	return file === null ? null : {name: file.name, path: file.path};
 }
 
+type CandidateResult =
+	| {status: 'file'; path: string; realPath: string; viaSymlink: boolean}
+	| {status: 'missing'}
+	| {status: 'rejected'; reason: string};
+
 /**
  * A candidate is a relative, in-root path to a regular file. The realpath
  * check rejects symlinks that escape the project (a committed `CLAUDE.md` can
- * point at `~/.ssh/id_rsa`); the `.git` and ignore checks keep tokens and
- * `.env` files out of the system prompt.
+ * point at `~/.ssh/id_rsa`); the `.git` check keeps tokens out of the system
+ * prompt. Ignore rules are checked by the caller, for symlink targets only.
  */
-function eligiblePath(name: string, root: string): string | null {
-	if (!name || name.includes('\0')) return null;
-	if (isAbsolute(name) || /^[A-Za-z]:[/\\]/.test(name)) return null;
+function inspectCandidate(
+	name: string,
+	root: string,
+	realRoot: string | null,
+): CandidateResult {
+	if (!name || name.includes('\0')) {
+		return {status: 'rejected', reason: 'invalid filename'};
+	}
+	if (isAbsolute(name) || /^[A-Za-z]:[/\\]/.test(name)) {
+		return {status: 'rejected', reason: 'absolute paths are not allowed'};
+	}
 
 	const segments = name.split(/[\\/]/);
-	if (
-		segments.some(
-			segment => segment === '..' || segment.toLowerCase() === '.git',
-		)
-	) {
-		return null;
+	if (segments.some(segment => segment === '..')) {
+		return {status: 'rejected', reason: 'outside the project root'};
+	}
+	if (segments.some(segment => segment.toLowerCase() === '.git')) {
+		return {status: 'rejected', reason: 'inside the git directory'};
 	}
 
 	const path = resolve(root, name);
-	const realPath = safeRealPath(path);
-	const realRoot = safeRealPath(root);
-	if (realPath === null || realRoot === null) return null;
-	if (!isPathInside(path, root) || !isPathInside(realPath, realRoot)) {
-		return null;
-	}
-	if (hasGitSegment(path) || hasGitSegment(realPath)) return null;
-
+	let stats;
 	try {
-		return statSync(path).isFile() ? path : null;
+		stats = lstatSync(path);
 	} catch {
-		return null;
+		return {status: 'missing'};
 	}
+	if (!stats.isFile() && !stats.isSymbolicLink()) {
+		return {status: 'rejected', reason: 'not a regular file'};
+	}
+
+	const realPath = safeRealPath(path);
+	if (realRoot === null || realPath === null) {
+		return {status: 'rejected', reason: 'symlink target could not be resolved'};
+	}
+	if (!isPathInside(path, root) || !isPathInside(realPath, realRoot)) {
+		return {
+			status: 'rejected',
+			reason: 'symlink target is outside the project root',
+		};
+	}
+	try {
+		if (!statSync(path).isFile()) {
+			return {status: 'rejected', reason: 'not a regular file'};
+		}
+	} catch {
+		return {status: 'rejected', reason: 'symlink target could not be read'};
+	}
+	if (hasGitSegment(path) || hasGitSegment(realPath)) {
+		return {status: 'rejected', reason: 'inside the git directory'};
+	}
+
+	return {
+		status: 'file',
+		path,
+		realPath,
+		viaSymlink: stats.isSymbolicLink() || hasSymlinkComponent(path, root),
+	};
+}
+
+/** Whether any component between the root and the candidate is a symlink. */
+function hasSymlinkComponent(path: string, root: string): boolean {
+	let current = resolve(root);
+	for (const segment of relative(root, path).split(/[\\/]/).filter(Boolean)) {
+		current = resolve(current, segment);
+		try {
+			if (lstatSync(current).isSymbolicLink()) return true;
+		} catch {
+			return false;
+		}
+	}
+	return false;
 }
 
 /** `.git` at any depth, in either case, on the lexical or the real path. */
@@ -192,4 +275,16 @@ function safeRealPath(path: string): string | null {
 
 function toPosix(path: string): string {
 	return sep === '/' ? path : path.split(sep).join('/');
+}
+
+// Rebuilding the system prompt and re-rendering /status both resolve the same
+// file; warn once per root and message so the user sees a problem without the
+// terminal filling up with duplicates.
+const reportedInstructionWarnings = new Set<string>();
+
+function reportWarning(root: string, message: string): void {
+	const key = `${root}\0${message}`;
+	if (reportedInstructionWarnings.has(key)) return;
+	reportedInstructionWarnings.add(key);
+	notifyWarning(message, true, {source: 'project-instruction-files'});
 }

@@ -724,7 +724,7 @@ Nanocoder appends a project instruction file to the system prompt as `Additional
 4. `.github/copilot-instructions.md`
 5. `.cursorrules`
 
-This lets a repo that already maintains guidance for another tool work with Nanocoder without creating a duplicate `AGENTS.md`. Candidates must be regular files inside the project root; `.git` paths, gitignored files, symlinks that escape the project, and files larger than the tool-output cap are skipped.
+This lets a repo that already maintains guidance for another tool work with Nanocoder without creating a duplicate `AGENTS.md`. Candidates must be regular files inside the project root and must not live under `.git`. A regular file is loaded even when your `.gitignore` or `.nanocoderignore` lists it — gitignoring a personal `AGENTS.md` is a normal setup. Symlinks are held to stricter rules: a target that escapes the project, lands under `.git`, or matches the project's ignore rules is refused with a warning naming the file and the reason. Files over 20,000 characters are truncated to that cap with an instruction-file marker and a warning, so keep critical rules near the start or end of the file.
 
 Change the fallback list (or its order) with `nanocoder.instructionFiles` in your **user-level** config:
 

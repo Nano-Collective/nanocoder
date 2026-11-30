@@ -15,6 +15,7 @@ import {
 } from '@/services/session-context';
 import {getAppConfig} from '@/config/index';
 import type {TuneConfig} from '@/types/config';
+import {setMessageQueueSink} from '@/utils/message-queue-core';
 import {
 	DEFAULT_INSTRUCTION_FILES,
 	findProjectInstructionFile,
@@ -36,6 +37,30 @@ function withProject<T>(files: Record<string, string>, run: (root: string) => T)
 		return runInSessionContext(createSessionContext(root), () => run(root));
 	} finally {
 		rmSync(root, {recursive: true, force: true});
+	}
+}
+
+/** Capture the warnings emitted for rejected or capped instruction files. */
+function withWarnings<T>(run: (warnings: string[]) => T): T {
+	const warnings: string[] = [];
+	setMessageQueueSink((type, message) => {
+		if (type === 'warning') warnings.push(message);
+	});
+	try {
+		return run(warnings);
+	} finally {
+		setMessageQueueSink(null);
+	}
+}
+
+/** Windows needs Developer Mode or elevation to create symlinks. */
+function trySymlink(target: string, link: string): boolean {
+	try {
+		symlinkSync(target, link, 'file');
+		return true;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === 'EPERM') return false;
+		throw error;
 	}
 }
 
@@ -179,21 +204,49 @@ test('loadProjectInstructionFile - skips candidates that cannot be read', t => {
 	);
 });
 
-test('loadProjectInstructionFile - refuses an ignored candidate', t => {
+test('loadProjectInstructionFile - loads a regular file even when gitignored', t => {
 	withProject(
 		{
-			'.gitignore': 'CLAUDE.md\n',
-			'CLAUDE.md': 'SECRET RULES',
-			'GEMINI.md': 'GEMINI RULES',
+			'.gitignore': 'AGENTS.md\nCLAUDE.md\n',
+			'AGENTS.md': 'PERSONAL AGENTS RULES',
 		},
 		root => {
-			withConfiguredFiles(['CLAUDE.md', 'GEMINI.md'], () => {
-				// /status and /doctor use the same check as the prompt builder.
-				t.is(findProjectInstructionFile(root)?.name, 'GEMINI.md');
-				t.is(loadProjectInstructionFile(root)?.content, 'GEMINI RULES');
+			withWarnings(warnings => {
+				// Gitignoring a personal AGENTS.md is normal; it still loads.
+				t.is(findProjectInstructionFile(root)?.name, 'AGENTS.md');
+				t.is(loadProjectInstructionFile(root)?.content, 'PERSONAL AGENTS RULES');
+				t.false(warnings.some(warning => warning.includes('AGENTS.md')));
 			});
 		},
 	);
+});
+
+test('loadProjectInstructionFile - refuses a symlink to a gitignored file', t => {
+	const root = mkdtempSync(join(tmpdir(), 'nc-instruction-ignored-link-'));
+	try {
+		writeFileSync(join(root, '.gitignore'), '.env\n', 'utf-8');
+		writeFileSync(join(root, '.env'), 'TOKEN=secret', 'utf-8');
+		writeFileSync(join(root, 'GEMINI.md'), 'GEMINI RULES', 'utf-8');
+		if (!trySymlink(join(root, '.env'), join(root, 'CLAUDE.md'))) {
+			t.pass('symlink creation is not permitted on this host');
+			return;
+		}
+
+		withWarnings(warnings => {
+			// /status and /doctor use the same check as the prompt builder.
+			t.is(findProjectInstructionFile(root)?.name, 'GEMINI.md');
+			t.is(loadProjectInstructionFile(root)?.content, 'GEMINI RULES');
+			t.true(
+				warnings.some(
+					warning =>
+						warning.includes('CLAUDE.md') &&
+						warning.includes('ignore rules'),
+				),
+			);
+		});
+	} finally {
+		rmSync(root, {recursive: true, force: true});
+	}
 });
 
 test('loadProjectInstructionFile - refuses paths inside the git directory', t => {
@@ -210,34 +263,65 @@ test('loadProjectInstructionFile - refuses an in-project symlink to an outside f
 	const outside = mkdtempSync(join(tmpdir(), 'nc-instruction-link-outside-'));
 	try {
 		writeFileSync(join(outside, 'secret.md'), 'OUTSIDE SECRET');
-		try {
-			symlinkSync(join(outside, 'secret.md'), join(root, 'CLAUDE.md'), 'file');
-		} catch (error) {
-			// Windows needs Developer Mode or elevation to create file symlinks.
-			if ((error as NodeJS.ErrnoException).code === 'EPERM') {
-				t.pass('symlink creation is not permitted on this host');
-				return;
-			}
-			throw error;
+		if (!trySymlink(join(outside, 'secret.md'), join(root, 'CLAUDE.md'))) {
+			t.pass('symlink creation is not permitted on this host');
+			return;
 		}
 		writeFileSync(join(root, 'GEMINI.md'), 'GEMINI RULES');
 
-		t.is(findProjectInstructionFile(root)?.name, 'GEMINI.md');
-		t.is(loadProjectInstructionFile(root)?.content, 'GEMINI RULES');
+		withWarnings(warnings => {
+			t.is(findProjectInstructionFile(root)?.name, 'GEMINI.md');
+			t.is(loadProjectInstructionFile(root)?.content, 'GEMINI RULES');
+			t.true(
+				warnings.some(
+					warning =>
+						warning.includes('CLAUDE.md') &&
+						warning.includes('outside the project root'),
+				),
+			);
+		});
 	} finally {
 		rmSync(root, {recursive: true, force: true});
 		rmSync(outside, {recursive: true, force: true});
 	}
 });
 
-test('loadProjectInstructionFile - caps oversized files like tool output', t => {
+test('loadProjectInstructionFile - caps oversized files with an instruction-specific marker and warning', t => {
 	withProject(
 		{'AGENTS.md': 'x'.repeat(MAX_TOOL_RESULT_CHARS + 1_000)},
 		root => {
-			const file = loadProjectInstructionFile(root);
-			t.truthy(file);
-			t.true((file?.content.length ?? 0) <= MAX_TOOL_RESULT_CHARS);
-			t.regex(file?.content ?? '', /Output truncated/);
+			withWarnings(warnings => {
+				const file = loadProjectInstructionFile(root);
+				t.truthy(file);
+				t.true((file?.content.length ?? 0) <= MAX_TOOL_RESULT_CHARS);
+				t.regex(file?.content ?? '', /Instruction file truncated/);
+				t.notRegex(file?.content ?? '', /Output truncated/);
+				// Rebuilding the prompt must not add a second warning.
+				loadProjectInstructionFile(root);
+				t.is(
+					warnings.filter(warning => warning.includes('AGENTS.md')).length,
+					1,
+				);
+				t.regex(warnings[0] ?? '', /AGENTS\.md was truncated/);
+			});
 		},
 	);
+});
+
+test('loadProjectInstructionFile - accepts an in-project symlink to a regular file', t => {
+	const root = mkdtempSync(join(tmpdir(), 'nc-instruction-local-link-'));
+	try {
+		writeFileSync(join(root, 'rules.md'), 'LINKED RULES', 'utf-8');
+		if (!trySymlink(join(root, 'rules.md'), join(root, 'CLAUDE.md'))) {
+			t.pass('symlink creation is not permitted on this host');
+			return;
+		}
+
+		withWarnings(warnings => {
+			t.is(loadProjectInstructionFile(root)?.content, 'LINKED RULES');
+			t.false(warnings.some(warning => warning.includes('CLAUDE.md')));
+		});
+	} finally {
+		rmSync(root, {recursive: true, force: true});
+	}
 });
