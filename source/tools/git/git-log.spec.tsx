@@ -161,7 +161,7 @@ test('git_log formatter shows file filter', t => {
 // Execution Tests
 // ============================================================================
 
-type GitLogArgs = {branch?: string; count?: number; file?: string};
+type GitLogArgs = {branch?: string; count?: number | string; file?: string};
 
 // biome-ignore lint/suspicious/noExplicitAny: Test accesses the AI SDK execute function.
 const executeGitLog = (gitLogTool.tool as any).execute as (
@@ -398,6 +398,18 @@ test.serial('git_log shows at least one commit for a count below 1', async t => 
 	const result = await runInRepoWithManyCommits({count: 0.5});
 
 	t.regex(result, /^Showing 1 commit\(s\) on main:/);
+});
+
+test.serial('git_log accepts a numeric string count', async t => {
+	const result = await runInRepoWithManyCommits({count: '3'});
+
+	t.regex(result, /^Showing 3 commit\(s\) on main:/);
+});
+
+test.serial('git_log uses the default for a non-numeric count', async t => {
+	const result = await runInRepoWithManyCommits({count: 'abc'});
+
+	t.regex(result, /^Showing 10 commit\(s\) on main:/);
 });
 
 test('git_log input schema requires a count of at least 1', t => {
