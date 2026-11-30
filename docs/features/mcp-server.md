@@ -52,6 +52,10 @@ provider and model:
 nanocoder mcp serve --provider ollama --model qwen3-coder --mode plan
 ```
 
+Both tools accept a `model` argument that overrides the default for that
+request. The model must be available from the server's selected provider.
+Choosing a different model can change usage costs on metered providers.
+
 ## Connect from Codex CLI
 
 Add a stdio server entry to Codex's `~/.codex/config.toml` (or a trusted
