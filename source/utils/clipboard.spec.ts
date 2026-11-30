@@ -114,7 +114,7 @@ test('copyTextToClipboard rethrows the system error when the text is too large f
 	});
 	await t.throwsAsync(
 		copyTextToClipboard('a'.repeat(OSC52_MAX_BASE64_LENGTH), dependencies),
-		{message: 'no xclip'},
+		{message: 'Text exceeds the OSC 52 size limit; system clipboard failed: no xclip'},
 	);
 	t.deepEqual(dependencies.terminalWrites, []);
 });
@@ -132,7 +132,7 @@ test('copyTextToClipboard reports the remote route over SSH when the text is too
 	const dependencies = createDependencies({env: {SSH_TTY: '/dev/pts/1'}});
 	t.is(
 		await copyTextToClipboard('a'.repeat(OSC52_MAX_BASE64_LENGTH), dependencies),
-		'system-remote',
+		'system-remote-too-large',
 	);
 	t.deepEqual(dependencies.terminalWrites, []);
 });
@@ -147,4 +147,23 @@ test('buildOsc52Sequence splits the sequence into short DCS strings for GNU scre
 	}
 	const joined = chunks.map(chunk => chunk.slice(2)).join('');
 	t.is(joined, buildOsc52Sequence('x'.repeat(2000), {}));
+});
+
+
+test('explicit system mode never sends to the terminal', async t => {
+ const deps = createDependencies({env: {SSH_TTY: '1'}});
+ t.is(await copyTextToClipboard('hello', deps, 'system'), 'system-remote');
+ t.deepEqual(deps.terminalWrites, []);
+});
+
+test('explicit OSC 52 mode skips the system clipboard', async t => {
+ const deps = createDependencies();
+ t.is(await copyTextToClipboard('hello', deps, 'osc52'), 'osc52');
+ t.deepEqual(deps.systemWrites, []);
+ t.is(deps.terminalWrites.length, 1);
+});
+
+test('explicit OSC 52 reports non-terminal output and oversized text', async t => {
+ await t.throwsAsync(copyTextToClipboard('hi', createDependencies({isTerminal: () => false}), 'osc52'), {message: 'OSC 52 requires a terminal output'});
+ await t.throwsAsync(copyTextToClipboard('a'.repeat(OSC52_MAX_BASE64_LENGTH), createDependencies(), 'osc52'), {message: 'Text exceeds the OSC 52 size limit'});
 });
