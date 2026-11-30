@@ -384,6 +384,45 @@ test('getCommits keeps a subject that contains the field separator', async t => 
 	}
 });
 
+// Author names (and emails) can legally contain `|`; using a NUL delimiter
+// prevents commit fields from shifting into subsequent columns (#2480).
+test('getCommits preserves fields when author name contains a pipe', async t => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'nanocoder-git-log-')));
+	const author = 'First|Last';
+	const email = 'a@example.com';
+	const subject = 'ordinary commit';
+	try {
+		execSync('git init -q', {cwd: dir});
+		execFileSync(
+			'git',
+			[
+				'-c',
+				`user.name=${author}`,
+				'-c',
+				`user.email=${email}`,
+				'-c',
+				'commit.gpgsign=false',
+				'commit',
+				'-q',
+				'--allow-empty',
+				'-m',
+				subject,
+			],
+			{cwd: dir},
+		);
+		const commits = await runInSessionContext(createSessionContext(dir), () =>
+			getCommits({count: 1}),
+		);
+		t.is(commits.length, 1);
+		t.is(commits[0]?.author, author);
+		t.is(commits[0]?.email, email);
+		t.is(commits[0]?.subject, subject);
+		t.regex(commits[0]?.date ?? '', /^\d{4}-\d{2}-\d{2}$/);
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
 // Read-only git backs tools that run without approval, so a repo whose
 // config names a core.fsmonitor hook must not get it executed.
 test('execGitReadOnly does not run a core.fsmonitor hook from repo config', async t => {
