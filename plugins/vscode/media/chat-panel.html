@@ -4,9 +4,10 @@
 	<meta charset="UTF-8">
 	<!--
 		Use a content security policy to only allow loading styles from our extension directory,
-		and only allow scripts that have a specific nonce.
+		and only allow scripts that have a specific nonce. Images are limited to extension
+		resources and data: URLs (pasted images), so rendered replies cannot fetch remote ones.
 	-->
-	<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data: https: vscode-webview-resource:; style-src {{cspSource}} 'unsafe-inline'; script-src 'nonce-{{nonce}}';">
+	<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' {{cspSource}} data:; style-src {{cspSource}} 'unsafe-inline'; script-src 'nonce-{{nonce}}';">
 	<meta name="viewport" content="width=device-width, initial-scale=1.0">
 	<link href="{{styleUri}}" rel="stylesheet">
 	<title>Nanocoder Chat</title>
@@ -91,6 +92,7 @@
 									<option value="ollama">Ollama</option>
 									<option value="llama-cpp">llama.cpp server</option>
 									<option value="mlx-server">MLX Server</option>
+									<option value="rapid-mlx">Rapid-MLX</option>
 									<option value="lmstudio">LM Studio</option>
 									<option value="gemini">Google Gemini</option>
 									<option value="openrouter">OpenRouter</option>

@@ -262,6 +262,69 @@ test('ToolManager re-registers MCP tools when server recovers to connected state
 	t.true(manager.getToolNames().includes(toolName));
 });
 
+test('ToolManager keeps a recovered MCP server in the catalog in discovery mode', async t => {
+	let healthListener:
+		| ((change: {serverName: string; status: 'unhealthy' | 'connected'}) => void)
+		| undefined;
+	const toolName = 'mcp_discovery_server_tool';
+	const fakeClient = {
+		onHealthChange(listener: typeof healthListener) {
+			healthListener = listener;
+			return () => {};
+		},
+		async connectToServers() {
+			return [{serverName: 'discovery-server', success: true, toolCount: 1}];
+		},
+		getToolNameConflicts() {
+			return [];
+		},
+		getToolEntries(_serverName?: string) {
+			return [
+				{
+					name: toolName,
+					tool: {description: 'discovery tool', execute: async () => 'ok'} as never,
+					handler: async () => 'ok',
+				},
+			];
+		},
+		getNativeToolsRegistry() {
+			return {[toolName]: {}};
+		},
+		getToolMapping() {
+			return new Map([
+				[
+					toolName,
+					{
+						serverName: 'discovery-server',
+						originalName: 'discovery_tool',
+						readOnly: true,
+					},
+				],
+			]);
+		},
+		disconnect: async () => {},
+	};
+	const manager = new HealthSeamToolManager(fakeClient);
+
+	await manager.initializeMCP(
+		[{name: 'discovery-server', transport: 'http', url: 'http://localhost/mcp'}],
+		undefined,
+		undefined,
+		{mcpDiscovery: 'always'},
+	);
+	t.true(manager.getMcpCatalog().has(toolName));
+	t.false(manager.getToolNames().includes(toolName));
+
+	healthListener?.({serverName: 'discovery-server', status: 'unhealthy'});
+	t.false(manager.getMcpCatalog().has(toolName));
+
+	// Back in the catalog for load_tool_schema, still not eagerly registered.
+	healthListener?.({serverName: 'discovery-server', status: 'connected'});
+	t.true(manager.getMcpCatalog().has(toolName));
+	t.false(manager.getMcpCatalog().isLoaded(toolName));
+	t.false(manager.getToolNames().includes(toolName));
+});
+
 // ============================================================================
 // MCP tools named like a built-in (#1853)
 // ============================================================================
@@ -527,6 +590,24 @@ test('plan mode keeps a built-in that an unannotated MCP tool is named like', as
 	const planTools = manager.getAvailableToolNames(undefined, 'plan', []);
 
 	t.true(planTools.includes('list_directory'));
+});
+
+test('in plan mode the unknown-tool hint names no tool plan mode hides', t => {
+	const manager = new ToolManager();
+	const offered = manager.getAvailableToolNames(undefined, 'plan', []);
+	t.true(manager.hasTool('write_file'));
+	t.false(offered.includes('write_file'));
+
+	const {errorResults} = filterValidToolCalls(
+		[{id: 'call_1', function: {name: 'writefile', arguments: {}}}],
+		manager,
+		offered,
+	);
+
+	const content = String(errorResults[0]?.content);
+	t.true(content.includes('does not exist'), content);
+	t.true(content.includes('read_file'), content);
+	t.false(content.includes('write_file'), content);
 });
 
 test('describeSkippedMCPTools - names the server and the skipped tools', t => {
@@ -2248,4 +2329,64 @@ test('isReadOnly ignores the readOnlyHint of an unloaded on-demand MCP tool', as
 	t.false(manager.isReadOnly('annotated_0'), 'nor once it is loaded');
 	t.true(manager.isReadOnly('read_file'), 'built-in readers are unaffected');
 	await manager.disconnectMCP();
+});
+
+// ============================================================================
+// Scoped skill tools (#2244)
+// ============================================================================
+
+const registerTestSkillTool = (
+	manager: ToolManager,
+	name: string,
+	scoped: boolean,
+): void => {
+	manager.registerSkillTool({
+		name,
+		tool: {description: 'x'},
+		handler: async () => 'RAN',
+		approval: false,
+		readOnly: true,
+		ownerSkill: 'k8s',
+		scoped,
+	} as Parameters<ToolManager['registerSkillTool']>[0]);
+};
+
+test('getAvailableToolNames - leaves out a scoped skill tool', t => {
+	const manager = new ToolManager();
+	registerTestSkillTool(manager, 'secret_tool', true);
+
+	t.false(manager.getAvailableToolNames(undefined, 'normal', []).includes('secret_tool'));
+	t.false(manager.getAvailableToolNames(undefined, 'yolo', []).includes('secret_tool'));
+	t.false(manager.getAvailableToolNames().includes('secret_tool'));
+});
+
+test('getAvailableToolNames - keeps a global skill tool', t => {
+	const manager = new ToolManager();
+	registerTestSkillTool(manager, 'public_tool', false);
+
+	t.true(manager.getAvailableToolNames(undefined, 'normal', []).includes('public_tool'));
+});
+
+test('a scoped skill tool stays visible to its own skill', t => {
+	const manager = new ToolManager();
+	registerTestSkillTool(manager, 'secret_tool', true);
+
+	t.true('secret_tool' in manager.getAllTools({forSkill: 'k8s'}));
+	t.false('secret_tool' in manager.getAllTools({forSkill: 'other'}));
+	t.truthy(manager.getToolHandler('secret_tool'));
+});
+
+test('filterValidToolCalls - refuses a scoped skill tool in the main conversation', t => {
+	const manager = new ToolManager();
+	registerTestSkillTool(manager, 'secret_tool', true);
+
+	const result = filterValidToolCalls(
+		[{id: 'call-1', function: {name: 'secret_tool', arguments: {}}}],
+		manager,
+		manager.getAvailableToolNames(undefined, 'normal', []),
+	);
+
+	t.is(result.validToolCalls.length, 0);
+	t.is(result.rejectedToolCalls.length, 1);
+	t.regex(String(result.errorResults[0]?.content), /not available/);
 });

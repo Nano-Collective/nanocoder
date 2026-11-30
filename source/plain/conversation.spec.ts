@@ -1,3 +1,4 @@
+import {resolve} from 'node:path';
 import test from "ava";
 import { dropOrphanedToolResults } from "@/ai-sdk-client/converters/message-converter";
 import { getAppConfig, reloadAppConfig } from "@/config/index";
@@ -131,6 +132,7 @@ test("returns success when model emits content and no tool calls", async (t) => 
 
 	t.is(outcome.kind, "success");
 	t.is(outcome.steps, 1);
+	t.deepEqual(outcome.messages?.map(message => message.role), ["user", "assistant"]);
 });
 
 test("tune's XML tool mode asks the client not to send native tools", async (t) => {
@@ -158,6 +160,36 @@ test("tune's XML tool mode asks the client not to send native tools", async (t) 
 
 	t.is(outcome.kind, "success");
 	t.is(seen[0]?.nativeToolsDisabled, true);
+});
+
+test("passes tune's model parameters to the client only when tune is enabled", async (t) => {
+	const seen: Array<ModeOverrides | undefined> = [];
+	const client: LLMClient = {
+		...makeFakeClient({ responses: [] }),
+		chat: async (_messages, _tools, _callbacks, _signal, modeOverrides) => {
+			seen.push(modeOverrides);
+			return {
+				choices: [{ message: { role: "assistant", content: "done" } }],
+			};
+		},
+	};
+	const modelParameters = { temperature: 0.2, maxTokens: 512 };
+
+	for (const enabled of [true, false]) {
+		await runPlainConversation({
+			client,
+			toolManager: makeFakeToolManager(),
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "auto-accept",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+			tune: { ...TUNE_DEFAULTS, enabled, modelParameters },
+		});
+	}
+
+	t.deepEqual(seen[0]?.modelParameters, modelParameters);
+	t.is(seen[1]?.modelParameters, undefined);
 });
 
 test("nudges through empty responses up to the cap, then returns error", async (t) => {
@@ -265,6 +297,9 @@ test("executes a tool call that does not need approval and recurses to success",
 	// One step issued the tool call, the next produced the answer.
 	t.is(outcome.steps, 2);
 	t.is(outcome.toolCalls.length, 1);
+	t.deepEqual(outcome.messages?.map(message => message.role), [
+		"user", "assistant", "tool", "assistant",
+	]);
 });
 
 test("returns tool-approval-required when a tool needs approval and mode is not yolo", async (t) => {
@@ -2859,4 +2894,222 @@ test.serial("verify: a run that edited nothing is not held up", async (t) => {
 
 	t.is(calls, 1);
 	if (outcome.kind === "success") t.is(outcome.finalText, "Just an answer.");
+});
+
+// --- Structured output (`--json-schema`) ---
+
+const reviewSchema = {
+	type: "object",
+	required: ["verdict", "issues"],
+	additionalProperties: false,
+	properties: {
+		verdict: { type: "string", enum: ["pass", "fail"] },
+		issues: {
+			type: "array",
+			items: {
+				type: "object",
+				required: ["file", "line", "message"],
+				properties: {
+					file: { type: "string" },
+					line: { type: "integer", minimum: 1 },
+					message: { type: "string" },
+				},
+			},
+		},
+	},
+} as const;
+
+test.serial("json-schema: accepts a final answer that validates", async (t) => {
+	const client = makeFakeClient({
+		responses: [
+			{
+				choices: [
+					{
+						message: {
+							role: "assistant",
+							content: '{"verdict":"pass","issues":[]}',
+						},
+					},
+				],
+			},
+		],
+	});
+
+	const outcome = await runPlainConversation({
+		client,
+		toolManager: makeFakeToolManager(),
+		systemMessage: SYSTEM,
+		initialMessages: [USER],
+		developmentMode: "auto-accept",
+		nonInteractiveAlwaysAllow: [],
+		abortSignal: new AbortController().signal,
+		jsonSchema: reviewSchema,
+	});
+
+	t.is(outcome.kind, "success");
+	if (outcome.kind === "success") {
+		t.deepEqual(outcome.structured, { verdict: "pass", issues: [] });
+		t.is(
+			outcome.finalText,
+			JSON.stringify({ verdict: "pass", issues: [] }, null, 2),
+		);
+	}
+});
+
+test.serial(
+	"json-schema: feeds validation errors back and succeeds on retry",
+	async (t) => {
+		const calls: RecordedCall[] = [];
+		const client = makeRecordingClient(
+			[
+				{
+					choices: [
+						{ message: { role: "assistant", content: '{"verdict":"pass"}' } },
+					],
+				},
+				{
+					choices: [
+						{
+							message: {
+								role: "assistant",
+								content: '{"verdict":"pass","issues":[]}',
+							},
+						},
+					],
+				},
+			],
+			calls,
+		);
+
+		const outcome = await runPlainConversation({
+			client,
+			toolManager: makeFakeToolManager(),
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "auto-accept",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+			jsonSchema: reviewSchema,
+		});
+
+		t.is(outcome.kind, "success");
+		t.is(outcome.steps, 2);
+		if (outcome.kind === "success") {
+			t.deepEqual(outcome.structured, { verdict: "pass", issues: [] });
+			t.is(
+				outcome.finalText,
+				JSON.stringify({verdict: 'pass', issues: []}, null, 2),
+			);
+		}
+
+		const correction = calls[1].messages.find(
+			message =>
+				message.role === "user" &&
+				/did not validate against the required JSON Schema/.test(
+					String(message.content),
+				),
+		);
+		t.truthy(correction, "the retry turn must carry the validator errors");
+		t.regex(String(correction?.content), /issues/);
+	},
+);
+
+test.serial(
+	"json-schema: stops with the validator errors when the cap is hit",
+	async (t) => {
+		const invalid = {
+			choices: [
+				{ message: { role: "assistant", content: '{"verdict":"pass"}' } },
+			],
+		};
+		const client = makeFakeClient({
+			responses: [invalid, invalid, invalid],
+		});
+
+		const outcome = await runPlainConversation({
+			client,
+			toolManager: makeFakeToolManager(),
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "auto-accept",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+			jsonSchema: reviewSchema,
+		});
+
+		t.is(outcome.kind, "error");
+		t.is(outcome.steps, 3);
+		if (outcome.kind === "error") {
+			t.regex(outcome.message, /did not validate against the JSON Schema/);
+			t.regex(outcome.message, /after 3 attempts/);
+			t.regex(outcome.message, /issues: must have required property/);
+		}
+	},
+);
+
+test.serial(
+	"json-schema: streamed tokens and reasoning stay off stdout",
+	async (t) => {
+		const originalWrite = process.stdout.write.bind(process.stdout);
+		let stdout = "";
+		// biome-ignore lint/suspicious/noExplicitAny: matching Node's overloaded write signature
+		(process.stdout.write as any) = (chunk: any) => {
+			stdout += String(chunk);
+			return true;
+		};
+
+		try {
+			const client = {
+				...makeFakeClient({ responses: [] }),
+				chat: async (
+					_messages: Message[],
+					_tools: Record<string, AISDKCoreTool>,
+					callbacks: { onToken?: (token: string) => void; onReasoningToken?: (token: string) => void },
+				) => {
+					callbacks.onReasoningToken?.("thinking");
+					callbacks.onToken?.('{"verdict":"pass","issues":[]}');
+					return {
+						choices: [
+							{
+								message: {
+									role: "assistant",
+									content: '{"verdict":"pass","issues":[]}',
+								},
+							},
+						],
+					} as LLMChatResponse;
+				},
+			} as unknown as LLMClient;
+
+			const outcome = await runPlainConversation({
+				client,
+				toolManager: makeFakeToolManager(),
+				systemMessage: SYSTEM,
+				initialMessages: [USER],
+				developmentMode: "auto-accept",
+				nonInteractiveAlwaysAllow: [],
+				abortSignal: new AbortController().signal,
+				jsonSchema: reviewSchema,
+			});
+
+			t.is(outcome.kind, "success");
+			t.is(stdout, "");
+		} finally {
+			process.stdout.write = originalWrite;
+		}
+	},
+);
+
+
+test('architect stops before external mutations even when always allowed', async t => {
+	const call: ToolCall = {
+		id: 'external-write',
+		function: {name: 'write_file', arguments: {path: resolve(process.cwd(), '../external.txt'), content: 'change'}},
+	};
+	const client = makeFakeClient({responses: [{choices: [{message: {role: 'assistant', content: '', tool_calls: [call]}}]}]});
+	const toolManager = makeFakeToolManager({knownTools: new Set(['write_file']), needsApprovalByName: {write_file: false}});
+	const outcome = await runPlainConversation({client, toolManager, systemMessage: SYSTEM, initialMessages: [USER], developmentMode: 'architect', nonInteractiveAlwaysAllow: ['write_file'], abortSignal: new AbortController().signal});
+	t.is(outcome.kind, TOOL_APPROVAL_REQUIRED_KIND);
+	t.is(outcome.toolCalls.length, 0);
+	if (outcome.kind === TOOL_APPROVAL_REQUIRED_KIND) t.deepEqual(outcome.toolNames, ['write_file']);
 });

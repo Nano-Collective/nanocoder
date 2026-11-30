@@ -357,6 +357,8 @@ export function useAppState(
 	// Live component state - renders over top of the static chat queue
 	// Used for loading indicators, live task progress, etc.
 	const [liveComponent, setLiveComponent] = useState<React.ReactNode>(null);
+	// Pinned side panel (e.g. /btw) - survives liveComponent clears during turns.
+	const [btwPanel, setBtwPanel] = useState<React.ReactNode>(null);
 
 	// Prompt Scrubbing Session
 	const privacySessionMapRef = useRef<Record<string, string>>({});
@@ -450,6 +452,13 @@ export function useAppState(
 		prevMessagesRef.current = newMessages;
 		setMessages(newMessages);
 	}, []);
+	// Read the latest synchronous history, not a submission-time render snapshot.
+	const appendMessages = useCallback(
+		(additions: Message[]) => {
+			updateMessages([...prevMessagesRef.current, ...additions]);
+		},
+		[updateMessages],
+	);
 
 	// Memoised so consumers that take the whole object (effects, callbacks,
 	// memo()'d children) only see a new identity when a value in it changes,
@@ -588,6 +597,8 @@ export function useAppState(
 			setChatComponents,
 			liveComponent,
 			setLiveComponent,
+			btwPanel,
+			setBtwPanel,
 			privacySessionMapRef,
 			setAttachedAgentId,
 
@@ -595,6 +606,7 @@ export function useAppState(
 			addToChatQueue,
 			getMessageTokens,
 			updateMessages,
+			appendMessages,
 		}),
 		[
 			client,
@@ -660,9 +672,11 @@ export function useAppState(
 			setCurrentSessionId,
 			setLiveTaskList,
 			liveComponent,
+			btwPanel,
 			addToChatQueue,
 			getMessageTokens,
 			updateMessages,
+			appendMessages,
 			setSettingsActiveTab,
 			setIsToolConfirmationMode,
 			setPlanReviewState,

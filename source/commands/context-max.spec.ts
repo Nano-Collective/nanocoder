@@ -64,6 +64,40 @@ test('/context-max shows unknown with suffix usage hint when no context is resol
 	);
 });
 
+test.serial('/context-max override stops applying after a model switch', async t => {
+	const providerConfig: AIProviderConfig = {
+		name: 'Test Provider',
+		type: 'openai',
+		models: ['small-model', 'large-model'],
+		contextWindows: {'large-model': 200_000},
+		config: {},
+	};
+	const queued: React.ReactNode[] = [];
+	const run = (argText: string, model: string) =>
+		contextMaxCommand.run({
+			argText,
+			model,
+			provider: 'Test Provider',
+			providerConfig,
+			addToChatQueue: node => queued.push(node),
+		} as unknown as CommandContext);
+
+	try {
+		await run('8k', 'small-model');
+		t.true(getMessageText(queued[0]).includes('small-model'));
+
+		await run('', 'small-model');
+		t.true(getMessageText(queued[1]).includes((8_000).toLocaleString()));
+		t.true(getMessageText(queued[1]).includes('session override'));
+
+		await run('', 'large-model');
+		t.true(getMessageText(queued[2]).includes((200_000).toLocaleString()));
+		t.true(getMessageText(queued[2]).includes('provider model config'));
+	} finally {
+		resetSessionContextLimit();
+	}
+});
+
 test('/context-max uses provider config for context resolution', async t => {
 	let queued: React.ReactNode = null;
 	const completion = await runContextMax({
@@ -172,4 +206,55 @@ test('/context-max rejects zero, negative, invalid, overflowing, and unsafe valu
 			input,
 		);
 	}
+});
+
+test.serial('/context-max rejects trailing arguments instead of dropping them', async t => {
+	const invalidInputs = [
+		'128 k',
+		'1 m',
+		'200k extra',
+		'8192 junk',
+		'1m 2m',
+	];
+
+	for (const input of invalidInputs) {
+		let queued: React.ReactNode = null;
+		const completion = await runContextMax({
+			argText: input,
+			onAddToChatQueue: node => {
+				queued = node;
+			},
+		});
+
+		t.is(completion, 'done-after-render', input);
+		t.is(getSessionContextLimit(), null, input);
+		t.is(
+			getMessageText(queued),
+			'Too many arguments. Usage: /context-max <limit> | --reset',
+			input,
+		);
+	}
+});
+
+test.serial('/context-max --reset with trailing arguments keeps the session override', async t => {
+	await runContextMax({
+		argText: '1m',
+		onAddToChatQueue: () => {},
+	});
+	t.is(getSessionContextLimit(), 1000000);
+
+	let queued: React.ReactNode = null;
+	const completion = await runContextMax({
+		argText: '--reset extra',
+		onAddToChatQueue: node => {
+			queued = node;
+		},
+	});
+
+	t.is(completion, 'done-after-render');
+	t.is(getSessionContextLimit(), 1000000);
+	t.is(
+		getMessageText(queued),
+		'Too many arguments. Usage: /context-max <limit> | --reset',
+	);
 });

@@ -85,6 +85,25 @@ test('--prompt-file - is not mistaken for part of the prompt', t => {
 	t.is(parseRunPrompt(['run', 'do', '--prompt-file', '-', 'this']), 'do this');
 });
 
+test('--json-schema values are stripped from the run prompt', t => {
+	t.is(
+		parseRunPrompt(['run', '--json-schema', './schema.json', 'summarize', 'this']),
+		'summarize this',
+	);
+	t.is(
+		parseRunPrompt(['run', '--json-schema={"type":"object"}', 'summarize']),
+		'summarize',
+	);
+});
+
+test('session flags and resume id are stripped from the run prompt', t => {
+	t.is(parseRunPrompt(['run', '--save-session', 'first step']), 'first step');
+	t.is(parseRunPrompt(['run', '--continue', 'next step']), 'next step');
+	t.is(parseRunPrompt(['run', '-c', 'next step']), 'next step');
+	t.is(parseRunPrompt(['run', '--resume', 'last', 'next step']), 'next step');
+	t.is(parseRunPrompt(['run', '-r', 'abc123', 'next step']), 'next step');
+});
+
 test('readStdinText joins chunks', async t => {
 	t.is(await readStdinText(Readable.from(['abc', 'def']), MAX), 'abcdef');
 });
