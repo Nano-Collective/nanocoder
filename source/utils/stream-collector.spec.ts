@@ -97,6 +97,24 @@ test('a cap landing inside a character keeps the whole character', t => {
 	);
 });
 
+test('a short read at the head cap does not strand the next character in the tail', t => {
+	const {collector, read} = makeSink();
+	collector.collect(Buffer.alloc(BASH_MAX_OUTPUT_BYTES - 2, 'a'));
+
+	// `éééTHE_END` split after its first and third bytes. The second read fills
+	// the head while still holding the lead byte of the second character; that
+	// held byte must travel with its continuation into the tail instead of
+	// leaving a stray U+FFFD and an invented notice (#2257).
+	const suffix = Buffer.from('éééTHE_END', 'utf8');
+	collector.collect(suffix.subarray(0, 1));
+	collector.collect(suffix.subarray(1, 3));
+	collector.collect(suffix.subarray(3));
+	collector.flush();
+
+	t.is(read(), 'a'.repeat(BASH_MAX_OUTPUT_BYTES - 2) + 'éééTHE_END');
+	t.false(read().includes('\uFFFD'));
+});
+
 test('the notice is appended exactly once', t => {
 	const {collector, read} = makeSink();
 	for (let i = 0; i < 3; i++) {
@@ -159,6 +177,8 @@ test('the notice reports how many bytes fell between the head and the tail', t =
 		),
 		'the notice carries both the omitted count and the true stream size',
 	);
+	t.is(collector.totalBytes, total);
+	t.is(collector.omittedBytes, 1234);
 });
 
 test('output that only just crosses the cap is kept whole with no notice', t => {
@@ -219,6 +239,29 @@ test('bytes held by the decoder at the cap are counted as omitted', t => {
 		`expected ${expectedOmitted} omitted of ${expectedTotal} total`,
 	);
 	t.false(output.includes('\uFFFD'), 'the held character is not garbled');
+});
+
+test('a flood of tiny reads keeps the tail window linear', t => {
+	const {collector, read} = makeSink();
+	collector.collect(Buffer.alloc(BASH_MAX_OUTPUT_BYTES, 'A'));
+
+	// Fill the 256 KB tail window many times over with 16-byte reads. Shifting
+	// the chunk array once per read is quadratic; an index keeps this linear
+	// (#2257 review).
+	const chunk = Buffer.alloc(16, 'B');
+	const start = Date.now();
+	for (let i = 0; i < 300_000; i++) {
+		collector.collect(chunk);
+	}
+	collector.flush();
+	const elapsed = Date.now() - start;
+
+	t.true(
+		elapsed < 3000,
+		`300,000 tiny reads into a full tail window took ${elapsed}ms`,
+	);
+	t.true(read().endsWith('B'.repeat(16)), 'the newest chunk is still kept');
+	t.is(collector.omittedBytes, 300_000 * 16 - BASH_MAX_OUTPUT_TAIL_BYTES);
 });
 
 // ============================================================================

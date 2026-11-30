@@ -355,6 +355,15 @@ test.serial(
 			'the final summary must reach the model',
 		);
 		t.true(result.length <= 2100, `result is trimmed (${result.length} chars)`);
+		const total = result.match(
+			/Output truncated: (\d+) bytes total across stdout and stderr \((\d+) omitted/,
+		);
+		t.truthy(total, 'the final marker reports the true output size');
+		t.true(
+			Number(total?.[1]) > 5 * 1024 * 1024,
+			'the marker reports the real stream bytes, not the retained window',
+		);
+		t.true(Number(total?.[2]) > 0, 'the marker reports omitted bytes');
 	},
 );
 

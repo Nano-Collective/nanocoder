@@ -331,6 +331,11 @@ shellCase(
 			'the ending of a capped stream must survive the final cut',
 		);
 		t.true(result.length <= 2100, `result is trimmed (${result.length} chars)`);
+		t.regex(
+			result,
+			/Output truncated: \d+ bytes total across stdout and stderr \(\d+ omitted by the collection cap\)/,
+			'the final cut reports the true stream size the inline notice loses',
+		);
 	},
 );
 

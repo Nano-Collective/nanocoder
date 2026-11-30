@@ -632,6 +632,11 @@ test('a timeout past the cap still reports the omitted bytes and the ending', as
 
 	t.regex(result.error ?? '', /timed out/, 'the run was stopped by the timeout');
 	t.true(result.fullOutput.includes('THE_END'), 'the ending survives a timed-out flood');
+	t.true(
+		(result.totalBytes ?? 0) > BASH_MAX_OUTPUT_BYTES,
+		'the state still knows the true output size after cancellation',
+	);
+	t.true((result.omittedBytes ?? 0) > 0, 'the flood really dropped bytes');
 	t.regex(result.fullOutput, /Output truncated: \d+ bytes omitted of \d+ total/);
 	t.true(
 		result.fullOutput.indexOf('THE_END') > result.fullOutput.indexOf('bytes omitted'),

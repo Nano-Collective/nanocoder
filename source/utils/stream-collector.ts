@@ -26,11 +26,28 @@ export const STDOUT_TRUNCATION_NOTICE =
 export const STDERR_TRUNCATION_NOTICE =
 	'\n... [Stderr truncated to prevent memory exhaustion]';
 
+/**
+ * Label for the final tool-result cut, which removes the per-stream notice as
+ * it sits between the retained head and tail. Reports the real stream size
+ * rather than the size of the retained window.
+ */
+export function commandOutputTotalLabel(
+	totalBytes: number,
+	omittedBytes: number,
+): string | undefined {
+	if (omittedBytes <= 0) return undefined;
+	return `${totalBytes} bytes total across stdout and stderr (${omittedBytes} omitted by the collection cap)`;
+}
+
 export type StreamCollector = {
 	/** `data` listener for the stream. */
 	collect: (data: Buffer) => void;
 	/** Release the decoder's held-back bytes and the tail once the stream ends. */
 	flush: () => void;
+	/** Every byte the stream sent, including bytes the windows dropped. */
+	readonly totalBytes: number;
+	/** Bytes the collector's window no longer holds. */
+	readonly omittedBytes: number;
 };
 
 export type StreamCollectorOptions = {
@@ -58,6 +75,8 @@ export type StreamCollectorOptions = {
  */
 class RollingTail {
 	private chunks: Buffer[] = [];
+	/** Index of the first chunk still inside the window. */
+	private cursor = 0;
 	private size = 0;
 	private dropped = 0;
 
@@ -68,20 +87,29 @@ class RollingTail {
 		this.size += chunk.length;
 
 		// Drop whole chunks from the front while the window still holds a full
-		// limit; the remainder is trimmed exactly when it is read.
-		while (this.chunks.length > 1) {
-			const head = this.chunks[0];
+		// limit; the remainder is trimmed exactly when it is read. Advancing an
+		// index keeps a flood of small reads linear: `shift()` would move every
+		// remaining chunk once per read.
+		while (this.chunks.length - this.cursor > 1) {
+			const head = this.chunks[this.cursor];
 			if (head === undefined || this.size - head.length < this.limit) break;
-			this.chunks.shift();
+			this.cursor++;
 			this.size -= head.length;
 			this.dropped += head.length;
+		}
+
+		// Occasionally discard the dropped references so a long-lived window
+		// doesn't retain an ever-growing prefix of consumed chunks.
+		if (this.cursor > 1024 && this.cursor * 2 > this.chunks.length) {
+			this.chunks = this.chunks.slice(this.cursor);
+			this.cursor = 0;
 		}
 	}
 
 	/** Decode the retained bytes, skipping a character the trim cut in two. */
 	decode(): string {
 		if (this.size === 0) return '';
-		const joined = Buffer.concat(this.chunks, this.size);
+		const joined = Buffer.concat(this.chunks.slice(this.cursor), this.size);
 
 		let start = joined.length > this.limit ? joined.length - this.limit : 0;
 		while (start < joined.length) {
@@ -90,6 +118,9 @@ class RollingTail {
 			start++;
 		}
 		this.dropped += start;
+		this.chunks = [];
+		this.cursor = 0;
+		this.size = 0;
 
 		const retained = joined.subarray(start);
 		if (retained.length === 0) return '';
@@ -197,7 +228,16 @@ function makeHeadTailCollector(
 
 			let rest = data;
 			if (!spilled && headBytes < BASH_MAX_OUTPUT_BYTES) {
-				const take = Math.min(BASH_MAX_OUTPUT_BYTES - headBytes, rest.length);
+				// `headHeld` is already consuming part of the head budget: those
+				// lead bytes are pending the rest of a multi-byte character but
+				// have not been decoded into `headBytes` yet. Counting them here
+				// stops a short read from pushing the head past the cap and
+				// leaving the character's continuation bytes stranded in the tail.
+				const headRoom = Math.max(
+					0,
+					BASH_MAX_OUTPUT_BYTES - headBytes - headHeld.length,
+				);
+				const take = Math.min(headRoom, rest.length);
 				const combined =
 					headHeld.length > 0
 						? Buffer.concat([headHeld, rest.subarray(0, take)])
@@ -246,6 +286,12 @@ function makeHeadTailCollector(
 			if (omitted > 0) append(emitNotice(omitted, totalBytes));
 			if (text) append(text);
 		},
+		get totalBytes(): number {
+			return totalBytes;
+		},
+		get omittedBytes(): number {
+			return tail.omittedBytes;
+		},
 	};
 }
 
@@ -258,6 +304,7 @@ function makeKeepLatestCollector(
 	let truncated = false;
 	let tail = '';
 	let emitted = '';
+	let totalBytes = 0;
 	const decoder = new StringDecoder('utf8');
 
 	const deliverText = (text: string): void => {
@@ -297,11 +344,18 @@ function makeKeepLatestCollector(
 
 	return {
 		collect: (data: Buffer) => {
+			totalBytes += data.length;
 			deliverText(decoder.write(data));
 		},
 		flush: () => {
 			const rest = decoder.end();
 			if (rest) deliverText(rest);
+		},
+		get totalBytes(): number {
+			return totalBytes;
+		},
+		get omittedBytes(): number {
+			return Math.max(0, totalBytes - Buffer.byteLength(tail, 'utf8'));
 		},
 	};
 }

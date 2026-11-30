@@ -25,6 +25,7 @@ import {
 import {truncateToolResult} from '@/tools/runtime/truncate-tool-result';
 import type {NanocoderToolExport, StructuredToolOutput} from '@/types/core';
 import {jsonSchema, tool} from '@/types/core';
+import {commandOutputTotalLabel} from '@/utils/stream-collector';
 
 /**
  * Bounds on the per-call timeout. The default is what the executor already
@@ -102,13 +103,29 @@ function composeBashResult(result: BashExecutionState): string {
 }
 
 /**
+ * The stream collector's own notice sits between the head and tail, where the
+ * later 2000-character cut removes it. Carry its true totals into that cut's
+ * marker so the model still learns how much output the command really produced.
+ */
+function bashTotalLabel(result: BashExecutionState): string | undefined {
+	if (result.totalBytes === undefined) return undefined;
+	return commandOutputTotalLabel(result.totalBytes, result.omittedBytes ?? 0);
+}
+
+/**
  * Format bash execution result for LLM context
  */
 export function formatBashResultForLLM(result: BashExecutionState): string {
 	// Limit the context for LLM to prevent overwhelming the model. Keeps both
 	// head and tail, since build/test tooling puts the actionable part (error
 	// list, failure summary, exit status) at the end.
-	return truncateToolResult(composeBashResult(result), TRUNCATION_OUTPUT_LIMIT);
+	return truncateToolResult(
+		composeBashResult(result),
+		TRUNCATION_OUTPUT_LIMIT,
+		{
+			totalLabel: bashTotalLabel(result),
+		},
+	);
 }
 
 /**
@@ -137,7 +154,9 @@ export async function distillBashResultForLLM(
 		});
 		if (capsule) return capsule;
 	}
-	return truncateToolResult(composed, TRUNCATION_OUTPUT_LIMIT);
+	return truncateToolResult(composed, TRUNCATION_OUTPUT_LIMIT, {
+		totalLabel: bashTotalLabel(result),
+	});
 }
 
 /**

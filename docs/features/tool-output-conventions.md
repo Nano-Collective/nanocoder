@@ -41,7 +41,7 @@ When an edit tool returns file content:
 
 ## execute_bash
 
-`execute_bash` returns `EXIT_CODE`, then stderr and stdout, capped at 2000 characters. Each stream is bounded separately at 5 MB while it is being collected: a foreground command keeps the first 5 MB plus a rolling 256 KB tail, with an `N bytes omitted of M total` notice between them. The later 2000-character cut keeps its own head and tail, so it lands on the command's real ending and a build or test summary printed last still reaches the model. A timeout or cancellation flushes the collector too, so a flooded command that has to be killed still reports where it ended.
+`execute_bash` returns `EXIT_CODE`, then stderr and stdout, capped at 2000 characters. Each stream is bounded separately at 5 MB while it is being collected: a foreground command keeps the first 5 MB plus a rolling 256 KB tail, with an `N bytes omitted of M total` notice between them. The later 2000-character cut keeps its own head and tail, so it lands on the command's real ending and a build or test summary printed last still reaches the model. That cut's own marker carries the true total across both streams, since the per-stream notice in the middle is elided. A timeout or cancellation flushes the collector too, so a flooded command that has to be killed still reports where it ended.
 
 ### Background jobs
 

@@ -15,6 +15,7 @@ import {isRealPathInside} from '@/utils/fs/path-validation';
 import {signalProcessTree} from '@/utils/process-tree';
 import {isWindowsCmd, shellArgs} from '@/utils/shell-args';
 import {
+	commandOutputTotalLabel,
 	makeStreamCollector,
 	stderrTruncationNotice,
 	stdoutTruncationNotice,
@@ -183,10 +184,17 @@ export function runScript(
 				// across a chunk boundary before the output is formatted.
 				stdoutCollector.flush();
 				stderrCollector.flush();
+				const totalBytes =
+					stdoutCollector.totalBytes + stderrCollector.totalBytes;
+				const omittedBytes =
+					stdoutCollector.omittedBytes + stderrCollector.omittedBytes;
 				resolvePromise(
 					truncateToolResult(
 						formatScriptOutput(code, stdout, stderr),
 						TRUNCATION_OUTPUT_LIMIT,
+						{
+							totalLabel: commandOutputTotalLabel(totalBytes, omittedBytes),
+						},
 					),
 				);
 			});

@@ -160,6 +160,14 @@ export interface BashExecutionState {
 	isComplete: boolean;
 	exitCode: number | null;
 	error: string | null;
+	/**
+	 * Bytes written to stdout and stderr before the per-stream caps trimmed
+	 * anything. Set on flush so the final tool-result cut can report the real
+	 * size instead of the size of the retained head-and-tail window.
+	 */
+	totalBytes?: number;
+	/** Bytes dropped by those caps. */
+	omittedBytes?: number;
 }
 
 /**
@@ -427,6 +435,10 @@ export class BashExecutor extends EventEmitter {
 		const flushStreams = () => {
 			stdoutCollector.flush();
 			stderrCollector.flush();
+			state.totalBytes =
+				stdoutCollector.totalBytes + stderrCollector.totalBytes;
+			state.omittedBytes =
+				stdoutCollector.omittedBytes + stderrCollector.omittedBytes;
 			state.outputPreview = state.fullOutput.slice(-BASH_OUTPUT_PREVIEW_LENGTH);
 		};
 
