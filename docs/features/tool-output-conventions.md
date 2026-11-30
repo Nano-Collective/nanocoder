@@ -29,7 +29,9 @@ A symlink is compared by its target, so editing the target file makes the next r
 
 `read_file` shows a page of notebook cells with zero-based indexes, cell types, source, and short saved output summaries. Use `start_cell` and `end_cell` for an inclusive cell range and follow the continuation hint for long cell source. Rich output is summarized by type and size.
 
-`edit_notebook` takes the revision returned by `read_file` and edits one cell in an existing nbformat 4 notebook. It supports replacing source, inserting or deleting a cell, and changing its type. The approval preview focuses on the affected cell and flags removed outputs or attachments. Replacing source preserves saved outputs from the last execution. The plain-text editors direct notebook edits to `edit_notebook`.
+`write_file` accepts nbformat 4 JSON to create a new `.ipynb` notebook. `write_file`, `string_replace`, and `diff_edit` refuse to change existing notebooks and direct you to `edit_notebook` to preserve cell metadata and saved outputs.
+
+`edit_notebook` takes the revision returned by `read_file` and edits one cell in an existing nbformat 4 notebook. It supports replacing source, inserting or deleting a cell, and changing its type. The approval preview focuses on the affected cell and flags removed outputs or attachments. Replacing source preserves saved outputs from the last execution.
 
 ## Edit tools
 

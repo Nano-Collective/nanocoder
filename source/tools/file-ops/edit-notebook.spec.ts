@@ -1,4 +1,5 @@
-import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {linkSync, writeFileSync} from 'node:fs';
+import {mkdtemp, readFile, readdir, rm, writeFile} from 'node:fs/promises';
 import {relative, resolve, join} from 'node:path';
 import {Box} from 'ink';
 import test from 'ava';
@@ -7,6 +8,7 @@ import stripAnsi from 'strip-ansi';
 import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
 import {calculateBoxWidth} from '@/hooks/useTerminalWidth';
 import {renderWithTheme} from '@/test-utils/render-with-theme';
+import {setLinkSyncForTests} from '@/utils/fs/atomic-write';
 import {resolveToolApproval} from '../approval-policy.js';
 import {clearReadTracker} from '../runtime/read-tracker.js';
 import {readFileTool} from '../read-file.js';
@@ -16,6 +18,7 @@ import {
 	fileMutationPaths,
 	isFileMutatingTool,
 } from './file-mutating-tools.js';
+import {writeFileTool} from './write-file.js';
 
 type NotebookCell = {
 	cell_type: string;
@@ -112,6 +115,14 @@ async function executeRead(path: string): Promise<string> {
 	return typeof result === 'string' ? result : result.llmContent;
 }
 
+async function executeWrite(args: {path: string; content: string}): Promise<string> {
+	const result = await writeFileTool.tool.execute!(args, {
+		toolCallId: 'write-notebook-test',
+		messages: [],
+	});
+	return typeof result === 'string' ? result : result.llmContent;
+}
+
 async function readRevision(path: string): Promise<string> {
 	const result = await executeRead(path);
 	const match = result.match(/Notebook revision:\s*([0-9a-f]{64})/i);
@@ -158,14 +169,57 @@ test('edit_notebook requires approval in normal mode and is unattended in yolo',
 	t.false(await resolveToolApproval(editNotebookTool.name, editNotebookTool, args, {mode: 'yolo'}));
 });
 
-test.serial('plain text editors reject .ipynb paths and point to edit_notebook', async t => {
+test.serial('write_file creates a valid notebook that read_file can read', async t => {
+	const absolutePath = join(testDir, 'new.IPYNB');
+	const path = relativePath(absolutePath);
+	const content = fixture();
+	const args = {path, content};
+
+	t.deepEqual(await writeFileTool.validator?.(args), {valid: true});
+	t.regex(await executeWrite(args), /File written successfully/);
+	t.is(await readFile(absolutePath, 'utf8'), content);
+	t.regex(
+		await executeRead(path),
+		/Jupyter notebook \(nbformat 4\.5, 3 cells\)/,
+	);
+});
+
+test.serial('write_file rejects invalid notebook contents before creating a file', async t => {
+	const absolutePath = join(testDir, 'new.ipynb');
+	const args = {
+		path: relativePath(absolutePath),
+		content: '{"nbformat":3,"cells":[],"metadata":{}}',
+	};
+	const validation = await writeFileTool.validator?.(args);
+	t.false(validation?.valid);
+	if (validation?.valid === false) t.regex(validation.error, /Only nbformat 4/);
+	await t.throwsAsync(executeWrite(args), {message: /Only nbformat 4/});
+	t.deepEqual(await readdir(testDir), []);
+});
+
+test.serial('write_file keeps a notebook that appears during publication', async t => {
+	const absolutePath = join(testDir, 'new.ipynb');
+	const args = {path: relativePath(absolutePath), content: fixture()};
+	const otherNotebook = fixture44();
+	t.deepEqual(await writeFileTool.validator?.(args), {valid: true});
+	setLinkSyncForTests((pending, target) => {
+		writeFileSync(target, otherNotebook, {flag: 'wx'});
+		linkSync(pending, target);
+	});
+	t.teardown(() => setLinkSyncForTests());
+
+	await t.throwsAsync(executeWrite(args), {
+		message: /already exists.*edit_notebook/,
+	});
+	t.is(await readFile(absolutePath, 'utf8'), otherNotebook);
+	t.deepEqual(await readdir(testDir), ['new.ipynb']);
+});
+
+test.serial('plain text editors reject existing notebooks and point to edit_notebook', async t => {
 	t.timeout(30000);
-	const [{diffEditTool}, {stringReplaceTool}, {writeFileTool}] = await Promise.all([
-		import('./diff-edit.js'),
-		import('./string-replace.js'),
-		import('./write-file.js'),
-	]);
-	const {path} = await createNotebook();
+	const {stringReplaceTool} = await import('./string-replace.js');
+	const {path, absolutePath} = await createNotebook();
+	await executeRead(path);
 
 	const write = await writeFileTool.validator?.({path, content: '{}'});
 	const replace = await stringReplaceTool.validator?.({
@@ -183,6 +237,10 @@ test.serial('plain text editors reject .ipynb paths and point to edit_notebook',
 		t.false(result?.valid ?? true);
 		if (result && !result.valid) t.regex(result.error, /edit_notebook/);
 	}
+	await t.throwsAsync(executeWrite({path, content: fixture44()}), {
+		message: /edit_notebook/,
+	});
+	t.is(await readFile(absolutePath, 'utf8'), fixture());
 });
 
 test.serial('edit_notebook exposes a cell-oriented ACP preview and edit location', async t => {
