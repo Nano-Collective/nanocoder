@@ -52,11 +52,7 @@ import {
 	parseDisabledTools,
 } from '@/acp/acp-capabilities';
 import {acpContentToUserMessage} from '@/acp/acp-content';
-import {
-	clearAcpReadStubs,
-	runAcpConversation,
-	settleUnansweredToolCalls,
-} from '@/acp/acp-conversation';
+import {clearAcpReadStubs, runAcpConversation} from '@/acp/acp-conversation';
 import {
 	acpCustomCommandText,
 	builtinCommandReply,
@@ -69,7 +65,11 @@ import {appendToolDefinitionsToPrompt} from '@/ai-sdk-client/tools/system-prompt
 import {artifactManager} from '@/artifacts/artifact-manager';
 import {isInternalWalkthroughMessage} from '@/artifacts/walkthrough-lifecycle';
 import {createLLMClient} from '@/client-factory';
-import {getAppConfig, loadAdditionalDirectoriesConfig} from '@/config/index';
+import {
+	getAppConfig,
+	loadAdditionalDirectoriesConfig,
+	loadDefaultMode,
+} from '@/config/index';
 import {
 	getLastUsedModel,
 	getProjectContextPreferences,
@@ -85,6 +85,7 @@ import {
 	buildSystemPrompt,
 	setLastBuiltPrompt,
 } from '@/conversation/prompt-builder';
+import {settleUnansweredToolCalls} from '@/conversation/settle-tool-calls';
 import {resolveStartupProvider} from '@/hooks/startup-provider';
 import {buildProjectContextSection} from '@/memory/project-context';
 import {appendActivePlanContext} from '@/plans/context';
@@ -1498,7 +1499,9 @@ export class AcpAgent implements Agent {
 			cwd,
 			conn: this.conn,
 			clientCapabilities: this.clientCapabilities,
-			initialMode: this.initContext.initialMode,
+			// Called inside the session's context, so this reads the session
+			// folder's defaultMode, not the launch directory's.
+			initialMode: this.initContext.initialMode ?? loadDefaultMode(),
 			context,
 		});
 		session.disabledTools = disabledTools;

@@ -32,9 +32,12 @@ nanocoder --continue      # resume the most recent session for this directory (-
 nanocoder --resume        # open the session picker at startup (-r)
 nanocoder --resume last   # jump straight into the most recent session
 nanocoder --resume {id}   # resume a specific session by ID or list index
+nanocoder run --save-session "first step"   # save a run for later
+nanocoder run --continue "next step"        # resume the latest saved session
+nanocoder run --resume {id} "next step"     # resume a chosen session
 ```
 
-`--continue` silently starts a fresh session if no previous session exists for the current directory, while `--resume` exits with an error if the requested session is not found. The two flags are mutually exclusive, and both are interactive-only — they cannot be combined with `run`. See the [CLI Options Reference](../getting-started/index.md#cli-options) for the full flag list.
+`--continue` silently starts a fresh session if no previous session exists for the current directory, while `--resume` exits with an error if the requested session is not found. The two flags are mutually exclusive. With `run`, `--resume` requires an ID, index, or `last`; a bare `--resume` opens the picker only in interactive mode. Use `nanocoder run --save-session "prompt"` to save a new run for later continuation. With `run`, `--continue` and `--resume last` (or an index) only pick sessions that a run saved, so a script never takes over a chat you have open in the TUI; `--resume {id}` loads the session you name. A run with any of these flags uses the plain shell, so it cannot be combined with `--no-plain`. Runs without a session flag remain ephemeral in the plain runtime. JSON output of a saved run includes `sessionId` so scripts can pass it to `--resume`; an ephemeral run has no `sessionId`, since there is nothing to resume. Resuming a session saved in another directory prints a warning and moves the session to the current one, where the run works. See the [CLI Options Reference](../getting-started/index.md#cli-options) for the full flag list.
 
 `--continue`, `--resume last` and `--resume {id}` keep the provider and model Nanocoder starts with (from `--provider`/`--model`, `modeProviders`, or your last-used provider), not the session's; use `/model` to switch afterwards. Picking a session in the selector that a bare `--resume` opens switches to the session's provider and model, like `/resume`.
 

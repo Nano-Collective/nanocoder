@@ -25,6 +25,7 @@ import {
 	buildSystemPrompt,
 	setLastBuiltPrompt,
 } from '@/conversation/prompt-builder';
+import {settleUnansweredToolCalls} from '@/conversation/settle-tool-calls';
 import {buildProjectContextSection} from '@/memory/project-context';
 import {SemanticMemoryManager} from '@/memory/semantic-memory-manager';
 import {
@@ -54,12 +55,19 @@ import {
 	formatWorkingDirectoriesContext,
 	getCliDirectories,
 } from '@/services/working-directories';
+import {resolveSession} from '@/session/resolve-session';
+import {
+	type Session,
+	SessionManager,
+	sessionManager,
+} from '@/session/session-manager';
+import {deriveTitleFromFirstMessage} from '@/session/title-generator';
 import {fileMutationPaths} from '@/tools/file-ops/file-mutating-tools';
 import type {JsonSchemaDocument} from '@/tools/runtime/schema-validate';
 import {getTuneToolMode} from '@/types/config';
 import type {DevelopmentMode, Message} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
-import {setMessageQueueSink} from '@/utils/message-queue-core';
+import {notifyWarning, setMessageQueueSink} from '@/utils/message-queue-core';
 import {getShutdownManager} from '@/utils/shutdown';
 import {appendTurnContext} from '@/utils/turn-context';
 
@@ -70,6 +78,9 @@ export interface RunPlainShellOptions {
 	cliModel?: string;
 	trustDirectory: boolean;
 	outputFormat: 'text' | 'json';
+	continueRequested?: boolean;
+	resumeArg?: string;
+	saveSession?: boolean;
 	/**
 	 * Validate the final answer against this schema. The validated object is
 	 * printed alone on stdout in text mode, or reported under `structured` in
@@ -95,6 +106,8 @@ export interface RunPlainShellDeps {
 	savePreferences: typeof savePreferences;
 	buildProjectContextSection: typeof buildProjectContextSection;
 	appendActivePlanContext: typeof appendActivePlanContext;
+	sessionManager: SessionManager;
+	resolveSession: typeof resolveSession;
 	artifacts: Pick<
 		ArtifactManager,
 		| 'cleanupStaleEphemeralSessions'
@@ -111,6 +124,8 @@ const defaultDeps: RunPlainShellDeps = {
 	savePreferences,
 	buildProjectContextSection,
 	appendActivePlanContext,
+	sessionManager,
+	resolveSession,
 	artifacts: artifactManager,
 };
 
@@ -136,6 +151,9 @@ export async function runPlainShell(
 		trustDirectory,
 		outputFormat,
 		jsonSchema,
+		continueRequested,
+		resumeArg,
+		saveSession,
 	} = options;
 
 	const deps: RunPlainShellDeps = {...defaultDeps, ...options.deps};
@@ -327,7 +345,56 @@ export async function runPlainShell(
 	const hookContext = [await takePendingHookContext(), promptGate.output]
 		.filter(Boolean)
 		.join('\n\n');
+	let resumedSession: Session | undefined;
+	const persistSession = Boolean(continueRequested || resumeArg || saveSession);
+	if (persistSession) {
+		try {
+			await deps.sessionManager.initialize();
+			if (continueRequested || resumeArg) {
+				const resolved = await deps.resolveSession(
+					continueRequested ? 'last' : resumeArg,
+					process.cwd(),
+					// "last" and an index only see sessions a run saved, never a
+					// TUI chat that may be open (and autosaving) right now.
+					{manager: deps.sessionManager, source: 'run'},
+				);
+				if (resolved.ok) resumedSession = resolved.session;
+				else if (!continueRequested) throw new Error(resolved.message);
+				// A raw id can name a session from another project. This run reads,
+				// edits and trusts the current directory, so the session moves here.
+				if (
+					resumedSession &&
+					path.resolve(resumedSession.workingDirectory) !==
+						path.resolve(process.cwd())
+				) {
+					notifyWarning(
+						`Session ${resumedSession.id} was saved in ${resumedSession.workingDirectory}. This run works in ${process.cwd()}, and the session now belongs to this directory.`,
+					);
+				}
+			}
+		} catch (error) {
+			const message = formatError(error);
+			if (isJson)
+				emitJsonReport({
+					kind: 'error',
+					exitCode: 1,
+					finalText: '',
+					reasoning: null,
+					toolCalls: [],
+					steps: 0,
+					filesChanged: [],
+					message,
+					warnings: collectedWarnings,
+				});
+			else writeError(message);
+			setMessageQueueSink(null);
+			await deps.getShutdownManager().gracefulShutdown(1);
+			return;
+		}
+	}
 	const initialMessages: Message[] = [
+		// A session the TUI saved mid-batch can end on unanswered calls too.
+		...settleUnansweredToolCalls(resumedSession?.messages ?? []),
 		{
 			role: 'user',
 			content: appendTurnContext(
@@ -342,9 +409,9 @@ export async function runPlainShell(
 	const abortController = new AbortController();
 	const sigint = () => abortController.abort();
 	process.on('SIGINT', sigint);
-	const sessionId = randomUUID();
+	const sessionId = resumedSession?.id ?? randomUUID();
 	await deps.artifacts.cleanupStaleEphemeralSessions();
-	await deps.artifacts.markEphemeralSession(sessionId);
+	if (!persistSession) await deps.artifacts.markEphemeralSession(sessionId);
 
 	const shutdownManager = deps.getShutdownManager();
 	shutdownManager.register({
@@ -360,7 +427,7 @@ export async function runPlainShell(
 		| undefined;
 	let cleaned = false;
 	const cleanupArtifacts = async () => {
-		if (cleaned) return;
+		if (cleaned || persistSession) return;
 		await deps.artifacts.deleteSessionArtifacts(sessionId);
 		cleaned = true;
 		shutdownManager.unregister(cleanupHandlerName);
@@ -434,6 +501,56 @@ export async function runPlainShell(
 		await cleanupArtifacts();
 	}
 
+	// Set only once the session is on disk: an ephemeral run, or one whose
+	// save failed, has no id a later --resume could load.
+	let savedSessionId: string | undefined;
+	if (persistSession) {
+		try {
+			// A run stopped for approval, an abort or a repeated-call guard has
+			// already stored the model's tool calls without their results. Answer
+			// them so the next --continue/--resume sends a history providers accept.
+			const messages = settleUnansweredToolCalls(
+				outcome.messages ?? initialMessages,
+			);
+			const title =
+				resumedSession?.title ??
+				deriveTitleFromFirstMessage(prompt) ??
+				'Untitled session';
+			if (resumedSession) {
+				await deps.sessionManager.saveSession({
+					...resumedSession,
+					messages,
+					messageCount: messages.length,
+					provider,
+					model,
+					workingDirectory: process.cwd(),
+					lastAccessedAt: new Date().toISOString(),
+				});
+			} else {
+				await deps.sessionManager.createSession({
+					id: sessionId,
+					title,
+					messageCount: messages.length,
+					provider,
+					model,
+					workingDirectory: process.cwd(),
+					messages,
+					source: 'run',
+				});
+			}
+			savedSessionId = sessionId;
+		} catch (error) {
+			outcome = {
+				kind: 'error',
+				message: `Failed to save session: ${formatError(error)}`,
+				finalText: outcome.finalText,
+				reasoning: outcome.reasoning,
+				toolCalls: outcome.toolCalls,
+				steps: outcome.steps,
+			};
+		}
+	}
+
 	if (isJson) {
 		const exitCode =
 			outcome.kind === 'success' ? 0 : outcome.kind === 'error' ? 1 : 2;
@@ -459,6 +576,7 @@ export async function runPlainShell(
 
 		// Build report with validated fields
 		const report = {
+			...(savedSessionId && {sessionId: savedSessionId}),
 			kind: outcome.kind,
 			exitCode,
 			finalText: outcome.finalText || '',

@@ -345,10 +345,11 @@ Options:
                       Communicates via JSON-RPC over stdin/stdout. Refuses an untrusted
                       directory unless --trust-directory is passed.
   -c, --continue      Resume the most recent session for the current directory, silently.
-                      Starts a fresh session if none exists. Interactive mode only.
+                      Starts a fresh session if none exists.
   -r, --resume [id]   Resume a session by id or 1-based list index (e.g. "last", "2",
                       or a session uuid). With no id, opens the session picker at
-                      startup. Mutually exclusive with --continue. Interactive mode only.
+                      interactive startup. Run requires an id. Mutually exclusive with --continue.
+  --save-session      Save a new run session for later continuation.
   run                 Run in non-interactive mode
 
 Examples:
@@ -792,8 +793,7 @@ async function main(): Promise<void> {
 		process.exit(1);
 	}
 
-	// --continue/-c and --resume/-r: session resume flags for the interactive
-	// TUI only (mirrors Claude Code's -c/-r). Mutually exclusive.
+	// Session resume flags work with interactive sessions and `run`.
 	const continueRequested = args.includes('--continue') || args.includes('-c');
 	const resumeFlagIndex = args.findIndex(
 		arg => arg === '--resume' || arg === '-r',
@@ -815,10 +815,19 @@ async function main(): Promise<void> {
 		}
 	}
 
-	if ((continueRequested || resumeRequested) && nonInteractiveMode) {
+	if (resumeRequested && isRunCommand && !resumeArg) {
 		console.error(
-			'--continue/-c and --resume/-r are only supported for the interactive session (not with `run`).',
+			'`nanocoder run --resume` requires a session id, index, or `last`.',
 		);
+		process.exit(1);
+	}
+	if ((continueRequested || resumeRequested) && isReviewCommand) {
+		console.error('--continue and --resume cannot be used with `review`.');
+		process.exit(1);
+	}
+	const saveSessionRequested = args.includes('--save-session');
+	if (saveSessionRequested && !isRunCommand) {
+		console.error('--save-session only applies to `nanocoder run`.');
 		process.exit(1);
 	}
 
@@ -906,10 +915,26 @@ async function main(): Promise<void> {
 		);
 		process.exit(1);
 	}
+	// Saving and resuming a run lives in the plain shell, which marks run
+	// sessions and only continues those. The Ink runtime autosaves like the
+	// TUI, so it would pick up (and overwrite) a chat the TUI has open.
+	const runSessionRequested =
+		isRunCommand &&
+		(continueRequested || resumeRequested || saveSessionRequested);
+	if (runSessionRequested && noPlainRequested) {
+		console.error(
+			'Error: --continue, --resume and --save-session with `run` need the plain shell and cannot be combined with --no-plain.',
+		);
+		process.exit(1);
+	}
 	const plainForJson = outputFormat === 'json' && isRunCommand;
 	const plainForSchema = jsonSchema !== undefined && isRunCommand;
 	const plainMode =
-		plainRequested || plainAuto || plainForJson || plainForSchema;
+		plainRequested ||
+		plainAuto ||
+		plainForJson ||
+		plainForSchema ||
+		runSessionRequested;
 
 	// Non-TTY, CI, and --output-format json run the review without Ink.
 	// A TTY without JSON still opens the interactive review.
@@ -1020,6 +1045,9 @@ async function main(): Promise<void> {
 			trustDirectory,
 			outputFormat,
 			jsonSchema,
+			continueRequested,
+			resumeArg,
+			saveSession: saveSessionRequested,
 		});
 	} else {
 		// Interactive TUI — load Ink + App only now, with React's production

@@ -252,6 +252,11 @@ export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
 		description: 'Resume the most recent session for this directory',
 	},
 	{
+		name: 'save-session',
+		takesValue: false,
+		description: 'Save this run session for later continuation',
+	},
+	{
 		name: 'resume',
 		short: 'r',
 		takesValue: true,

@@ -11,6 +11,7 @@ import {useTheme} from '@/hooks/useTheme';
 import type {NanocoderToolExport} from '@/types/core';
 import {jsonSchema, tool} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
+import {normalizeMaxResults} from '@/utils/fs/file-search';
 import {getCommits, getCurrentBranch} from './utils';
 
 // ============================================================================
@@ -33,18 +34,6 @@ interface GitLogInput {
 const DEFAULT_GIT_LOG_COUNT = 10;
 const MAX_GIT_LOG_COUNT = 50;
 
-/**
- * Turns `count` into a whole number between 1 and MAX_GIT_LOG_COUNT.
- * Anything that is not a positive number falls back to the default, since
- * `git log -n -1` (or any negative value) means "no limit" to git.
- */
-const normalizeGitLogCount = (value: unknown): number => {
-	if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-		return DEFAULT_GIT_LOG_COUNT;
-	}
-	return Math.min(MAX_GIT_LOG_COUNT, Math.max(1, Math.trunc(value)));
-};
-
 const executeGitLog = async (args: GitLogInput): Promise<string> => {
 	try {
 		// The branch is passed to git as a positional argument, so a value
@@ -53,7 +42,12 @@ const executeGitLog = async (args: GitLogInput): Promise<string> => {
 			return `Error: Invalid branch name: ${args.branch}`;
 		}
 
-		const count = normalizeGitLogCount(args.count);
+		// A negative count reaches git as `-n -1`, which means "no limit".
+		const count = normalizeMaxResults(
+			args.count,
+			DEFAULT_GIT_LOG_COUNT,
+			MAX_GIT_LOG_COUNT,
+		);
 		const branch = args.branch || (await getCurrentBranch());
 
 		const commits = await getCommits({
