@@ -79,6 +79,8 @@ export function addWorkingDirectory(
 	// A repeated read-write request keeps the existing read-only grant.
 	if (existing?.mode !== 'read-only' || prepared.mode === 'read-only') {
 		for (const entry of active) {
+			// An added directory may narrow its own grant; the primary stays writable.
+			if (entry === existing && entry !== active[0]) continue;
 			const root = realResolvedPrefix(entry.path);
 			if (
 				prepared.mode === 'read-only' &&

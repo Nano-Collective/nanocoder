@@ -355,3 +355,20 @@ const caseInsensitive = existsSync(join(extra, 'CASE-PROBE'));
 		t.false((await writeFileTool.validator!({path: 'VENDOR/new.txt', content: 'blocked'})).valid);
 	},
 );
+
+test.serial('an added directory can be narrowed to read-only', t => {
+	const context = createSessionContext(primary);
+	runInSessionContext(context, () => {
+		addWorkingDirectory({path: extra}, true);
+		addWorkingDirectory({path: extra, mode: 'read-only'}, true);
+		t.is(getWorkingDirectories().length, 2);
+		t.is(getWorkingDirectories()[1].mode, 'read-only');
+		t.throws(() => assertWritablePath(join(extra, 'new.txt')), {
+			message: /read-only/,
+		});
+		t.throws(
+			() => addWorkingDirectory({path: primary, mode: 'read-only'}, true),
+			{message: /read-only directory/},
+		);
+	});
+});
