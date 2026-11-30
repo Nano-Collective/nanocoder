@@ -805,6 +805,10 @@ test('Escape recalls an in-flight user message before assistant streaming starts
 // altScreenActive: false branch.
 
 test('Escape recall in fullscreen mode pops the bubble from React (altScreenActive branch)', async t => {
+	// This test mounts the full fullscreen composer and is also run during the
+	// coverage suite, where React/Ink startup can be substantially slower than
+	// the lightweight inline-mode render above.
+	t.timeout(15000);
 	let latestChatComponents: React.ReactNode[] = [];
 
 	const RecallHarness = () => {
@@ -855,7 +859,7 @@ test('Escape recall in fullscreen mode pops the bubble from React (altScreenActi
 	await new Promise(r => setTimeout(r, 50));
 
 	stdin.write('fix the typo');
-	await waitForCondition(() => /fix the typo/.test(lastFrame() ?? ''), 3000);
+	await waitForCondition(() => /fix the typo/.test(lastFrame() ?? ''), 10000);
 	stdin.write('\r');
 	await waitForCondition(() => latestChatComponents.length === 1, 3000);
 
