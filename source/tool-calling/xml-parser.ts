@@ -359,6 +359,13 @@ export class XMLToolCallParser {
 			return false;
 		}
 
+		// `<think>` is reasoning, never a call, even when it wraps tags that
+		// look like parameters. Treating it as one would turn reasoning into a
+		// tool call named `think` and protect it from stripping.
+		if (toolName.toLowerCase() === 'think') {
+			return false;
+		}
+
 		// Check if the closing tag is properly formed
 		if (!fullMatch.endsWith(`</${toolName}>`)) {
 			return false;

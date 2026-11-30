@@ -6,18 +6,110 @@ import {generateToolCallId} from '@/tools/runtime/tool-call-id';
 import type {ToolCall} from '@/types/index';
 import {ensureString} from '@/utils/type-helpers';
 
+type Range = [number, number];
+
 /**
- * Strip  tags from content (some models output thinking that shouldn't be shown)
+ * Sorts ranges and joins the ones that touch or overlap, so removals can be
+ * applied as one pass.
+ */
+function mergeRanges(ranges: Range[]): Range[] {
+	const sorted = [...ranges].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+	const merged: Range[] = [];
+	for (const range of sorted) {
+		const last = merged[merged.length - 1];
+		if (last && range[0] <= last[1]) {
+			last[1] = Math.max(last[1], range[1]);
+		} else {
+			merged.push([range[0], range[1]]);
+		}
+	}
+	return merged;
+}
+
+function containsIndex(ranges: Range[], index: number): boolean {
+	return ranges.some(([start, end]) => index >= start && index < end);
+}
+
+/**
+ * Where the reasoning blocks in `content` are. A `<think>` paired with a
+ * closing tag is a block wherever it appears. An opener with no closing tag
+ * only counts when it starts a line: a reply that merely mentions the tag in
+ * prose keeps its text instead of being cut off at the mention.
+ *
+ * A second opener before the closing tag means the earlier one was a mention,
+ * so the pair starts at the later opener and the mention is not swallowed with
+ * the real block.
+ */
+function findThinkBlocks(content: string): Range[] {
+	const blocks: Range[] = [];
+	const token = /<\/?think>/gi;
+	let opener: number | null = null;
+	let match: RegExpExecArray | null;
+	while ((match = token.exec(content)) !== null) {
+		if (!match[0].startsWith('</')) {
+			opener = match.index;
+			continue;
+		}
+		if (opener === null) continue;
+		blocks.push([opener, token.lastIndex]);
+		opener = null;
+	}
+	if (opener !== null) {
+		const lineStart = content.lastIndexOf('\n', opener) + 1;
+		if (/^[ \t]*$/.test(content.slice(lineStart, opener))) {
+			blocks.push([opener, content.length]);
+		}
+	}
+	return blocks;
+}
+
+/**
+ * Strip `<think>` tags from content (some models output thinking that
+ * shouldn't be shown). Complete pairs are reasoning wherever they appear; a
+ * lone inline mention is prose and stays.
  */
 export function stripThinkTags(content: string): string {
-	return (
-		content
-			// Strip complete  blocks
-			.replace(/<think>[\s\S]*?<\/think>/gi, '')
-			// Strip orphaned/incomplete think tags
-			.replace(/<think>[\s\S]*$/gi, '')
-			.replace(/<\/think>/gi, '')
-	);
+	const blocks = findThinkBlocks(content);
+	const removals: Range[] = [...blocks];
+	// Anything left over is an orphaned closing tag.
+	for (const match of content.matchAll(/<\/think>/gi)) {
+		const index = match.index ?? 0;
+		if (containsIndex(blocks, index)) continue;
+		removals.push([index, index + match[0].length]);
+	}
+	return removeRanges(content, mergeRanges(removals));
+}
+
+/**
+ * Strips think tags from a reply without touching anything inside a tool call.
+ * Every call format the parser understands is masked: XML, `<function=name>`
+ * and JSON, so a `<think>` in a `write_file` argument survives whichever shape
+ * the model used.
+ */
+export function stripThinkTagsOutsideToolCalls(content: string): string {
+	// Nothing to strip: skip the call-range scan, which parses the reply three
+	// times (XML, function tags, JSON) and is measurable on a large body.
+	if (!/<\/?think/i.test(content)) return content;
+	const calls = [
+		...XMLToolCallParser.findToolCallRanges(content),
+		...parseFunctionTagToolCalls(content).ranges,
+		...parseJSONToolCalls(content).ranges,
+	];
+	const blocks = findThinkBlocks(content);
+	// Order decides. A block that opens outside any call is reasoning, and
+	// everything in it goes, even call-shaped text. A block inside a call that
+	// opened first is argument content and stays.
+	const reasoning = blocks.filter(([start]) => !containsIndex(calls, start));
+	const keptCalls = calls.filter(([start]) => !containsIndex(reasoning, start));
+	const removals: Range[] = [...reasoning];
+	for (const match of content.matchAll(/<\/think>/gi)) {
+		const index = match.index ?? 0;
+		if (containsIndex(keptCalls, index) || containsIndex(reasoning, index)) {
+			continue;
+		}
+		removals.push([index, index + match[0].length]);
+	}
+	return removeRanges(content, mergeRanges(removals));
 }
 
 /**
@@ -453,8 +545,10 @@ export function parseToolCalls(
 	// 1. Safety Coercion
 	const contentStr = ensureString(content);
 
-	// Strip tags first - some models (like GLM-4) emit these for chain-of-thought
-	const strippedContent = stripThinkTags(contentStr);
+	// Strip think tags first - some models (like GLM-4) emit these for
+	// chain-of-thought. Tool-call spans are left alone: a `<think>` inside a
+	// `write_file` argument is file content, not reasoning.
+	const strippedContent = stripThinkTagsOutsideToolCalls(contentStr);
 
 	const fnTagResult = parseFunctionTagToolCalls(strippedContent);
 	let jsonResult = parseJSONToolCalls(strippedContent);

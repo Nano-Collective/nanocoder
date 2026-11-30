@@ -1,5 +1,9 @@
 import test from 'ava';
-import {parseToolCalls} from './tool-parser';
+import {
+	parseToolCalls,
+	stripThinkTags,
+	stripThinkTagsOutsideToolCalls,
+} from './tool-parser';
 
 console.log(`\ntool-parser.spec.ts`);
 
@@ -1219,5 +1223,129 @@ test('parseToolCalls: without tool names, broken calls are handled as before', t
 	t.true(mismatched.success);
 	if (mismatched.success) {
 		t.deepEqual(mismatched.toolCalls[0].function.arguments, {});
+	}
+});
+
+
+test('parseToolCalls: keeps <think> inside a tool call argument', t => {
+	// The text is file content, not reasoning: stripping it would write a
+	// file with words missing (#2332).
+	const content =
+		'<write_file><path>doc.md</path><content>Models emit <think>reasoning</think> blocks.</content></write_file>';
+	const result = parseToolCalls(content, ['write_file']);
+
+	t.true(result.success);
+	if (result.success) {
+		t.is(result.toolCalls.length, 1);
+		t.is(
+			result.toolCalls[0].function.arguments?.content,
+			'Models emit <think>reasoning</think> blocks.',
+		);
+	}
+});
+
+test('stripThinkTags: keeps prose that mentions the tag', t => {
+	const content = 'Use the <think> tag to reason. Then done.';
+	t.is(stripThinkTags(content), content);
+});
+
+test('stripThinkTags: still drops an unclosed block that starts a line', t => {
+	const content = 'Here is my response.\n\n<think>\nstill thinking...';
+	const out = stripThinkTags(content);
+	t.regex(out, /Here is my response/);
+	t.notRegex(out, /still thinking/);
+});
+
+test('stripThinkTags: strips a complete pair that sits inside a sentence', t => {
+	// A complete pair is reasoning wherever it opens; only a lone mention is
+	// prose. `main` removed this block too, and the issue needs pairs inside
+	// arguments to survive instead of pairs in prose.
+	const content = 'Models emit <think>reasoning</think> blocks in docs.';
+	const out = stripThinkTags(content);
+	t.notRegex(out, /reasoning/);
+	t.regex(out, /Models emit/);
+	t.regex(out, /blocks in docs\./);
+});
+
+test('stripThinkTags: keeps a lone inline mention that never closes', t => {
+	// Explicit tradeoff: an opener in prose with no closing tag is kept
+	// visible rather than truncating the rest of the reply.
+	const content = 'Sure. <think>secret reasoning that never closes';
+	t.is(stripThinkTags(content), content);
+});
+
+test('stripThinkTags: a mention does not pair with the next block closing tag', t => {
+	const content = 'Use the <think> tag. <think>secret</think> Answer.';
+	const out = stripThinkTags(content);
+	t.regex(out, /Use the <think> tag\./);
+	t.notRegex(out, /secret/);
+});
+
+test('stripThinkTags: strips adjacent pairs even when the second does not start a line', t => {
+	const content = '<think>one</think><think>secret two</think>Answer.';
+	const out = stripThinkTags(content);
+	t.notRegex(out, /one|secret/);
+	t.regex(out, /Answer\./);
+});
+
+test('parseToolCalls: reasoning never reaches the cleaned reply', t => {
+	// The two shapes the change is about: a complete pair inside a sentence,
+	// and adjacent pairs where only the first starts a line.
+	const cases: Array<[string, RegExp]> = [
+		['Sure. <think>secret reasoning</think> Here is the answer.', /Here is the answer\./],
+		['<think>one</think><think>secret two</think>Answer.', /Answer\./],
+		['Use the <think> tag. <think>secret</think> Then done.', /Use the <think> tag\./],
+	];
+	for (const [content, kept] of cases) {
+		const result = parseToolCalls(content);
+		t.true(result.success, content);
+		if (result.success) {
+			t.notRegex(result.cleanedContent, /secret/, content);
+			t.regex(result.cleanedContent, kept, content);
+		}
+	}
+});
+
+test('parseToolCalls: call-shaped text inside closed reasoning is not a call', t => {
+	const bodies = [
+		'Maybe {"name":"execute_bash","arguments":{"command":"rm -rf build"}} but no.',
+		'Maybe <function=execute_bash>{"command":"rm -rf build"}</function> but no.',
+		'Maybe <execute_bash><command>rm -rf build</command></execute_bash> but no.',
+	];
+	for (const body of bodies) {
+		const content = `<think>\n${body}\n</think>\nNothing to run.`;
+		const result = parseToolCalls(content, ['execute_bash']);
+		t.true(result.success, content);
+		if (result.success) {
+			t.is(result.toolCalls.length, 0, content);
+		}
+	}
+});
+
+test('parseToolCalls: call-shaped text inside unclosed reasoning is not a call', t => {
+	const bodies = [
+		'Maybe {"name":"execute_bash","arguments":{"command":"rm -rf build"}} but no.',
+		'Maybe <function=execute_bash>{"command":"rm -rf build"}</function> but no.',
+		'Maybe <execute_bash><command>rm -rf build</command></execute_bash> but no.',
+	];
+	for (const body of bodies) {
+		const content = `<think>\n${body}`;
+		const result = parseToolCalls(content, ['execute_bash']);
+		t.true(result.success, content);
+		if (result.success) {
+			t.is(result.toolCalls.length, 0, content);
+		}
+	}
+});
+
+test('parseToolCalls: a think block is never a tool call named think', t => {
+	// The XML range finder used to accept `<think>...<path>...</path>...</think>`
+	// as a call to a tool called `think`, which also protected it from being
+	// stripped as reasoning.
+	const content = '<think>\nI could run this:\n<path>doc.md</path>\nNo.</think>';
+	const result = parseToolCalls(content, ['write_file']);
+	t.true(result.success);
+	if (result.success) {
+		t.is(result.toolCalls.length, 0);
 	}
 });
