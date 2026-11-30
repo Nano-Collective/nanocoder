@@ -89,48 +89,82 @@ test('getToolManager - returns tool manager from getter', t => {
 	t.is(result, mockManager);
 });
 
-// Test processToolUse - XML validation errors
-test('processToolUse - throws on __xml_validation_error__', async t => {
-	setToolRegistryGetter(createMockToolRegistry({}));
+// Test processToolUse - failures before the handler runs
+test('processToolUse - returns an error result when the registry is not initialized', async t => {
+	setToolRegistryGetter(null as unknown as () => Record<string, ToolHandler>);
 
-	const toolCall = createMockToolCall('__xml_validation_error__', {
-		error: 'Invalid XML format',
-	});
+	const result = await processToolUse(createMockToolCall('anyTool', {}));
 
-	await t.throwsAsync(processToolUse(toolCall), {
-		message: 'Invalid XML format',
-	});
+	t.is(result.tool_call_id, 'test-call-id');
+	t.is(result.content, 'Error: Tool registry not initialized');
+	t.true(result.isError);
 });
 
-test('processToolUse - throws on __xml_validation_error__ with custom message', async t => {
-	setToolRegistryGetter(createMockToolRegistry({}));
+test('processToolUse - a call carrying its own tool manager does not need the process-wide registry', async t => {
+	setToolRegistryGetter(null as unknown as () => Record<string, ToolHandler>);
+	const sessionTools = {
+		getToolRegistry: () => ({session_only: async () => 'from the session'}),
+	} as unknown as ToolManager;
 
-	const toolCall = createMockToolCall('__xml_validation_error__', {
-		error: 'Missing closing tag',
+	const result = await processToolUse(createMockToolCall('session_only', {}), {
+		toolManager: sessionTools,
 	});
 
-	await t.throwsAsync(processToolUse(toolCall), {
-		message: 'Missing closing tag',
-	});
+	t.is(result.content, 'from the session');
 });
 
-// Note: Testing uninitialized registry state is not feasible without module-level access
-// The setToolRegistryGetter must be called before processToolUse, which is enforced by the
-// application architecture. The beforeEach hook ensures proper initialization for all tests.
-
-// Test processToolUse - unknown tool
-test('processToolUse - throws on unknown tool', async t => {
+test('processToolUse - returns an error result for an unknown tool', async t => {
 	setToolRegistryGetter(
 		createMockToolRegistry({
 			knownTool: async () => 'result',
 		}),
 	);
 
-	const toolCall = createMockToolCall('unknownTool', {});
+	const result = await processToolUse(createMockToolCall('unknownTool', {}));
 
-	await t.throwsAsync(processToolUse(toolCall), {
-		message: 'Unknown tool: unknownTool',
+	t.is(result.tool_call_id, 'test-call-id');
+	t.is(result.content, 'Error: Unknown tool: unknownTool');
+	t.true(result.isError);
+});
+
+test('processToolUse - a call literally named __xml_validation_error__ is an ordinary unknown tool', async t => {
+	setToolRegistryGetter(createMockToolRegistry({}));
+
+	const result = await processToolUse(
+		createMockToolCall('__xml_validation_error__', {
+			error: 'Invalid XML format',
+		}),
+	);
+
+	t.is(result.content, 'Error: Unknown tool: __xml_validation_error__');
+	t.true(result.isError);
+});
+
+test('processToolUse - refuses a call whose arguments could not be parsed', async t => {
+	// Such a call carries `{}` in place of its arguments. A tool that can run
+	// with no arguments (git_status, list_directory) must not run on it.
+	let ran = false;
+	setToolRegistryGetter(
+		createMockToolRegistry({
+			git_status: async () => {
+				ran = true;
+				return 'clean';
+			},
+		}),
+	);
+
+	const result = await processToolUse({
+		...createMockToolCall('git_status', {}),
+		argumentsError: 'not valid JSON: Unexpected end of JSON input',
 	});
+
+	t.false(ran);
+	t.true(result.isError);
+	t.is(result.tool_call_id, 'test-call-id');
+	t.regex(
+		result.content,
+		/^Invalid arguments for tool "git_status": not valid JSON: Unexpected end of JSON input\. The call was not run\./,
+	);
 });
 
 // Test processToolUse - successful execution
@@ -686,4 +720,143 @@ test('processToolUse - handles empty string return value', async t => {
 	const result: ToolResult = await processToolUse(toolCall);
 
 	t.is(result.content, '');
+});
+
+test('processToolUse - runs a tool from the tool manager the call carries, not the process-wide set', async t => {
+	setToolRegistryGetter(createMockToolRegistry({shared: async () => 'shared'}));
+	const sessionTools = {
+		getToolRegistry: () => ({session_only: async () => 'from the session'}),
+	} as unknown as ToolManager;
+
+	const result = await processToolUse(createMockToolCall('session_only', {}), {
+		toolManager: sessionTools,
+	});
+	t.is(result.content, 'from the session');
+
+	// The process-wide set is not consulted for that call, so a tool only it has is unknown.
+	const unknown = await processToolUse(createMockToolCall('shared', {}), {
+		toolManager: sessionTools,
+	});
+	t.is(unknown.content, 'Error: Unknown tool: shared');
+	t.true(unknown.isError);
+	// And a call that carries none still uses it.
+	t.is((await processToolUse(createMockToolCall('shared', {}))).content, 'shared');
+});
+
+test('processToolUse - does not run a tool once the turn is cancelled', async t => {
+	let ran = false;
+	setToolRegistryGetter(() => ({
+		write_file: async () => {
+			ran = true;
+			return 'written';
+		},
+	}));
+	const controller = new AbortController();
+	controller.abort();
+
+	const result = await processToolUse(
+		{id: 'call-1', function: {name: 'write_file', arguments: {}}},
+		{abortSignal: controller.signal},
+	);
+
+	t.false(ran);
+	t.is(result.tool_call_id, 'call-1');
+	t.true(result.isError);
+	t.regex(String(result.content), /cancelled by the user/i);
+});
+
+test('processToolUse - preserves an abort-aware handler error', async t => {
+	let handlerStarted!: () => void;
+	const started = new Promise<void>(resolve => {
+		handlerStarted = resolve;
+	});
+	setToolRegistryGetter(() => ({
+		abort_aware_tool: async (_args, options) => {
+			handlerStarted();
+			return await new Promise<never>((_resolve, reject) => {
+				options?.abortSignal?.addEventListener(
+					'abort',
+					() => reject(options.abortSignal?.reason),
+					{once: true},
+				);
+			});
+		},
+	}));
+	const controller = new AbortController();
+	const pending = processToolUse(createMockToolCall('abort_aware_tool', {}), {
+		abortSignal: controller.signal,
+	});
+
+	await started;
+	controller.abort();
+	const result = await pending;
+
+	t.true(result.isError);
+	t.regex(String(result.content), /aborted/i);
+	t.notRegex(String(result.content), /cancelled by the user/i);
+});
+
+test('processToolUse - reports an in-flight handler result after cancellation', async t => {
+	let finishHandler!: (value: string) => void;
+	let handlerStarted!: () => void;
+	const started = new Promise<void>(resolve => {
+		handlerStarted = resolve;
+	});
+	const handlerResult = new Promise<string>(resolve => {
+		finishHandler = resolve;
+	});
+	setToolRegistryGetter(() => ({
+		slow_tool: async () => {
+			handlerStarted();
+			return await handlerResult;
+		},
+	}));
+	const controller = new AbortController();
+	let settled = false;
+	const pending = processToolUse(createMockToolCall('slow_tool', {}), {
+		abortSignal: controller.signal,
+	}).then(result => {
+		settled = true;
+		return result;
+	});
+
+	await started;
+	controller.abort();
+	await new Promise<void>(resolve => setImmediate(resolve));
+	t.false(settled, 'waits for a non-abort-aware in-flight handler to finish');
+	finishHandler('completed after cancellation');
+	const result = await pending;
+
+	t.is(result.isError, undefined);
+	t.is(result.content, 'completed after cancellation');
+});
+
+test('processToolUse - preserves a handler failure after cancellation', async t => {
+	let failHandler!: (error: Error) => void;
+	let handlerStarted!: () => void;
+	const started = new Promise<void>(resolve => {
+		handlerStarted = resolve;
+	});
+	const handlerResult = new Promise<string>((_resolve, reject) => {
+		failHandler = reject;
+	});
+	setToolRegistryGetter(() => ({
+		write_tool: async () => {
+			handlerStarted();
+			return await handlerResult;
+		},
+	}));
+	const controller = new AbortController();
+	const pending = processToolUse(createMockToolCall('write_tool', {}), {
+		abortSignal: controller.signal,
+	});
+
+	await started;
+	controller.abort();
+	failHandler(new Error('write failed after side effect'));
+	const result = await pending;
+
+	t.true(result.isError);
+	t.regex(String(result.content), /write failed after side effect/);
+	t.notRegex(String(result.content), /cancelled by the user/i);
 });

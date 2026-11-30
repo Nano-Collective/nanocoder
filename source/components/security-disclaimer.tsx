@@ -2,13 +2,10 @@ import {Box, Text} from 'ink';
 import {useMemo} from 'react';
 import {StyledSelectInput} from '@/components/ui/styled-select-input';
 import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
-import {
-	loadPreferences,
-	trustRecheck,
-	untrustedReason,
-} from '@/config/preferences';
-import {describeProjectTrust} from '@/config/project-trust';
+import {loadPreferences} from '@/config/preferences';
 import {defaultTheme, getThemeColors} from '@/config/themes';
+import {trustRecheck, untrustedReason} from '@/config/trust/directory-trust';
+import {describeProjectTrust} from '@/config/trust/project-trust';
 import {useTerminalWidth} from '@/hooks/useTerminalWidth';
 
 interface SecurityDisclaimerProps {
@@ -16,6 +13,7 @@ interface SecurityDisclaimerProps {
 	onConfirm: (fingerprint: string) => void;
 	onExit: () => void;
 	directory?: string;
+	cancelLabel?: string;
 }
 
 enum SecurityDisclaimerOption {
@@ -27,6 +25,7 @@ export default function SecurityDisclaimer({
 	onConfirm,
 	onExit,
 	directory = process.cwd(),
+	cancelLabel = 'No, exit',
 }: SecurityDisclaimerProps) {
 	const boxWidth = useTerminalWidth();
 	const colors = getThemeColors(defaultTheme);
@@ -45,7 +44,7 @@ export default function SecurityDisclaimer({
 			value: SecurityDisclaimerOption.Yes,
 		},
 		{
-			label: 'No, exit',
+			label: cancelLabel,
 			value: SecurityDisclaimerOption.No,
 		},
 	];

@@ -1,8 +1,8 @@
-import clipboard from 'clipboardy';
 import {Box, Text, useFocus, useInput} from 'ink';
 import {Tab, Tabs} from 'ink-tab';
-import React, {useEffect, useState} from 'react';
+import {useEffect, useState} from 'react';
 import {isOpenRouterProvider} from '@/ai-sdk-client/providers/openrouter';
+import {errorMsg, successMsg} from '@/components/message-factory';
 import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
 import {
 	COST_SCORE_CHEAP,
@@ -13,9 +13,9 @@ import {
 import {useTerminalWidth} from '@/hooks/useTerminalWidth';
 import {useTheme} from '@/hooks/useTheme';
 import {modelMatchingEngine} from '@/model-database/model-engine';
-import {Colors, Command, ModelEntry} from '@/types/index';
-import {errorMsg, successMsg} from '@/utils/message-factory';
-import {addToMessageQueue} from '@/utils/message-queue';
+import {Colors, ModelEntry} from '@/types/index';
+import {copyTextToClipboard} from '@/utils/clipboard';
+import {addToMessageQueue} from '@/utils/message-queue-core';
 
 type TabType = 'latest' | 'open' | 'proprietary';
 
@@ -127,15 +127,30 @@ function ModelDatabaseDisplay({
 				// live provider name with strict equality, so a
 				// differently-cased configured name (e.g. "OpenRouter")
 				// would otherwise be misdetected as a provider change.
-				void clipboard.write(model.id).catch(reportClipboardError);
+				void copyTextToClipboard(model.id)
+					.then(route => {
+						if (route !== 'system')
+							addToMessageQueue(
+								successMsg(
+									route === 'osc52'
+										? `Sent model ID to the terminal clipboard via OSC 52: ${model.id} (receipt is not confirmed)`
+										: `Copied model ID to the remote machine clipboard: ${model.id}`,
+									'model-database-copy',
+								),
+							);
+					})
+					.catch(reportClipboardError);
 				void onModelSelect?.(switchProvider, model.id);
 			} else {
-				void clipboard
-					.write(model.id)
-					.then(() => {
+				void copyTextToClipboard(model.id)
+					.then(route => {
 						addToMessageQueue(
 							successMsg(
-								`Copied model ID to clipboard: ${model.id}`,
+								route === 'osc52'
+									? `Sent model ID to the terminal clipboard via OSC 52: ${model.id} (receipt is not confirmed)`
+									: route === 'system'
+										? `Copied model ID to clipboard: ${model.id}`
+										: `Copied model ID to the remote machine clipboard: ${model.id}`,
 								'model-database-copy',
 							),
 						);
@@ -214,7 +229,7 @@ function ModelDatabaseDisplay({
 	if (loading) {
 		return (
 			<TitledBoxWithPreferences
-				title="/model-database"
+				title="/model browse"
 				width={boxWidth}
 				borderColor={colors.primary}
 				paddingX={2}
@@ -228,7 +243,7 @@ function ModelDatabaseDisplay({
 	if (error) {
 		return (
 			<TitledBoxWithPreferences
-				title="/model-database"
+				title="/model browse"
 				width={boxWidth}
 				borderColor={colors.error}
 				paddingX={2}
@@ -241,7 +256,7 @@ function ModelDatabaseDisplay({
 
 	return (
 		<TitledBoxWithPreferences
-			title="/model-database"
+			title="/model browse"
 			width={boxWidth}
 			borderColor={colors.primary}
 			paddingX={2}
@@ -470,11 +485,3 @@ function ModelItem({model, colors}: {model: ModelEntry; colors: Colors}) {
 
 // Export the display component for use in app.tsx
 export {ModelDatabaseDisplay};
-
-export const modelDatabaseCommand: Command = {
-	name: 'model-database',
-	description: 'Browse coding models from OpenRouter',
-	handler: (_args: string[], _messages, _metadata) => {
-		return Promise.resolve(React.createElement(React.Fragment));
-	},
-};

@@ -12,6 +12,9 @@ export interface ResolveSessionOptions {
 	all?: boolean;
 	/** Injectable manager for tests; defaults to the app singleton. Caller must have already called `initialize()`. */
 	manager?: SessionManager;
+	/** Only consider sessions with this source for "last" and an index. A raw
+	 * session id is an explicit choice and still loads any session. */
+	source?: Session['source'];
 }
 
 /**
@@ -19,8 +22,8 @@ export interface ResolveSessionOptions {
  * against sessionManager.listSessions, then loads and returns the full Session.
  *
  * This mirrors the resolution logic that used to live inline in
- * handleResumeCommand — behavior is intentionally unchanged:
- *  - undefined arg is treated as "last" (session-handler.ts itself only calls
+ * the /resume handler — behavior is intentionally unchanged:
+ *  - undefined arg is treated as "last" (/resume in commands/resume.ts only calls
  *    this when an arg is present; the CLI entry points rely on this default).
  *  - "last" (case-insensitive): most recent session (by lastAccessedAt) in
  *    the scoped list. Empty scoped list -> {ok:false, reason:'empty'}.
@@ -31,7 +34,7 @@ export interface ResolveSessionOptions {
  *    sessionManager.loadSession, which is NOT scoped by workingDirectory —
  *    so a raw uuid resolves correctly even when `all` is false and the
  *    session belongs to a different cwd. This matches the pre-refactor
- *    behavior of handleResumeCommand.
+ *    behavior of /resume.
  */
 export async function resolveSession(
 	arg: string | undefined,
@@ -40,7 +43,10 @@ export async function resolveSession(
 ): Promise<ResolveSessionResult> {
 	const manager = opts?.manager ?? sessionManager;
 	const listOptions = opts?.all ? undefined : {workingDirectory};
-	const sessions = await manager.listSessions(listOptions);
+	const listed = await manager.listSessions(listOptions);
+	const sessions = opts?.source
+		? listed.filter(session => session.source === opts.source)
+		: listed;
 	const sorted = [...sessions].sort(
 		(a, b) =>
 			new Date(b.lastAccessedAt).getTime() -

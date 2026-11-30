@@ -1,4 +1,3 @@
-import {spawnSync} from 'node:child_process';
 import {
 	existsSync,
 	mkdirSync,
@@ -15,8 +14,10 @@ import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
 import {getColors} from '@/config/index';
 import {getConfigPath} from '@/config/paths';
 import {useResponsiveTerminal} from '@/hooks/useTerminalWidth';
+import {EditorExitError, openInEditor as launchEditor} from '@/utils/editor';
 import {formatError} from '@/utils/error-formatter';
-import {logError, logInfo} from '@/utils/message-queue';
+import {notifyError, notifyInfo} from '@/utils/message-queue-core';
+import {stripUtf8Bom} from '@/utils/strip-utf8-bom';
 import {type ConfigLocation, LocationStep} from './steps/location-step';
 
 export type BaseWizardStep =
@@ -66,14 +67,6 @@ export interface BaseConfigWizardProps<T> {
 	onCancel?: () => void;
 }
 
-function detectEditor(): string {
-	return (
-		process.env.EDITOR ||
-		process.env.VISUAL ||
-		(process.platform === 'win32' ? 'notepad' : 'nano')
-	);
-}
-
 export function BaseConfigWizard<T>({
 	title,
 	focusId,
@@ -109,12 +102,12 @@ export function BaseConfigWizard<T>({
 			try {
 				if (existsSync(path)) {
 					try {
-						const content = readFileSync(path, 'utf-8');
+						const content = stripUtf8Bom(readFileSync(path, 'utf-8'));
 						const raw = JSON.parse(content) as unknown;
 						setItems(parseConfig(raw));
 						setConfigCorrupted(false);
 					} catch (err) {
-						logError('Failed to load configuration', true, {
+						notifyError('Failed to load configuration', true, {
 							context: {configPath: path},
 							error: formatError(err),
 						});
@@ -127,7 +120,7 @@ export function BaseConfigWizard<T>({
 					}
 				}
 			} catch (err) {
-				logError('Failed to load existing configuration', true, {
+				notifyError('Failed to load existing configuration', true, {
 					context: {configPath: path},
 					error: formatError(err),
 				});
@@ -192,7 +185,7 @@ export function BaseConfigWizard<T>({
 		try {
 			if (existsSync(configPath)) {
 				unlinkSync(configPath);
-				logInfo(`Deleted configuration file: ${configPath}`);
+				notifyInfo(`Deleted configuration file: ${configPath}`);
 			}
 			setConfigCorrupted(false);
 			setError(null);
@@ -213,46 +206,33 @@ export function BaseConfigWizard<T>({
 				writeConfigToDisk(items);
 			}
 
-			const editor = detectEditor();
+			launchEditor(configPath);
 
-			process.stdout.write('\x1B[?25h');
-			process.stdin.setRawMode?.(false);
-
-			const result = spawnSync(editor, [configPath], {stdio: 'inherit'});
-
-			process.stdin.setRawMode?.(true);
-			process.stdout.write('\x1B[?25l');
-
-			if (result.status === 0) {
-				if (existsSync(configPath)) {
-					try {
-						const editedContent = readFileSync(configPath, 'utf-8');
-						const editedRaw = JSON.parse(editedContent) as unknown;
-						setItems(parseConfig(editedRaw));
-						setConfigCorrupted(false);
-					} catch (parseErr) {
-						setError(
-							parseErr instanceof Error
-								? `Invalid JSON: ${parseErr.message}`
-								: 'Failed to parse edited configuration',
-						);
-						setStep('summary');
-						return;
-					}
+			if (existsSync(configPath)) {
+				try {
+					const editedContent = stripUtf8Bom(readFileSync(configPath, 'utf-8'));
+					const editedRaw = JSON.parse(editedContent) as unknown;
+					setItems(parseConfig(editedRaw));
+					setConfigCorrupted(false);
+				} catch (parseErr) {
+					setError(
+						parseErr instanceof Error
+							? `Invalid JSON: ${parseErr.message}`
+							: 'Failed to parse edited configuration',
+					);
+					setStep('summary');
+					return;
 				}
-				setStep('summary');
-				setError(null);
-			} else {
-				setError('Editor exited with an error. Changes may not be saved.');
-				setStep('summary');
 			}
+			setStep('summary');
+			setError(null);
 		} catch (err) {
-			process.stdin.setRawMode?.(true);
-			process.stdout.write('\x1B[?25l');
 			setError(
-				err instanceof Error
-					? `Failed to open editor: ${err.message}`
-					: 'Failed to open editor',
+				err instanceof EditorExitError
+					? err.message
+					: err instanceof Error
+						? `Failed to open editor: ${err.message}`
+						: 'Failed to open editor',
 			);
 			setStep('summary');
 		}

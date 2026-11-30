@@ -1,4 +1,5 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
+import {pairUnansweredToolCalls} from '@/ai-sdk-client/converters/message-converter';
 import {isApprovedPlanMessage} from '@/artifacts/approved-plan';
 import {isInternalWalkthroughMessage} from '@/artifacts/walkthrough-lifecycle';
 import {getAppConfig} from '@/config/index';
@@ -7,7 +8,7 @@ import {sessionManager} from '@/session/session-manager';
 import {deriveTitleFromFirstMessage} from '@/session/title-generator';
 import type {Message} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
-import {logWarning} from '@/utils/message-queue';
+import {notifyWarning} from '@/utils/message-queue-core';
 import {getShutdownManager} from '@/utils/shutdown';
 
 interface UseSessionAutosaveProps {
@@ -110,7 +111,18 @@ export function useSessionAutosave({
 	// initPromiseRef await (i.e. at execution time, not effect-fire time) so
 	// it sees the ID written by any prior save in the same chain.
 	const currentSessionIdRef = useRef<string | null>(currentSessionId);
+
+	// A /rename waiting to be written. It goes through runSave on the save
+	// chain, so a rename and an autosave can never overwrite each other.
+	const pendingTitleRef = useRef<string | null>(null);
+
 	useEffect(() => {
+		// runSave updates the ref before setting a session it created, so a
+		// mismatch here means /resume or /clear switched sessions. A rename
+		// meant for the old conversation must not land on the new one.
+		if (currentSessionIdRef.current !== currentSessionId) {
+			pendingTitleRef.current = null;
+		}
 		currentSessionIdRef.current = currentSessionId;
 	}, [currentSessionId]);
 
@@ -160,7 +172,7 @@ export function useSessionAutosave({
 				.initialize()
 				.then(() => true)
 				.catch(error => {
-					logWarning(
+					notifyWarning(
 						`Session autosave disabled: failed to initialize session storage. ${formatError(error)}`,
 					);
 					return false;
@@ -188,14 +200,18 @@ export function useSessionAutosave({
 			try {
 				// Wait for initialization to complete before saving
 				const initialized = await initPromiseRef.current;
+				// Returning here also keeps a pending /rename: with no messages
+				// there is nothing to save yet, and the first real save applies it.
 				if (!initialized || capturedMessages.length === 0) return;
 
 				// The walkthrough nudge is a transient in-loop protocol message. It
 				// has already done its job by the time we persist, so keep it out of
 				// the session file: a resumed session must not replay it to the user
 				// or re-send it to the model.
-				const persistedMessages = capturedMessages.filter(
-					message => !isInternalWalkthroughMessage(message),
+				const persistedMessages = pairUnansweredToolCalls(
+					capturedMessages.filter(
+						message => !isInternalWalkthroughMessage(message),
+					),
 				);
 				if (persistedMessages.length === 0) return;
 
@@ -219,7 +235,9 @@ export function useSessionAutosave({
 				// rolling mirror of whatever was typed most recently.
 				// The full message array is always written - maxMessages bounds only
 				// what is sent to the model (sliced in the conversation loop).
-				const title = deriveSessionTitle(persistedMessages);
+				const pendingTitle = pendingTitleRef.current;
+				const title = pendingTitle ?? deriveSessionTitle(persistedMessages);
+				const titleManuallySet = pendingTitle !== null ? true : undefined;
 
 				if (liveSessionId) {
 					const session = await sessionManager.readSession(liveSessionId);
@@ -230,11 +248,17 @@ export function useSessionAutosave({
 						// A manually-renamed title, or one the ACP agent generated,
 						// sticks - don't let the auto-derived title clobber either.
 						// Both flags are written to the same store this hook saves to.
-						if (!session.titleManuallySet && !session.titleGenerated) {
+						if (pendingTitle !== null) {
+							session.title = pendingTitle;
+							session.titleManuallySet = true;
+						} else if (!session.titleManuallySet && !session.titleGenerated) {
 							session.title = title;
 						}
 						session.provider = capturedProvider;
 						session.model = capturedModel;
+						// The TUI has this session open now, so `run --continue`
+						// must stop treating it as a run session it may take.
+						session.source = undefined;
 						// Every autosave is real activity — bump it so "last used"
 						// reflects actual use, not just create/resume time.
 						session.lastAccessedAt = new Date().toISOString();
@@ -244,6 +268,7 @@ export function useSessionAutosave({
 						const newSession = await sessionManager.createSession({
 							id: liveSessionId,
 							title,
+							titleManuallySet,
 							messageCount: persistedMessages.length,
 							provider: capturedProvider,
 							model: capturedModel,
@@ -268,6 +293,7 @@ export function useSessionAutosave({
 					// conversation even if it's invoked several times in a row.
 					const newSession = await sessionManager.createSession({
 						title,
+						titleManuallySet,
 						messageCount: persistedMessages.length,
 						provider: capturedProvider,
 						model: capturedModel,
@@ -286,6 +312,10 @@ export function useSessionAutosave({
 					}
 				}
 
+				// A newer /rename that arrived mid-save stays pending.
+				if (pendingTitleRef.current === pendingTitle) {
+					pendingTitleRef.current = null;
+				}
 				lastSaveRef.current = Date.now();
 			} catch (error) {
 				console.warn('Failed to auto-save session:', error);
@@ -380,5 +410,17 @@ export function useSessionAutosave({
 		return () => manager.unregister(SHUTDOWN_HANDLER_NAME);
 	}, [flush]);
 
-	return {isSaving};
+	// Persist a /rename now. With no messages yet it stays pending and
+	// names the session when the first save creates it.
+	const renameSession = useCallback(
+		(name: string) => {
+			pendingTitleRef.current = name;
+			const save = () =>
+				runSave(messagesRef.current, providerRef.current, modelRef.current);
+			saveChainRef.current = saveChainRef.current.then(save, save);
+		},
+		[runSave],
+	);
+
+	return {isSaving, renameSession};
 }

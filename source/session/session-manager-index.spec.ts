@@ -205,3 +205,20 @@ test.serial('initialize creates an empty index in an empty directory', async t =
 	await manager.initialize();
 	t.deepEqual(await indexedIds(), []);
 });
+
+test.serial('a run session keeps its source in the index, rebuilt or not', async t => {
+	const manager = new SessionManager(sessionsDir);
+	await manager.initialize();
+	const run = await manager.createSession({...sessionData('run'), source: 'run'});
+	const tui = await manager.createSession(sessionData('tui'));
+
+	const sourceOf = async (m: SessionManager, id: string) =>
+		(await m.listSessions()).find(s => s.id === id)?.source;
+	t.is(await sourceOf(manager, run.id), 'run');
+	t.is(await sourceOf(manager, tui.id), undefined);
+
+	await unlink(join(sessionsDir, 'sessions.json'));
+	const restarted = new SessionManager(sessionsDir);
+	await restarted.initialize();
+	t.is(await sourceOf(restarted, run.id), 'run');
+});

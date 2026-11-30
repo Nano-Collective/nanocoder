@@ -14,7 +14,8 @@ import {
 	isValidSessionMetadata,
 } from '@/session/session-validation';
 import type {Message} from '@/types/core';
-import {withExclusiveLock} from '@/utils/exclusive-file-lock';
+import {atomicWriteFile} from '@/utils/fs/atomic-write';
+import {withExclusiveLock} from '@/utils/fs/exclusive-file-lock';
 
 export interface Session {
 	id: string;
@@ -32,6 +33,13 @@ export interface Session {
 	/** True once the background titler has named this session, so the
 	 * heuristic title stops overwriting it and we never re-generate. */
 	titleGenerated?: boolean;
+	/** Set by a client that still references this session. Retention (age and
+	 * count limits) leaves it alone; an explicit delete still removes it. */
+	pinned?: boolean;
+	/** `run` when `nanocoder run` created the session. `run --continue` and
+	 * `run --resume last|<index>` only pick such sessions, so a script never
+	 * takes over a chat the TUI may have open. The TUI clears it on save. */
+	source?: 'run';
 }
 
 export interface SessionMetadata {
@@ -45,27 +53,8 @@ export interface SessionMetadata {
 	workingDirectory: string;
 	titleManuallySet?: boolean;
 	titleGenerated?: boolean;
-}
-
-/** Write data to a temp file then atomically rename into place. */
-async function atomicWriteFile(
-	filePath: string,
-	data: string,
-	mode: number,
-): Promise<void> {
-	const tmpPath = `${filePath}.${crypto.randomUUID()}.tmp`;
-	try {
-		await fs.writeFile(tmpPath, data, {mode});
-		await fs.rename(tmpPath, filePath);
-	} catch (error) {
-		// Clean up temp file on failure
-		try {
-			await fs.unlink(tmpPath);
-		} catch (_cleanupError) {
-			// Ignore cleanup errors
-		}
-		throw error;
-	}
+	pinned?: boolean;
+	source?: 'run';
 }
 
 function isEnoent(error: unknown): boolean {
@@ -84,6 +73,8 @@ function toSessionMetadata(session: Session): SessionMetadata {
 		workingDirectory: session.workingDirectory,
 		titleManuallySet: session.titleManuallySet,
 		titleGenerated: session.titleGenerated,
+		pinned: session.pinned,
+		source: session.source,
 	};
 }
 
@@ -148,19 +139,44 @@ export class SessionManager {
 				: crypto.randomUUID();
 		const timestamp = new Date().toISOString();
 
-		const session: Session = {
-			id: sessionId,
-			title: sessionData.title,
-			createdAt: timestamp,
-			lastAccessedAt: timestamp,
-			messageCount: sessionData.messageCount,
-			provider: sessionData.provider,
-			model: sessionData.model,
-			workingDirectory: sessionData.workingDirectory,
-			messages: sessionData.messages,
-		};
+		const session = await this.withIndexLock(async () => {
+			const sessions = await this.readIndex();
+			// Autosave recreates the live session under its own id when the file
+			// cannot be read. The index entry is then all that is left of the
+			// pin, the creation time and a title the user or the titler chose,
+			// so keep them instead of resetting them.
+			// A value the caller passes still wins.
+			const existing = sessions.find(s => s.id === sessionId);
+			const keepExistingTitle =
+				existing !== undefined &&
+				!sessionData.titleManuallySet &&
+				!sessionData.titleGenerated &&
+				(existing.titleManuallySet || existing.titleGenerated);
 
-		await this.saveSession(session);
+			const created: Session = {
+				id: sessionId,
+				title: keepExistingTitle ? existing.title : sessionData.title,
+				createdAt: existing?.createdAt ?? timestamp,
+				lastAccessedAt: timestamp,
+				messageCount: sessionData.messageCount,
+				provider: sessionData.provider,
+				model: sessionData.model,
+				workingDirectory: sessionData.workingDirectory,
+				messages: sessionData.messages,
+				titleManuallySet: keepExistingTitle
+					? existing.titleManuallySet
+					: sessionData.titleManuallySet,
+				titleGenerated: keepExistingTitle
+					? existing.titleGenerated
+					: sessionData.titleGenerated,
+				pinned: sessionData.pinned ?? existing?.pinned,
+				source: sessionData.source,
+			};
+
+			await this.writeSessionLocked(created, sessions);
+			return created;
+		});
+
 		await this.enforceSessionLimits();
 		return session;
 	}
@@ -172,45 +188,39 @@ export class SessionManager {
 
 		// File write and index update happen together under the lock
 		// to prevent orphaned files if the process dies between them.
-		await this.withIndexLock(async () => {
-			const sessionFilePath = path.join(this.sessionsDir, `${session.id}.json`);
+		await this.withIndexLock(async () =>
+			this.writeSessionLocked(session, await this.readIndex()),
+		);
+	}
 
-			// Write session file atomically
-			await atomicWriteFile(
-				sessionFilePath,
-				JSON.stringify(session, null, 2),
-				0o600,
-			);
+	/** Write the session file and its index entry. Caller holds the index lock. */
+	private async writeSessionLocked(
+		session: Session,
+		sessions: SessionMetadata[],
+	): Promise<void> {
+		const sessionFilePath = path.join(this.sessionsDir, `${session.id}.json`);
 
-			// Update index
-			const sessions = await this.readIndex();
-			const existingSessionIndex = sessions.findIndex(s => s.id === session.id);
-
-			const sessionMetadata: SessionMetadata = {
-				id: session.id,
-				title: session.title,
-				createdAt: session.createdAt,
-				lastAccessedAt: session.lastAccessedAt,
-				messageCount: session.messageCount,
-				provider: session.provider,
-				model: session.model,
-				workingDirectory: session.workingDirectory,
-				titleManuallySet: session.titleManuallySet,
-				titleGenerated: session.titleGenerated,
-			};
-
-			if (existingSessionIndex >= 0) {
-				sessions[existingSessionIndex] = sessionMetadata;
-			} else {
-				sessions.push(sessionMetadata);
-			}
-
-			await atomicWriteFile(
-				this.sessionsIndexPath,
-				JSON.stringify(sessions, null, 2),
-				0o600,
-			);
+		// Write session file atomically
+		await atomicWriteFile(sessionFilePath, JSON.stringify(session, null, 2), {
+			mode: 0o600,
 		});
+
+		// Update index
+		const existingSessionIndex = sessions.findIndex(s => s.id === session.id);
+
+		const sessionMetadata = toSessionMetadata(session);
+
+		if (existingSessionIndex >= 0) {
+			sessions[existingSessionIndex] = sessionMetadata;
+		} else {
+			sessions.push(sessionMetadata);
+		}
+
+		await atomicWriteFile(
+			this.sessionsIndexPath,
+			JSON.stringify(sessions, null, 2),
+			{mode: 0o600},
+		);
 	}
 
 	/** Read the index file (internal helper — not locked). */
@@ -262,7 +272,7 @@ export class SessionManager {
 				await atomicWriteFile(
 					this.sessionsIndexPath,
 					JSON.stringify(metadata, null, 2),
-					0o600,
+					{mode: 0o600},
 				);
 			}
 
@@ -311,7 +321,7 @@ export class SessionManager {
 		await atomicWriteFile(
 			this.sessionsIndexPath,
 			JSON.stringify([...kept, ...recovered], null, 2),
-			0o600,
+			{mode: 0o600},
 		);
 	}
 
@@ -458,6 +468,23 @@ export class SessionManager {
 		return updatedSession;
 	}
 
+	/** Mark or unmark a session as exempt from retention. */
+	async setPinned(sessionId: string, pinned: boolean): Promise<Session | null> {
+		const session = await this.readSession(sessionId);
+		if (!session) return null;
+
+		// Counted as access, so a session unpinned after a long time gets a
+		// fresh retention window instead of expiring at the next startup.
+		const updatedSession: Session = {
+			...session,
+			pinned: pinned || undefined,
+			lastAccessedAt: new Date().toISOString(),
+		};
+
+		await this.saveSession(updatedSession);
+		return updatedSession;
+	}
+
 	async deleteSession(sessionId: string): Promise<void> {
 		if (!isValidSessionId(sessionId)) {
 			throw new Error(`Invalid session ID: ${sessionId}`);
@@ -481,7 +508,7 @@ export class SessionManager {
 			await atomicWriteFile(
 				this.sessionsIndexPath,
 				JSON.stringify(filteredSessions, null, 2),
-				0o600,
+				{mode: 0o600},
 			);
 		});
 
@@ -518,17 +545,27 @@ export class SessionManager {
 		}
 	}
 
+	/** The limits retention applies: the configured values, or the defaults. */
+	getRetention(): {retentionDays: number; maxSessions: number} {
+		const sessionConfig = getAppConfig().sessions;
+		return {
+			retentionDays: sessionConfig?.retentionDays || 30,
+			maxSessions: sessionConfig?.maxSessions || 100,
+		};
+	}
+
 	private async enforceSessionLimits(): Promise<void> {
-		const config = getAppConfig();
-		const sessionConfig = config.sessions;
-		const maxSessions = sessionConfig?.maxSessions || 100;
+		const {maxSessions} = this.getRetention();
 
 		await this.withIndexLock(async () => {
 			const sessions = await this.readIndex();
-			if (sessions.length <= maxSessions) return;
+			// Pinned sessions neither count toward the limit nor can be removed
+			// by it, so they never push an unpinned recent session out.
+			const unpinned = sessions.filter(s => !s.pinned);
+			if (unpinned.length <= maxSessions) return;
 
 			// Sort by lastAccessedAt ascending (oldest first)
-			const sortedSessions = sessions.sort(
+			const sortedSessions = unpinned.sort(
 				(a, b) =>
 					new Date(a.lastAccessedAt).getTime() -
 					new Date(b.lastAccessedAt).getTime(),
@@ -536,17 +573,17 @@ export class SessionManager {
 
 			const sessionsToDelete = sortedSessions.slice(
 				0,
-				sessions.length - maxSessions,
+				unpinned.length - maxSessions,
 			);
 			const idsToDelete = new Set(sessionsToDelete.map(s => s.id));
 
 			// Rewrite index first so sessions are deregistered even if
 			// file deletion partially fails.
-			const remaining = sortedSessions.filter(s => !idsToDelete.has(s.id));
+			const remaining = sessions.filter(s => !idsToDelete.has(s.id));
 			await atomicWriteFile(
 				this.sessionsIndexPath,
 				JSON.stringify(remaining, null, 2),
-				0o600,
+				{mode: 0o600},
 			);
 
 			// Then delete files — only ignore ENOENT
@@ -565,9 +602,7 @@ export class SessionManager {
 	}
 
 	private async cleanupOldSessions(): Promise<void> {
-		const config = getAppConfig();
-		const sessionConfig = config.sessions;
-		const retentionDays = sessionConfig?.retentionDays || 30;
+		const {retentionDays} = this.getRetention();
 
 		const cutoffDate = new Date();
 		cutoffDate.setDate(cutoffDate.getDate() - retentionDays);
@@ -575,7 +610,8 @@ export class SessionManager {
 		await this.withIndexLock(async () => {
 			const sessions = await this.readIndex();
 			const oldSessions = sessions.filter(
-				session => new Date(session.lastAccessedAt) < cutoffDate,
+				session =>
+					!session.pinned && new Date(session.lastAccessedAt) < cutoffDate,
 			);
 
 			if (oldSessions.length === 0) return;
@@ -588,7 +624,7 @@ export class SessionManager {
 			await atomicWriteFile(
 				this.sessionsIndexPath,
 				JSON.stringify(remaining, null, 2),
-				0o600,
+				{mode: 0o600},
 			);
 
 			// Then delete files — only ignore ENOENT

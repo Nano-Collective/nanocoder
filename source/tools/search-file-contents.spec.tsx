@@ -1,4 +1,4 @@
-import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, parse as parsePath} from 'node:path';
 import test from 'ava';
@@ -1983,6 +1983,32 @@ test.serial(
 	},
 );
 
+(process.platform === 'win32' ? test.serial.skip : test.serial)(
+	'search_file_contents rejects a path through an in-project symlink that points outside',
+	async t => {
+		const root = mkdtempSync(join(tmpdir(), 'nc-search-root-'));
+		const outside = mkdtempSync(join(tmpdir(), 'nc-search-outside-'));
+		try {
+			writeFileSync(join(outside, 'secret.txt'), 'symlink_needle secret');
+			// Lexically `link` is inside the project, but ripgrep follows a
+			// symlink named on its command line, so it would grep `outside`.
+			symlinkSync(outside, join(root, 'link'));
+			setProjectRoot(root);
+			setSessionCwd(root);
+			const result = await searchFileContentsTool.tool.execute!(
+				{query: 'symlink_needle', path: 'link', maxResults: 30},
+				{toolCallId: 'test', messages: []},
+			);
+			t.regex(result, /escapes project directory/);
+			t.false(result.includes('secret.txt'));
+		} finally {
+			resetSessionCwd();
+			rmSync(root, {recursive: true, force: true});
+			rmSync(outside, {recursive: true, force: true});
+		}
+	},
+);
+
 test('SearchFileContentsFormatter shows wholeWord indicator', t => {
 	const formatter = searchFileContentsTool.formatter;
 	if (!formatter) {
@@ -2075,4 +2101,39 @@ test('SearchFileContentsFormatter caps a long hit list like bash output', t => {
 	t.regex(output, /src\/file20\.ts:1:match/);
 	t.notRegex(output, /src\/file21\.ts/);
 	t.regex(output, /\+5 more lines/);
+});
+
+test.serial('search_file_contents handles negative and fractional maxResults safely', async t => {
+	const {mkdtempSync, rmSync, writeFileSync} = await import('node:fs');
+	const {tmpdir} = await import('node:os');
+	const {join} = await import('node:path');
+	const testDir = mkdtempSync(join(tmpdir(), 'nanocoder-search-limit-'));
+	try {
+		writeFileSync(
+			join(testDir, 'sample.ts'),
+			'const hit1 = 1;\nconst hit2 = 2;\nconst hit3 = 3;\n',
+		);
+		const originalCwd = process.cwd();
+		process.chdir(testDir);
+		try {
+			// biome-ignore lint/suspicious/noExplicitAny: Test calling tool execute directly
+			const execute = (searchFileContentsTool.tool as any).execute;
+			const negResult = await execute(
+				{query: 'hit', maxResults: -1},
+				{toolCallId: 'test', messages: []},
+			);
+			t.true(negResult.includes('Found 3 matches'));
+
+			const fracResult = await execute(
+				{query: 'hit', maxResults: 2.5},
+				{toolCallId: 'test', messages: []},
+			);
+			t.true(fracResult.includes('(showing first 2)'));
+			t.false(fracResult.includes('2.5'));
+		} finally {
+			process.chdir(originalCwd);
+		}
+	} finally {
+		rmSync(testDir, {recursive: true, force: true});
+	}
 });
