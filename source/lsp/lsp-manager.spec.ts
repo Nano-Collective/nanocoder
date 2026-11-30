@@ -768,3 +768,62 @@ test.serial(
 		}
 	},
 );
+
+test.serial(
+	'initialize stops a discovered server that claims no languages',
+	async t => {
+		const originalPath = process.env.PATH;
+		const originalPathExt = process.env.PATHEXT;
+		const fixtureDir = mkdtempSync(join(tmpdir(), 'nanocoder-lsp-idle-'));
+		const binDirectory = join(fixtureDir, 'bin');
+		mkdirSync(binDirectory);
+		const script = join(fixtureDir, 'fake-lsp.js');
+		writeFileSync(script, FAKE_LSP_SERVER);
+		const discoveredBin = join(binDirectory, 'typescript-language-server');
+		writeFileSync(
+			discoveredBin,
+			`#!/bin/sh\nif [ "$1" = "--version" ]; then exit 0; fi\nexec "${process.execPath}" "${script}" "$@"\n`,
+			'utf-8',
+		);
+		chmodSync(discoveredBin, 0o755);
+
+		const manager = new LSPManager({
+			rootUri: pathToFileURL(fixtureDir).href,
+		});
+
+		try {
+			process.env.PATH = binDirectory;
+			process.env.PATHEXT = originalPathExt;
+
+			await manager.initialize({
+				autoDiscover: true,
+				servers: [
+					{
+						name: 'configured-ts',
+						command: process.execPath,
+						args: [script],
+						languages: ['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs'],
+					},
+				],
+			});
+
+			const status = manager.getStatus();
+			const configured = status.servers.find(s => s.name === 'configured-ts');
+			t.truthy(configured);
+			t.deepEqual(
+				configured!.languages.sort(),
+				['cjs', 'js', 'jsx', 'mjs', 'ts', 'tsx'],
+			);
+			t.falsy(
+				status.servers.find(s => s.name === 'typescript-language-server'),
+			);
+		} finally {
+			await manager.shutdown();
+			if (originalPath === undefined) delete process.env.PATH;
+			else process.env.PATH = originalPath;
+			if (originalPathExt === undefined) delete process.env.PATHEXT;
+			else process.env.PATHEXT = originalPathExt;
+			rmSync(fixtureDir, {recursive: true, force: true});
+		}
+	},
+);

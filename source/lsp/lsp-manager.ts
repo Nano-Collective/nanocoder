@@ -165,6 +165,7 @@ export class LSPManager extends EventEmitter {
 
 		await Promise.all(startPromises);
 		this.registerLanguageMappings(configured, discovered);
+		await this.stopUnclaimedDiscoveredServers(discovered);
 
 		for (const result of results) {
 			if (result.success) continue;
@@ -209,6 +210,21 @@ export class LSPManager extends EventEmitter {
 			}
 			this.markAvailable(claimed);
 		}
+	}
+
+	private async stopUnclaimedDiscoveredServers(
+		discovered: LSPServerConfig[],
+	): Promise<void> {
+		const stops: Promise<void>[] = [];
+		for (const server of discovered) {
+			const client = this.clients.get(server.name);
+			if (!client) continue;
+			const claimed = [...this.languageToServer.values()].includes(server.name);
+			if (claimed) continue;
+			this.clients.delete(server.name);
+			stops.push(client.stop());
+		}
+		await Promise.all(stops);
 	}
 
 	/**
@@ -276,13 +292,10 @@ export class LSPManager extends EventEmitter {
 		}
 	}
 
-	private claimLanguagesForServer(
-		config: LSPServerConfig,
-		onlyFree: boolean,
-	): string[] {
+	private claimLanguagesForServer(config: LSPServerConfig): string[] {
 		const claimed: string[] = [];
 		for (const lang of config.languages) {
-			if (onlyFree && this.languageToServer.has(lang)) continue;
+			if (this.languageToServer.has(lang)) continue;
 			this.languageToServer.set(lang, config.name);
 			claimed.push(lang);
 		}
@@ -337,7 +350,7 @@ export class LSPManager extends EventEmitter {
 			return;
 		}
 		if (result.success) {
-			this.claimLanguagesForServer(config, true);
+			this.claimLanguagesForServer(config);
 			notifyInfo(`Language server "${config.name}" restarted.`);
 		} else {
 			this.markUnavailable(
