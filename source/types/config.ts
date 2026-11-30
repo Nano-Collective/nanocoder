@@ -836,6 +836,7 @@ export interface UiPreferences {
 }
 
 export interface UserPreferences {
+	clipboardMode?: 'auto' | 'system' | 'osc52';
 	lastProvider?: string;
 	lastModel?: string;
 	providerModels?: {
