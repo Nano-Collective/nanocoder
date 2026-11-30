@@ -286,3 +286,7 @@ Nanocoder stores internal application data (such as usage statistics) in a separ
 - **Windows**: `%APPDATA%\nanocoder`
 
 If `XDG_DATA_HOME` is set, `$XDG_DATA_HOME/nanocoder` is used instead on every platform, including macOS and Windows. `NANOCODER_DATA_DIR` overrides both. Lifetime `/stats` data is stored in `stats.json` in this directory. Older `.nanocoder-stats.json` files are migrated automatically on first read.
+
+## Clipboard
+
+Set `clipboardMode` in `nanocoder-preferences.json` to `auto` (default), `system`, or `osc52`. Auto uses the system clipboard and sends OSC 52 over SSH or when the system clipboard fails. System uses only the local machine clipboard. OSC 52 sends only to the terminal and requires a terminal that supports it. The terminal does not confirm receipt. OSC 52 payloads are limited to 100,000 base64 characters.

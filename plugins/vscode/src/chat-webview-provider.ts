@@ -42,6 +42,13 @@ const MENTION_ALWAYS_EXCLUDE = [
  */
 const PENDING_PROMPT_TIMEOUT_MS = 30_000;
 
+/**
+ * How long a session switch waits for the cancelled turn to end. Cancelling
+ * only notifies the agent, so a hung tool or provider can keep the turn open
+ * indefinitely; the switch goes ahead once this runs out.
+ */
+const CANCEL_TURN_TIMEOUT_MS = 5_000;
+
 export class ChatWebviewProvider
 	implements vscode.WebviewViewProvider, vscode.Disposable {
 	public static readonly viewType = 'nanocoder.chatView';
@@ -60,6 +67,9 @@ export class ChatWebviewProvider
 	private _targetResumingSessionId?: string;
 	private _resumedSessionUpdates: any[] = [];
 	private _resumedArtifactsMeta: unknown = undefined;
+	/** The running turn, settled once its prompt has returned and its response was posted. */
+	private _activeTurn: Promise<void> | null = null;
+	private _cancelTurnTimeoutMs = CANCEL_TURN_TIMEOUT_MS;
 
 	constructor(
 		private readonly _extensionUri: vscode.Uri,
@@ -86,6 +96,11 @@ export class ChatWebviewProvider
 					this._resumedSessionUpdates.push(update);
 					return;
 				}
+			}
+			// A session the user switched away from can still flush a few
+			// updates; they belong to a transcript that is no longer shown.
+			if (updateSessionId && currentSessionId && !isCurrentSessionUpdate) {
+				return;
 			}
 			this._planReview.observeSessionUpdate(update);
 			if (this._artifacts.observeSessionUpdate(update)) {
@@ -429,7 +444,7 @@ export class ChatWebviewProvider
 						break;
 					case 'approvePlan':
 						this._outputChannel.appendLine('[Webview] User approved the implementation plan.');
-						this._approvePlan();
+						this._trackTurn(this._approvePlan());
 						break;
 					case 'revisePlan':
 						this._outputChannel.appendLine('[Webview] User requested plan revisions.');
@@ -676,6 +691,20 @@ export class ChatWebviewProvider
 		});
 
 		try {
+			// Cancelling only notifies the agent. The old turn keeps streaming
+			// and posts its response until its prompt returns, so wait for it
+			// before the transcript is swapped.
+			const activeTurn = this._activeTurn;
+			if (activeTurn) {
+				this._discardQueuedPrompts('resume session');
+				const ended = await this._waitForCancelledTurn(activeTurn);
+				if (!ended) {
+					this._outputChannel.appendLine(
+						`[Webview] Running turn did not end within ${this._cancelTurnTimeoutMs}ms of cancel; resuming anyway.`,
+					);
+				}
+			}
+
 			const success = await this._acpClient.resumeSession(sessionId, options);
 			if (success) {
 				this._planReview.reset();
@@ -1051,6 +1080,14 @@ export class ChatWebviewProvider
 			images,
 		};
 
+		// A prompt sent while the switch waits for the old turn would run in
+		// the session being left.
+		if (this._isResumingSession) {
+			vscode.window.showWarningMessage('Nanocoder: Please wait for the session to finish loading before sending a message.');
+			this.postMessage({type: 'acpUpdate', update: {sessionUpdate: 'prompt_response', outcome: 'failed'}});
+			return;
+		}
+
 		// Only block when idle: a follow-up typed behind an approval card
 		// belongs in the queue and runs after that turn ends. Blocking it
 		// here would bounce the text back into the composer.
@@ -1067,7 +1104,36 @@ export class ChatWebviewProvider
 			return;
 		}
 
-		void this._runTurn(entry);
+		this._trackTurn(this._runTurn(entry));
+	}
+
+	/** Cancel `turn` and wait for it to end. Resolves false on timeout. */
+	private async _waitForCancelledTurn(turn: Promise<void>): Promise<boolean> {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timedOut = new Promise<false>(resolve => {
+			timer = setTimeout(() => resolve(false), this._cancelTurnTimeoutMs);
+		});
+		const ended = (async () => {
+			await this._acpClient.cancel();
+			await turn;
+			return true as const;
+		})();
+		// A rejection after the timeout won has no one awaiting it.
+		ended.catch(() => {});
+		try {
+			return await Promise.race([ended, timedOut]);
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
+	private _trackTurn(turn: Promise<void>) {
+		this._activeTurn = turn;
+		void turn.finally(() => {
+			if (this._activeTurn === turn) {
+				this._activeTurn = null;
+			}
+		});
 	}
 
 	private async _runTurn(entry: QueuedPrompt) {
@@ -1147,7 +1213,7 @@ export class ChatWebviewProvider
 		const next = this._queue.completeAndDequeue();
 		if (next) {
 			this._outputChannel.appendLine(`[Queue] Starting queued prompt ${next.id}`);
-			void this._runTurn(next);
+			this._trackTurn(this._runTurn(next));
 		}
 	}
 

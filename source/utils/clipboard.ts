@@ -9,6 +9,7 @@
  * caller gets back which route was used and words its message accordingly.
  */
 import clipboard from 'clipboardy';
+import {loadPreferences} from '@/config/preferences';
 
 /**
  * - `system`: the clipboard of this machine.
@@ -16,7 +17,12 @@ import clipboard from 'clipboardy';
  * - `system-remote`: over SSH, only the remote machine's clipboard was set,
  *   because the terminal route was not possible.
  */
-export type ClipboardRoute = 'system' | 'osc52' | 'system-remote';
+export type ClipboardRoute =
+	| 'system'
+	| 'osc52'
+	| 'system-remote'
+	| 'system-remote-too-large';
+export type ClipboardMode = 'auto' | 'system' | 'osc52';
 
 export type ClipboardDependencies = {
 	writeSystem: (text: string) => Promise<void>;
@@ -110,7 +116,17 @@ function sendOsc52(text: string, dependencies: ClipboardDependencies): boolean {
 export async function copyTextToClipboard(
 	text: string,
 	dependencies: ClipboardDependencies = defaultDependencies,
+	mode: ClipboardMode = dependencies === defaultDependencies
+		? (loadPreferences().clipboardMode ?? 'auto')
+		: 'auto',
 ): Promise<ClipboardRoute> {
+	if (mode === 'osc52') {
+		if (!dependencies.isTerminal())
+			throw new Error('OSC 52 requires a terminal output');
+		if (!sendOsc52(text, dependencies))
+			throw new Error('Text exceeds the OSC 52 size limit');
+		return 'osc52';
+	}
 	let systemError: unknown;
 	let systemWorked = false;
 	try {
@@ -120,12 +136,26 @@ export async function copyTextToClipboard(
 		systemError = error;
 	}
 
-	if (isRemoteSession(dependencies.env) || !systemWorked) {
+	if (
+		mode !== 'system' &&
+		(isRemoteSession(dependencies.env) || !systemWorked)
+	) {
 		if (sendOsc52(text, dependencies)) {
 			return 'osc52';
 		}
 	}
 
+	if (
+		mode !== 'system' &&
+		dependencies.isTerminal() &&
+		buildOsc52Sequence(text, dependencies.env) === undefined &&
+		(isRemoteSession(dependencies.env) || !systemWorked)
+	) {
+		if (systemWorked) return 'system-remote-too-large';
+		throw new Error(
+			`Text exceeds the OSC 52 size limit; system clipboard failed: ${systemError instanceof Error ? systemError.message : String(systemError)}`,
+		);
+	}
 	if (systemWorked) {
 		return isRemoteSession(dependencies.env) ? 'system-remote' : 'system';
 	}

@@ -1,3 +1,5 @@
+import {createFileToolApproval} from '@/tools/runtime/tool-approval';
+import {resolve} from 'node:path';
 import test from 'ava';
 import type {AgentSideConnection} from '@agentclientprotocol/sdk';
 import {requestToolPermission} from '@/acp/acp-permission';
@@ -129,4 +131,26 @@ test('requestToolPermission - passes allow and deny options', async t => {
 	t.is(capturedRequest.options[0].kind, 'allow_once');
 	t.is(capturedRequest.options[1].optionId, 'deny');
 	t.is(capturedRequest.options[1].kind, 'reject_once');
+});
+
+test('requestToolPermission warns about external checkpoint coverage', async t => {
+	createFileToolApproval('write_file');
+	let capturedRequest: any;
+	const conn = {
+		requestPermission: async (req: any) => {
+			capturedRequest = req;
+			return {outcome: {outcome: 'selected', optionId: 'deny'}};
+		},
+	} as unknown as AgentSideConnection;
+	await requestToolPermission(
+		createTestSession(conn),
+		createMockToolCall('write_file', {
+			path: resolve(process.cwd(), '../outside.txt'),
+		}),
+		conn,
+	);
+	t.regex(
+		capturedRequest.toolCall.content[0].content.text,
+		/Undo and checkpoints will not cover/,
+	);
 });

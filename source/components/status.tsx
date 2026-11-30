@@ -14,6 +14,7 @@ import {
 } from '@/conversation/instruction-files';
 import {useResponsiveTerminal} from '@/hooks/useTerminalWidth';
 import {getProjectRoot} from '@/services/session-cwd';
+import {getWorkingDirectories} from '@/services/working-directories';
 import {formatGitStatusSummary, type GitStatusSummary} from '@/tools/git/utils';
 import type {TuneConfig} from '@/types/config';
 import type {LSPConnectionStatus, MCPConnectionStatus} from '@/types/core';
@@ -125,6 +126,16 @@ export default memo(function Status({
 		? PATH_LENGTH_NARROW_TERMINAL
 		: PATH_LENGTH_NORMAL_TERMINAL;
 
+	const directoryRows = getWorkingDirectories().map((directory, index) => (
+		<Text
+			key={`${directory.path}-${index}`}
+			color={colors.secondary}
+			wrap="wrap"
+		>
+			{index === 0 ? 'Primary directory' : 'Additional directory'}:{' '}
+			{directory.path} ({directory.mode})
+		</Text>
+	));
 	return (
 		<>
 			{/* Narrow terminal: simple text without box */}
@@ -149,6 +160,7 @@ export default memo(function Status({
 						<Text bold={true}>Theme: </Text>
 						{themes[theme].displayName}
 					</Text>
+					{directoryRows}
 					{gitStatus && (
 						<Text color={colors.primary}>
 							<Text bold={true}>Git: </Text>
@@ -251,6 +263,7 @@ export default memo(function Status({
 						<Text bold={true}>CWD: </Text>
 						{truncatePath(cwd, maxPathLength)}
 					</Text>
+					{directoryRows}
 					<Text color={colors.info}>
 						<Text bold={true}>Config: </Text>
 						{truncatePath(confDirMap['agents.config.json'], maxPathLength)}
