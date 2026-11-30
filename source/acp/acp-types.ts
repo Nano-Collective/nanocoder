@@ -19,4 +19,6 @@ export interface AcpInitContext {
 	 * directory is refused unless that directory is trusted too.
 	 */
 	launchDirectory?: string;
+	/** Bypass trust checks for additional working directories for this run. */
+	trustDirectory?: boolean;
 }

@@ -233,6 +233,7 @@ function main(): void {
 	setRequired(definitions, 'ModeProviderConfig', ['provider', 'model']);
 	setRequired(definitions, 'HookDefinition', ['command']);
 	setRequired(definitions, 'FormatterConfig', ['match', 'command']);
+	setRequired(definitions, 'WorkingDirectory', ['path']);
 
 	const diskMCPServer = definitions.DiskMCPServerConfig as JsonNode | undefined;
 	if (diskMCPServer) {

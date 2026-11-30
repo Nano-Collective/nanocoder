@@ -1,5 +1,9 @@
+import {resolve} from 'node:path';
+import {getProjectRoot, getSessionCwd} from '@/services/session-cwd';
+import {isFileMutationTool} from '@/tools/runtime/tool-approval';
 import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
 import type {DevelopmentMode, ToolApprovalPolicy} from '@/types/core';
+import {isPathInside, realResolvedPrefix} from '@/utils/fs/path-validation';
 
 /**
  * Context for an approval decision. `mode` is always explicit so no code path
@@ -9,7 +13,8 @@ export interface ApprovalContext {
 	mode: DevelopmentMode;
 	/**
 	 * Tool names the caller has pre-authorized (the top-level
-	 * `nanocoder.alwaysAllow` list). Membership short-circuits to "no approval".
+	 * `nanocoder.alwaysAllow` list). Architect still asks for mutations outside
+	 * the primary project because its checkpoints cannot restore them.
 	 */
 	alwaysAllow?: readonly string[];
 }
@@ -18,6 +23,37 @@ export interface ApprovalContext {
 export interface ApprovalTarget {
 	approval?: ToolApprovalPolicy;
 	readOnly?: boolean;
+}
+
+/** Warn before mutations the primary project's checkpoints cannot restore. */
+export function getFileMutationCheckpointWarning(
+	toolName: string,
+	rawArguments: unknown,
+): string | undefined {
+	if (!isFileMutationTool(toolName)) return undefined;
+	try {
+		const args = parseToolArguments(rawArguments, {strict: true});
+		const paths =
+			toolName === 'file_op' && args.operation === 'copy'
+				? [args.destination]
+				: [args.path, args.destination];
+		const primary = realResolvedPrefix(getProjectRoot());
+		if (
+			paths.some(
+				path =>
+					typeof path === 'string' &&
+					!isPathInside(
+						realResolvedPrefix(resolve(getSessionCwd(), path)),
+						primary,
+					),
+			)
+		) {
+			return 'This changes files outside the primary project. Undo and checkpoints will not cover those files.';
+		}
+	} catch {
+		return 'Checkpoint coverage could not be determined. Undo and checkpoints may not cover these files.';
+	}
+	return undefined;
 }
 
 /**
@@ -32,6 +68,7 @@ export interface ApprovalTarget {
  *
  *   | # | Condition                          | Result            |
  *   |---|------------------------------------|-------------------|
+ *   | 0 | architect mutation outside primary | approval          |
  *   | 1 | toolName in ctx.alwaysAllow        | no approval       |
  *   | 2 | ctx.mode === 'yolo'                | no approval       |
  *   | 3 | approval is boolean                | that boolean      |
@@ -52,7 +89,15 @@ export async function resolveToolApproval(
 	rawArguments: unknown,
 	ctx: ApprovalContext,
 ): Promise<boolean> {
-	// Caller pre-authorization (the alwaysAllow list) wins first.
+	// Architect only auto-approves mutations protected by primary checkpoints.
+	if (
+		ctx.mode === 'architect' &&
+		getFileMutationCheckpointWarning(toolName, rawArguments)
+	) {
+		return true;
+	}
+
+	// Caller pre-authorization applies after the checkpoint coverage safeguard.
 	if (ctx.alwaysAllow?.includes(toolName)) {
 		return false;
 	}
