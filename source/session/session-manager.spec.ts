@@ -1,4 +1,4 @@
-import {
+import fs, {
 	mkdir,
 	mkdtemp,
 	open,
@@ -12,9 +12,11 @@ import {
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
+import {mock} from 'node:test';
 import {ArtifactManager} from '@/artifacts/artifact-manager';
 import {reloadAppConfig} from '@/config/index';
-import {SessionManager, setRenameForTests} from './session-manager.js';
+import {setRenameForTests} from '@/utils/fs/atomic-write';
+import {SessionManager} from './session-manager.js';
 
 let testDir: string;
 let manager: SessionManager;
@@ -130,6 +132,113 @@ test.serial('createSession adds metadata to the index', async t => {
 	t.is(sessions[0].messageCount, 2);
 });
 
+// Autosave recreates the live session with createSession() when its file
+// cannot be read. The index still has the entry, so what only the index knew
+// about the session must survive the recreate.
+async function recreateOverUnreadableFile(
+	id: string,
+	overrides: {title?: string; titleManuallySet?: boolean} = {},
+) {
+	await writeFile(join(sessionsDir, `${id}.json`), '{"truncated":');
+	return manager.createSession({
+		id,
+		title: overrides.title ?? 'Derived title',
+		titleManuallySet: overrides.titleManuallySet,
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hello'}],
+	});
+}
+
+test.serial(
+	'createSession over an indexed id keeps pinned and createdAt',
+	async t => {
+		const original = await manager.createSession(
+			newSessionData('Pinned session'),
+		);
+		await manager.setPinned(original.id, true);
+
+		const recreated = await recreateOverUnreadableFile(original.id);
+
+		t.true(recreated.pinned);
+		t.is(recreated.createdAt, original.createdAt);
+		const [entry] = await manager.listSessions();
+		t.true(entry.pinned);
+		t.is(entry.createdAt, original.createdAt);
+		t.true((await manager.readSession(original.id))?.pinned);
+	},
+);
+
+test.serial(
+	'createSession over an indexed id keeps a generated or renamed title',
+	async t => {
+		const generated = await manager.createSession(newSessionData('Derived title'));
+		await manager.saveSession({
+			...generated,
+			title: 'Generated title',
+			titleGenerated: true,
+		});
+		const renamed = await manager.createSession(newSessionData('Derived title'));
+		await manager.renameSession(renamed.id, 'Renamed title');
+
+		const regenerated = await recreateOverUnreadableFile(generated.id);
+		const rerenamed = await recreateOverUnreadableFile(renamed.id);
+
+		t.is(regenerated.title, 'Generated title');
+		t.true(regenerated.titleGenerated);
+		t.is(rerenamed.title, 'Renamed title');
+		t.true(rerenamed.titleManuallySet);
+	},
+);
+
+test.serial(
+	'createSession over an indexed id applies a rename passed by the caller',
+	async t => {
+		const original = await manager.createSession(newSessionData('Derived title'));
+		await manager.saveSession({
+			...original,
+			title: 'Generated title',
+			titleGenerated: true,
+		});
+
+		const recreated = await recreateOverUnreadableFile(original.id, {
+			title: 'Pending rename',
+			titleManuallySet: true,
+		});
+
+		t.is(recreated.title, 'Pending rename');
+		t.true(recreated.titleManuallySet);
+	},
+);
+
+test.serial(
+	'createSession over an indexed id takes the new title when the old one was only derived',
+	async t => {
+		const original = await manager.createSession(newSessionData('Old derived'));
+
+		const recreated = await recreateOverUnreadableFile(original.id, {
+			title: 'New derived',
+		});
+
+		t.is(recreated.title, 'New derived');
+		t.falsy(recreated.titleManuallySet);
+		t.falsy(recreated.titleGenerated);
+	},
+);
+
+test.serial('createSession honours a pin passed by the caller', async t => {
+	const session = await manager.createSession({
+		...newSessionData('Pinned at creation'),
+		pinned: true,
+	});
+
+	t.true(session.pinned);
+	t.true((await manager.listSessions())[0].pinned);
+	t.true((await manager.readSession(session.id))?.pinned);
+});
+
 // --- readSession ---
 
 test.serial(
@@ -168,6 +277,119 @@ test.serial('readSession returns null for non-existent session', async t => {
 	t.is(result, null);
 });
 
+test.serial('readSessionResult distinguishes corrupt files from missing ones', async t => {
+	const session = await manager.createSession({
+		title: 'Corrupt test',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	const filePath = join(sessionsDir, `${session.id}.json`);
+	await writeFile(filePath, '{"truncated":');
+
+	const corrupt = await manager.readSessionResult(session.id);
+	t.false(corrupt.ok);
+	if (!corrupt.ok) {
+		t.is(corrupt.reason, 'corrupt');
+		t.is(corrupt.filePath, filePath);
+	}
+
+	const missing = await manager.readSessionResult(
+		'00000000-0000-0000-0000-000000000000',
+	);
+	t.false(missing.ok);
+	if (!missing.ok) t.is(missing.reason, 'missing');
+});
+
+test.serial('readSessionResult reports a read error as unreadable, not corrupt', async t => {
+	const session = await manager.createSession({
+		title: 'Unreadable test',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	const filePath = join(sessionsDir, `${session.id}.json`);
+	const originalReadFile = fs.readFile;
+
+	// A permission/sharing failure is transient: the bytes on disk may still be
+	// perfectly valid, so it must not be labelled corrupt.
+	mock.method(
+		fs,
+		'readFile',
+		(async (...args: Parameters<typeof fs.readFile>) => {
+			if (args[0] === filePath) {
+				throw Object.assign(new Error('EACCES: permission denied'), {
+					code: 'EACCES',
+				});
+			}
+			return originalReadFile(...args);
+		}) as typeof fs.readFile,
+	);
+	try {
+		const result = await manager.readSessionResult(session.id);
+		t.false(result.ok);
+		if (!result.ok) {
+			t.is(result.reason, 'unreadable');
+			t.is(result.filePath, filePath);
+		}
+	} finally {
+		mock.restoreAll();
+	}
+});
+
+test.serial('quarantineCorruptSession preserves the corrupt bytes', async t => {
+	const session = await manager.createSession({
+		title: 'Backup test',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	const filePath = join(sessionsDir, `${session.id}.json`);
+	const corruptContents = '{"truncated":';
+	await writeFile(filePath, corruptContents);
+
+	const backupPath = await manager.quarantineCorruptSession(session.id);
+
+	t.is(backupPath, `${filePath}.corrupt`);
+	if (backupPath) t.is(await readFile(backupPath, 'utf-8'), corruptContents);
+	const after = await manager.readSessionResult(session.id);
+	t.false(after.ok);
+	if (!after.ok) t.is(after.reason, 'missing');
+});
+
+test.serial('quarantineCorruptSession never overwrites an earlier backup', async t => {
+	const session = await manager.createSession({
+		title: 'Second backup test',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	const filePath = join(sessionsDir, `${session.id}.json`);
+
+	await writeFile(filePath, 'first corruption');
+	const firstBackup = await manager.quarantineCorruptSession(session.id);
+	await writeFile(filePath, 'second corruption');
+	const secondBackup = await manager.quarantineCorruptSession(session.id);
+
+	t.truthy(firstBackup);
+	t.truthy(secondBackup);
+	if (firstBackup) {
+		t.is(await readFile(firstBackup, 'utf-8'), 'first corruption');
+	}
+	if (secondBackup) {
+		t.not(secondBackup, firstBackup);
+		t.is(await readFile(secondBackup, 'utf-8'), 'second corruption');
+	}
+});
+
 // --- loadSession ---
 
 test.serial(
@@ -197,6 +419,25 @@ test.serial(
 test.serial('loadSession returns null for invalid ID', async t => {
 	const result = await manager.loadSession('../../../etc/passwd');
 	t.is(result, null);
+});
+
+test.serial('loadSession reports null for a corrupt file without rewriting it', async t => {
+	const session = await manager.createSession({
+		title: 'Load corrupt test',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	const filePath = join(sessionsDir, `${session.id}.json`);
+	const corruptContents = '{"truncated":';
+	await writeFile(filePath, corruptContents);
+
+	const loaded = await manager.loadSession(session.id);
+
+	t.is(loaded, null);
+	t.is(await readFile(filePath, 'utf-8'), corruptContents);
 });
 
 // --- saveSession (update existing) ---
@@ -657,7 +898,7 @@ test.serial('saveSession gives up after the retry budget', async t => {
 	});
 
 	await t.throwsAsync(manager.createSession(retrySessionData), {code: 'EPERM'});
-	t.is(attempts, 6, 'one initial attempt plus five retries');
+	t.is(attempts, 9, 'one initial attempt plus eight retries');
 });
 
 (process.platform === 'win32' ? test.serial : test.skip)(

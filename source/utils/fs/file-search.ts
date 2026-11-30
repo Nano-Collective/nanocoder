@@ -1,11 +1,12 @@
 import {spawn} from 'node:child_process';
 import type {Dirent} from 'node:fs';
-import {lstat, readdir, readFile} from 'node:fs/promises';
+import {lstat, readdir} from 'node:fs/promises';
 import path from 'node:path';
 import ignore from 'ignore';
 
 import {BINARY_FILE_EXTENSIONS} from '@/constants';
 import {
+	addNestedGitignore,
 	DEFAULT_IGNORE_DIRS,
 	findNanocoderIgnoreFile,
 	loadGitignore,
@@ -18,6 +19,24 @@ const MAX_CONTEXT_CONTENT_LENGTH = 1500;
 const MAX_MATCH_CONTENT_LENGTH = 300;
 const DEFAULT_SEARCH_TIMEOUT_MS = 30_000;
 const MAX_RAW_FILES_SCANNED = 50_000;
+
+/**
+ * Normalize a caller-supplied `maxResults` limit (number or numeric string)
+ * to an integer in `[1, maxLimit]`, falling back to `defaultLimit` for
+ * missing, non-positive, non-numeric, or non-finite values.
+ */
+export function normalizeMaxResults(
+	raw: unknown,
+	defaultLimit: number,
+	maxLimit: number,
+): number {
+	const parsed =
+		typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : raw;
+	if (typeof parsed !== 'number' || !Number.isFinite(parsed) || parsed <= 0) {
+		return defaultLimit;
+	}
+	return Math.max(1, Math.min(Math.floor(parsed), maxLimit));
+}
 
 export class SearchTimeoutError extends Error {
 	constructor(timeoutMs: number) {
@@ -77,6 +96,22 @@ export function matchesGlob(
 		target,
 		stripRelativePrefix(normalizePathForMatch(pattern)),
 	);
+}
+
+/** Prune separately searched roots before they consume result or traversal budgets. */
+function excludeDirectories(
+	cwd: string,
+	directories: readonly string[],
+	projectIgnore: ReturnType<typeof loadGitignore>,
+): string[] {
+	const args: string[] = [];
+	for (const directory of directories) {
+		const relative = normalizePathForMatch(path.relative(cwd, directory));
+		const escaped = relative.replace(/[\\*?{}[\]]/g, '\\$&');
+		projectIgnore.add(`/${escaped}/`);
+		args.push('-g', `!/${escaped}`);
+	}
+	return args;
 }
 
 function defaultIgnoreGlobs(
@@ -293,29 +328,6 @@ async function runRipgrep(
 
 const MAX_WALK_DEPTH = 200;
 
-// Unanchored `foo` matches any depth (dirPrefix/**/foo); anchored patterns stay scoped (dirPrefix/foo).
-function prefixGitignoreLine(
-	line: string,
-	dirPrefix: string,
-): string | undefined {
-	const trimmed = line.trimEnd();
-	if (!trimmed || trimmed.startsWith('#')) {
-		return undefined;
-	}
-	if (!dirPrefix) {
-		return trimmed;
-	}
-
-	const negated = trimmed.startsWith('!');
-	const pattern = negated ? trimmed.slice(1) : trimmed;
-	const isAnchoredOrNested =
-		pattern.startsWith('/') || pattern.replace(/\/$/, '').includes('/');
-	const prefixed = isAnchoredOrNested
-		? `${dirPrefix}/${pattern.replace(/^\//, '')}`
-		: `${dirPrefix}/**/${pattern}`;
-	return negated ? `!${prefixed}` : prefixed;
-}
-
 async function walkEmptyDirectories(
 	cwd: string,
 	rootPath: string,
@@ -359,22 +371,9 @@ async function walkEmptyDirectories(
 		}
 
 		const dirPrefix = normalizePathForMatch(path.relative(cwd, absolutePath));
-		// cwd's .gitignore is already in projectIgnore - re-reading it would duplicate and invert precedence.
-		if (dirPrefix !== '') {
-			const gitignoreContent = await readFile(
-				path.join(absolutePath, '.gitignore'),
-				'utf-8',
-			).catch(() => undefined);
-			if (gitignoreContent !== undefined) {
-				const patterns = gitignoreContent
-					.split('\n')
-					.map(line => prefixGitignoreLine(line, dirPrefix))
-					.filter((line): line is string => line !== undefined);
-				if (patterns.length > 0) {
-					ig.add(patterns);
-				}
-			}
-		}
+		// cwd's .gitignore is already in projectIgnore - re-reading it would duplicate and invert precedence
+		// (addNestedGitignore skips an empty prefix).
+		await addNestedGitignore(ig, absolutePath, dirPrefix);
 
 		let children: Dirent[];
 		try {
@@ -423,6 +422,7 @@ async function walkEmptyDirectories(
 }
 
 export interface WalkProjectEntriesOptions {
+	excludedDirectories?: readonly string[];
 	/** Emit directory entries alongside files. Defaults to true. */
 	includeDirectories?: boolean;
 	signal?: AbortSignal;
@@ -584,10 +584,16 @@ export async function walkProjectEntries(
 		signal,
 		maxRawFilesScanned = MAX_RAW_FILES_SCANNED,
 		sorted = true,
+		excludedDirectories = [],
 	} = options;
 	const rootPath = startPath ?? cwd;
 	await assertPathExists(rootPath);
 	const projectIgnore = loadGitignore(cwd);
+	const exclusions = excludeDirectories(
+		cwd,
+		excludedDirectories,
+		projectIgnore,
+	);
 	const args = [
 		'--files',
 		'--hidden',
@@ -598,6 +604,7 @@ export async function walkProjectEntries(
 		...(sorted ? ['--sort', 'path'] : []),
 		...nanocoderIgnoreFileArgs(cwd),
 		...defaultIgnoreGlobs(projectIgnore),
+		...exclusions,
 		'--',
 		rootPath,
 	];
@@ -690,6 +697,7 @@ export async function findMatchingPaths(
 	pattern: string,
 	cwd: string,
 	maxResults: number,
+	excludedDirectories: readonly string[] = [],
 ): Promise<{files: string[]; truncated: boolean}> {
 	if (maxResults <= 0) {
 		// The push-then-check loop below always lets one entry through first.
@@ -718,7 +726,7 @@ export async function findMatchingPaths(
 
 			return false;
 		},
-		{sorted: false},
+		{sorted: false, excludedDirectories},
 	);
 	truncated = truncated || walkResult.truncated;
 
@@ -902,6 +910,7 @@ export async function searchProjectContents(
 	contextLines?: number,
 	timeoutMs: number = DEFAULT_SEARCH_TIMEOUT_MS,
 	signal?: AbortSignal,
+	excludedDirectories: readonly string[] = [],
 ): Promise<{matches: SearchMatch[]; truncated: boolean}> {
 	if (maxResults <= 0) {
 		return {matches: [], truncated: false};
@@ -912,6 +921,11 @@ export async function searchProjectContents(
 	await assertPathExists(searchPath ?? cwd);
 
 	const projectIgnore = loadGitignore(cwd);
+	const exclusions = excludeDirectories(
+		cwd,
+		excludedDirectories,
+		projectIgnore,
+	);
 
 	const args = [
 		'--json',
@@ -938,6 +952,7 @@ export async function searchProjectContents(
 		...nanocoderIgnoreFileArgs(cwd),
 		...defaultIgnoreGlobs(projectIgnore),
 		...binaryExcludeGlobs(),
+		...exclusions,
 	);
 	const normalizedContextLines = Math.max(0, contextLines ?? 0);
 	if (normalizedContextLines > 0) {

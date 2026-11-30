@@ -1,5 +1,6 @@
 import {randomBytes} from 'node:crypto';
 import React from 'react';
+import {pairUnansweredToolCalls} from '@/ai-sdk-client/converters/message-converter';
 import type {SettingsTabId} from '@/app/components/settings-constants';
 import {
 	createClearMessagesHandler,
@@ -30,8 +31,11 @@ import {
 } from '@/services/lifecycle-hooks';
 import {getProjectRoot} from '@/services/session-cwd';
 import {buildSessionHistoryComponents} from '@/session/session-history-renderer';
-import type {Session} from '@/session/session-manager';
-import {sessionManager} from '@/session/session-manager';
+import {
+	formatCorruptSessionMessage,
+	type Session,
+	sessionManager,
+} from '@/session/session-manager';
 import {createTokenizer} from '@/tokenization/index';
 import {
 	type GitStatusSummary,
@@ -85,6 +89,7 @@ interface UseAppHandlersProps {
 
 	// State setters
 	updateMessages: (newMessages: Message[]) => void;
+	appendMessages?: (messages: Message[]) => void;
 	setIsCancelling: (value: boolean) => void;
 	setDevelopmentMode: (
 		updater: DevelopmentMode | ((prev: DevelopmentMode) => DevelopmentMode),
@@ -127,6 +132,7 @@ interface UseAppHandlersProps {
 	addToChatQueue: (component: React.ReactNode) => void;
 	setChatComponents: (components: React.ReactNode[]) => void;
 	setLiveComponent: (component: React.ReactNode) => void;
+	setBtwPanel?: (component: React.ReactNode) => void;
 	setLiveComponentCapturesInput: (value: boolean) => void;
 	client: LLMClient | null;
 	getMessageTokens: (message: Message) => number;
@@ -149,6 +155,8 @@ interface UseAppHandlersProps {
 	handleChatMessage: (message: string, displayValue?: string) => Promise<void>;
 	lastApiUsage?: ApiUsageSnapshot | null;
 	apiCallHistory?: ApiCallRecord[];
+	/** Record an out-of-band API call (e.g. /btw) so /usage and stats stay honest. */
+	onApiCallComplete?: (record: ApiCallRecord) => void;
 
 	// VS Code active editor dismissal (dropped on /clear)
 	dismissActiveEditor?: () => void;
@@ -223,6 +231,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 		lspServersStatus,
 		mcpServersStatus,
 		messages,
+		onApiCallComplete,
 		onClearCounterIncrement,
 		preferencesLoaded,
 		setActiveMode,
@@ -235,6 +244,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 		setIsConversationComplete,
 		setIsToolExecuting,
 		setLiveComponent,
+		setBtwPanel,
 		setLiveComponentCapturesInput,
 		setLiveTaskList,
 		setPendingPlanProceed,
@@ -244,6 +254,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 		tune,
 		updateInfo,
 		updateMessages,
+		appendMessages,
 	} = props;
 	const logger = getLogger();
 	// Last mode-switch model toast, so rapid Shift+Tab cycling doesn't stack
@@ -629,7 +640,10 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 	// labelled, saved and priced as the resumed one.
 	const applySession = React.useCallback(
 		(session: Session) => {
-			updateMessages(session.messages);
+			// Sessions quit during tool confirmation can end with unanswered
+			// tool_calls; pair them before the next request hits the provider.
+			const messages = pairUnansweredToolCalls(session.messages);
+			updateMessages(messages);
 			// The resumed history has not seen this process's reads.
 			bumpReadContentGeneration();
 			setCurrentSessionId(session.id);
@@ -641,7 +655,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			// what they resumed (prompts, assistant replies, tool activity) instead
 			// of an empty screen with only a success line.
 			for (const component of buildSessionHistoryComponents(
-				session.messages,
+				messages,
 				session.model,
 			)) {
 				addToChatQueue(component);
@@ -673,13 +687,9 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 	// current client and labels stay.
 	const resumeSession = React.useCallback(
 		async (session: Session) => {
-			applySession(session);
-			await handleModelSelect(
-				session.provider,
-				session.model,
-				true,
-				session.messages,
-			);
+			const messages = pairUnansweredToolCalls(session.messages);
+			applySession({...session, messages});
+			await handleModelSelect(session.provider, session.model, true, messages);
 		},
 		[applySession, handleModelSelect],
 	);
@@ -687,14 +697,24 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 	const handleSessionSelect = React.useCallback(
 		async (sessionId: string) => {
 			try {
-				const session = await sessionManager.loadSession(sessionId);
+				// Check readability first: loadSession would read the same file
+				// again before returning null for a missing or corrupt session.
+				const read = await sessionManager.readSessionResult(sessionId);
+				const session = read.ok
+					? await sessionManager.loadSession(sessionId)
+					: null;
 				if (session) {
 					await resumeSession(session);
 				} else {
+					const message =
+						!read.ok &&
+						(read.reason === 'corrupt' || read.reason === 'unreadable')
+							? formatCorruptSessionMessage(read.filePath)
+							: 'Session not found';
 					addToChatQueue(
 						<ErrorMessage
 							key={generateKey('resume-error')}
-							message="Session not found"
+							message={message}
 							hideBox={true}
 						/>,
 					);
@@ -1049,12 +1069,15 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 					onShowStatus: handleShowStatus,
 					onHandleChatMessage: handleChatMessage,
 					onSwitchModel: handleModelSelect,
+					onSwitchMode: setDevelopmentMode,
 					onAddToChatQueue: addToChatQueue,
 					setLiveComponent: setLiveComponent,
+					setBtwPanel: setBtwPanel,
 					setLiveComponentCapturesInput: setLiveComponentCapturesInput,
 					setIsToolExecuting: setIsToolExecuting,
 					onCommandComplete: () => setIsConversationComplete(true),
 					setMessages: updateMessages,
+					appendMessages: appendMessages,
 					messages: messages,
 					provider: currentProvider,
 					providerConfig: currentProviderConfig,
@@ -1067,6 +1090,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 					developmentMode: developmentMode,
 					lastApiUsage: lastApiUsage,
 					apiCallHistory: apiCallHistory,
+					onApiCallComplete: onApiCallComplete,
 					sessionId: ensureCurrentSessionId(),
 				},
 				// Injected hook context must not reach the transcript — fall back to
@@ -1089,8 +1113,10 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			handleChatMessage,
 			addToChatQueue,
 			setLiveComponent,
+			setBtwPanel,
 			setIsToolExecuting,
 			updateMessages,
+			appendMessages,
 			messages,
 			currentProvider,
 			currentProviderConfig,
@@ -1102,6 +1128,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			developmentMode,
 			lastApiUsage,
 			apiCallHistory,
+			onApiCallComplete,
 			ensureCurrentSessionId,
 			clearMessages,
 			enterCheckpointLoadMode,
@@ -1113,6 +1140,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			setSessionName,
 			handleModelSelect,
 			client,
+			setDevelopmentMode,
 		],
 	);
 

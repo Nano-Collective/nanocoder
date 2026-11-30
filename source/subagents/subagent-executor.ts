@@ -15,7 +15,7 @@ import {
 import {getProjectContextPreferences} from '@/config/preferences';
 import {invalidArgumentsResult} from '@/hooks/chat-handler/utils/tool-filters';
 import {
-	appendRelevantProjectContextWithCount,
+	buildProjectContextSection,
 	type MemoryFinder,
 	type ProjectContextOptions,
 } from '@/memory/project-context';
@@ -44,6 +44,7 @@ import {
 	updateSubagentSessionMessages,
 	updateSubagentSessionStreaming,
 } from '@/services/subagent-session-store';
+import {formatWorkingDirectoriesContext} from '@/services/working-directories';
 import {resolveToolApproval} from '@/tools/approval-policy';
 import {
 	clearReadContentScope,
@@ -70,6 +71,7 @@ import type {
 } from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
 import {estimateTokens} from '@/utils/token-calculator';
+import {appendTurnContext} from '@/utils/turn-context';
 import {isGitPrCallAllowed, type TrustLevel} from '@/verify/trust-level';
 import {getSubagentLoader} from './subagent-loader.js';
 import type {
@@ -366,8 +368,10 @@ export class SubagentExecutor {
 				sessionDisabled,
 			);
 			const filteredTools = this.filterTools(config, mode, sessionDisabled);
-			const recalled = await appendRelevantProjectContextWithCount(
-				context.systemMessage,
+			// Recalled memories ride at the end of the task message rather than
+			// in the system prompt, keeping the subagent's system block
+			// byte-stable across its steps for KV-cache reuse (#1574).
+			const recalled = await buildProjectContextSection(
 				this.buildTaskPrompt(task),
 				this.memoryFinder,
 				{
@@ -377,8 +381,20 @@ export class SubagentExecutor {
 			);
 
 			const messages: Message[] = [
-				{role: 'system', content: recalled.systemPrompt},
-				...context.initialMessages,
+				{role: 'system', content: context.systemMessage},
+				// The task prompt is the first message, and the query the recall
+				// was made for, so the context belongs on it.
+				...context.initialMessages.map((message, index) =>
+					index === 0
+						? {
+								...message,
+								content: appendTurnContext(message.content, [
+									recalled.content,
+									formatWorkingDirectoriesContext(),
+								]),
+							}
+						: message,
+				),
 			];
 
 			// Get the client for this subagent — either a new one for a
@@ -848,6 +864,7 @@ export class SubagentExecutor {
 				}),
 				onModelResponse: response => {
 					if (onApiCallComplete && hasReportedUsage(response.usage)) {
+						const {baseURL} = client.getProviderConfig().config;
 						onApiCallComplete({
 							provider,
 							model,
@@ -860,6 +877,7 @@ export class SubagentExecutor {
 							...(response.usage.cacheWriteTokens !== undefined && {
 								cacheWriteTokens: response.usage.cacheWriteTokens,
 							}),
+							...(baseURL !== undefined && {baseURL}),
 							timestamp: Date.now(),
 						});
 					}

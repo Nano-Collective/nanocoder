@@ -15,6 +15,7 @@ import {
 	resolveEffectiveConfig,
 	selectOverrides,
 } from '@/config/effective-config';
+import {resolveActiveProfile, setCliProfile} from '@/config/profile';
 
 export interface ConfigCliResult {
 	exitCode: 0 | 1;
@@ -90,9 +91,11 @@ function renderLayerHeader(config: EffectiveConfig): string[] {
 		'Effective configuration',
 		`  working directory  ${config.cwd}`,
 		`  config directory   ${config.configDir}`,
-		'',
-		'Layers (lowest precedence first)',
 	];
+	if (config.activeProfile) {
+		lines.push(`  active profile     ${config.activeProfile}`);
+	}
+	lines.push('', 'Layers (lowest precedence first)');
 
 	const rows = config.layers.map(layer => {
 		const status = layer.error
@@ -156,11 +159,14 @@ function renderList(config: EffectiveConfig): string {
 function resolutionNote(entry: EffectiveConfigEntry): string {
 	switch (entry.rule) {
 		case 'block':
-			return `How this is decided: "${entry.block}" is taken as a whole block from one file — the project file first, then the global one. Anything that file leaves out uses the built-in default. It is not filled in from the other file.`;
+			if (entry.block === 'nanocoder.defaultMode') {
+				return 'How this is decided: the first valid mode wins — the active profile first, then the project file, then the global one.';
+			}
+			return `How this is decided: "${entry.block}" is taken as a whole block from one layer — the active profile (for agents.config.json), then the project file, then the global one. Anything that layer leaves out uses the built-in default. It is not filled in from the other layers.`;
 		case 'closest-file':
 			return 'How this is decided: preferences come from one file only — the project file if it exists, otherwise the global one. The other file is ignored completely.';
 		case 'merge-by-name':
-			return 'How this is decided: these are matched up by name. An environment variable wins, then the project file, then the global one. Only an entry with the same name gets replaced.';
+			return 'How this is decided: these are matched up by name. An environment variable wins, then the active profile, then the project file, then the global one. Only an entry with the same name gets replaced.';
 		case 'env':
 			return `How this is decided: the ${entry.origin} environment variable beats every config file for this setting.`;
 	}
@@ -313,8 +319,33 @@ export function runConfigCli(
 		};
 	}
 
+	const positional: string[] = [];
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		if (arg === '--profile') {
+			const value = args[i + 1];
+			if (value === undefined || value.startsWith('-')) {
+				return {exitCode: 1, output: '--profile requires a profile name.'};
+			}
+			setCliProfile(value);
+			i++;
+		} else if (arg.startsWith('--profile=')) {
+			setCliProfile(arg.slice('--profile='.length));
+		} else if (!arg.startsWith('-')) {
+			positional.push(arg);
+		}
+	}
+
+	try {
+		resolveActiveProfile(options?.cwd);
+	} catch (error) {
+		return {
+			exitCode: 1,
+			output: (error as Error).message,
+		};
+	}
+
 	const json = args.includes('--json');
-	const positional = args.filter(arg => !arg.startsWith('-'));
 	const config = resolveEffectiveConfig(options);
 
 	if (command === 'diff') {

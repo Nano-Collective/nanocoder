@@ -32,6 +32,7 @@ Run on your machine, typically no API key required.
 - [vLLM](vllm.md) - High-throughput serving engine
 - [LocalAI](localai.md) - OpenAI-compatible local API
 - [llama-swap](llama-swap.md) - Model multiplexer for llama.cpp
+- [Rapid-MLX](rapid-mlx.md) - High-performance Apple Silicon MLX inference server
 
 ## Cloud Providers (OpenAI-Compatible)
 
@@ -46,6 +47,10 @@ Hosted services using the OpenAI-compatible API format.
 - [GitHub Models](github-models.md) - AI models via GitHub's marketplace
 - [Poe](poe.md) - Access multiple AI models through Poe
 - [Atlas Cloud](atlas-cloud.md) - Aggregates 300+ models behind one OpenAI-compatible endpoint
+- [GMI Cloud](gmi-cloud.md) - Hosted text models through an OpenAI-compatible endpoint
+- [PopNow](popnow.md) - Chat models from multiple vendors behind one OpenAI-compatible endpoint
+- [Runcrate](runcrate.md) - Open models behind one OpenAI-compatible endpoint
+- [CloudGPU](cloudgpu.md) - OpenAI-compatible model API
 - [Z.ai](z-ai.md) - GLM models from Zhipu AI
 - [Z.ai Coding](z-ai-coding.md) - Z.ai coding subscription plan
 
@@ -181,7 +186,7 @@ API keys and other config values support environment variable substitution:
 
 - `$VAR_NAME` - simple variable reference
 - `${VAR_NAME}` - braced reference
-- `${VAR_NAME:-default}` - reference with default value
+- `${VAR_NAME:-default}` - reference with default value, used when `VAR_NAME` is unset or empty
 - `$$` - escape for a literal `$` (e.g. `pa$$WORD` or `$$VAR_NAME`)
 
 ```json

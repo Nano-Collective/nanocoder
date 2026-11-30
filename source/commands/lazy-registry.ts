@@ -20,6 +20,12 @@ import type {LazyCommand} from '@/types/commands';
 
 export const lazyCommands: LazyCommand[] = [
 	{
+		name: 'add-dir',
+		description:
+			'Add a trusted working directory (/add-dir [--read-only] <path>)',
+		load: () => import('@/commands/add-dir').then(m => m.addDirCommand),
+	},
+	{
 		name: 'help',
 		description: 'Show available commands',
 		load: () => import('@/commands/help').then(m => m.helpCommand),
@@ -28,6 +34,12 @@ export const lazyCommands: LazyCommand[] = [
 		name: 'exit',
 		description: 'Exit the application',
 		load: () => import('@/commands/exit').then(m => m.exitCommand),
+	},
+	{
+		name: 'btw',
+		description:
+			'Ask a quick side question without adding it to conversation history (/btw <question>)',
+		load: () => import('@/commands/btw').then(m => m.btwCommand),
 	},
 	{
 		name: 'clear',
@@ -49,7 +61,7 @@ export const lazyCommands: LazyCommand[] = [
 	{
 		name: 'context-max',
 		description:
-			'Set maximum context length for this session (e.g. /context-max 128k, --reset to clear)',
+			'Set maximum context length for this session (e.g. /context-max 128k or /context-max 1m, --reset to clear)',
 		load: () => import('@/commands/context-max').then(m => m.contextMaxCommand),
 	},
 	{
@@ -74,8 +86,7 @@ export const lazyCommands: LazyCommand[] = [
 	{
 		name: 'review',
 		description:
-			'Review a branch or PR diff for bugs, security issues, and style violations',
-		progressLabel: 'Reviewing code',
+			'Grounded, evidence-checked review of a branch, PR, commits, or working tree (`deep` for specialist finders, `quick` for one-shot, `activity` for details)',
 		echoInvocation: true,
 		load: () => import('@/commands/review').then(m => m.reviewCommand),
 	},
@@ -97,6 +108,12 @@ export const lazyCommands: LazyCommand[] = [
 		load: () => import('@/commands/model').then(m => m.modelCommand),
 	},
 	{
+		name: 'profile',
+		description:
+			'List or switch configuration profiles (/profile [name|--clear])',
+		load: () => import('@/commands/profile').then(m => m.profileCommand),
+	},
+	{
 		name: 'commands',
 		description:
 			'List custom commands. Subcommands: show <name>, create <name>',
@@ -110,7 +127,8 @@ export const lazyCommands: LazyCommand[] = [
 	},
 	{
 		name: 'mcp',
-		description: 'Show connected MCP servers and their tools',
+		description:
+			'Show connected MCP servers and their tools; "login"/"logout <server>" for OAuth servers',
 		load: () => import('@/commands/mcp').then(m => m.mcpCommand),
 	},
 	{
@@ -206,6 +224,12 @@ export const lazyCommands: LazyCommand[] = [
 		name: 'tasks',
 		description: 'Manage your task list',
 		load: () => import('@/commands/tasks').then(m => m.tasksCommand),
+	},
+	{
+		name: 'jobs',
+		description:
+			'List background bash jobs, read their output, or stop them (/jobs, /jobs <id>, /jobs kill <id>|all)',
+		load: () => import('@/commands/jobs').then(m => m.jobsCommand),
 	},
 	{
 		name: 'plans',

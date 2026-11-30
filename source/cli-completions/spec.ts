@@ -69,6 +69,11 @@ export const COMPLETION_SUBCOMMANDS: readonly CompletionSubcommand[] = [
 		description: 'Inspect storage (read-only; --format json for scripts)',
 	},
 	{
+		name: 'mcp',
+		description: 'Run Nanocoder as an MCP server over stdio',
+		children: ['serve'],
+	},
+	{
 		name: 'daemon',
 		description: 'Manage the per-project skill daemon',
 		children: ['start', 'stop', 'status', 'logs', 'install', 'uninstall'],
@@ -119,6 +124,24 @@ export const COMPLETION_SUBCOMMANDS: readonly CompletionSubcommand[] = [
 
 export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
 	{
+		name: 'add-dir',
+		takesValue: true,
+		valueName: 'path',
+		description: 'Add a trusted working directory (repeatable)',
+	},
+	{
+		name: 'add-dir-ro',
+		takesValue: true,
+		valueName: 'path',
+		description: 'Add a trusted read-only directory (repeatable)',
+	},
+	{
+		name: 'profile',
+		takesValue: true,
+		valueName: 'name',
+		description: 'Use a named configuration profile from agents.config.json',
+	},
+	{
 		name: 'provider',
 		takesValue: true,
 		valueName: 'provider',
@@ -136,7 +159,7 @@ export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
 		takesValue: true,
 		valueName: 'limit',
 		description:
-			'Set maximum context length in tokens (supports k/K suffix, e.g. 128k)',
+			'Set maximum context length in tokens (supports k/K and m/M suffixes, e.g. 128k or 1m)',
 	},
 	{
 		name: 'mode',
@@ -151,7 +174,8 @@ export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
 	{
 		name: 'trust-directory',
 		takesValue: false,
-		description: 'Skip the first-run directory trust prompt (run mode only)',
+		description:
+			'Skip the first-run directory trust prompt (run, review, daemon start)',
 	},
 	{
 		name: 'plain',
@@ -192,14 +216,22 @@ export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
 	{
 		name: 'json',
 		takesValue: false,
-		description: 'Output execution results as JSON (run mode only)',
+		description: 'Output execution results as JSON (run and review only)',
 	},
 	{
 		name: 'output-format',
 		takesValue: true,
 		valueName: 'format',
 		values: ['text', 'json'],
-		description: "Specify stdout format ('text' or 'json', run mode only)",
+		description:
+			"Specify stdout format ('text' or 'json', run and review only)",
+	},
+	{
+		name: 'json-schema',
+		takesValue: true,
+		valueName: 'file|json',
+		description:
+			'Validate the run answer against a JSON Schema (file or inline JSON)',
 	},
 	{
 		name: 'acp',
@@ -223,6 +255,11 @@ export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
 		short: 'c',
 		takesValue: false,
 		description: 'Resume the most recent session for this directory',
+	},
+	{
+		name: 'save-session',
+		takesValue: false,
+		description: 'Save this run session for later continuation',
 	},
 	{
 		name: 'resume',

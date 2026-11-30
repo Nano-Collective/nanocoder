@@ -27,6 +27,7 @@ type CommandHelpOverrides = Omit<CommandHelpDetails, 'category' | 'usage'> & {
 
 const CATEGORY_COMMANDS: Record<HelpCategory, readonly string[]> = {
 	'Session & Workflow': [
+		'btw',
 		'checkpoint',
 		'clear',
 		'compact',
@@ -34,6 +35,7 @@ const CATEGORY_COMMANDS: Record<HelpCategory, readonly string[]> = {
 		'copy',
 		'expand',
 		'export',
+		'jobs',
 		'plans',
 		'rename',
 		'resume',
@@ -46,6 +48,7 @@ const CATEGORY_COMMANDS: Record<HelpCategory, readonly string[]> = {
 		'init',
 		'login',
 		'model',
+		'profile',
 		'setup-config',
 		'settings',
 		'tune',
@@ -53,6 +56,7 @@ const CATEGORY_COMMANDS: Record<HelpCategory, readonly string[]> = {
 		'voice',
 	],
 	'Coding & Agent Tools': [
+		'add-dir',
 		'agents',
 		'commit',
 		'explorer',
@@ -82,6 +86,11 @@ const CATEGORY_COMMANDS: Record<HelpCategory, readonly string[]> = {
 };
 
 const COMMAND_HELP_OVERRIDES: Record<string, CommandHelpOverrides> = {
+	'add-dir': {
+		usage: '/add-dir [--read-only] <path>',
+		options: ['--read-only'],
+		examples: ['/add-dir ../shared', '/add-dir --read-only ../docs'],
+	},
 	agents: {
 		usage: '/agents [show <name>|copy <name>|create <name>]',
 		options: ['show <name>', 'copy <name>', 'create <name>'],
@@ -126,6 +135,10 @@ const COMMAND_HELP_OVERRIDES: Record<string, CommandHelpOverrides> = {
 			'/checkpoint load before-refactor',
 		],
 	},
+	btw: {
+		usage: '/btw <question>',
+		examples: ['/btw what does this flag do?'],
+	},
 	clear: {
 		usage: '/clear',
 		examples: ['/clear'],
@@ -167,7 +180,12 @@ const COMMAND_HELP_OVERRIDES: Record<string, CommandHelpOverrides> = {
 	'context-max': {
 		usage: '/context-max [length]|--reset',
 		options: ['--reset'],
-		examples: ['/context-max', '/context-max 128k', '/context-max --reset'],
+		examples: [
+			'/context-max',
+			'/context-max 128k',
+			'/context-max 1m',
+			'/context-max --reset',
+		],
 	},
 	copy: {
 		usage: '/copy [code]',
@@ -193,6 +211,16 @@ const COMMAND_HELP_OVERRIDES: Record<string, CommandHelpOverrides> = {
 		options: ['--preset <react|nextjs|rust>', '--force', '--lean'],
 		examples: ['/init', '/init --preset react', '/init --force --lean'],
 	},
+	jobs: {
+		usage: '/jobs [id|kill <id>|kill all]',
+		options: ['id', 'kill <id>', 'kill all'],
+		examples: [
+			'/jobs',
+			'/jobs 3f2a1b9c',
+			'/jobs kill 3f2a1b9c',
+			'/jobs kill all',
+		],
+	},
 	login: {
 		usage: '/login <codex|copilot> [provider name]',
 		options: ['codex [provider name]', 'copilot [provider name]'],
@@ -202,6 +230,16 @@ const COMMAND_HELP_OVERRIDES: Record<string, CommandHelpOverrides> = {
 		usage: '/model [browse]',
 		options: ['browse'],
 		examples: ['/model', '/model browse'],
+	},
+	profile: {
+		usage: '/profile [name|--clear]',
+		options: ['--clear'],
+		examples: [
+			'/profile',
+			'/profile fast',
+			'/profile review',
+			'/profile --clear',
+		],
 	},
 	memory: {
 		usage:

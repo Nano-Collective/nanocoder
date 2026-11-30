@@ -1,6 +1,13 @@
 import {Box, Text, useFocus, useInput} from 'ink';
 import Spinner from 'ink-spinner';
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {
+	type Ref,
+	useCallback,
+	useEffect,
+	useImperativeHandle,
+	useRef,
+	useState,
+} from 'react';
 import {AttachmentPills} from '@/components/composer/attachment-pills';
 import {CommandCompletionList} from '@/components/composer/command-completion-list';
 import {FileMentionList} from '@/components/composer/file-mention-list';
@@ -19,10 +26,8 @@ import {useQueuedMessageSelection} from '@/components/composer/useQueuedMessageS
 import {useReverseSearch} from '@/components/composer/useReverseSearch';
 import {useShortcutsOverlay} from '@/components/composer/useShortcutsOverlay';
 import {StatusBar, type VoiceIndicatorInfo} from '@/components/status-bar';
-import TextInput, {
-	type TextInputHandle,
-	useRawInput,
-} from '@/components/text-input';
+import TextInput, {type TextInputHandle} from '@/components/text-input';
+import {useBackgroundJobCount} from '@/hooks/useBackgroundJobCount';
 import {useInputState} from '@/hooks/useInputState';
 import {useResponsiveTerminal, useTerminalRows} from '@/hooks/useTerminalWidth';
 import {useTheme} from '@/hooks/useTheme';
@@ -65,7 +70,16 @@ interface MentionWarning {
 	text: string;
 }
 
+/** Lets the app's Ctrl+C / Ctrl+D handler read and clear the prompt. */
+export type ComposerHandle = {
+	/** Leaves reverse search, or clears the typed text undoably. False if empty. */
+	clearDraft: () => boolean;
+	/** No typed text and no image attachments. */
+	isEmpty: () => boolean;
+};
+
 interface ChatProps {
+	ref?: Ref<ComposerHandle>;
 	onSubmit?: (
 		message: string,
 		displayValue: string,
@@ -120,6 +134,7 @@ interface ChatProps {
 }
 
 export default function UserInput({
+	ref,
 	onSubmit,
 	onQueueMessage,
 	queuedMessages = [],
@@ -156,6 +171,7 @@ export default function UserInput({
 	const {isFocused, focus} = useFocus({autoFocus: !disabled, id: 'user-input'});
 	const effectiveFocus = forceFocus || isFocused;
 	const {colors} = useTheme();
+	const backgroundJobCount = useBackgroundJobCount();
 	const inputState = useInputState();
 	const uiState = useUIStateContext();
 	const {isNarrow, actualWidth, truncate} = useResponsiveTerminal();
@@ -493,6 +509,28 @@ export default function UserInput({
 		updateMentionWarning,
 	]);
 
+	// Ctrl+C clears only the typed text, as one undoable edit, so Ctrl+Z
+	// brings back exactly what it cleared. Attachments and the editor pill
+	// stay (Esc Esc clears those).
+	useImperativeHandle(ref, () => ({
+		clearDraft: () => {
+			// Like readline, Ctrl+C first leaves reverse search, as Esc does.
+			if (reverseSearch.isActive) {
+				const {restore} = reverseSearch.cancel();
+				if (restore) setInputState(restore);
+				setTextInputKey(prev => prev + 1);
+				return true;
+			}
+			if (!currentStateRef.current.displayValue) return false;
+			resetInput(true);
+			setShowClearMessage(false);
+			return true;
+		},
+		// An image-only draft is not empty: Ctrl+D must not exit and lose it.
+		isEmpty: () =>
+			!currentStateRef.current.displayValue && attachments.length === 0,
+	}));
+
 	// Handle escape key logic
 	const handleEscape = useCallback(() => {
 		if (commands.isOpen) {
@@ -565,8 +603,6 @@ export default function UserInput({
 			updateMentionWarning(null);
 		}
 	}, [currentState.displayValue, updateMentionWarning]);
-
-	const rawInputRef = useRawInput();
 
 	useInput((inputChar, key) => {
 		// Ink's App resets the active focus id on every Escape, and TextInput only
@@ -747,7 +783,7 @@ export default function UserInput({
 		// offset, so the newline lands where the caret is. Bail out here before
 		// any of the Enter handling below, since ESC+CR and the kitty CSI-u
 		// encoding of Shift+Enter both arrive with `key.return` set.
-		if (isNewlineKey(inputChar, key, rawInputRef.current)) {
+		if (isNewlineKey(inputChar, key)) {
 			return;
 		}
 
@@ -833,6 +869,7 @@ export default function UserInput({
 					taskInfo={taskInfo}
 					isSaving={isSaving}
 					voice={voice}
+					backgroundJobCount={backgroundJobCount}
 				/>
 			</Box>
 		);
@@ -972,6 +1009,7 @@ export default function UserInput({
 					taskInfo={taskInfo}
 					isSaving={isSaving}
 					voice={voice}
+					backgroundJobCount={backgroundJobCount}
 				/>
 			</Box>
 		</>

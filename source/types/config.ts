@@ -1,3 +1,4 @@
+import type {WorkingDirectory} from '@/services/working-directories';
 import type {DevelopmentMode} from '@/types/core';
 import type {FirewallConfig} from '@/types/firewall';
 import type {NanocoderShape, ThemePreset, TitleShape} from '@/types/ui';
@@ -343,7 +344,12 @@ export interface ModeProviderConfig {
 // ---------------------------------------------------------------------------
 
 /** Valid default mode values for agents.config.json. */
-export type DiskDefaultMode = 'normal' | 'auto-accept' | 'yolo' | 'plan';
+export type DiskDefaultMode =
+	| 'normal'
+	| 'auto-accept'
+	| 'yolo'
+	| 'plan'
+	| 'architect';
 
 /**
  * Per-mode provider/model overrides keyed by mode name (e.g. use a fast
@@ -365,6 +371,8 @@ export type DiskModeProviders = Partial<
  * @internal
  */
 export interface DiskNanocoderConfig {
+	/** Additional file-access roots. Relative paths resolve against the primary project. */
+	additionalDirectories?: (string | WorkingDirectory)[];
 	/** AI provider configurations (all OpenAI-compatible). */
 	providers?: ProviderConfig[];
 	/** Default conversation mode when none is specified. */
@@ -429,6 +437,8 @@ export interface DiskNanocoderConfig {
 	sandbox?: boolean;
 	/** Commit each successful agent file edit (only that file) with a generated Conventional Commit message. Off by default. */
 	autoCommit?: boolean;
+	/** Add a snapshot of the git repository (branch, upstream, status, recent commits) to the system prompt at session start. On by default; never added under the nano tool profile. */
+	gitContext?: boolean;
 	/** Negative-space mutation firewall. Off by default. */
 	firewall?: Partial<FirewallConfig>;
 	/**
@@ -437,6 +447,46 @@ export interface DiskNanocoderConfig {
 	 * edit, or "auto"). Read by `loadVerifyConfig()`.
 	 */
 	verify?: VerifyConfig;
+	/** Name of the default profile to use when none is explicitly specified. */
+	defaultProfile?: string;
+	/** Named configuration profiles that bundle provider, model, mode, and section overrides. */
+	profiles?: DiskProfilesConfig;
+}
+
+/**
+ * Map of profile name to profile configuration.
+ */
+export interface DiskProfilesConfig {
+	[profileName: string]: DiskProfileConfig;
+}
+
+/**
+ * Configuration overrides applied by a named profile.
+ * Can override provider, model, mode, and any nanocoder.* section.
+ */
+export interface DiskProfileConfig
+	extends Partial<Omit<DiskNanocoderConfig, 'profiles' | 'defaultProfile'>> {
+	/** Active provider to use for this profile. */
+	provider?: string;
+	/** Model name to use for this profile. */
+	model?: string;
+	/** Starting development mode. Takes precedence over the profile's defaultMode. */
+	mode?: DiskDefaultMode;
+	/** MCP servers to merge when this profile is active, keyed by server name. */
+	mcpServers?: DiskMCPServersConfig;
+}
+
+interface DiskMCPServersConfig {
+	[serverName: string]: DiskMCPServerConfig;
+}
+
+interface DiskMCPServerConfig
+	extends Omit<
+		MCPServerConfig,
+		'name' | 'transport' | 'source' | 'rawEnv' | 'rawHeaders'
+	> {
+	/** Defaults to stdio when omitted. */
+	transport?: MCPServerConfig['transport'];
 }
 
 /**
@@ -459,6 +509,7 @@ export interface DiskConfig {
 }
 
 export interface AppConfig {
+	additionalDirectories?: WorkingDirectory[];
 	// Providers array structure - all OpenAI compatible
 	providers?: ProviderConfig[];
 
@@ -561,6 +612,9 @@ export interface AppConfig {
 	// Commit each successful agent file edit, one commit per edited file.
 	autoCommit?: boolean;
 
+	// Git snapshot (branch, status, recent commits) in the system prompt.
+	gitContext?: boolean;
+
 	// Agent-loop retry limits (interactive conversation loop)
 	retries?: RetryLimitsConfig;
 
@@ -595,7 +649,7 @@ export interface MCPServerConfig {
 	tags?: string[];
 	enabled?: boolean;
 	// Optional source information for display purposes
-	source?: 'project' | 'global' | 'env';
+	source?: 'project' | 'global' | 'env' | 'profile';
 	// Pre-substitution credentials for validateMCPConfigSecurity. Env-var
 	// references are expanded before runtime use, so the scanner must read
 	// these raw copies or every $API_KEY looks hardcoded.
@@ -786,6 +840,7 @@ export interface UiPreferences {
 }
 
 export interface UserPreferences {
+	clipboardMode?: 'auto' | 'system' | 'osc52';
 	lastProvider?: string;
 	lastModel?: string;
 	providerModels?: {
@@ -877,6 +932,18 @@ export interface UserPreferences {
 	 * Also switchable per-run with --mouse / --no-mouse flags.
 	 */
 	mouseReporting?: boolean;
+	/**
+	 * How the kitty keyboard protocol is negotiated at startup, which is what
+	 * makes Shift+Enter distinguishable from Enter in terminals that implement
+	 * it (kitty, WezTerm, Ghostty, foot, recent VS Code). 'auto' (default):
+	 * query the terminal and enable the protocol only on an affirmative reply.
+	 * 'enabled': switch the protocol on without asking — for a terminal that
+	 * supports it but whose reply is lost across a transport (ssh, a
+	 * container pty) that eats or echoes the query. 'disabled': never touch
+	 * the protocol, for terminals or transports that print the query bytes
+	 * instead of swallowing them.
+	 */
+	kittyKeyboardMode?: 'auto' | 'enabled' | 'disabled';
 	/**
 	 * "Boring" output mode. false (default): playful touches stay, e.g. the
 	 * "Worked for a plucky 12s." completion note. true: progress text is

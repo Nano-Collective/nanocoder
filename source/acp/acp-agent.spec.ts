@@ -4,6 +4,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	writeFileSync,
 } from 'node:fs';
@@ -11,6 +12,10 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
 import type {McpServer} from '@agentclientprotocol/sdk';
+import {RequestError} from '@agentclientprotocol/sdk';
+import {ACP_TRUST_REQUIRED_ERROR_CODE} from '@/acp/acp-capabilities';
+import {runInSessionContext} from '@/services/session-context';
+import {getWorkingRoots, setCliDirectories} from '@/services/working-directories';
 import {artifactManager} from '@/artifacts/artifact-manager';
 import {AcpAgent} from '@/acp/acp-agent';
 import type {AcpInitContext} from '@/acp/acp-types';
@@ -31,6 +36,7 @@ import {PlanStore} from '@/plans/storage';
 import {readFileTool} from '@/tools/read-file';
 import {ToolManager} from '@/tools/tool-manager';
 import type {Message} from '@/types/core';
+import {appendTurnContext} from '@/utils/turn-context';
 import {
 	clearReadTracker,
 	matchReadContent,
@@ -2089,6 +2095,46 @@ test.serial(
 );
 
 test.serial(
+	'AcpAgent - a save over an unreadable session file keeps the pin, createdAt and title from the index',
+	async t => {
+		const {agent} = createAgent();
+		await sessionManager.initialize();
+
+		const session = await agent.newSession({cwd: '/tmp'});
+		await agent.prompt({
+			sessionId: session.sessionId,
+			prompt: [{type: 'text', text: 'Hello!'}],
+		});
+		await agent.extMethod('renameSession', {
+			sessionId: session.sessionId,
+			title: 'Kept title',
+		});
+		await agent.extMethod('_nanocoder/pinSession', {
+			sessionId: session.sessionId,
+			pinned: true,
+		});
+		const {createdAt} = (await sessionManager.listSessions()).find(
+			s => s.id === session.sessionId,
+		)!;
+
+		writeFileSync(
+			join(sessionManager['sessionsDir'], `${session.sessionId}.json`),
+			'{"truncated":',
+		);
+		await agent.prompt({
+			sessionId: session.sessionId,
+			prompt: [{type: 'text', text: 'Follow-up message'}],
+		});
+
+		const persisted = await sessionManager.readSession(session.sessionId);
+		t.true(persisted!.pinned);
+		t.is(persisted!.createdAt, createdAt);
+		t.is(persisted!.title, 'Kept title');
+		t.true(persisted!.titleManuallySet);
+	},
+);
+
+test.serial(
 	'AcpAgent.extMethod - pinSession marks a session, session/list reports it, and it survives prompts and renames',
 	async t => {
 		const {agent} = createAgent();
@@ -2555,12 +2601,14 @@ test('AcpAgent.prompt - recalls relevant project memories scoped to the session 
 	});
 
 	const capturedSystemPrompts: string[] = [];
+	const capturedUserMessages: string[] = [];
 	const conn = createMockConn();
 	const initContext = createMockInitContext();
 	initContext.client = {
 		...initContext.client,
 		chat: async (messages: Array<{content: string}>) => {
 			capturedSystemPrompts.push(messages[0]?.content ?? '');
+			capturedUserMessages.push(messages.at(-1)?.content ?? '');
 			return {choices: [{message: {content: 'Test response'}}]};
 		},
 	} as any;
@@ -2576,9 +2624,13 @@ test('AcpAgent.prompt - recalls relevant project memories scoped to the session 
 		prompt: [{type: 'text', text: 'unrelated question about docs'}],
 	});
 
-	t.true(capturedSystemPrompts[0]?.includes('## Project Context'));
-	t.true(capturedSystemPrompts[0]?.includes('Auth uses Clerk'));
-	t.false(capturedSystemPrompts[1]?.includes('## Project Context'));
+	// The recall rides in the user turn, so the system prompt is byte-identical
+	// across turns and the cached prefix survives (#1574).
+	t.is(capturedSystemPrompts[0], capturedSystemPrompts[1]);
+	t.false(capturedSystemPrompts[0]?.includes('## Project Context'));
+	t.true(capturedUserMessages[0]?.includes('## Project Context'));
+	t.true(capturedUserMessages[0]?.includes('Auth uses Clerk'));
+	t.false(capturedUserMessages[1]?.includes('## Project Context'));
 });
 
 test('AcpAgent.prompt - injects the active plan graph from the session cwd', async t => {
@@ -2689,6 +2741,34 @@ test('AcpAgent.extMethod - retryTurn uses an exact prompt match and never picks 
 	t.true(result.ok);
 	t.is(session.messages.length, 2);
 	t.is(session.messages[1].content, 'r1');
+});
+
+test('AcpAgent.extMethod - retryTurn matches a turn carrying per-turn context', async t => {
+	const {agent} = createAgent();
+	const created = await agent.newSession({cwd: '/tmp', mcpServers: []});
+	const session = (agent as any).sessions.get(created.sessionId);
+	session.messages = [
+		{
+			role: 'user',
+			content: appendTurnContext('first prompt', [
+				'## Project Context\n\n```\n- Auth uses Clerk.\n```',
+			]),
+		},
+		{role: 'assistant', content: 'r1'},
+		{role: 'user', content: appendTurnContext('second prompt', [])},
+		{role: 'assistant', content: 'r2'},
+	];
+
+	// The client only ever saw "first prompt", so retrying it must truncate at
+	// that turn. Without stripping the context block the exact match misses and
+	// the fallback retries the LAST user turn, losing the wrong messages.
+	const result = await agent.extMethod('retryTurn', {
+		sessionId: created.sessionId,
+		promptText: 'first prompt',
+	});
+
+	t.true(result.ok);
+	t.is(session.messages.length, 0);
 });
 
 test('AcpAgent.extMethod - retryTurn drops timeline checkpoints from the retried turn', async t => {
@@ -3013,6 +3093,70 @@ test('AcpAgent - sessions start in the init context mode on new, load and resume
 		t.is(resumed.modes?.currentModeId, 'normal');
 	} finally {
 		await agent.deleteSession({sessionId: created.sessionId});
+	}
+});
+
+/** A project folder whose agents.config.json sets `nanocoder.defaultMode`. */
+const projectWithDefaultMode = (defaultMode: string): string => {
+	const dir = join(tmpdir(), `nanocoder-acp-mode-${randomUUID()}`);
+	mkdirSync(dir, {recursive: true});
+	writeFileSync(
+		join(dir, 'agents.config.json'),
+		JSON.stringify({nanocoder: {defaultMode}}),
+	);
+	return dir;
+};
+
+test.serial("AcpAgent - sessions start in the project's defaultMode on new, load and resume", async t => {
+	const projectDir = projectWithDefaultMode('plan');
+	const agent = new AcpAgent(createMockInitContext(), createMockConn());
+	const created = await agent.newSession({cwd: projectDir});
+
+	try {
+		await agent.prompt({
+			sessionId: created.sessionId,
+			prompt: [{type: 'text', text: 'Persist this session.'}],
+		});
+		const restarted = new AcpAgent(createMockInitContext(), createMockConn());
+		const params = {sessionId: created.sessionId, cwd: projectDir};
+		const loaded = await restarted.loadSession({...params, mcpServers: []});
+		const resumed = await restarted.resumeSession(params);
+
+		t.is(created.modes?.currentModeId, 'plan');
+		t.is(loaded.modes?.currentModeId, 'plan');
+		t.is(resumed.modes?.currentModeId, 'plan');
+	} finally {
+		await agent.deleteSession({sessionId: created.sessionId});
+		rmSync(projectDir, {recursive: true, force: true});
+	}
+});
+
+test.serial('AcpAgent - a --mode flag outranks the project defaultMode', async t => {
+	const projectDir = projectWithDefaultMode('plan');
+	const agent = new AcpAgent(
+		{...createMockInitContext(), initialMode: 'yolo'},
+		createMockConn(),
+	);
+	const created = await agent.newSession({cwd: projectDir});
+
+	try {
+		t.is(created.modes?.currentModeId, 'yolo');
+	} finally {
+		await agent.deleteSession({sessionId: created.sessionId});
+		rmSync(projectDir, {recursive: true, force: true});
+	}
+});
+
+test.serial('AcpAgent - an unknown project defaultMode falls back to auto-accept', async t => {
+	const projectDir = projectWithDefaultMode('smurf');
+	const agent = new AcpAgent(createMockInitContext(), createMockConn());
+	const created = await agent.newSession({cwd: projectDir});
+
+	try {
+		t.is(created.modes?.currentModeId, 'auto-accept');
+	} finally {
+		await agent.deleteSession({sessionId: created.sessionId});
+		rmSync(projectDir, {recursive: true, force: true});
 	}
 });
 
@@ -3884,3 +4028,62 @@ test.serial('AcpAgent - a session in another project starts on that project\'s p
 		}
 	});
 });
+
+for (const source of ['config', 'cli'] as const) {
+	for (const operation of ['new', 'load', 'resume'] as const) {
+		test.serial(
+			`AcpAgent - ${operation} reports trust errors and honors the bypass for ${source} additional directories`,
+			async t => {
+				const launch = realpathSync(freshDir('additional-launch'));
+				const additional = realpathSync(freshDir('additional-untrusted'));
+				const writer = trustAgent(launch);
+				let reader: AcpAgent | undefined;
+				try {
+					const {sessionId} = await writer.newSession({cwd: launch});
+					await writer.prompt({
+						sessionId,
+						prompt: [{type: 'text', text: 'hi'}],
+					});
+					if (source === 'config') {
+						writeFileSync(
+							join(launch, 'agents.config.json'),
+							JSON.stringify({
+								nanocoder: {additionalDirectories: [{path: additional}]},
+							}),
+						);
+					} else {
+						setCliDirectories([{path: additional}]);
+					}
+					const context = createMockInitContext();
+					context.launchDirectory = launch;
+					reader = new AcpAgent(context, createMockConn());
+					const open = () =>
+						operation === 'new'
+							? reader!.newSession({cwd: launch})
+							: operation === 'load'
+								? reader!.loadSession({sessionId, cwd: launch, mcpServers: []})
+								: reader!.resumeSession({sessionId, cwd: launch});
+					const error = await t.throwsAsync(open(), {instanceOf: RequestError});
+					t.is((error as RequestError).code, ACP_TRUST_REQUIRED_ERROR_CODE);
+					t.deepEqual((error as RequestError).data, {
+						'nanocoder/trustRequired': {cwd: additional, status: 'not-trusted'},
+					});
+					context.trustDirectory = true;
+					const result = await open();
+					const openedId = 'sessionId' in result ? result.sessionId : sessionId;
+					const session = (reader as any).sessions.get(openedId);
+					t.deepEqual(runInSessionContext(session.context, getWorkingRoots), [
+						launch,
+						additional,
+					]);
+				} finally {
+					setCliDirectories([]);
+					await reader?.endAllSessions();
+					await writer.endAllSessions();
+					rmSync(launch, {recursive: true, force: true});
+					rmSync(additional, {recursive: true, force: true});
+				}
+			},
+		);
+	}
+}
