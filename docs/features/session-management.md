@@ -26,11 +26,11 @@ In the selector, start typing to filter sessions by title; Backspace edits the f
 ## Deleting or Pinning a Session
 
 ```bash
-/resume delete <id|n>   # delete a session by ID or list index
-/resume pin <id|n>      # toggle a session's pin
+/resume delete <id|n> [--force]   # delete a session by ID or list index
+/resume pin <id|n>                # toggle a session's pin
 ```
 
-Both accept the same `last` / ID / index targets and the `--all` flag as `/resume`. Deleting removes the saved conversation and its artifacts immediately, even when the session is pinned; deleting the current session clears the conversation as `/clear` does. Pinning exempts a session from retention without changing your configuration.
+Both accept the same `last` / ID / index targets and the `--all` flag as `/resume`. Deleting removes the saved conversation and its artifacts immediately, even when the session is pinned; deleting the current session clears the conversation as `/clear` does. The slash form refuses to delete the current session unless you pass `--force`, because `last` usually resolves to it; the selector's Ctrl+D confirmation is the safer choice. Pinning exempts a session from retention without changing your configuration.
 
 ### From the Command Line
 

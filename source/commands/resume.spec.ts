@@ -32,7 +32,11 @@ interface Calls {
 	pinned: Array<[string, boolean]>;
 }
 
-function makeContext(argText: string, calls: Calls): CommandContext {
+function makeContext(
+	argText: string,
+	calls: Calls,
+	currentSessionId?: string | null,
+): CommandContext {
 	const args = argText ? argText.split(/\s+/) : [];
 	return {
 		args,
@@ -56,6 +60,7 @@ function makeContext(argText: string, calls: Calls): CommandContext {
 		setIsToolExecuting: () => {},
 		clearMessages: async () => {},
 		notifyCleared: () => {},
+		currentSessionId,
 		renameSession: () => {},
 		showStatus: () => {},
 		enterModelSelectionMode: () => {},
@@ -103,6 +108,35 @@ test.serial('/resume delete <index> deletes the session without resuming it', as
 		await resumeCommand.run(makeContext('delete 1', calls));
 		t.deepEqual(calls.deleted, [sessionId]);
 		t.deepEqual(calls.resumed, []);
+		t.deepEqual(calls.queue.length, 1, 'reports the deletion in chat');
+	} finally {
+		restore();
+	}
+});
+
+test.serial('/resume delete last refuses to delete the live session', async t => {
+	const calls = makeCalls();
+	const restore = stubManager(metadata, calls);
+	try {
+		await resumeCommand.run(
+			makeContext('delete last', calls, sessionId),
+		);
+		t.deepEqual(calls.deleted, []);
+		t.deepEqual(calls.resumed, []);
+		t.is(calls.queue.length, 1, 'explains why the deletion was refused');
+	} finally {
+		restore();
+	}
+});
+
+test.serial('/resume delete last --force deletes the live session', async t => {
+	const calls = makeCalls();
+	const restore = stubManager(metadata, calls);
+	try {
+		await resumeCommand.run(
+			makeContext('delete last --force', calls, sessionId),
+		);
+		t.deepEqual(calls.deleted, [sessionId]);
 		t.deepEqual(calls.queue.length, 1, 'reports the deletion in chat');
 	} finally {
 		restore();

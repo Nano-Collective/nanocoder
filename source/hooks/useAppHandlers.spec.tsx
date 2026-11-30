@@ -32,6 +32,7 @@ import {
 import {resetPreferencesCache} from '@/config/preferences';
 import type {Session} from '@/session/session-manager';
 import {sessionManager} from '@/session/session-manager';
+import {bashExecutor} from '@/services/bash-executor';
 import {readFileTool} from '@/tools/read-file';
 import {clearReadTracker} from '@/tools/runtime/read-tracker';
 import {writeFileSync} from 'fs';
@@ -69,6 +70,7 @@ interface ProbeOverrides {
 		filesMissing: string[];
 	} | null;
 	handleModelSelect?: () => Promise<boolean>;
+	cancelSessionAutosave?: () => Promise<void>;
 }
 
 let captured: AppHandlers | null = null;
@@ -122,6 +124,7 @@ function makeProps(overrides: ProbeOverrides) {
 	const handleChatMessage = spy<[string, (string | undefined)?]>();
 	const dismissActiveEditor = spy<[]>();
 	const handleModelSelect = spy<[string, string, boolean?, Message[]?]>();
+	const cancelSessionAutosave = spy<[]>();
 
 	const baseProps = {
 		messages: overrides.messages ?? [],
@@ -141,6 +144,11 @@ function makeProps(overrides: ProbeOverrides) {
 		currentSessionId: '11111111-1111-4111-8111-111111111111',
 		ensureCurrentSessionId: () =>
 			'11111111-1111-4111-8111-111111111111',
+		cancelSessionAutosave:
+			overrides.cancelSessionAutosave ??
+			(async () => {
+				cancelSessionAutosave();
+			}),
 		updateMessages,
 		setIsCancelling,
 		setDevelopmentMode,
@@ -205,6 +213,7 @@ function makeProps(overrides: ProbeOverrides) {
 			handleModelSelect,
 			handleChatMessage,
 			setArchitectReviewState,
+			cancelSessionAutosave,
 		},
 	};
 }
@@ -617,24 +626,35 @@ test('handleSessionCancel clears active mode', t => {
 	t.deepEqual(spies.setActiveMode.calls, [[null]]);
 });
 
-test.serial('deleteSession on the current session clears the conversation', async t => {
+test.serial('deleteSession on the current session cancels autosave before deleting', async t => {
 	const {initialize, deleteSession} = sessionManager;
-	const deleted: string[] = [];
+	const {stopSessionJobs} = bashExecutor;
+	const events: string[] = [];
 	sessionManager.initialize = async () => {};
 	sessionManager.deleteSession = async id => {
-		deleted.push(id);
+		events.push(`delete:${id}`);
+	};
+	bashExecutor.stopSessionJobs = async () => {
+		events.push('stop-jobs');
 	};
 	try {
-		const {handlers, spies} = setup();
+		const {handlers, spies} = setup({
+			cancelSessionAutosave: async () => {
+				events.push('cancel-autosave');
+			},
+		});
 		const id = '11111111-1111-4111-8111-111111111111';
 
 		await handlers.deleteSession(id);
 
-		t.deepEqual(deleted, [id]);
+		// Autosave is drained before the unlink, and jobs are stopped only
+		// once, by clearMessages (not again by deleteSession).
+		t.deepEqual(events, ['cancel-autosave', `delete:${id}`, 'stop-jobs']);
 		t.deepEqual(spies.setCurrentSessionId.calls, [[null]]);
 		t.deepEqual(spies.setActiveMode.calls, [[null]]);
 	} finally {
 		Object.assign(sessionManager, {initialize, deleteSession});
+		Object.assign(bashExecutor, {stopSessionJobs});
 	}
 });
 

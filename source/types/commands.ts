@@ -96,6 +96,9 @@ export interface CommandContext {
 	/** Give the live component the keyboard instead of the chat composer. */
 	setLiveComponentCapturesInput: (value: boolean) => void;
 	setIsToolExecuting: (value: boolean) => void;
+	/** The live session id, where the app has one. Session actions use it to
+	 * distinguish the current conversation from other saved sessions. */
+	currentSessionId?: string | null;
 	/** Clear the transcript, the model context and per-conversation caches. */
 	clearMessages: () => Promise<void>;
 	/** Tell the app a conversation was cleared (remounts the transcript). */

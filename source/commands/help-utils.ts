@@ -268,13 +268,22 @@ const COMMAND_HELP_OVERRIDES: Record<string, CommandHelpOverrides> = {
 		examples: ['/repomap --tokens 8000'],
 	},
 	resume: {
-		usage: '/resume [last|<id>|<n>|delete <id|n>|pin <id|n>] [--all]',
-		options: ['last', '<id>', '<n>', 'delete <id|n>', 'pin <id|n>', '--all'],
+		usage: '/resume [last|<id>|<n>|delete <id|n>|pin <id|n>] [--all] [--force]',
+		options: [
+			'last',
+			'<id>',
+			'<n>',
+			'delete <id|n>',
+			'pin <id|n>',
+			'--all',
+			'--force (delete the current session without the selector confirmation)',
+		],
 		examples: [
 			'/resume',
 			'/resume last',
 			'/resume delete 2',
 			'/resume pin <id>',
+			'/resume delete last --force',
 		],
 	},
 	review: {

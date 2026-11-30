@@ -7,13 +7,15 @@ import {formatError} from '@/utils/error-formatter';
 /**
  * `/resume delete <id|index>` and `/resume pin <id|index>`. Both resolve the
  * target exactly like resuming does (including `--all`), but neither switches
- * the live conversation.
+ * the live conversation. Deleting the live session needs `--force`: `last`
+ * usually resolves to it, so an unguarded typo would wipe the conversation.
  */
 async function runSessionAction(
 	context: CommandContext,
 	action: 'delete' | 'pin',
 	target: string | undefined,
 	showAll: boolean,
+	force: boolean,
 ): Promise<void> {
 	const {addToChatQueue, deleteSession, setSessionPinned} = context;
 	if (!target) {
@@ -44,6 +46,19 @@ async function runSessionAction(
 		}
 
 		if (action === 'delete') {
+			if (
+				!force &&
+				context.currentSessionId &&
+				context.currentSessionId === result.session.id
+			) {
+				addToChatQueue(
+					errorMsg(
+						'Refusing to delete the current session. Use /resume and Ctrl+D to confirm, or pass --force.',
+						'resume-error',
+					),
+				);
+				return;
+			}
 			await deleteSession(result.session.id);
 			addToChatQueue(
 				infoMsg(`Deleted session: ${result.session.title}`, 'resume-info'),
@@ -93,7 +108,8 @@ export const resumeCommand: StatefulCommand = {
 		const trimmed = context.argText.trim();
 		const rawArgs = trimmed ? trimmed.split(/\s+/) : [];
 		const showAll = rawArgs.includes('--all');
-		const args = rawArgs.filter(a => a !== '--all');
+		const force = rawArgs.includes('--force');
+		const args = rawArgs.filter(a => a !== '--all' && a !== '--force');
 
 		try {
 			await sessionManager.initialize();
@@ -113,7 +129,7 @@ export const resumeCommand: StatefulCommand = {
 		}
 
 		if (args[0] === 'delete' || args[0] === 'pin') {
-			await runSessionAction(context, args[0], args[1], showAll);
+			await runSessionAction(context, args[0], args[1], showAll, force);
 			return 'done';
 		}
 

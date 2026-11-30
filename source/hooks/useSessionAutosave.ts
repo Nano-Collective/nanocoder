@@ -404,6 +404,18 @@ export function useSessionAutosave({
 		return () => manager.unregister(SHUTDOWN_HANDLER_NAME);
 	}, [flush]);
 
+	// Stop pending autosave work. Deleting the live session must first cancel
+	// its debounced save and wait for any save already running: otherwise the
+	// save can unlink-find no file and recreate the session under the same id,
+	// or fire after the transcript clears and save it under a new id.
+	const cancelPending = useCallback(async () => {
+		if (timeoutRef.current) {
+			clearTimeout(timeoutRef.current);
+			timeoutRef.current = null;
+		}
+		await saveChainRef.current;
+	}, []);
+
 	// Persist a /rename now. With no messages yet it stays pending and
 	// names the session when the first save creates it.
 	const renameSession = useCallback(
@@ -416,5 +428,5 @@ export function useSessionAutosave({
 		[runSave],
 	);
 
-	return {isSaving, renameSession};
+	return {isSaving, renameSession, cancelPending};
 }

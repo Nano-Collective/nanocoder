@@ -114,6 +114,7 @@ function createCommandContext(
 		setIsToolExecuting: options.setIsToolExecuting,
 		clearMessages: options.onClearMessages,
 		notifyCleared: () => options.onClearCounterIncrement?.(),
+		currentSessionId: options.sessionId,
 		renameSession: options.onRenameSession,
 		showStatus: options.onShowStatus,
 		enterModelSelectionMode: options.onEnterModelSelectionMode,

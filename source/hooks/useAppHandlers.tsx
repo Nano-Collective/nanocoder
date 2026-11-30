@@ -82,6 +82,8 @@ interface UseAppHandlersProps {
 
 	// Callbacks
 	onClearCounterIncrement?: () => void;
+	/** Cancel autosave for the live session before its file is deleted. */
+	cancelSessionAutosave?: () => Promise<void>;
 
 	// State setters
 	updateMessages: (newMessages: Message[]) => void;
@@ -199,6 +201,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 		abortController,
 		addToChatQueue,
 		apiCallHistory,
+		cancelSessionAutosave,
 		architectReviewState,
 		client,
 		currentModel,
@@ -724,20 +727,33 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 
 	// CLI counterpart of ACP's session/delete. Stopping the jobs matters even
 	// for an inactive session: a deleted session must not leave background
-	// work running under an id that no longer exists. Deleting the live session
-	// also clears the conversation, so autosave cannot resurrect it.
+	// work running under an id that no longer exists. For the live session,
+	// clearMessages stops its jobs; we only cancel/wait for autosave first, so
+	// a debounced or in-flight save cannot recreate the file after it is
+	// unlinked (and the cleared transcript cannot be saved under a new id).
 	const deleteSession = React.useCallback(
 		async (sessionId: string) => {
 			await sessionManager.initialize();
-			await bashExecutor.stopSessionJobs(sessionId);
+			const isLive = sessionId === currentSessionId;
+			if (isLive) {
+				await cancelSessionAutosave?.();
+			} else {
+				await bashExecutor.stopSessionJobs(sessionId);
+			}
 			await sessionManager.deleteSession(sessionId);
-			if (sessionId === currentSessionId) {
+			if (isLive) {
 				await clearMessages();
 				onClearCounterIncrement?.();
 				setActiveMode(null);
 			}
 		},
-		[currentSessionId, clearMessages, onClearCounterIncrement, setActiveMode],
+		[
+			currentSessionId,
+			cancelSessionAutosave,
+			clearMessages,
+			onClearCounterIncrement,
+			setActiveMode,
+		],
 	);
 
 	const setSessionPinned = React.useCallback(
