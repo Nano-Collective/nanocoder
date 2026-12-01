@@ -670,3 +670,59 @@ Watch CI.`,
 		}
 	},
 );
+
+// A bundle manifest names its command member bare (`command:status`); the
+// command is registered under the owning skill (`k8s:status`). A flat command
+// with the same bare name must not win the lookup and run unattended.
+test.serial(
+	'a bundle command subscription prefers the bundle command over a same-named flat one',
+	async t => {
+		t.timeout(10_000);
+		const root = await mkdtemp(join(tmpdir(), 'daemon-bundle-command-'));
+		const commands = join(root, '.nanocoder', 'commands');
+		await mkdir(commands, {recursive: true});
+		await writeFile(
+			join(commands, 'status.md'),
+			'---\nname: status\ndescription: flat\n---\nFLAT-STATUS-COMMAND\n',
+		);
+		const bundle = join(root, '.nanocoder', 'skills', 'k8s');
+		await mkdir(join(bundle, 'commands'), {recursive: true});
+		await writeFile(
+			join(bundle, 'skill.yaml'),
+			'name: k8s\ndescription: k8s\nversion: 0.1.0\nsubscribe:\n  - kind: file.changed\n    target: command:status\n    paths: ["*.trigger"]\n',
+		);
+		await writeFile(
+			join(bundle, 'commands', 'status.md'),
+			'---\nname: status\ndescription: bundle\n---\nBUNDLE-STATUS-COMMAND\n',
+		);
+
+		let seen!: (prompt: string) => void;
+		const promptSeen = new Promise<string>(resolve => {
+			seen = resolve;
+		});
+		const handle = await startDaemon({
+			projectRoot: root,
+			toolManager: new ToolManager(),
+			buildExecutor: () => ({
+				async execute(task) {
+					seen(task.prompt ?? '');
+					return {
+						subagentName: task.subagent_type,
+						success: true,
+						output: '',
+						executionTimeMs: 0,
+					} as never;
+				},
+			}),
+		});
+		try {
+			await writeFile(join(root, 'x.trigger'), 'go');
+			const prompt = await promptSeen;
+			t.regex(prompt, /BUNDLE-STATUS-COMMAND/);
+			t.notRegex(prompt, /FLAT-STATUS-COMMAND/);
+		} finally {
+			await handle.stop();
+			await rm(root, {recursive: true, force: true});
+		}
+	},
+);

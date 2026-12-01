@@ -259,10 +259,13 @@ export async function startDaemon(opts: DaemonOptions): Promise<DaemonHandle> {
 		resolveCommandPrompt: (name, subscription) => {
 			// Frontmatter targets carry the full name. Bundle manifests name the
 			// bare member (`command:status`), which is registered namespaced
-			// under the owning skill (`k8s:status`).
+			// under the owning skill (`k8s:status`). Try the namespaced name
+			// first: a flat command with the same bare name must not shadow the
+			// bundle's own command. A full name simply misses the first lookup
+			// and resolves on the second.
 			const command =
-				commandLoader.getCommand(name) ??
-				commandLoader.getCommand(`${subscription.ownerSkill}:${name}`);
+				commandLoader.getCommand(`${subscription.ownerSkill}:${name}`) ??
+				commandLoader.getCommand(name);
 			return command ? commandExecutor.execute(command, []) : undefined;
 		},
 		checkpointer: opts.checkpointer,
