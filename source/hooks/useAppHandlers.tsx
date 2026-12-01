@@ -106,6 +106,12 @@ interface UseAppHandlersProps {
 	setShowAllSessions: (value: boolean) => void;
 	setCurrentSessionId: (value: string | null) => void;
 	setSessionName: (value: string) => void;
+	/**
+	 * Forget what belonged to the cleared conversation: its /rename name and
+	 * the API calls /usage adds up as the session cost. Unlike setSessionName
+	 * it only resets local state, so the cleared session's saved name is kept.
+	 */
+	resetSessionState?: () => void;
 	setLiveTaskList: (value: Task[] | null) => void;
 	setPlanReviewState: (
 		value: {show: boolean; originalMessage: string} | null,
@@ -250,6 +256,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 		setPendingPlanProceed,
 		setPlanReviewState,
 		setSessionName,
+		resetSessionState,
 		setShowAllSessions,
 		tune,
 		updateInfo,
@@ -278,6 +285,9 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			// will be lazily generated on the next generateKey() call.
 			setKeyGeneratorSessionId(randomBytes(4).toString('hex'));
 			setLiveTaskList(null);
+			// The next conversation is titled from its own first prompt and its
+			// cost starts from zero.
+			resetSessionState?.();
 			dismissActiveEditor?.();
 		},
 		[
@@ -287,6 +297,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			setChatComponents,
 			setCurrentSessionId,
 			setLiveTaskList,
+			resetSessionState,
 			dismissActiveEditor,
 		],
 	);

@@ -97,6 +97,7 @@ function makeProps(overrides: ProbeOverrides) {
 	const setShowAllSessions = spy<[boolean]>();
 	const setCurrentSessionId = spy<[string | null]>();
 	const setSessionName = spy<[string]>();
+	const resetSessionState = spy<[]>();
 	const setLiveTaskList = spy<[unknown]>();
 	const setPlanReviewState = spy<
 	    [{show: boolean; originalMessage: string} | null]
@@ -154,6 +155,7 @@ function makeProps(overrides: ProbeOverrides) {
 		setShowAllSessions,
 		setCurrentSessionId,
 		setSessionName,
+		resetSessionState: () => resetSessionState(),
 		setLiveTaskList,
 		setPlanReviewState,
 		setArchitectReviewState,
@@ -201,6 +203,8 @@ function makeProps(overrides: ProbeOverrides) {
 			setCheckpointLoadData,
 			setShowAllSessions,
 			setCurrentSessionId,
+			setSessionName,
+			resetSessionState,
 			setChatComponents,
 			addToChatQueue,
 			setPlanReviewState,
@@ -668,6 +672,18 @@ test('clearMessages resets key generator session ID', async t => {
 	const newId = getKeyGeneratorSessionId();
 	t.not(newId, 'old-session-id-prefix');
 	t.regex(newId, /^[0-9a-f]{8}$/);
+});
+
+test('clearMessages resets the session name and cost without renaming the cleared session (#2503)', async t => {
+	const {handlers, spies} = setup({
+		messages: [{role: 'user', content: 'test'}],
+	});
+
+	await handlers.clearMessages();
+
+	t.is(spies.resetSessionState.calls.length, 1);
+	// setSessionName persists a rename onto the session; /clear must not call it.
+	t.is(spies.setSessionName.calls.length, 0);
 });
 
 // ---------------------------------------------------------------------------

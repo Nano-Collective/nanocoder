@@ -577,7 +577,7 @@ export default function App({
 		setCurrentSessionId: appState.setCurrentSessionId,
 	});
 
-	const {setSessionName} = appState;
+	const {setSessionName, setApiCallHistory} = appState;
 	const handleRenameSession = React.useCallback(
 		(name: string) => {
 			setSessionName(name);
@@ -585,6 +585,12 @@ export default function App({
 		},
 		[setSessionName, renameSession],
 	);
+	// /clear: local reset only. Going through handleRenameSession would also
+	// persist an empty name onto the session being cleared.
+	const handleResetSessionState = React.useCallback(() => {
+		setSessionName('');
+		setApiCallHistory([]);
+	}, [setSessionName, setApiCallHistory]);
 
 	// Setup app handlers
 	const appHandlers = useAppHandlers({
@@ -632,6 +638,7 @@ export default function App({
 		setShowAllSessions: appState.setShowAllSessions,
 		setCurrentSessionId: appState.setCurrentSessionId,
 		setSessionName: handleRenameSession,
+		resetSessionState: handleResetSessionState,
 		setLiveTaskList: appState.setLiveTaskList,
 		setPlanReviewState: appState.setPlanReviewState,
 		setArchitectReviewState: appState.setArchitectReviewState,
