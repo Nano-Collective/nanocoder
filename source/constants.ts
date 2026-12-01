@@ -75,6 +75,9 @@ export const BASH_OUTPUT_PREFIX = 'Bash command output:';
 
 // === LIMITS ===
 export const MAX_CHECKPOINT_FILES = 50;
+// The daemon saves a checkpoint before every triggered run; only the newest
+// ones are kept.
+export const MAX_TRIGGER_CHECKPOINTS = 20;
 export const MAX_TIMELINE_ENTRIES = 50;
 export const MAX_TIMELINE_SESSIONS = 20;
 export const MAX_TIMELINE_SESSION_AGE_MS = 7 * 24 * 60 * 60 * 1000;

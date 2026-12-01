@@ -1181,3 +1181,28 @@ test.serial(
 		}
 	},
 );
+
+test.serial(
+	'CheckpointManager prunes the oldest checkpoints of one provider',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			const manager = new CheckpointManager(tempDir);
+			await manager.saveCheckpoint('my-checkpoint', [], 'TestProvider', 'm');
+			for (let i = 1; i <= 5; i++) {
+				await manager.saveCheckpoint(`trigger-${i}`, [], 'trigger', `run ${i}`);
+			}
+
+			const deleted = await manager.pruneCheckpoints('trigger', 2);
+
+			t.deepEqual(deleted.sort(), ['trigger-1', 'trigger-2', 'trigger-3']);
+			const left = (await manager.listCheckpoints()).map(c => c.name).sort();
+			t.deepEqual(left, ['my-checkpoint', 'trigger-4', 'trigger-5']);
+			// Pruning again keeps the same newest ones.
+			t.deepEqual(await manager.pruneCheckpoints('trigger', 2), []);
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+

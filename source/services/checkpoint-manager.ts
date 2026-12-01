@@ -410,6 +410,29 @@ export class CheckpointManager {
 	}
 
 	/**
+	 * Delete the checkpoints saved for `provider` beyond the newest `keep`, and
+	 * return their names. Checkpoints saved for any other provider are kept.
+	 */
+	async pruneCheckpoints(provider: string, keep: number): Promise<string[]> {
+		const stale = (await this.listCheckpoints())
+			.filter(checkpoint => checkpoint.metadata.provider.name === provider)
+			// Newest first; names break timestamp ties, since generated names
+			// sort by time too.
+			.sort(
+				(a, b) =>
+					new Date(b.metadata.timestamp).getTime() -
+						new Date(a.metadata.timestamp).getTime() ||
+					b.name.localeCompare(a.name),
+			)
+			.slice(keep);
+
+		for (const checkpoint of stale) {
+			await this.deleteCheckpoint(checkpoint.name);
+		}
+		return stale.map(checkpoint => checkpoint.name);
+	}
+
+	/**
 	 * Delete a checkpoint
 	 */
 	async deleteCheckpoint(name: string): Promise<void> {
