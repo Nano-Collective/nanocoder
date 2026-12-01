@@ -1,5 +1,6 @@
 import {errorMsg, warningMsg} from '@/components/message-factory';
 import {getToolManager} from '@/message-handler';
+import {addPendingHookContext} from '@/services/lifecycle-hooks';
 import type {Message} from '@/types/core';
 import type {CommandCompletion, MessageSubmissionOptions} from '@/types/index';
 
@@ -113,6 +114,15 @@ export async function handleMCPPromptCommand(
 				: '';
 		}
 		const firstUser = textEntries.findIndex(m => m.role === 'user');
+		// With no user turn there is nowhere to carry the context, and the gate
+		// already drained the buffer. Put it back so the next prompt that goes to
+		// the model still receives it.
+		if (injected && firstUser === -1) {
+			const raw = /^<hook-context>\n([\s\S]*)\n<\/hook-context>\n\n$/.exec(
+				injected,
+			);
+			addPendingHookContext(raw ? raw[1] : injected);
+		}
 		const withContext = textEntries.map((m, index) => ({
 			role: m.role,
 			text:

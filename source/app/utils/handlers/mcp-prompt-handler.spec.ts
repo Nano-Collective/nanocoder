@@ -1,4 +1,8 @@
 import test from 'ava';
+import {
+	clearPendingHookContext,
+	drainPendingHookContext,
+} from '@/services/lifecycle-hooks';
 import {setToolManagerGetter} from '@/message-handler';
 import type {MessageSubmissionOptions} from '@/types';
 import {handleMCPPromptCommand} from './mcp-prompt-handler.js';
@@ -6,6 +10,7 @@ import {handleMCPPromptCommand} from './mcp-prompt-handler.js';
 console.log('\nmcp-prompt-handler.spec.ts');
 
 test.afterEach(() => {
+	clearPendingHookContext();
 	setToolManagerGetter(() => null);
 });
 
@@ -585,4 +590,20 @@ test('text in an assistant turn is inspected by the hook and can block the promp
 	t.is(handled, 'done');
 	t.regex(gated, /sk-live-abc/);
 	t.false(setCalled);
+});
+
+test('an assistant-only prompt keeps drained hook context buffered for the next prompt', async t => {
+	setToolManagerGetter(() =>
+		fewShotClient([{role: 'assistant', text: 'scripted reply'}]),
+	);
+	const handled = await handleMCPPromptCommand(
+		'mcp:docs:p',
+		[],
+		createOptions({
+			gateExpandedPrompt: async prompt =>
+				`<hook-context>\nsession ctx\n</hook-context>\n\n${prompt}`,
+		}),
+	);
+	t.is(handled, 'done');
+	t.is(drainPendingHookContext(), 'session ctx');
 });
