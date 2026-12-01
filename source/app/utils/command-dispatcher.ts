@@ -64,7 +64,12 @@ async function runCustomCommand(
 		// A user-prompt-submit hook blocked the expanded prompt.
 		return 'done';
 	}
-	await onHandleChatMessage(prompt);
+	// Hook context rides with the model's copy only; the transcript shows the
+	// expanded prompt as it would without a hook.
+	await onHandleChatMessage(
+		prompt,
+		prompt === processedPrompt ? undefined : processedPrompt,
+	);
 	return 'handed-off';
 }
 

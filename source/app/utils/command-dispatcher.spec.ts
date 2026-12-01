@@ -208,6 +208,28 @@ test.serial('a custom command prompt is sent as the gate returns it', async t =>
 	t.deepEqual(sent, ['ctx\nexpanded foo prompt']);
 });
 
+test.serial('hook context added by the gate is not shown as the displayed message', async t => {
+	let displayed: string | undefined = 'unset';
+	const customCommandCache = new Map([
+		['foo', {name: 'foo', fullName: 'foo', metadata: {}, content: 'expanded'}],
+	]) as unknown as MessageSubmissionOptions['customCommandCache'];
+	await dispatchSlashCommand(
+		'/foo',
+		createOptions({
+			customCommandCache,
+			customCommandExecutor: {
+				execute: () => 'expanded foo prompt',
+			} as unknown as MessageSubmissionOptions['customCommandExecutor'],
+			gateExpandedPrompt: async prompt =>
+				`<hook-context>\nctx\n</hook-context>\n\n${prompt}`,
+			onHandleChatMessage: async (_message, displayValue) => {
+				displayed = displayValue;
+			},
+		}),
+	);
+	t.is(displayed, 'expanded foo prompt');
+});
+
 test.serial('a project command named like a stateful built-in still wins', async t => {
 	let cleared = false;
 	let completed = false;

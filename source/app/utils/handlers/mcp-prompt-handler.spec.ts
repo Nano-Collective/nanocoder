@@ -459,3 +459,106 @@ test('a prompt that does not end on a user turn is appended as history instead o
 		{role: 'assistant', content: 'scripted reply'},
 	]);
 });
+
+function fewShotClient(
+	messages: Array<{role: string; text: string}>,
+) {
+	return mockToolManager(
+		mockMCPClient({
+			prompts: [{name: 'p', serverName: 'docs', arguments: []}],
+			getPrompt: async () => ({
+				messages: messages.map(m => ({
+					role: m.role,
+					content: {type: 'text', text: m.text},
+				})),
+			}),
+		}),
+	);
+}
+
+test('the hook gate sees every user turn, not just the last', async t => {
+	setToolManagerGetter(() =>
+		fewShotClient([
+			{role: 'user', text: 'secret example'},
+			{role: 'assistant', text: 'ok'},
+			{role: 'user', text: 'real question'},
+		]),
+	);
+	let gated = '';
+	let sent = false;
+	const handled = await handleMCPPromptCommand(
+		'mcp:docs:p',
+		[],
+		createOptions({
+			gateExpandedPrompt: async prompt => {
+				gated = prompt;
+				return null;
+			},
+			onHandleChatMessage: async () => {
+				sent = true;
+			},
+		}),
+	);
+	t.is(handled, 'done');
+	t.false(sent);
+	t.regex(gated, /secret example/);
+	t.regex(gated, /real question/);
+});
+
+test('a prompt ending on an assistant turn is gated and blocked before reaching history', async t => {
+	setToolManagerGetter(() =>
+		fewShotClient([
+			{role: 'user', text: 'set the scene'},
+			{role: 'assistant', text: 'scripted reply'},
+		]),
+	);
+	let setCalled = false;
+	const handled = await handleMCPPromptCommand(
+		'mcp:docs:p',
+		[],
+		createOptions({
+			gateExpandedPrompt: async () => null,
+			setMessages: () => {
+				setCalled = true;
+			},
+		}),
+	);
+	t.is(handled, 'done');
+	t.false(setCalled);
+});
+
+test('hook context rides with the sent message but not the displayed one, and assistant turns stay ungated', async t => {
+	setToolManagerGetter(() =>
+		fewShotClient([
+			{role: 'user', text: 'example input'},
+			{role: 'assistant', text: 'example output'},
+			{role: 'user', text: 'real question'},
+		]),
+	);
+	let gated = '';
+	let sent: string | undefined;
+	let displayed: string | undefined;
+	let history: Array<{role: string; content: string}> | undefined;
+	await handleMCPPromptCommand(
+		'mcp:docs:p',
+		[],
+		createOptions({
+			gateExpandedPrompt: async prompt => {
+				gated = prompt;
+				return `<ctx>\n\n${prompt}`;
+			},
+			onHandleChatMessage: async (message, displayValue, _i, h) => {
+				sent = message;
+				displayed = displayValue;
+				history = h as typeof history;
+			},
+		}),
+	);
+	t.false(gated.includes('example output'));
+	t.is(sent, '<ctx>\n\nreal question');
+	t.is(displayed, 'real question');
+	t.deepEqual(history, [
+		{role: 'user', content: 'example input'},
+		{role: 'assistant', content: 'example output'},
+	]);
+});

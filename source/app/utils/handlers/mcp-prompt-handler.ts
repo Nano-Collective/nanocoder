@@ -93,25 +93,46 @@ export async function handleMCPPromptCommand(
 		}
 
 		const last = textEntries[textEntries.length - 1];
-		const priorMessages: Message[] = textEntries
-			.slice(0, -1)
-			.map(m => ({role: m.role, content: m.text}));
+
+		// Every user-role turn reaches the model as the user's own words, however
+		// the prompt is shaped, so they all pass the user-prompt-submit gate
+		// together. Assistant turns are scripted structure and are not gated.
+		const userTexts = textEntries.filter(m => m.role === 'user');
+		let injected = '';
+		if (options.gateExpandedPrompt && userTexts.length > 0) {
+			const joined = userTexts.map(m => m.text).join('\n\n');
+			const gated = await options.gateExpandedPrompt(joined);
+			if (gated === null) {
+				// A user-prompt-submit hook blocked the prompt; none of its turns
+				// are spliced into history either.
+				return 'done';
+			}
+			// The gate prepends hook context to the text it is given.
+			injected = gated.endsWith(joined)
+				? gated.slice(0, gated.length - joined.length)
+				: '';
+		}
+		const firstUser = textEntries.findIndex(m => m.role === 'user');
+		const withContext = textEntries.map((m, index) => ({
+			role: m.role,
+			text:
+				index === firstUser && last.role !== 'user'
+					? injected + m.text
+					: m.text,
+		}));
 
 		if (last.role === 'user') {
 			// The common shape: any earlier turns (e.g. few-shot examples) are
 			// spliced into history as-is, and only the final user turn triggers
 			// the actual chat round-trip.
-			const prompt = options.gateExpandedPrompt
-				? await options.gateExpandedPrompt(last.text)
-				: last.text;
-			if (prompt === null) {
-				// A user-prompt-submit hook blocked the prompt; its turns are not
-				// spliced into history either.
-				return 'done';
-			}
+			const priorMessages: Message[] = withContext
+				.slice(0, -1)
+				.map(m => ({role: m.role, content: m.text}));
+			// The hook context rides with the model's copy only; the transcript
+			// shows the prompt as the server rendered it.
 			await onHandleChatMessage(
-				prompt,
-				undefined,
+				injected + last.text,
+				injected ? last.text : undefined,
 				undefined,
 				priorMessages.length > 0 ? priorMessages : undefined,
 			);
@@ -124,7 +145,7 @@ export async function handleMCPPromptCommand(
 		// history instead of fabricating a user message out of it.
 		setMessages([
 			...messages,
-			...textEntries.map(m => ({role: m.role, content: m.text}) as Message),
+			...withContext.map(m => ({role: m.role, content: m.text}) as Message),
 		]);
 		return 'done';
 	} catch (error) {
