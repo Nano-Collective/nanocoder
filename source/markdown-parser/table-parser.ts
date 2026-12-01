@@ -42,15 +42,25 @@ export function parseMarkdownTable(
 	const isSeparator = separatorRow?.every(cell => /^:?-+:?$/.test(cell));
 	if (!isSeparator || rows.length < 3) return tableText;
 
-	// Helper to clean cell content - remove all markdown and HTML
+	// Only strip real HTML tags (not TypeScript generics like Promise<Config> or comparisons like a < b > c)
+	const htmlTagRegex =
+		/<\/?(?:br|b|i|em|strong|code|kbd|sub|sup|span|a|p|div|u|s|del|ins|mark|small|pre|tt|var|samp)(?:\s[^>]*)?\/?>/gi;
+
+	// Helper to clean cell content - preserve inline code spans verbatim, strip HTML/markdown outside them
 	const cleanCell = (text: string): string => {
-		let result = text;
-		// Remove inline code backticks (extract the content)
-		result = result.replace(/`([^`]+)`/g, '$1');
-		// Remove HTML tags
-		result = result.replace(/<[^>]+>/g, '');
-		// Strip markdown formatting (bold, italic, links)
+		const codeSpans: string[] = [];
+		const withPlaceholders = text.replace(/`([^`]+)`/g, (_match, code: string) => {
+			const idx = codeSpans.length;
+			codeSpans.push(code);
+			return `\u0000CODE${idx}\u0000`;
+		});
+
+		let result = withPlaceholders.replace(htmlTagRegex, '');
 		result = stripMarkdown(result);
+		result = result.replace(
+			/\u0000CODE(\d+)\u0000/g,
+			(_match, idx: string) => codeSpans[Number(idx)] ?? '',
+		);
 		return result.trim();
 	};
 
