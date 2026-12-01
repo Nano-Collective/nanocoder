@@ -26,7 +26,9 @@ async function ensureCacheDir(): Promise<void> {
 	}
 }
 
-export async function readCache(): Promise<CachedModelsData | null> {
+export async function readCache(options?: {
+	allowStale?: boolean;
+}): Promise<CachedModelsData | null> {
 	try {
 		const cachePath = getCacheFilePath();
 
@@ -35,8 +37,12 @@ export async function readCache(): Promise<CachedModelsData | null> {
 		const content = await readFile(cachePath, 'utf-8');
 		const cached = JSON.parse(content) as CachedModelsData;
 
+		if (!cached || typeof cached !== 'object' || !cached.data) {
+			return null;
+		}
+
 		// Check if cache is expired
-		if (Date.now() > cached.expiresAt) {
+		if (!options?.allowStale && Date.now() > cached.expiresAt) {
 			return null;
 		}
 

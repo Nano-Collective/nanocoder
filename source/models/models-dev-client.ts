@@ -172,8 +172,8 @@ async function fetchModelsData(): Promise<ModelsDevDatabase | null> {
 		const logger = getLogger();
 		logger.warn({error: formatError(error)}, 'Failed to fetch from models.dev');
 
-		// Try to use cached data as fallback
-		const cached = await readCache();
+		// Try to use cached data as fallback, even if expired
+		const cached = await readCache({allowStale: true});
 		if (cached) {
 			logger.info('Using cached models data');
 			return cached.data;

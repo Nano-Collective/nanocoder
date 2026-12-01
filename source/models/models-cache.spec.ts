@@ -98,6 +98,39 @@ test('readCache returns null when cache is expired', async t => {
 	t.is(result, null);
 });
 
+test.serial('readCache returns expired cache when allowStale is true', async t => {
+	const expiredData: CachedModelsData = {
+		data: {models: []} as any,
+		fetchedAt: Date.now() - 1000000,
+		expiresAt: Date.now() - 1000, // Expired
+	};
+
+	const dir = join(actualCachePath, '..');
+	await mkdir(dir, {recursive: true});
+	await writeFile(actualCachePath, JSON.stringify(expiredData), 'utf-8');
+
+	const result = await readCache({allowStale: true});
+
+	t.truthy(result);
+	t.deepEqual(result?.data, expiredData.data);
+	t.is(result?.fetchedAt, expiredData.fetchedAt);
+	t.is(result?.expiresAt, expiredData.expiresAt);
+});
+
+test.serial(
+	'readCache returns null for malformed payload without data even with allowStale',
+	async t => {
+		const dir = join(actualCachePath, '..');
+		await mkdir(dir, {recursive: true});
+
+		await writeFile(actualCachePath, 'null', 'utf-8');
+		t.is(await readCache({allowStale: true}), null);
+
+		await writeFile(actualCachePath, '{}', 'utf-8');
+		t.is(await readCache({allowStale: true}), null);
+	},
+);
+
 test('readCache returns null on JSON parse error', async t => {
 	// Ensure directory exists
 	const dir = join(actualCachePath, '..');
