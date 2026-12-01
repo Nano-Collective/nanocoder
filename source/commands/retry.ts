@@ -1,7 +1,7 @@
 import {errorMsg} from '@/components/message-factory';
 import {parseCustomCommandArgs} from '@/custom-commands/args';
 import type {Message, StatefulCommand} from '@/types/index';
-import {stripTurnContext} from '@/utils/turn-context';
+import {stripHookContext, stripTurnContext} from '@/utils/turn-context';
 
 interface RetryArgs {
 	model?: string;
@@ -109,7 +109,11 @@ export const retryCommand: StatefulCommand = {
 		// this turn, so passing the stored text would wrap one block inside
 		// another and — worse — match skills and recall memories against a query
 		// containing the previous turn's own recalled context.
-		const retryText = stripTurnContext(lastUserMessage.content);
+		// A leading <hook-context> block is the previous turn's hook output; the
+		// gate adds a fresh one, and the hook must only see the user's own text.
+		const retryText = stripTurnContext(
+			stripHookContext(lastUserMessage.content),
+		);
 		await context.submitChatMessage(retryText, retryText);
 		// The retried chat turn owns its completion signal. Signalling another
 		// one here can start the next queued prompt while that turn unwinds.

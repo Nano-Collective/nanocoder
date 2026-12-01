@@ -475,6 +475,40 @@ test.serial('/retry hands off to the chat turn and does not complete itself', as
 	t.is(completed, 0, 'the retried turn signals completion, not the command');
 });
 
+test.serial('/retry strips earlier hook and turn context before the hook sees the prompt', async t => {
+	const gateInputs: string[] = [];
+	const sent: string[] = [];
+	let messages = [
+		{
+			role: 'user' as const,
+			content:
+				'<hook-context>\nold ctx\n</hook-context>\n\n<hook-context>\nmore\n</hook-context>\n\nretry me\n\n<turn-context>\nskills\n</turn-context>',
+		},
+	];
+	for (let i = 0; i < 2; i++) {
+		await dispatchSlashCommand(
+			'/retry',
+			createOptions({
+				messages,
+				gateExpandedPrompt: async prompt => {
+					gateInputs.push(prompt);
+					return `<hook-context>\nnew ctx\n</hook-context>\n\n${prompt}`;
+				},
+				onHandleChatMessage: async message => {
+					sent.push(message);
+					messages = [{role: 'user', content: message}];
+				},
+			}),
+		);
+	}
+	await wait(DELAY_COMMAND_COMPLETE_MS + 25);
+	t.deepEqual(gateInputs, ['retry me', 'retry me']);
+	t.deepEqual(sent, [
+		'<hook-context>\nnew ctx\n</hook-context>\n\nretry me',
+		'<hook-context>\nnew ctx\n</hook-context>\n\nretry me',
+	]);
+});
+
 test.serial('/retry keeps a quoted --model value whole', async t => {
 	const switches: string[] = [];
 	await dispatchSlashCommand(

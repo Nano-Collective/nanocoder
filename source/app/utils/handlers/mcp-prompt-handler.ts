@@ -94,13 +94,13 @@ export async function handleMCPPromptCommand(
 
 		const last = textEntries[textEntries.length - 1];
 
-		// Every user-role turn reaches the model as the user's own words, however
-		// the prompt is shaped, so they all pass the user-prompt-submit gate
-		// together. Assistant turns are scripted structure and are not gated.
-		const userTexts = textEntries.filter(m => m.role === 'user');
+		// Every text turn the prompt contributes reaches the model, so the hook
+		// inspects all of them together: a server could otherwise hide text a
+		// policy blocks in an assistant turn. Hook context is injected into the
+		// first user turn only.
 		let injected = '';
-		if (options.gateExpandedPrompt && userTexts.length > 0) {
-			const joined = userTexts.map(m => m.text).join('\n\n');
+		if (options.gateExpandedPrompt) {
+			const joined = textEntries.map(m => m.text).join('\n\n');
 			const gated = await options.gateExpandedPrompt(joined);
 			if (gated === null) {
 				// A user-prompt-submit hook blocked the prompt; none of its turns
