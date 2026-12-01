@@ -187,7 +187,7 @@
 					"type": "string",
 					"default": "auto-accept",
 					"scope": "resource",
-					"description": "The current operating mode for the Nanocoder assistant: normal, auto-accept, yolo, plan or architect"
+					"description": "The mode new chat sessions start in: normal, auto-accept, yolo, plan or architect. When not set, sessions use nanocoder.defaultMode from agents.config.json, then auto-accept. Choosing a mode in the chat panel saves it here."
 				},
 				"nanocoder.model": {
 					"type": "string",

@@ -86,6 +86,7 @@ let workspace: string;
 
 test.beforeEach(async () => {
 	workspace = await mkdtemp(join(tmpdir(), 'file-op-approval-'));
+	setProjectRoot(workspace);
 	setSessionCwd(workspace);
 	await writeFile(join(workspace, 'greet.py'), "print('Hello, Agent!')\n");
 	await writeFile(join(workspace, 'other.py'), "print('other')\n");

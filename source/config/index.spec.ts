@@ -87,6 +87,59 @@ test.serial('LSP auto-discovery setting falls through config layers and defaults
 	}
 });
 
+test.serial('reloadAppConfig falls back to files when the active profile disappears', t => {
+	const originalCwd = process.cwd();
+	const originalConfigDir = process.env.NANOCODER_CONFIG_DIR;
+	const projectDir = join(testDir, 'profile-removed-project');
+	const globalDir = join(testDir, 'profile-removed-global');
+	mkdirSync(projectDir, {recursive: true});
+	mkdirSync(globalDir, {recursive: true});
+	try {
+		process.env.NANOCODER_CONFIG_DIR = globalDir;
+		process.chdir(projectDir);
+		const configPath = join(projectDir, 'agents.config.json');
+		const base = {defaultProfile: 'gone', autoCompact: {threshold: 70}};
+		writeFileSync(
+			configPath,
+			JSON.stringify({
+				nanocoder: {
+					...base,
+					profiles: {
+						gone: {
+							autoCompact: {threshold: 90},
+							mcpServers: {docs: {command: 'profile-server'}},
+						},
+					},
+				},
+			}),
+		);
+		writeFileSync(
+			join(projectDir, '.mcp.json'),
+			JSON.stringify({mcpServers: {docs: {command: 'project-server'}}}),
+		);
+		reloadAppConfig();
+		t.is(getAppConfig().autoCompact?.threshold, 90);
+		t.like(getAppConfig().mcpServers?.find(server => server.name === 'docs'), {
+			command: 'profile-server',
+			source: 'profile',
+		});
+
+		// Remove the selected profile without changing the selection.
+		writeFileSync(configPath, JSON.stringify({nanocoder: base}));
+		reloadAppConfig();
+		t.is(getAppConfig().autoCompact?.threshold, 70);
+		t.like(getAppConfig().mcpServers?.find(server => server.name === 'docs'), {
+			command: 'project-server',
+			source: 'project',
+		});
+	} finally {
+		clearAppConfig();
+		process.chdir(originalCwd);
+		if (originalConfigDir === undefined) delete process.env.NANOCODER_CONFIG_DIR;
+		else process.env.NANOCODER_CONFIG_DIR = originalConfigDir;
+	}
+});
+
 test('getClosestConfigFile creates default config if none exists', t => {
 	const fileName = 'test-config.json';
 	const configPath = getClosestConfigFile(fileName);

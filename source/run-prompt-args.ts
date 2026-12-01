@@ -16,6 +16,8 @@
 
 /** A flag taking a value: `--flag value` or `--flag=value`. */
 const VALUED_FLAGS = [
+	'--add-dir',
+	'--add-dir-ro',
 	'--vscode-port',
 	'--provider',
 	'--model',
@@ -23,6 +25,7 @@ const VALUED_FLAGS = [
 	'--mode',
 	'--output-format',
 	'--prompt-file',
+	'--json-schema',
 	'--profile',
 ] as const;
 
@@ -40,6 +43,9 @@ const BARE_FLAGS = [
 	// the first two words of their prompt.
 	'--mouse',
 	'--no-mouse',
+	'--continue',
+	'-c',
+	'--save-session',
 ] as const;
 
 /**
@@ -64,6 +70,10 @@ export function parseRunPrompt(args: string[]): string | undefined {
 			continue; // fused form carries its own value
 		}
 		if (BARE_FLAGS.some(flag => arg === flag)) {
+			continue;
+		}
+		if (arg === '--resume' || arg === '-r') {
+			i++; // session id, required for run
 			continue;
 		}
 		promptArgs.push(arg);
@@ -117,6 +127,8 @@ export const RUN_FLAGS_STANDALONE: readonly string[] = BARE_FLAGS;
 export const KNOWN_RUN_FLAGS: readonly string[] = [
 	...VALUED_FLAGS,
 	...BARE_FLAGS,
+	'--resume',
+	'-r',
 ];
 
 /**
