@@ -11,6 +11,7 @@ import {
 } from '@/config/trust/project-trust';
 import {loadPreferences, resetPreferencesCache, savePreferences} from '@/config/preferences';
 import {isDirectoryTrusted} from '@/config/trust/directory-trust';
+import {setMessageQueueSink} from '@/utils/message-queue-core';
 import {useDirectoryTrust} from './useDirectoryTrust';
 
 console.log('\nuseDirectoryTrust.spec.tsx');
@@ -203,6 +204,49 @@ test.serial(
 				else process.env.NANOCODER_TRUST_DIRECTORY = previous;
 			}
 		});
+	},
+);
+
+// Serial: swaps NANOCODER_CONFIG_DIR and the global message sink.
+test.serial(
+	'handleConfirmTrust reports a failed save instead of claiming the folder was added',
+	async t => {
+		const root = await mkdtemp(join(tmpdir(), 'directory-trust-root-'));
+		// A file where the config directory should be makes every preferences
+		// write fail the way a read-only folder or a full disk would.
+		const configFile = join(root, 'config-file');
+		writeFileSync(configFile, 'not a directory');
+		const previous = process.env.NANOCODER_CONFIG_DIR;
+		process.env.NANOCODER_CONFIG_DIR = configFile;
+		resetPreferencesCache();
+
+		const messages: Array<{type: string; message: string}> = [];
+		setMessageQueueSink((type, message) => {
+			messages.push({type, message});
+		});
+		try {
+			const {hook, unmount} = mountHook(root);
+			t.false(hook.current?.isTrusted);
+
+			hook.current?.handleConfirmTrust();
+			await flush();
+			unmount();
+
+			// Trust still holds for this session, but nothing reached disk.
+			t.true(hook.current?.isTrusted);
+			const warnings = messages.filter(m => m.type === 'warning');
+			t.is(warnings.length, 1);
+			t.regex(warnings[0].message, /trusted for this session only/);
+			t.false(
+				messages.some(m => m.message.includes('added to trusted list')),
+			);
+		} finally {
+			setMessageQueueSink(null);
+			if (previous === undefined) delete process.env.NANOCODER_CONFIG_DIR;
+			else process.env.NANOCODER_CONFIG_DIR = previous;
+			resetPreferencesCache();
+			await rm(root, {recursive: true, force: true});
+		}
 	},
 );
 

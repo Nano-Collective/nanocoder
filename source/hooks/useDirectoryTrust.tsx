@@ -88,10 +88,19 @@ export function useDirectoryTrust(
 						directory,
 						shownFingerprint,
 					);
-					savePreferences(granted);
-					notifyInfo(
-						`Directory added to trusted list: ${path.resolve(directory)}`, // nosemgrep
-					);
+					// `savePreferences` reports a failed write as `false` instead of
+					// throwing (read-only config folder, disk full). Trust still holds
+					// for this session, but claiming the folder was saved would make
+					// the next start ask again with no explanation.
+					if (savePreferences(granted)) {
+						notifyInfo(
+							`Directory added to trusted list: ${path.resolve(directory)}`, // nosemgrep
+						);
+					} else {
+						notifyWarning(
+							`Could not save ${path.resolve(directory)} to the trusted list; it is trusted for this session only.`, // nosemgrep
+						);
+					}
 				}
 
 				setIsTrusted(true);
