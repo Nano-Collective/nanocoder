@@ -11,6 +11,7 @@
 import {get_encoding} from 'tiktoken';
 import type {Message} from '@/types/core';
 import type {Tokenizer} from '../../types/tokenization';
+import {serializeToolCalls} from '../serialize-tool-calls.js';
 import {FallbackTokenizer} from './fallback-tokenizer';
 
 export class GenericTokenizer implements Tokenizer {
@@ -40,10 +41,15 @@ export class GenericTokenizer implements Tokenizer {
 	countTokens(message: Message): number {
 		const content = message.content || '';
 		const role = message.role || '';
-		// Content + role, matching the other real-encoder tokenizers. A precise
-		// per-message chat-format overhead is provider-specific and unknown here,
-		// so we don't guess one.
-		return this.encode(content) + this.encode(role);
+		const toolCallsText = serializeToolCalls(message.tool_calls);
+		// Content + tool_calls + role, matching the other real-encoder tokenizers.
+		// A precise per-message chat-format overhead is provider-specific and
+		// unknown here, so we don't guess one.
+		return (
+			this.encode(content) +
+			(toolCallsText ? this.encode(toolCallsText) : 0) +
+			this.encode(role)
+		);
 	}
 
 	getName(): string {

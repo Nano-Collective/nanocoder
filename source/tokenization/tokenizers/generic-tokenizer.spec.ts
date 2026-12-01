@@ -76,3 +76,41 @@ test('GenericTokenizer is safe to free twice', t => {
 	tokenizer.free();
 	t.notThrows(() => tokenizer.free());
 });
+
+test('GenericTokenizer countTokens includes tool_calls payload', t => {
+	const tokenizer = new GenericTokenizer();
+	const baseline: Message = {
+		role: 'assistant',
+		content: '',
+	};
+	const withEmptyToolCalls: Message = {
+		role: 'assistant',
+		content: '',
+		tool_calls: [],
+	};
+	const payload = 'const value = 12345;\n'.repeat(1000);
+	const withToolCalls: Message = {
+		role: 'assistant',
+		content: '',
+		tool_calls: [
+			{
+				id: 'c1',
+				function: {
+					name: 'write_file',
+					arguments: {path: 'a.ts', content: payload},
+				},
+			},
+		],
+	};
+
+	const baselineCount = tokenizer.countTokens(baseline);
+	t.is(tokenizer.countTokens(withEmptyToolCalls), baselineCount);
+
+	const toolCallCount = tokenizer.countTokens(withToolCalls);
+	t.true(toolCallCount > 1000);
+	t.is(
+		toolCallCount,
+		baselineCount + tokenizer.encode(JSON.stringify(withToolCalls.tool_calls)),
+	);
+	tokenizer.free();
+});

@@ -23,7 +23,7 @@ import {applyTuneCompaction} from '@/conversation/compaction/auto-compact';
 import {CustomCommandExecutor} from '@/custom-commands/executor';
 import {CustomCommandLoader} from '@/custom-commands/loader';
 import {setCliSessionId} from '@/session/cli-session-context';
-import {createTokenizer} from '@/tokenization/index.js';
+import {createTokenizer, serializeToolCalls} from '@/tokenization/index.js';
 import type {PendingQuestion} from '@/tools/runtime/question-queue';
 import type {Task} from '@/tools/tasks/types';
 import {ToolManager} from '@/tools/tool-manager';
@@ -402,8 +402,13 @@ export function useAppState(
 			// same model name with different encoders, so keying on the model
 			// alone would hand back counts produced by the previous tokenizer.
 			// Keep this formula in sync with tokenCacheKey() in the spec.
+			const toolCallsKey = serializeToolCalls(message.tool_calls);
 			const cacheKey =
-				(message.content || '') + message.role + currentProvider + currentModel;
+				(message.content || '') +
+				(toolCallsKey ? `\0${toolCallsKey}` : '') +
+				message.role +
+				currentProvider +
+				currentModel;
 
 			const cachedTokens = messageTokenCache.get(cacheKey);
 			if (cachedTokens !== undefined) {

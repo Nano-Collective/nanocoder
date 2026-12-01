@@ -7,6 +7,7 @@ import {encoding_for_model, get_encoding, type TiktokenModel} from 'tiktoken';
 import type {Message} from '@/types/core';
 import {estimateTokens} from '@/utils/token-calculator';
 import type {Tokenizer} from '../../types/tokenization';
+import {serializeToolCalls} from '../serialize-tool-calls.js';
 
 /**
  * OpenAI tokenizer using tiktoken for accurate token counting
@@ -37,12 +38,18 @@ export class OpenAITokenizer implements Tokenizer {
 	countTokens(message: Message): number {
 		const content = message.content || '';
 		const role = message.role || '';
+		const toolCallsText = serializeToolCalls(message.tool_calls);
 
 		// OpenAI format: each message has overhead for role markers
 		// <|im_start|>role\ncontent<|im_end|>
 		const messageOverhead = 4; // Approximate overhead per message
 
-		return this.encode(content) + this.encode(role) + messageOverhead;
+		return (
+			this.encode(content) +
+			(toolCallsText ? this.encode(toolCallsText) : 0) +
+			this.encode(role) +
+			messageOverhead
+		);
 	}
 
 	getName(): string {

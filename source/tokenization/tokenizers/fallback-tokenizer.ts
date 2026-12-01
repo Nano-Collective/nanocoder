@@ -1,6 +1,7 @@
 import type {Message} from '@/types/core';
 import {estimateTokens} from '@/utils/token-calculator';
 import type {Tokenizer} from '../../types/tokenization';
+import {serializeToolCalls} from '../serialize-tool-calls.js';
 
 /**
  * Fallback tokenizer for unsupported models
@@ -14,9 +15,14 @@ export class FallbackTokenizer implements Tokenizer {
 	countTokens(message: Message): number {
 		const content = message.content || '';
 		const role = message.role || '';
+		const toolCallsText = serializeToolCalls(message.tool_calls);
 
-		// Count tokens for content + a small overhead for role and formatting
-		return this.encode(content) + estimateTokens(role);
+		// Count tokens for content, tool_calls (if any), and role overhead
+		return (
+			this.encode(content) +
+			(toolCallsText ? this.encode(toolCallsText) : 0) +
+			estimateTokens(role)
+		);
 	}
 
 	getName(): string {

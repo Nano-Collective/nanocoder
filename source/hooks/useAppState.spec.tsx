@@ -14,6 +14,7 @@ process.env.NANOCODER_CONFIG_DIR = mkdtempSync(
 const {resetPreferencesCache} = await import('@/config/preferences');
 resetPreferencesCache();
 
+import {serializeToolCalls} from '@/tokenization/index.js';
 import type {DevelopmentMode, Message} from '@/types/core';
 import {useAppState} from './useAppState';
 
@@ -40,7 +41,14 @@ function tokenCacheKey(
 	model = '',
 	provider = 'openai-compatible',
 ) {
-	return (message.content || '') + message.role + provider + model;
+	const toolCallsKey = serializeToolCalls(message.tool_calls);
+	return (
+		(message.content || '') +
+		(toolCallsKey ? `\0${toolCallsKey}` : '') +
+		message.role +
+		provider +
+		model
+	);
 }
 
 function setup(initialMode: DevelopmentMode = 'normal') {
@@ -412,6 +420,50 @@ test('getMessageTokens handles messages without content', t => {
 	t.is(typeof emptyTokens, 'number');
 	t.is(hook.getMessageTokens(missing), emptyTokens);
 	t.is(hook.messageTokenCache.size, 1);
+});
+
+test('token cache keys separate empty-content assistant messages by tool_calls', t => {
+	const {hook} = setup();
+	const cache = hook.messageTokenCache;
+
+	const plainEmpty: Message = {role: 'assistant', content: ''};
+	const smallToolCall: Message = {
+		role: 'assistant',
+		content: '',
+		tool_calls: [
+			{
+				id: 'c1',
+				function: {
+					name: 'read_file',
+					arguments: {path: 'a.ts'},
+				},
+			},
+		],
+	};
+	const largeToolCall: Message = {
+		role: 'assistant',
+		content: '',
+		tool_calls: [
+			{
+				id: 'c2',
+				function: {
+					name: 'write_file',
+					arguments: {path: 'b.ts', content: 'const x = 1;\n'.repeat(500)},
+				},
+			},
+		],
+	};
+
+	const emptyTokens = hook.getMessageTokens(plainEmpty);
+	const smallTokens = hook.getMessageTokens(smallToolCall);
+	const largeTokens = hook.getMessageTokens(largeToolCall);
+
+	t.is(cache.size, 3);
+	t.is(cache.get(tokenCacheKey(plainEmpty)), emptyTokens);
+	t.is(cache.get(tokenCacheKey(smallToolCall)), smallTokens);
+	t.is(cache.get(tokenCacheKey(largeToolCall)), largeTokens);
+	t.true(smallTokens > emptyTokens);
+	t.true(largeTokens > smallTokens);
 });
 
 test('exposes setters for every state slice', t => {

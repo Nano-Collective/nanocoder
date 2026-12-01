@@ -234,3 +234,40 @@ test('FallbackTokenizer handles messages with missing role', t => {
 	// Should handle gracefully, role treated as empty string
 	t.true(count > 0);
 });
+
+test('FallbackTokenizer countTokens includes tool_calls payload', t => {
+	const tokenizer = new FallbackTokenizer();
+	const baseline: Message = {
+		role: 'assistant',
+		content: '',
+	};
+	const withEmptyToolCalls: Message = {
+		role: 'assistant',
+		content: '',
+		tool_calls: [],
+	};
+	const payload = 'const value = 12345;\n'.repeat(1000);
+	const withToolCalls: Message = {
+		role: 'assistant',
+		content: '',
+		tool_calls: [
+			{
+				id: 'c1',
+				function: {
+					name: 'write_file',
+					arguments: {path: 'a.ts', content: payload},
+				},
+			},
+		],
+	};
+
+	const baselineCount = tokenizer.countTokens(baseline);
+	t.is(tokenizer.countTokens(withEmptyToolCalls), baselineCount);
+
+	const toolCallCount = tokenizer.countTokens(withToolCalls);
+	t.true(toolCallCount > 5000);
+	t.is(
+		toolCallCount,
+		baselineCount + tokenizer.encode(JSON.stringify(withToolCalls.tool_calls)),
+	);
+});
