@@ -469,6 +469,111 @@ test.serial('createProvider creates chatgpt-codex provider with stored credentia
 	}
 });
 
+test.serial('createProvider chatgpt-codex reloads credential from disk after invalid_grant refresh failure', async t => {
+	let capturedAuth: string | undefined;
+	const server = createServer((req, res) => {
+		capturedAuth = req.headers.authorization;
+		res.writeHead(200, {'Content-Type': 'application/json'});
+		res.end(JSON.stringify({id: 'resp_1', choices: []}));
+	});
+	await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+	const address = server.address();
+	if (!address || typeof address === 'string') {
+		throw new Error('Missing server port');
+	}
+
+	const tmpDir = fs.mkdtempSync(
+		path.join(os.tmpdir(), 'nanocoder-codex-reload-'),
+	);
+	const credFile = path.join(tmpDir, 'codex-credentials.json');
+	const originalConfigDir = process.env.NANOCODER_CONFIG_DIR;
+	const originalFetch = globalThis.fetch;
+	process.env.NANOCODER_CONFIG_DIR = tmpDir;
+
+	const agent = new Agent();
+	try {
+		// Seed an expired credential before creating the provider
+		fs.writeFileSync(
+			credFile,
+			JSON.stringify({
+				'ChatGPT / Codex': {
+					accessToken: 'stale-access',
+					refreshToken: 'provider-stale-rt',
+					expiresAt: Date.now() - 1000,
+					accountId: 'acc-reload',
+				},
+			}),
+			{encoding: 'utf-8', mode: 0o600},
+		);
+
+		const config: AIProviderConfig = {
+			name: 'ChatGPT / Codex',
+			type: 'openai',
+			models: ['gpt-5.4'],
+			sdkProvider: 'chatgpt-codex',
+			config: {
+				baseURL: `http://127.0.0.1:${address.port}`,
+				apiKey: '',
+			},
+		};
+		const created = await createProvider(config, agent);
+
+		// Simulate another process rotating the credential on disk
+		fs.writeFileSync(
+			credFile,
+			JSON.stringify({
+				'ChatGPT / Codex': {
+					accessToken: 'fresh-disk-access',
+					refreshToken: 'provider-fresh-rt',
+					expiresAt: Date.now() + 3600000,
+					accountId: 'acc-reload',
+				},
+			}),
+			{encoding: 'utf-8', mode: 0o600},
+		);
+
+		let refreshRequests = 0;
+		globalThis.fetch = (async () => {
+			refreshRequests++;
+			return {
+				ok: false,
+				status: 400,
+				text: async () => JSON.stringify({error: 'invalid_grant'}),
+			} as Response;
+		}) as typeof fetch;
+
+		const model = (
+			created.provider as unknown as {
+				chat: (id: string) => {
+					doGenerate: (opts: unknown) => Promise<unknown>;
+				};
+			}
+		).chat('gpt-5.4');
+		try {
+			await model.doGenerate({
+				prompt: [
+					{role: 'user', content: [{type: 'text', text: 'hello'}]},
+				],
+			});
+		} catch {
+			// Response payload parsing is irrelevant; we assert on the outgoing auth header
+		}
+
+		t.is(refreshRequests, 1);
+		t.is(capturedAuth, 'Bearer fresh-disk-access');
+	} finally {
+		globalThis.fetch = originalFetch;
+		await agent.destroy();
+		await new Promise<void>(resolve => server.close(() => resolve()));
+		if (originalConfigDir !== undefined) {
+			process.env.NANOCODER_CONFIG_DIR = originalConfigDir;
+		} else {
+			delete process.env.NANOCODER_CONFIG_DIR;
+		}
+		fs.rmSync(tmpDir, {recursive: true, force: true});
+	}
+});
+
 test.serial('createProvider throws when github-copilot has no stored credential', async t => {
 	const config: AIProviderConfig = {
 		name: 'GitHub Copilot',
