@@ -60,6 +60,27 @@ test.serial('readLockfile returns null on malformed JSON', async t => {
 	}
 });
 
+test.serial('readLockfile rejects non-positive and non-integer pids', async t => {
+	for (const badPid of [0, -1, 1.5]) {
+		const root = await tempProject();
+		try {
+			await writeFile(
+				getLockfilePath(root),
+				JSON.stringify({
+					pid: badPid,
+					socketPath: '/tmp/daemon.sock',
+					startedAt: 1,
+					projectRoot: root,
+				}),
+				'utf-8',
+			);
+			t.is(await readLockfile(root), null, `expected null for pid=${badPid}`);
+		} finally {
+			await rm(root, {recursive: true, force: true});
+		}
+	}
+});
+
 test.serial('removeLockfile deletes the file (no-op when missing)', async t => {
 	const root = await tempProject();
 	try {
@@ -131,6 +152,14 @@ test('isProcessAlive returns false for a clearly-dead PID', t => {
 	// platforms returns false (Linux: EINVAL/EPERM behavior varies).
 	// Use a very large PID that almost certainly isn't a real process.
 	t.false(isProcessAlive(99_999_999));
+});
+
+test('isProcessAlive rejects non-positive and non-integer pids', t => {
+	t.false(isProcessAlive(0));
+	t.false(isProcessAlive(-1));
+	t.false(isProcessAlive(1.5));
+	t.false(isProcessAlive(Number.NaN));
+	t.false(isProcessAlive(Number.POSITIVE_INFINITY));
 });
 
 test.serial('readLiveLockfile reaps stale lockfiles', async t => {

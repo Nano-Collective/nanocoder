@@ -111,7 +111,11 @@ export async function readLockfile(
 		const raw = await readFile(path, 'utf-8');
 		const parsed = JSON.parse(raw) as DaemonLock;
 		if (
+			!parsed ||
+			typeof parsed !== 'object' ||
 			typeof parsed.pid !== 'number' ||
+			!Number.isInteger(parsed.pid) ||
+			parsed.pid <= 0 ||
 			typeof parsed.socketPath !== 'string' ||
 			typeof parsed.startedAt !== 'number'
 		) {
@@ -165,6 +169,9 @@ export async function removeLockfile(
  * sending would have been allowed.
  */
 export function isProcessAlive(pid: number): boolean {
+	if (!Number.isInteger(pid) || pid <= 0) {
+		return false;
+	}
 	try {
 		process.kill(pid, 0);
 		return true;
