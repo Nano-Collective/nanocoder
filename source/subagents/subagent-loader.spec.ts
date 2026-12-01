@@ -1,8 +1,8 @@
 import test from 'ava';
-import {mkdirSync, writeFileSync, rmSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, writeFileSync, rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {SubagentLoader} from './subagent-loader.js';
+import {resolveBuiltInAgentsDir, SubagentLoader} from './subagent-loader.js';
 
 console.log('\nsubagent-loader.spec.ts');
 
@@ -210,5 +210,48 @@ Body.`,
 		t.is(await loader.getBuiltInSubagent('only-here'), null);
 	} finally {
 		rmSync(tempDir, {recursive: true, force: true});
+	}
+});
+
+// ============================================================================
+// Built-in directory resolution
+// ============================================================================
+
+test.serial(
+	'resolves built-ins from source when a dist build sits under a "source" path',
+	t => {
+		// Visual Studio's default layout, e.g. C:\Users\me\source\repos\nanocoder.
+		// The dist tree has no subagents/built-in, so the path text must not
+		// decide the answer.
+		const root = mkdtempSync(join(tmpdir(), 'nanocoder-source-path-'));
+		const moduleDir = join(root, 'source', 'repos', 'nc', 'dist', 'subagents');
+		const shipped = join(
+			root,
+			'source',
+			'repos',
+			'nc',
+			'source',
+			'subagents',
+			'built-in',
+		);
+		mkdirSync(moduleDir, {recursive: true});
+		mkdirSync(shipped, {recursive: true});
+		try {
+			t.is(resolveBuiltInAgentsDir(moduleDir), shipped);
+		} finally {
+			rmSync(root, {recursive: true, force: true});
+		}
+	},
+);
+
+test.serial('prefers the local built-in directory when it exists', t => {
+	const root = mkdtempSync(join(tmpdir(), 'nanocoder-local-builtin-'));
+	const moduleDir = join(root, 'plain', 'dist', 'subagents');
+	const local = join(moduleDir, 'built-in');
+	mkdirSync(local, {recursive: true});
+	try {
+		t.is(resolveBuiltInAgentsDir(moduleDir), local);
+	} finally {
+		rmSync(root, {recursive: true, force: true});
 	}
 });
