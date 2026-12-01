@@ -1986,6 +1986,55 @@ test.serial(
 	},
 );
 
+test.serial(
+	'search_file_contents treats a non-numeric contextLines as 0',
+	async t => {
+		t.timeout(10000);
+		const testDir = join(process.cwd(), 'test-search-context-nan-temp');
+
+		try {
+			mkdirSync(testDir, {recursive: true});
+			const lines = Array.from({length: 400}, (_, i) => `line${i + 1}`);
+			lines[1] = 'NAN_CONTEXT_MATCH';
+			writeFileSync(join(testDir, 'app.ts'), lines.join('\n'));
+
+			const originalCwd = process.cwd();
+
+			try {
+				process.chdir(testDir);
+				clearReadTracker();
+
+				await readFileTool.tool.execute!(
+					{path: 'app.ts', start_line: 1, end_line: 5},
+					{toolCallId: 'test', messages: []},
+				);
+
+				const result = await searchFileContentsTool.tool.execute!(
+					{
+						query: 'NAN_CONTEXT_MATCH',
+						contextLines: 'abc' as unknown as number,
+						maxResults: 30,
+					},
+					{toolCallId: 'test', messages: []},
+				);
+
+				t.true(result.includes('app.ts:2:NAN_CONTEXT_MATCH'));
+				const edit = await stringReplaceTool.validator!({
+					path: 'app.ts',
+					old_str: 'line350',
+					new_str: 'changed',
+				});
+				t.false(edit.valid);
+			} finally {
+				process.chdir(originalCwd);
+				clearReadTracker();
+			}
+		} finally {
+			rmSync(testDir, {recursive: true, force: true});
+		}
+	},
+);
+
 // ============================================================================
 // Tests for Binary File Skipping (-I flag)
 // ============================================================================
