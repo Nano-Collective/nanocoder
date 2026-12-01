@@ -430,6 +430,7 @@ test.serial(
 async function setupRevise(
 	run: (
 		ctx: ReturnType<typeof setup>,
+		tempDir: string,
 	) => Promise<void>,
 ) {
 	const tempDir = mkdtempSync(join(tmpdir(), 'nanocoder-architect-gate-'));
@@ -445,6 +446,7 @@ async function setupRevise(
 			'test-model',
 			['test.txt'],
 		);
+		await fs.writeFile(join(tempDir, 'test.txt'), 'changed', 'utf-8');
 		await run(
 			setup({
 				architectReviewState: {
@@ -454,6 +456,7 @@ async function setupRevise(
 					filesMissing: [],
 				},
 			}),
+			tempDir,
 		);
 	} finally {
 		resetSessionCwd();
@@ -469,9 +472,14 @@ test.serial(
 		const previous = config.hooks;
 		config.hooks = {'user-prompt-submit': [{command: 'exit 1'}]};
 		try {
-			await setupRevise(async ({handlers, spies}) => {
+			await setupRevise(async ({handlers, spies}, tempDir) => {
 				await handlers.handleArchitectRevertAndRevise('print the secret');
 				t.deepEqual(spies.handleChatMessage.calls, []);
+				// Nothing was reverted: files stay as the model left them and the
+				// review bar stays open so the user can retry or pick another action.
+				t.is(await fs.readFile(join(tempDir, 'test.txt'), 'utf-8'), 'changed');
+				t.deepEqual(spies.setArchitectReviewState.calls, []);
+				t.deepEqual(spies.setIsConversationComplete.calls, [[true]]);
 				t.is(
 					spies.addToChatQueue.calls.length,
 					2,

@@ -970,6 +970,17 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			}
 
 			try {
+				// Gate before touching anything. A blocked prompt leaves files, the
+				// checkpoint and the review bar as they were, so the user can edit
+				// the instructions or pick another action, and the model's history
+				// never disagrees with the disk.
+				// The instructions are user-typed text bound for the model, so they
+				// pass user-prompt-submit like a typed prompt. Hook context rides
+				// with the model's copy only; the transcript shows the instructions.
+				const gated = await gatePrompt(instructions, instructions);
+				if (gated === null) return;
+				const hookContext = gated.slice(0, gated.length - instructions.length);
+
 				const manager = new CheckpointManager(getProjectRoot());
 
 				const checkpointData = await manager.loadCheckpoint(
@@ -993,12 +1004,6 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 				// Says reverted, not "review the changes you just made" - those
 				// changes are gone, and the old wording pointed the model at a
 				// disk state that no longer existed.
-				// The instructions are user-typed text bound for the model, so they
-				// pass user-prompt-submit like a typed prompt. Hook context rides
-				// with the model's copy only; the transcript shows the instructions.
-				const gated = await gatePrompt(instructions, instructions);
-				if (gated === null) return;
-				const hookContext = gated.slice(0, gated.length - instructions.length);
 				await handleChatMessage(
 					`${hookContext}Your previous changes were reverted and are no longer on disk. Re-read any file before editing it, then redo the work with these instructions:\n\n${instructions}`,
 					instructions,
