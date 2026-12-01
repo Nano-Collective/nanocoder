@@ -322,6 +322,77 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 	}, [abortController, setIsCancelling, logger]);
 
 	// Toggle development mode handler
+	const applyModeProvider = React.useCallback(
+		async (
+			nextMode: 'normal' | 'auto-accept' | 'yolo' | 'plan' | 'architect',
+		) => {
+			// Handle mode-specific provider switching
+			const config = getAppConfig();
+			const modeConfig = config.modeProviders?.[nextMode];
+
+			try {
+				let targetProvider: string | undefined;
+				let targetModel: string | undefined;
+
+				if (modeConfig) {
+					targetProvider = modeConfig.provider;
+					targetModel = modeConfig.model;
+				} else {
+					// Restore the user's currently configured default provider/model (stored in preferences)
+					const preferences = loadPreferences();
+					targetProvider =
+						preferences.lastProvider ||
+						config.providers?.[0]?.name ||
+						'openai-compatible';
+					targetModel =
+						preferences.providerModels?.[targetProvider] ||
+						preferences.lastModel ||
+						config.providers?.find(p => p.name === targetProvider)?.models[0] ||
+						'';
+				}
+
+				if (targetProvider && targetModel) {
+					if (
+						targetProvider === currentProvider &&
+						targetModel === currentModel
+					) {
+						return;
+					}
+
+					// Show a subtle toast when entering a mode that enforces a specific model,
+					// since programmatic switches suppress the default "Model changed to..." toast.
+					// Landing back on normal only restores the user's own default — the status
+					// bar flip is feedback enough, so no toast there.
+					const modeToast =
+						nextMode === 'normal'
+							? null
+							: `[${nextMode} mode → ${targetModel}]`;
+					if (
+						modeConfig &&
+						modeToast &&
+						modeToast !== lastModeToastRef.current
+					) {
+						lastModeToastRef.current = modeToast;
+						addToChatQueue(
+							<SuccessMessage
+								key={generateKey('mode-model-override')}
+								message={modeToast}
+								hideBox={true}
+							/>,
+						);
+					}
+
+					await handleModelSelect(targetProvider, targetModel, true);
+				}
+			} catch (error) {
+				logger.error('Failed to switch model on mode toggle', {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		},
+		[handleModelSelect, logger, currentModel, addToChatQueue, currentProvider],
+	);
+
 	const handleToggleDevelopmentMode = React.useCallback(() => {
 		// Don't allow toggling out of headless via Shift+Tab: it's a
 		// non-interactive mode entered by the daemon, not the user.
@@ -349,73 +420,8 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 		});
 
 		setDevelopmentMode(nextMode);
-
-		// Handle mode-specific provider switching
-		const config = getAppConfig();
-		const modeConfig = config.modeProviders?.[nextMode];
-
-		void (async () => {
-			let targetProvider: string | undefined;
-			let targetModel: string | undefined;
-
-			if (modeConfig) {
-				targetProvider = modeConfig.provider;
-				targetModel = modeConfig.model;
-			} else {
-				// Restore the user's currently configured default provider/model (stored in preferences)
-				const preferences = loadPreferences();
-				targetProvider =
-					preferences.lastProvider ||
-					config.providers?.[0]?.name ||
-					'openai-compatible';
-				targetModel =
-					preferences.providerModels?.[targetProvider] ||
-					preferences.lastModel ||
-					config.providers?.find(p => p.name === targetProvider)?.models[0] ||
-					'';
-			}
-
-			if (targetProvider && targetModel) {
-				if (
-					targetProvider === currentProvider &&
-					targetModel === currentModel
-				) {
-					return;
-				}
-
-				// Show a subtle toast when entering a mode that enforces a specific model,
-				// since programmatic switches suppress the default "Model changed to..." toast.
-				// Landing back on normal only restores the user's own default — the status
-				// bar flip is feedback enough, so no toast there.
-				const modeToast =
-					nextMode === 'normal' ? null : `[${nextMode} mode → ${targetModel}]`;
-				if (modeConfig && modeToast && modeToast !== lastModeToastRef.current) {
-					lastModeToastRef.current = modeToast;
-					addToChatQueue(
-						<SuccessMessage
-							key={generateKey('mode-model-override')}
-							message={modeToast}
-							hideBox={true}
-						/>,
-					);
-				}
-
-				await handleModelSelect(targetProvider, targetModel, true);
-			}
-		})().catch(error => {
-			logger.error('Failed to switch model on mode toggle', {
-				error: error instanceof Error ? error.message : String(error),
-			});
-		});
-	}, [
-		developmentMode,
-		setDevelopmentMode,
-		handleModelSelect,
-		logger,
-		currentModel,
-		addToChatQueue,
-		currentProvider,
-	]);
+		void applyModeProvider(nextMode);
+	}, [developmentMode, setDevelopmentMode, applyModeProvider, logger]);
 
 	// Show status handler
 	const handleShowStatus = React.useCallback(async () => {
@@ -749,13 +755,17 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			: await createApprovedPlanMessage('');
 		// The effect in InteractiveApp waits for this mode change before it
 		// submits the persisted plan, preventing a stale plan-mode turn.
+		// Apply the normal-mode provider/model before arming pendingPlanProceed
+		// so implementation runs on the normal-mode model rather than the plan model.
 		setPlanReviewState(null);
 		setDevelopmentMode('normal');
+		await applyModeProvider('normal');
 		setPendingPlanProceed(approvedPlanMessage);
 	}, [
 		currentSessionId,
 		setPlanReviewState,
 		setDevelopmentMode,
+		applyModeProvider,
 		setPendingPlanProceed,
 	]);
 

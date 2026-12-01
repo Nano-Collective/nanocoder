@@ -63,6 +63,8 @@ function spy<T extends unknown[] = unknown[]>(): CallSpy<T> {
 interface ProbeOverrides {
 	abortController?: AbortController | null;
 	developmentMode?: DevelopmentMode;
+	currentProvider?: string;
+	currentModel?: string;
 	client?: LLMClient | null;
 	messages?: Message[];
 	architectReviewState?: {
@@ -99,8 +101,9 @@ function makeProps(overrides: ProbeOverrides) {
 	const setSessionName = spy<[string]>();
 	const setLiveTaskList = spy<[unknown]>();
 	const setPlanReviewState = spy<
-	    [{show: boolean; originalMessage: string} | null]
+		[{show: boolean; originalMessage: string} | null]
 	>();
+	const setPendingPlanProceed = spy<[string | null]>();
 	const setArchitectReviewState = spy<
 		[
 			{
@@ -128,9 +131,9 @@ function makeProps(overrides: ProbeOverrides) {
 
 	const baseProps = {
 		messages: overrides.messages ?? [],
-		currentProvider: 'openai-compatible',
+		currentProvider: overrides.currentProvider ?? 'openai-compatible',
 		currentProviderConfig: null as AIProviderConfig | null,
-		currentModel: 'mock-model',
+		currentModel: overrides.currentModel ?? 'mock-model',
 		currentTheme: 'default' as never,
 		abortController: overrides.abortController ?? null,
 		updateInfo: null,
@@ -156,6 +159,7 @@ function makeProps(overrides: ProbeOverrides) {
 		setSessionName,
 		setLiveTaskList,
 		setPlanReviewState,
+		setPendingPlanProceed,
 		setArchitectReviewState,
 		addToChatQueue,
 		setChatComponents,
@@ -204,6 +208,7 @@ function makeProps(overrides: ProbeOverrides) {
 			setChatComponents,
 			addToChatQueue,
 			setPlanReviewState,
+			setPendingPlanProceed,
 			dismissActiveEditor,
 			handleModelSelect,
 			handleChatMessage,
@@ -590,6 +595,75 @@ test.serial('handleToggleDevelopmentMode suppresses identical repeated model toa
 		}
 
 		t.is(spies.addToChatQueue.calls.length, 1);
+	});
+});
+
+test.serial('handlePlanProceed applies modeProviders.normal before queuing the approved plan', async t => {
+	const config = {
+		nanocoder: {
+			providers: [
+				{name: 'plan-provider', models: ['plan-model']},
+				{name: 'test-provider', models: ['model-1']},
+			],
+			modeProviders: {
+				plan: {provider: 'plan-provider', model: 'plan-model'},
+				normal: {provider: 'test-provider', model: 'model-1'},
+			},
+		},
+	};
+
+	await withMockConfig(config, {}, async () => {
+		const {handlers, spies} = setup({
+			developmentMode: 'plan',
+			currentProvider: 'plan-provider',
+			currentModel: 'plan-model',
+		});
+
+		await handlers.handlePlanProceed();
+
+		t.deepEqual(spies.setPlanReviewState.calls, [[null]]);
+		t.deepEqual(spies.setDevelopmentMode.calls, [['normal']]);
+		t.is(spies.handleModelSelect.calls.length, 1);
+		t.is(spies.handleModelSelect.calls[0]![0], 'test-provider');
+		t.is(spies.handleModelSelect.calls[0]![1], 'model-1');
+		t.is(spies.handleModelSelect.calls[0]![2], true);
+		t.is(spies.addToChatQueue.calls.length, 0);
+		t.is(spies.setPendingPlanProceed.calls.length, 1);
+	});
+});
+
+test.serial('handlePlanProceed restores the default model from preferences when modeProviders.normal is not configured', async t => {
+	const config = {
+		nanocoder: {
+			providers: [
+				{name: 'plan-provider', models: ['plan-model']},
+				{name: 'default-provider', models: ['default-model']},
+			],
+			modeProviders: {
+				plan: {provider: 'plan-provider', model: 'plan-model'},
+			},
+		},
+	};
+	const prefs = {
+		lastProvider: 'default-provider',
+		lastModel: 'default-model',
+	};
+
+	await withMockConfig(config, prefs, async () => {
+		const {handlers, spies} = setup({
+			developmentMode: 'plan',
+			currentProvider: 'plan-provider',
+			currentModel: 'plan-model',
+		});
+
+		await handlers.handlePlanProceed();
+
+		t.deepEqual(spies.setDevelopmentMode.calls, [['normal']]);
+		t.is(spies.handleModelSelect.calls.length, 1);
+		t.is(spies.handleModelSelect.calls[0]![0], 'default-provider');
+		t.is(spies.handleModelSelect.calls[0]![1], 'default-model');
+		t.is(spies.handleModelSelect.calls[0]![2], true);
+		t.is(spies.setPendingPlanProceed.calls.length, 1);
 	});
 });
 
