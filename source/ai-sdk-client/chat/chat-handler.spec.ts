@@ -808,14 +808,23 @@ test.serial('a backlog of stream chunks does not hold the event loop', async t =
 	}));
 	// The clock moves 1ms per read, so "time" is work done rather than wall
 	// time and the result does not depend on how fast the host is. The
-	// setImmediate chain samples it each time the event loop gets a turn.
+	// setImmediate chain samples it each time the event loop gets a turn and
+	// keeps only the longest gap: it runs for as long as the test does, so
+	// storing every sample would grow with wall time.
 	const realNow = Date.now;
 	let clock = 0;
 	Date.now = () => ++clock;
-	const turns: number[] = [];
+	let lastTurn: number | undefined;
+	let longestHold = 0;
+	const recordTurn = () => {
+		if (lastTurn !== undefined) {
+			longestHold = Math.max(longestHold, clock - lastTurn);
+		}
+		lastTurn = clock;
+	};
 	let sampling = true;
 	const sample = () => {
-		turns.push(clock);
+		recordTurn();
 		if (sampling) setImmediate(sample);
 	};
 	setImmediate(sample);
@@ -830,17 +839,60 @@ test.serial('a backlog of stream chunks does not hold the event loop', async t =
 		sampling = false;
 		Date.now = realNow;
 	}
-	turns.push(clock);
+	recordTurn();
 
 	t.is(routed.content.length, deltas.length * 'tok '.length);
 	t.is(routed.text.join(''), routed.content);
-	const longestHold = Math.max(
-		...turns.slice(1).map((turn, i) => turn - (turns[i] as number)),
-	);
 	t.true(
 		longestHold < 100,
 		`the stream loop held the event loop for ${longestHold} clock reads`,
 	);
+});
+
+test('a stream that fails mid-reply hands over its buffered text before the error', async t => {
+	const events: string[] = [];
+	let pulls = 0;
+	const model = {
+		specificationVersion: 'v3',
+		provider: 'test-provider',
+		modelId: 'test-model',
+		doStream: async () => ({
+			stream: new ReadableStream({
+				start(controller) {
+					controller.enqueue({type: 'stream-start', warnings: []});
+					controller.enqueue({type: 'text-start', id: '0'});
+					controller.enqueue({type: 'text-delta', id: '0', delta: 'partial '});
+					controller.enqueue({type: 'text-delta', id: '0', delta: 'answer'});
+				},
+				// The connection drops once the text above has been read, while
+				// it is still waiting in an unsent frame.
+				pull(controller) {
+					if (++pulls > 1) controller.error(new Error('connection reset'));
+				},
+			}),
+		}),
+	} as unknown as LanguageModel;
+
+	await t.throwsAsync(
+		handleChat({
+			model,
+			currentModel: 'test-model',
+			providerConfig: {
+				name: 'TestProvider',
+				type: 'openai',
+				models: ['test-model'],
+				config: {baseURL: 'https://api.test.com'},
+			},
+			messages: [{role: 'user', content: 'test'}],
+			tools: {},
+			callbacks: {onToken: token => events.push(`token:${token}`)},
+			maxRetries: 0,
+		}).finally(() => events.push('failed')),
+	);
+	// Longer than a frame, so a frame left pending would have fired by now.
+	await new Promise(resolve => setTimeout(resolve, 100));
+
+	t.deepEqual(events, ['token:partial answer', 'failed']);
 });
 
 test('streams reasoning and text to their own callbacks', async t => {

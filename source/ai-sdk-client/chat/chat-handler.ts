@@ -414,34 +414,39 @@ export async function handleChat(
 			});
 			const yieldIfDue = createStreamYielder();
 
-			for await (const chunk of result.fullStream) {
-				switch (chunk.type) {
-					// The delta type is the source of truth for routing (see
-					// StreamFramer.push).
-					case 'reasoning-delta':
-						accumulatedReasoning += chunk.text;
-						frames.push('reasoning', chunk.text);
-						break;
-					case 'text-delta':
-						accumulatedText += chunk.text;
-						frames.push('text', chunk.text);
-						break;
+			try {
+				for await (const chunk of result.fullStream) {
+					switch (chunk.type) {
+						// The delta type is the source of truth for routing (see
+						// StreamFramer.push).
+						case 'reasoning-delta':
+							accumulatedReasoning += chunk.text;
+							frames.push('reasoning', chunk.text);
+							break;
+						case 'text-delta':
+							accumulatedText += chunk.text;
+							frames.push('text', chunk.text);
+							break;
 
-					// Pure flush points: they end a batch so each part reaches the UI
-					// as its own chunk, but they never decide where the next one goes.
-					case 'reasoning-start':
-					case 'text-start':
-					case 'reasoning-end':
-					case 'text-end':
-						frames.flush();
-						break;
+						// Pure flush points: they end a batch so each part reaches the UI
+						// as its own chunk, but they never decide where the next one goes.
+						case 'reasoning-start':
+						case 'text-start':
+						case 'reasoning-end':
+						case 'text-end':
+							frames.flush();
+							break;
+					}
+					await yieldIfDue();
 				}
-				await yieldIfDue();
+			} finally {
+				// Hand over whatever is still buffered however the stream ended:
+				// without a matching text-end / reasoning-end, on abort or on
+				// error. Otherwise a pending frame would fire after the caller
+				// has already seen the failure, and the interrupted text it
+				// keeps would be missing that last frame.
+				frames.flush();
 			}
-
-			// Safety net: flush any tokens still buffered if the stream ended
-			// without emitting a matching text-end / reasoning-end event.
-			frames.flush();
 
 			// After streaming completes, collect final results.
 			// `result.usage` is the FINAL step's usage (not `totalUsage`, which
