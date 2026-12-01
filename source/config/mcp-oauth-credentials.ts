@@ -28,8 +28,9 @@ export interface MCPOAuthCredential {
 const credentialStore = createJsonCredentialStore<MCPOAuthCredential>(FILENAME);
 
 /**
- * Normalizes a server URL into the store key: no hash, no trailing slash,
- * lowercase host. Two spellings of one endpoint map to one login.
+ * Normalizes a server URL into the store key: no hash, lowercase host, and
+ * no trailing slash on the root path unless a query string is present. Two
+ * spellings of one endpoint map to one login.
  */
 export function mcpOAuthCredentialKey(serverUrl: string): string {
 	try {
