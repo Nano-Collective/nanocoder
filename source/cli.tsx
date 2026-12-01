@@ -43,6 +43,9 @@ const require = nodeModule.createRequire(import.meta.url);
 async function loadProjectEnv(): Promise<void> {
 	const {bootstrapProjectDotenv} = await import('@/config/project-dotenv');
 	bootstrapProjectDotenv();
+	// A NO_COLOR from the project .env only exists now. chalk is still not
+	// loaded: every path that reads config calls this first.
+	applyNoColor(process.argv.slice(2), process.env);
 }
 
 // Resolved inline rather than through `@/utils/package-version` to keep the
