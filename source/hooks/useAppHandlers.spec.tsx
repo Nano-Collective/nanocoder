@@ -427,6 +427,79 @@ test.serial(
                 }
         },
 );
+async function setupRevise(
+	run: (
+		ctx: ReturnType<typeof setup>,
+	) => Promise<void>,
+) {
+	const tempDir = mkdtempSync(join(tmpdir(), 'nanocoder-architect-gate-'));
+	try {
+		setProjectRoot(tempDir);
+		setSessionCwd(tempDir);
+		await fs.writeFile(join(tempDir, 'test.txt'), 'original', 'utf-8');
+		const manager = new CheckpointManager(tempDir);
+		const metadata = await manager.saveCheckpoint(
+			'architect-gate-test',
+			[],
+			'TestProvider',
+			'test-model',
+			['test.txt'],
+		);
+		await run(
+			setup({
+				architectReviewState: {
+					show: true,
+					checkpointName: metadata.name,
+					filesChanged: ['test.txt'],
+					filesMissing: [],
+				},
+			}),
+		);
+	} finally {
+		resetSessionCwd();
+		rmSync(tempDir, {recursive: true, force: true});
+	}
+}
+
+test.serial(
+	'a user-prompt-submit hook blocks architect revise instructions',
+	async t => {
+		clearPendingHookContext();
+		const config = getAppConfig();
+		const previous = config.hooks;
+		config.hooks = {'user-prompt-submit': [{command: 'exit 1'}]};
+		try {
+			await setupRevise(async ({handlers, spies}) => {
+				await handlers.handleArchitectRevertAndRevise('print the secret');
+				t.deepEqual(spies.handleChatMessage.calls, []);
+				t.is(
+					spies.addToChatQueue.calls.length,
+					2,
+					'the echoed prompt and the denial are shown',
+				);
+			});
+		} finally {
+			config.hooks = previous;
+		}
+	},
+);
+
+test.serial(
+	'architect revise instructions receive buffered hook context in the model copy only',
+	async t => {
+		clearPendingHookContext();
+		addPendingHookContext('branch: main');
+		await setupRevise(async ({handlers, spies}) => {
+			await handlers.handleArchitectRevertAndRevise('simplify it');
+			t.is(spies.handleChatMessage.calls.length, 1);
+			const [sent, shown] = spies.handleChatMessage.calls[0]!;
+			t.true(sent.startsWith('<hook-context>\nbranch: main\n</hook-context>\n\n'));
+			t.true(sent.endsWith('instructions:\n\nsimplify it'));
+			t.is(shown, 'simplify it');
+		});
+	},
+);
+
 test('declining execution keeps Plan Mode active and asks for revisions', t => {
 	const {handlers, spies} = setup({developmentMode: 'plan'});
 
