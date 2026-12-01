@@ -126,6 +126,29 @@ export function loadGitignore(
 }
 
 /**
+ * Loads only the .nanocoderignore rules into their own matcher. Walkers keep
+ * this apart from their git matcher (defaults + .gitignore files) and check it
+ * first, so nested .gitignore rules found later can never override it.
+ * Returns an empty matcher when there is no .nanocoderignore.
+ */
+export function loadNanocoderIgnore(
+	workspaceRoot: string,
+): ReturnType<typeof ignore> {
+	const ig = ignore();
+	const nanocoderIgnorePath = findNanocoderIgnoreFile(workspaceRoot);
+
+	if (nanocoderIgnorePath) {
+		try {
+			ig.add(readFileSync(nanocoderIgnorePath, 'utf-8'));
+		} catch {
+			// Unreadable file: skip it, same as loadGitignore does.
+		}
+	}
+
+	return ig;
+}
+
+/**
  * Rewrite one line of a nested .gitignore so it can be added to an ignore
  * instance that matches project-root-relative paths.
  *

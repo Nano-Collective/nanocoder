@@ -10,6 +10,7 @@ import {
 	DEFAULT_IGNORE_DIRS,
 	findNanocoderIgnoreFile,
 	loadGitignore,
+	loadNanocoderIgnore,
 } from '@/utils/fs/gitignore-loader';
 import {globMatches, MAX_GLOB_PATTERN_LENGTH} from '@/utils/fs/glob-match';
 import {resolveRipgrepPath} from '@/utils/fs/ripgrep-path';
@@ -333,13 +334,16 @@ async function walkEmptyDirectories(
 	rootPath: string,
 	seenDirs: Set<string>,
 	onEntry: (entry: ProjectEntry) => boolean | Promise<boolean>,
-	projectIgnore: ReturnType<typeof loadGitignore>,
 	signal?: AbortSignal,
 	maxDirsWalked: number = MAX_RAW_FILES_SCANNED,
 ): Promise<{truncated: boolean}> {
-	// Seeded from projectIgnore for correct rule order; nested .gitignore merges in with higher precedence, same as git.
+	// Git's layers only: defaults, root .gitignore, and nested .gitignore files
+	// appended as the walk finds them. .nanocoderignore is kept in its own matcher.
 	const ig = ignore();
-	ig.add(projectIgnore);
+	ig.add(loadGitignore(cwd, {nanocoderIgnore: false}));
+	// .nanocoderignore lives only at the project root and never changes during
+	// the walk, so read it once. It is checked on its own, after git's layers, so it stays the final word.
+	const nanocoderIgnore = loadNanocoderIgnore(cwd);
 	let loggedDepthCap = false;
 	let dirsWalked = 0;
 	let hitDirCap = false;
@@ -393,7 +397,13 @@ async function walkEmptyDirectories(
 			);
 
 			// child is a directory; ignore needs a trailing slash to match directory-only patterns like "dist/".
-			if (ig.ignores(`${childRelativePath}/`)) {
+			const dirPath = `${childRelativePath}/`;
+			// .nanocoderignore decides first: its ignore rules hide the directory and
+			// its `!` rules keep it, whatever git says. Otherwise git's layers decide.
+			const finalLayer = nanocoderIgnore.test(dirPath);
+			const hidden =
+				finalLayer.ignored || (!finalLayer.unignored && ig.ignores(dirPath));
+			if (hidden) {
 				continue;
 			}
 
@@ -545,7 +555,6 @@ async function walkUnsortedFileStream(
 			rootPath,
 			seenDirs,
 			onEntry,
-			projectIgnore,
 			signal,
 			maxRawFilesScanned,
 		));
@@ -684,7 +693,6 @@ export async function walkProjectEntries(
 			rootPath,
 			seenDirs,
 			onEntry,
-			projectIgnore,
 			signal,
 			maxRawFilesScanned,
 		));

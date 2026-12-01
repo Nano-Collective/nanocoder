@@ -1309,3 +1309,59 @@ test('normalizeMaxResults clamps and normalizes numeric, string, and invalid lim
 	t.is(normalizeMaxResults('  ', 30, 100), 30);
 	t.is(normalizeMaxResults('abc', 30, 100), 30);
 });
+
+test.serial(
+	'a nested .gitignore cannot re-include an empty directory excluded by .nanocoderignore',
+	async t => {
+		const testDir = createTempDir('test-file-search-nested-reinclude-empty-temp');
+
+		try {
+			mkdirSync(join(testDir, 'a', 'secret'), {recursive: true});
+			writeFileSync(join(testDir, '.nanocoderignore'), 'a/secret/\n');
+			writeFileSync(join(testDir, 'a', '.gitignore'), '!secret/\n');
+
+			const result = await findMatchingPaths('*', testDir, 50);
+			t.false(result.files.includes('a/secret'));
+		} finally {
+			rmSync(testDir, {recursive: true, force: true});
+		}
+	},
+);
+
+test.serial(
+	'a nested .gitignore cannot re-include a non-empty directory excluded by .nanocoderignore',
+	async t => {
+		const testDir = createTempDir('test-file-search-nested-reinclude-full-temp');
+
+		try {
+			mkdirSync(join(testDir, 'c', 'private'), {recursive: true});
+			writeFileSync(join(testDir, 'c', 'private', 'notes.txt'), 'hidden');
+			writeFileSync(join(testDir, '.nanocoderignore'), 'c/private/\n');
+			writeFileSync(join(testDir, 'c', '.gitignore'), '!private/\n');
+
+			const result = await findMatchingPaths('*', testDir, 50);
+			t.false(result.files.includes('c/private'));
+			t.false(result.files.includes('c/private/notes.txt'));
+		} finally {
+			rmSync(testDir, {recursive: true, force: true});
+		}
+	},
+);
+
+test.serial(
+	'.nanocoderignore can re-include a directory a nested .gitignore ignores',
+	async t => {
+		const testDir = createTempDir('test-file-search-nanocoderignore-wins-temp');
+
+		try {
+			mkdirSync(join(testDir, 'a', 'cache'), {recursive: true});
+			writeFileSync(join(testDir, 'a', '.gitignore'), 'cache/\n');
+			writeFileSync(join(testDir, '.nanocoderignore'), '!a/cache/\n');
+
+			const result = await findMatchingPaths('*', testDir, 50);
+			t.true(result.files.includes('a/cache'));
+		} finally {
+			rmSync(testDir, {recursive: true, force: true});
+		}
+	},
+);
