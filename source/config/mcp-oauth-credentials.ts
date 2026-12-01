@@ -37,7 +37,11 @@ export function mcpOAuthCredentialKey(serverUrl: string): string {
 		url.hash = '';
 		url.hostname = url.hostname.toLowerCase();
 		const key = url.toString();
-		return key.endsWith('/') && url.pathname === '/' ? key.slice(0, -1) : key;
+		// Only drop the root-path slash when there is no query string; otherwise
+		// `key.endsWith('/')` would trim a trailing `/` from a query parameter.
+		return url.pathname === '/' && !url.search && key.endsWith('/')
+			? key.slice(0, -1)
+			: key;
 	} catch {
 		return serverUrl;
 	}
