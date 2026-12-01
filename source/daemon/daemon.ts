@@ -59,12 +59,7 @@ import {formatCiReport} from '@/verify/format-ci-report';
 import {isTrustLevel} from '@/verify/trust-level';
 import {readCiWatchState, writeCiWatchState} from './ci-watch-state';
 import {DaemonIpcServer} from './ipc';
-import {
-	getSocketPath,
-	readLiveLockfile,
-	removeLockfile,
-	writeLockfile,
-} from './lockfile';
+import {acquireLockfile, getSocketPath, removeLockfile} from './lockfile';
 
 export interface DaemonOptions {
 	projectRoot: string;
@@ -146,7 +141,17 @@ export interface DaemonHandle {
  * lockfiles are reaped automatically).
  */
 export async function startDaemon(opts: DaemonOptions): Promise<DaemonHandle> {
-	const existing = await readLiveLockfile(opts.projectRoot);
+	const existing = await acquireLockfile({
+		pid: process.pid,
+		socketPath: getSocketPath(opts.projectRoot),
+		startedAt: Date.now(),
+		projectRoot: opts.projectRoot,
+		// Same resolution as entry.ts, so `daemon status` reports the
+		// level actually in effect.
+		ciTrustLevel: isTrustLevel(process.env.NANOCODER_CI_TRUST_LEVEL)
+			? process.env.NANOCODER_CI_TRUST_LEVEL
+			: 'comment-only',
+	});
 	if (existing) {
 		throw new Error(
 			`Daemon already running for ${opts.projectRoot} (pid ${existing.pid}, socket ${existing.socketPath}).`,
@@ -452,21 +457,9 @@ export async function startDaemon(opts: DaemonOptions): Promise<DaemonHandle> {
 	};
 	stopHandler.fn = stop;
 
-	await watcher.start();
-	await ipcServer.start();
-
 	try {
-		await writeLockfile({
-			pid: process.pid,
-			socketPath: getSocketPath(opts.projectRoot),
-			startedAt: Date.now(),
-			projectRoot: opts.projectRoot,
-			// Same resolution as entry.ts, so `daemon status` reports the
-			// level actually in effect.
-			ciTrustLevel: isTrustLevel(process.env.NANOCODER_CI_TRUST_LEVEL)
-				? process.env.NANOCODER_CI_TRUST_LEVEL
-				: 'comment-only',
-		});
+		await watcher.start();
+		await ipcServer.start();
 	} catch (err) {
 		await stop();
 		throw err;

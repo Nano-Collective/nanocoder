@@ -15,7 +15,7 @@
 
 import {createHash, randomBytes} from 'node:crypto';
 import {existsSync, mkdirSync} from 'node:fs';
-import {readFile, rename, unlink, writeFile} from 'node:fs/promises';
+import {open, readFile, rename, unlink, writeFile} from 'node:fs/promises';
 import {createConnection} from 'node:net';
 import {tmpdir} from 'node:os';
 import {dirname, join, posix} from 'node:path';
@@ -135,6 +135,70 @@ export async function writeLockfile(lock: DaemonLock): Promise<void> {
 	await rename(tmp, path);
 }
 
+const LOCK_BOOT_GRACE_MS = 5000;
+
+async function writeLockExclusive(
+	path: string,
+	lock: DaemonLock,
+): Promise<boolean> {
+	try {
+		const fh = await open(path, 'wx');
+		try {
+			await fh.writeFile(JSON.stringify(lock, null, 2), 'utf-8');
+		} finally {
+			await fh.close();
+		}
+		return true;
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+			return false;
+		}
+		throw err;
+	}
+}
+
+/**
+ * Atomically claim the daemon lockfile via O_EXCL (`wx`) before booting slow
+ * subsystems (watcher, IPC server). Returns `null` when this caller acquired
+ * the lock, or the existing live `DaemonLock` when another daemon is already
+ * starting or running. Stale lockfiles are reaped automatically.
+ */
+export async function acquireLockfile(
+	lock: DaemonLock,
+): Promise<DaemonLock | null> {
+	await ensureNanocoderGitignore(lock.projectRoot);
+
+	const path = getLockfilePath(lock.projectRoot);
+	mkdirSync(dirname(path), {recursive: true});
+
+	if (await writeLockExclusive(path, lock)) {
+		return null;
+	}
+
+	const existing = await readLockfile(lock.projectRoot);
+	if (existing) {
+		const alive = isProcessAlive(existing.pid);
+		if (alive) {
+			const recentlyStarted =
+				Date.now() - existing.startedAt < LOCK_BOOT_GRACE_MS;
+			if (recentlyStarted || !(await isIpcEndpointGone(existing.socketPath))) {
+				return existing;
+			}
+		}
+		await removeLockfile(lock.projectRoot, existing.pid);
+	} else {
+		// Malformed or empty lockfile left by a crashed write.
+		await removeLockfile(lock.projectRoot);
+	}
+
+	if (await writeLockExclusive(path, lock)) {
+		return null;
+	}
+
+	// Another concurrent caller beat us to the retry; return its lock record.
+	return (await readLockfile(lock.projectRoot)) ?? lock;
+}
+
 /**
  * Remove the lockfile. When `expectedPid` is provided, the lockfile is only
  * removed if its recorded PID matches, preventing an exiting daemon or stale
@@ -182,7 +246,7 @@ export function isProcessAlive(pid: number): boolean {
  * proves the lockfile is stale; a timeout or any other error is "unknown" and
  * must not be read as "gone".
  */
-function isIpcEndpointGone(
+export function isIpcEndpointGone(
 	socketPath: string,
 	timeoutMs = 1000,
 ): Promise<boolean> {

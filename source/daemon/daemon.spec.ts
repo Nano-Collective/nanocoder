@@ -670,3 +670,38 @@ Watch CI.`,
 		}
 	},
 );
+
+test.serial(
+	'concurrent startDaemon calls allow only one daemon and reject the other as already running',
+	async t => {
+		resetSkillRegistry();
+		const root = await tempProject();
+		const opts = {
+			projectRoot: root,
+			buildExecutor: stubBuildExecutor,
+			fileWatcherFactory: noopFileWatcherFactory(),
+		};
+
+		try {
+			const results = await Promise.allSettled([
+				startDaemon(opts),
+				startDaemon(opts),
+			]);
+			const fulfilled = results.filter(
+				(r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof startDaemon>>> =>
+					r.status === 'fulfilled',
+			);
+			const rejected = results.filter(
+				(r): r is PromiseRejectedResult => r.status === 'rejected',
+			);
+
+			t.is(fulfilled.length, 1);
+			t.is(rejected.length, 1);
+			t.regex(String(rejected[0]?.reason), /Daemon already running for/);
+
+			await fulfilled[0]?.value.stop();
+		} finally {
+			await rm(root, {recursive: true, force: true});
+		}
+	},
+);
