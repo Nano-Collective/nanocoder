@@ -295,9 +295,7 @@ export function loadAllProviderConfigs(
 	cwd: string = getConfigRoot(),
 ): ProviderConfig[] {
 	const projectProviders = loadProjectProviderConfigs(cwd);
-	const globalProviders = skipGlobalConfig()
-		? []
-		: loadGlobalProviderConfigs();
+	const globalProviders = skipGlobalConfig() ? [] : loadGlobalProviderConfigs();
 	const envProviders = loadEnvProviderConfigs();
 
 	// Merge providers with env providers taking highest precedence
