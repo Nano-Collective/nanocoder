@@ -7,7 +7,10 @@
  * External dependency; changing it may break device flow compatibility.
  */
 
-import {mergeCodexCredential} from '@/config/codex-credentials';
+import {
+	type CodexCredential,
+	mergeCodexCredential,
+} from '@/config/codex-credentials';
 
 const OPENAI_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
 const DEVICE_CODE_URL =
@@ -200,14 +203,34 @@ function extractAccountId(token: string): string | null {
 	}
 }
 
-/**
- * Refresh an expired access token using the stored refresh token.
- * Returns the new access token, or null if refresh failed.
- */
-export async function refreshCodexAccessToken(
+type RefreshAttemptResult =
+	| {ok: true; tokens: CodexTokens}
+	| {ok: false; invalidGrant: boolean};
+
+const inFlightRefreshes = new Map<string, Promise<Partial<CodexTokens>>>();
+
+function isCredentialValid(credential: {expiresAt?: number}): boolean {
+	return (
+		!credential.expiresAt ||
+		Date.now() < credential.expiresAt - REFRESH_BUFFER_MS
+	);
+}
+
+async function isInvalidGrantResponse(res: Response): Promise<boolean> {
+	if (res.status !== 400 && res.status !== 401) {
+		return false;
+	}
+	try {
+		return /invalid_grant|refresh_token_reused/i.test(await res.text());
+	} catch {
+		return false;
+	}
+}
+
+async function requestCodexTokenRefresh(
 	refreshToken: string,
 	fetchFn: typeof fetch = fetch,
-): Promise<CodexTokens | null> {
+): Promise<RefreshAttemptResult> {
 	try {
 		const res = await fetchFn(OPENAI_TOKEN_URL, {
 			method: 'POST',
@@ -217,10 +240,11 @@ export async function refreshCodexAccessToken(
 				refresh_token: refreshToken,
 				client_id: OPENAI_CLIENT_ID,
 			}).toString(),
+			signal: AbortSignal.timeout(30_000),
 		});
 
 		if (!res.ok) {
-			return null;
+			return {ok: false, invalidGrant: await isInvalidGrantResponse(res)};
 		}
 
 		const data = (await res.json()) as {
@@ -230,39 +254,51 @@ export async function refreshCodexAccessToken(
 		};
 
 		return {
-			accessToken: data.access_token,
-			refreshToken: data.refresh_token,
-			expiresAt: data.expires_in
-				? Date.now() + data.expires_in * 1000
-				: undefined,
-			accountId: undefined, // accountId doesn't change on refresh
+			ok: true,
+			tokens: {
+				accessToken: data.access_token,
+				refreshToken: data.refresh_token,
+				expiresAt: data.expires_in
+					? Date.now() + data.expires_in * 1000
+					: undefined,
+				accountId: undefined, // accountId doesn't change on refresh
+			},
 		};
 	} catch {
-		return null;
+		return {ok: false, invalidGrant: false};
 	}
+}
+
+/**
+ * Refresh an expired access token using the stored refresh token.
+ * Returns the new access token, or null if refresh failed.
+ */
+export async function refreshCodexAccessToken(
+	refreshToken: string,
+	fetchFn: typeof fetch = fetch,
+): Promise<CodexTokens | null> {
+	const result = await requestCodexTokenRefresh(refreshToken, fetchFn);
+	return result.ok ? result.tokens : null;
 }
 
 /**
  * Get a valid access token, refreshing if necessary.
  * Returns {accessToken, accountId} or throws if no valid credential.
+ * Concurrent callers sharing the same refresh token await a single in-flight
+ * refresh request so single-use refresh tokens are not spent twice.
  * After a refresh, writes the new tokens onto `credential` so the next
  * call in this session uses the new expiry and refresh token.
  */
 export async function getValidCodexToken(
-	credential: {
-		accessToken: string;
-		refreshToken?: string;
-		expiresAt?: number;
-		accountId?: string;
-	},
+	credential: CodexCredential,
 	onUpdate: (tokens: Partial<CodexTokens>) => void,
 	fetchFn: typeof fetch = fetch,
+	options?: {
+		reloadCredential?: () => CodexCredential | null;
+	},
 ): Promise<{accessToken: string; accountId: string}> {
 	// If no expiry tracked or still valid, return as-is
-	if (
-		!credential.expiresAt ||
-		Date.now() < credential.expiresAt - REFRESH_BUFFER_MS
-	) {
+	if (isCredentialValid(credential)) {
 		return {
 			accessToken: credential.accessToken,
 			accountId: credential.accountId ?? '',
@@ -270,28 +306,62 @@ export async function getValidCodexToken(
 	}
 
 	// Need to refresh
-	if (!credential.refreshToken) {
+	const refreshToken = credential.refreshToken;
+	if (!refreshToken) {
 		throw new Error(
 			'Codex access token expired and no refresh token available. Please run /login codex again.',
 		);
 	}
 
-	const refreshed = await refreshCodexAccessToken(
-		credential.refreshToken,
-		fetchFn,
-	);
-	if (!refreshed) {
-		throw new Error(
-			'Failed to refresh Codex access token. Please run /login codex again.',
-		);
+	let refreshPromise = inFlightRefreshes.get(refreshToken);
+	if (!refreshPromise) {
+		const started = (async (): Promise<Partial<CodexTokens>> => {
+			try {
+				const attempt = await requestCodexTokenRefresh(refreshToken, fetchFn);
+				if (attempt.ok) {
+					// Update the initiating credential before `finally` removes the
+					// in-flight entry so immediate follow-up callers see the fresh token.
+					Object.assign(
+						credential,
+						mergeCodexCredential(credential, attempt.tokens),
+					);
+					onUpdate(attempt.tokens);
+					return attempt.tokens;
+				}
+
+				// Another process may have rotated the refresh token on disk.
+				// Delegate through getValidCodexToken (without options) so a
+				// rotated-token retry still joins inFlightRefreshes and cannot loop.
+				const reloaded = attempt.invalidGrant
+					? options?.reloadCredential?.()
+					: null;
+				if (
+					reloaded &&
+					(isCredentialValid(reloaded) ||
+						(reloaded.refreshToken && reloaded.refreshToken !== refreshToken))
+				) {
+					await getValidCodexToken(reloaded, onUpdate, fetchFn);
+					Object.assign(credential, mergeCodexCredential(credential, reloaded));
+					return reloaded;
+				}
+
+				throw new Error(
+					'Failed to refresh Codex access token. Please run /login codex again.',
+				);
+			} finally {
+				inFlightRefreshes.delete(refreshToken);
+			}
+		})();
+
+		inFlightRefreshes.set(refreshToken, started);
+		refreshPromise = started;
 	}
 
+	const refreshed = await refreshPromise;
 	Object.assign(credential, mergeCodexCredential(credential, refreshed));
 
-	onUpdate(refreshed);
-
 	return {
-		accessToken: refreshed.accessToken,
+		accessToken: credential.accessToken,
 		accountId: credential.accountId ?? '',
 	};
 }
