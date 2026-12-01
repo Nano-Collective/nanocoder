@@ -230,6 +230,61 @@ test.serial('hook context added by the gate is not shown as the displayed messag
 	t.is(displayed, 'expanded foo prompt');
 });
 
+test.serial('a blocked built-in submission never reaches the model', async t => {
+	const sent: string[] = [];
+	const gated: string[] = [];
+	await dispatchSlashCommand(
+		'/dispatcher-probe',
+		createOptions({
+			gateExpandedPrompt: async prompt => {
+				gated.push(prompt);
+				return null;
+			},
+			onHandleChatMessage: async message => {
+				sent.push(message);
+			},
+		}),
+	);
+	await lastContext?.submitChatMessage('design sk-live-abc123', 'shown');
+	t.deepEqual(gated, ['design sk-live-abc123']);
+	t.deepEqual(sent, []);
+});
+
+test.serial('a built-in submission is sent as the gate returns it', async t => {
+	let sent: {message: string; display?: string} | undefined;
+	await dispatchSlashCommand(
+		'/dispatcher-probe',
+		createOptions({
+			gateExpandedPrompt: async prompt =>
+				`<hook-context>\nctx\n</hook-context>\n\n${prompt}`,
+			onHandleChatMessage: async (message, display) => {
+				sent = {message, display};
+			},
+		}),
+	);
+	await lastContext?.submitChatMessage('retry me');
+	t.deepEqual(sent, {
+		message: '<hook-context>\nctx\n</hook-context>\n\nretry me',
+		display: 'retry me',
+	});
+	await lastContext?.submitChatMessage('retry me', 'shown');
+	t.is(sent?.display, 'shown');
+});
+
+test.serial('a built-in submission without a gate is passed through unchanged', async t => {
+	let sent: unknown[] = [];
+	await dispatchSlashCommand(
+		'/dispatcher-probe',
+		createOptions({
+			onHandleChatMessage: async (...args) => {
+				sent = args;
+			},
+		}),
+	);
+	await lastContext?.submitChatMessage('plain', 'shown');
+	t.deepEqual(sent, ['plain', 'shown']);
+});
+
 test.serial('a project command named like a stateful built-in still wins', async t => {
 	let cleared = false;
 	let completed = false;
