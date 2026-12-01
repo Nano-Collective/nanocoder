@@ -579,3 +579,95 @@ test.serial('detectAiComments does not report markers that existed before startu
 		await cleanup();
 	}
 });
+
+test.serial('ignores files matching project .gitignore patterns', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'fw-spec-gitignore-'));
+	await writeFile(
+		join(dir, '.gitignore'),
+		'dist/\ncustom-build/\nnew-ignored/\n*.log\n!important.log\n',
+	);
+	await mkdir(join(dir, 'dist'), {recursive: true});
+	await mkdir(join(dir, 'custom-build'), {recursive: true});
+	await mkdir(join(dir, 'src'), {recursive: true});
+	await writeFile(join(dir, 'dist', 'out.js'), 'initial');
+	await writeFile(join(dir, 'custom-build', 'gen.js'), 'initial');
+	await writeFile(join(dir, 'debug.log'), 'initial');
+	await writeFile(join(dir, 'important.log'), 'initial');
+	await writeFile(join(dir, 'src', 'a.ts'), 'initial');
+
+	const {router, events} = captureRouter();
+	router.subscribe(fileSub('s1'));
+	const source = new FileWatcherSource(router, {
+		root: dir,
+		usePolling: true,
+		pollingInterval: 50,
+	});
+	await source.start();
+	await new Promise(r => setTimeout(r, 200));
+
+	try {
+		await writeFile(join(dir, 'dist', 'out.js'), 'updated');
+		await writeFile(join(dir, 'custom-build', 'gen.js'), 'updated');
+		await mkdir(join(dir, 'new-ignored'), {recursive: true});
+		await writeFile(join(dir, 'new-ignored', 'added.js'), 'added');
+		await writeFile(join(dir, 'debug.log'), 'updated');
+		await writeFile(join(dir, 'important.log'), 'updated');
+		await writeFile(join(dir, 'src', 'a.ts'), 'updated');
+
+		await waitFor(
+			() =>
+				events.some(
+					e => e.kind === 'file.changed' && e.payload.file === 'src/a.ts',
+				) &&
+				events.some(
+					e => e.kind === 'file.changed' && e.payload.file === 'important.log',
+				),
+		);
+		await new Promise(r => setTimeout(r, 300));
+
+		const files = events
+			.filter(e => e.kind === 'file.changed')
+			.map(e => e.payload.file);
+		t.true(files.includes('src/a.ts'));
+		t.true(files.includes('important.log'));
+		t.false(files.includes('dist/out.js'));
+		t.false(files.includes('custom-build/gen.js'));
+		t.false(files.includes('new-ignored/added.js'));
+		t.false(files.includes('debug.log'));
+	} finally {
+		await source.stop();
+		await rm(dir, {recursive: true, force: true});
+	}
+});
+
+test.serial('explicit ignored option overrides default gitignore matcher', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'fw-spec-custom-ignored-'));
+	await writeFile(join(dir, '.gitignore'), 'custom-build/\n');
+	await mkdir(join(dir, 'custom-build'), {recursive: true});
+	await writeFile(join(dir, 'custom-build', 'gen.js'), 'initial');
+
+	const {router, events} = captureRouter();
+	router.subscribe(fileSub('s1'));
+	const source = new FileWatcherSource(router, {
+		root: dir,
+		ignored: [],
+		usePolling: true,
+		pollingInterval: 50,
+	});
+	await source.start();
+	await new Promise(r => setTimeout(r, 200));
+
+	try {
+		await writeFile(join(dir, 'custom-build', 'gen.js'), 'updated');
+		await waitFor(() =>
+			events.some(
+				e =>
+					e.kind === 'file.changed' && e.payload.file === 'custom-build/gen.js',
+			),
+		);
+		t.pass();
+	} finally {
+		await source.stop();
+		await rm(dir, {recursive: true, force: true});
+	}
+});
