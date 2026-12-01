@@ -84,7 +84,12 @@ const executeSearchFileContents = async (
 		}
 	}
 
-	const contextLines = Math.min(args.contextLines ?? 0, MAX_CONTEXT_LINES);
+	// The runtime schema check lets any scalar through, and a value that is not
+	// a finite number would record no line range, marking the whole file read.
+	const requestedContext = Number(args.contextLines ?? 0);
+	const contextLines = Number.isFinite(requestedContext)
+		? Math.max(0, Math.min(Math.floor(requestedContext), MAX_CONTEXT_LINES))
+		: 0;
 
 	try {
 		// Use on-disk paths consistently for searches, ignore rules and exclusions.
@@ -258,7 +263,8 @@ const searchFileContentsCoreTool = tool({
 					'Match whole words only, preventing partial matches (default: false). Useful for finding exact variable/function names.',
 			},
 			contextLines: {
-				type: 'number',
+				type: 'integer',
+				minimum: 0,
 				description:
 					'Number of lines to show before and after each match (default: 0, max: 10). Useful for understanding surrounding code context.',
 			},
