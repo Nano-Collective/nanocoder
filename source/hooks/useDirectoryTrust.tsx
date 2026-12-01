@@ -88,10 +88,16 @@ export function useDirectoryTrust(
 						directory,
 						shownFingerprint,
 					);
-					savePreferences(granted);
-					notifyInfo(
-						`Directory added to trusted list: ${path.resolve(directory)}`, // nosemgrep
-					);
+					const saved = savePreferences(granted);
+					if (saved) {
+						notifyInfo(
+							`Directory added to trusted list: ${path.resolve(directory)}`, // nosemgrep
+						);
+					} else {
+						notifyWarning(
+							`Trusted ${path.resolve(directory)} for this session only, but saving it to your preferences failed.`, // nosemgrep
+						);
+					}
 				}
 
 				setIsTrusted(true);
