@@ -20,6 +20,10 @@ const MAX_MATCH_CONTENT_LENGTH = 300;
 const DEFAULT_SEARCH_TIMEOUT_MS = 30_000;
 const MAX_RAW_FILES_SCANNED = 50_000;
 
+// rg --files --null terminates each path with NUL, so a filename that contains a
+// newline stays one record instead of being read as two paths.
+const RECORD_SEPARATOR = '\0';
+
 /**
  * Normalize a caller-supplied `maxResults` limit (number or numeric string)
  * to an integer in `[1, maxLimit]`, falling back to `defaultLimit` for
@@ -171,6 +175,9 @@ async function runRipgrep(
 	maxMatches?: number,
 	maxLines?: number,
 	onLine?: (line: string) => boolean,
+	// Records are split on this; --null output must split on NUL, not on the
+	// newlines a filename is allowed to contain.
+	separator: string = '\n',
 ): Promise<RunRipgrepResult> {
 	const rgPath = await resolveRipgrepPath();
 
@@ -221,13 +228,13 @@ async function runRipgrep(
 				return;
 			}
 
-			// Chunks aren't line-aligned - build stdout here so it can't overshoot the cap.
+			// Chunks aren't record-aligned - build stdout here so it can't overshoot the cap.
 			lineRemainder += chunk;
-			let newlineIndex = lineRemainder.indexOf('\n');
+			let newlineIndex = lineRemainder.indexOf(separator);
 			while (newlineIndex >= 0) {
 				const line = lineRemainder.slice(0, newlineIndex);
-				lineRemainder = lineRemainder.slice(newlineIndex + 1);
-				stdout += line + '\n';
+				lineRemainder = lineRemainder.slice(newlineIndex + separator.length);
+				stdout += line + separator;
 
 				if (onLine?.(line)) {
 					killedForLimit = true;
@@ -262,7 +269,7 @@ async function runRipgrep(
 					return;
 				}
 
-				newlineIndex = lineRemainder.indexOf('\n');
+				newlineIndex = lineRemainder.indexOf(separator);
 			}
 		}
 
@@ -532,6 +539,7 @@ async function walkUnsortedFileStream(
 		undefined,
 		maxRawFilesScanned,
 		onLine,
+		RECORD_SEPARATOR,
 	);
 
 	if (stoppedEarly) {
@@ -552,6 +560,16 @@ async function walkUnsortedFileStream(
 	}
 
 	return {truncated: hitMaxLines || hitDirCap};
+}
+
+// rg --files --null separates records with NUL, which is the only byte a filename
+// cannot contain. Splitting on newlines cut any name that had one in two, and the
+// tail then failed path.relative() in the find_files tool.
+export function splitFileRecords(stdout: string): string[] {
+	return stdout
+		.split(RECORD_SEPARATOR)
+		.filter(Boolean)
+		.map(normalizePathForMatch);
 }
 
 /**
@@ -597,6 +615,8 @@ export async function walkProjectEntries(
 	const args = [
 		'--files',
 		'--hidden',
+		// NUL-separated output: filenames may contain newlines on Unix.
+		'--null',
 		// No --follow (symlinks could escape cwd); --no-require-git works without a repo.
 		'--no-ignore-parent',
 		'--no-require-git',
@@ -629,11 +649,10 @@ export async function walkProjectEntries(
 		signal,
 		undefined,
 		maxRawFilesScanned,
+		undefined,
+		RECORD_SEPARATOR,
 	);
-	const files = stdout
-		.split(/\r?\n/)
-		.filter(Boolean)
-		.map(normalizePathForMatch);
+	const files = splitFileRecords(stdout);
 
 	const seenDirs = new Set<string>();
 	for (const file of files) {
