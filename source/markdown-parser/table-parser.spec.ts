@@ -123,6 +123,19 @@ test('parseMarkdownTable preserves column alignment when header corner cell is e
 	]);
 });
 
+test('parseMarkdownTable keeps escaped pipes inside their cells', t => {
+	const table = `| Option | Type |
+|---|---|
+| timeout | \`number \\| null\` |
+| cmd | \`ls \\| wc -l\` |`;
+	const result = parseMarkdownTable(table, mockColors, 80);
+	t.deepEqual(getRenderedCells(result), [
+		['Option', 'Type'],
+		['timeout', 'number | null'],
+		['cmd', 'ls | wc -l'],
+	]);
+});
+
 test('parseMarkdownTable returns original text when separator row has blank cells', t => {
 	const partialBlankSep = `| A | B |
 |---|---|
