@@ -161,6 +161,53 @@ test.serial('/status shows the status through the context', async t => {
 	t.is(shown, 1);
 });
 
+test.serial('a blocked custom command prompt never reaches the model', async t => {
+	const sent: string[] = [];
+	let completed = false;
+	const customCommandCache = new Map([
+		['foo', {name: 'foo', fullName: 'foo', metadata: {}, content: 'expanded'}],
+	]) as unknown as MessageSubmissionOptions['customCommandCache'];
+	await dispatchSlashCommand(
+		'/foo',
+		createOptions({
+			customCommandCache,
+			customCommandExecutor: {
+				execute: () => 'expanded foo prompt',
+			} as unknown as MessageSubmissionOptions['customCommandExecutor'],
+			gateExpandedPrompt: async () => null,
+			onHandleChatMessage: async message => {
+				sent.push(message);
+			},
+			onCommandComplete: () => {
+				completed = true;
+			},
+		}),
+	);
+	t.deepEqual(sent, []);
+	t.true(completed, 'a blocked command still completes');
+});
+
+test.serial('a custom command prompt is sent as the gate returns it', async t => {
+	const sent: string[] = [];
+	const customCommandCache = new Map([
+		['foo', {name: 'foo', fullName: 'foo', metadata: {}, content: 'expanded'}],
+	]) as unknown as MessageSubmissionOptions['customCommandCache'];
+	await dispatchSlashCommand(
+		'/foo',
+		createOptions({
+			customCommandCache,
+			customCommandExecutor: {
+				execute: () => 'expanded foo prompt',
+			} as unknown as MessageSubmissionOptions['customCommandExecutor'],
+			gateExpandedPrompt: async prompt => `ctx\n${prompt}`,
+			onHandleChatMessage: async message => {
+				sent.push(message);
+			},
+		}),
+	);
+	t.deepEqual(sent, ['ctx\nexpanded foo prompt']);
+});
+
 test.serial('a project command named like a stateful built-in still wins', async t => {
 	let cleared = false;
 	let completed = false;

@@ -1010,10 +1010,16 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			// so an untrimmed check here would prefix them and reroute them to the
 			// model.
 			const isLocalAction = isSlashCommand || trimmedMessage.startsWith('!');
-			let submittedMessage = message;
-			if (!isLocalAction) {
+			// Runs the user-prompt-submit hook on `prompt` and folds in buffered
+			// session-start context plus the hook's own stdout. Returns the text to
+			// send, or null when a hook blocked it (the denial is already shown).
+			// `shownAs` is what the transcript echoes for a blocked prompt.
+			const gatePrompt = async (
+				prompt: string,
+				shownAs: string,
+			): Promise<string | null> => {
 				const gate = await runLifecycleHooks('user-prompt-submit', {
-					prompt: message,
+					prompt,
 				});
 				if (gate.blocked) {
 					// Echo the prompt first, so the denial that follows has a visible
@@ -1021,8 +1027,8 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 					addToChatQueue(
 						<UserMessage
 							key={generateKey('user')}
-							message={displayValue ?? message}
-							tokenContent={message}
+							message={shownAs}
+							tokenContent={prompt}
 							imageCount={images?.length ?? 0}
 						/>,
 					);
@@ -1034,17 +1040,23 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 						/>,
 					);
 					setIsConversationComplete(true);
-					return;
+					return null;
 				}
 
-				// Fold in whatever session-start left buffered plus this hook's own
-				// stdout. displayValue keeps the user's original text on screen.
+				// displayValue keeps the user's original text on screen.
 				const injected = [await takePendingHookContext(), gate.output]
 					.filter(Boolean)
 					.join('\n\n');
-				if (injected) {
-					submittedMessage = `<hook-context>\n${injected}\n</hook-context>\n\n${message}`;
-				}
+				return injected
+					? `<hook-context>\n${injected}\n</hook-context>\n\n${prompt}`
+					: prompt;
+			};
+
+			let submittedMessage = message;
+			if (!isLocalAction) {
+				const gated = await gatePrompt(message, displayValue ?? message);
+				if (gated === null) return;
+				submittedMessage = gated;
 			}
 
 			await handleMessageSubmission(
@@ -1068,6 +1080,9 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 					onResumeSession: resumeSession,
 					onShowStatus: handleShowStatus,
 					onHandleChatMessage: handleChatMessage,
+					// A custom command or MCP prompt expands to text the model
+					// receives, so it passes the same gate as a typed prompt.
+					gateExpandedPrompt: prompt => gatePrompt(prompt, message.trim()),
 					onSwitchModel: handleModelSelect,
 					onSwitchMode: setDevelopmentMode,
 					onAddToChatQueue: addToChatQueue,

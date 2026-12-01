@@ -101,8 +101,16 @@ export async function handleMCPPromptCommand(
 			// The common shape: any earlier turns (e.g. few-shot examples) are
 			// spliced into history as-is, and only the final user turn triggers
 			// the actual chat round-trip.
+			const prompt = options.gateExpandedPrompt
+				? await options.gateExpandedPrompt(last.text)
+				: last.text;
+			if (prompt === null) {
+				// A user-prompt-submit hook blocked the prompt; its turns are not
+				// spliced into history either.
+				return 'done';
+			}
 			await onHandleChatMessage(
-				last.text,
+				prompt,
 				undefined,
 				undefined,
 				priorMessages.length > 0 ? priorMessages : undefined,

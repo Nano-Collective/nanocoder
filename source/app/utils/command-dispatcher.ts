@@ -57,7 +57,14 @@ async function runCustomCommand(
 	if (!processedPrompt) {
 		return 'done';
 	}
-	await onHandleChatMessage(processedPrompt);
+	const prompt = options.gateExpandedPrompt
+		? await options.gateExpandedPrompt(processedPrompt)
+		: processedPrompt;
+	if (prompt === null) {
+		// A user-prompt-submit hook blocked the expanded prompt.
+		return 'done';
+	}
+	await onHandleChatMessage(prompt);
 	return 'handed-off';
 }
 

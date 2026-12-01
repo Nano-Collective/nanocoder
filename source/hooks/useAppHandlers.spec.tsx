@@ -39,6 +39,8 @@ import {readFileTool} from '@/tools/read-file';
 import {clearReadTracker} from '@/tools/runtime/read-tracker';
 import {writeFileSync} from 'fs';
 import {commandRegistry} from '@/commands';
+import {CustomCommandExecutor} from '@/custom-commands/executor';
+import {getAppConfig} from '@/config/index';
 import {lazyCommands} from '@/commands/lazy-registry';
 
 // The app registers built-in commands at init; slash commands that reach the
@@ -72,6 +74,7 @@ interface ProbeOverrides {
 		filesMissing: string[];
 	} | null;
 	handleModelSelect?: () => Promise<boolean>;
+	customCommands?: CustomCommand[];
 }
 
 let captured: AppHandlers | null = null;
@@ -138,9 +141,13 @@ function makeProps(overrides: ProbeOverrides) {
 		lspServersStatus: [],
 		preferencesLoaded: true,
 		customCommandsCount: 0,
-		customCommandCache: new Map<string, CustomCommand>(),
+		customCommandCache: new Map<string, CustomCommand>(
+			(overrides.customCommands ?? []).map(c => [c.name, c]),
+		),
 		customCommandLoader: null,
-		customCommandExecutor: null,
+		customCommandExecutor: overrides.customCommands
+			? new CustomCommandExecutor()
+			: null,
 		currentSessionId: '11111111-1111-4111-8111-111111111111',
 		ensureCurrentSessionId: () =>
 			'11111111-1111-4111-8111-111111111111',
@@ -774,6 +781,62 @@ test.serial('a prompt with no pending context is passed through intact', async t
 	t.is(spies.handleChatMessage.calls.length, 1);
 	t.is(spies.handleChatMessage.calls[0]![0], 'what changed?');
 });
+
+function makeFooCommand(): CustomCommand {
+	return {
+		name: 'foo',
+		fullName: 'foo',
+		path: '/tmp/foo.md',
+		metadata: {description: 'foo'},
+		content: 'expanded foo prompt',
+	};
+}
+
+// A custom command expands to text the model receives, so it has to pass the
+// user-prompt-submit gate exactly like a typed prompt (#2510).
+test.serial(
+	'a user-prompt-submit hook blocks a custom command that expands to a prompt',
+	async t => {
+		clearPendingHookContext();
+		const config = getAppConfig();
+		const previous = config.hooks;
+		config.hooks = {'user-prompt-submit': [{command: 'exit 1'}]};
+		try {
+			const {handlers, spies} = setup({customCommands: [makeFooCommand()]});
+
+			await handlers.handleMessageSubmit('hello there');
+			await handlers.handleMessageSubmit('/foo');
+
+			t.deepEqual(
+				spies.handleChatMessage.calls,
+				[],
+				'neither the typed prompt nor the expanded one reaches the model',
+			);
+		} finally {
+			config.hooks = previous;
+		}
+	},
+);
+
+test.serial(
+	'a custom command receives the buffered hook context on its expanded prompt',
+	async t => {
+		clearPendingHookContext();
+		addPendingHookContext('branch: main');
+		const {handlers, spies} = setup({customCommands: [makeFooCommand()]});
+
+		await handlers.handleMessageSubmit('/foo');
+
+		t.is(spies.handleChatMessage.calls.length, 1);
+		const sent = spies.handleChatMessage.calls[0]![0];
+		t.true(
+			sent.startsWith('<hook-context>\nbranch: main\n</hook-context>\n\n'),
+			`context should be prepended, got: ${sent}`,
+		);
+		t.true(sent.endsWith('expanded foo prompt'));
+		t.is(drainPendingHookContext(), '', 'and draining is destructive');
+	},
+);
 
 // Architect takes a checkpoint per turn. Every exit from the gate has to
 // release it, or /checkpoint list fills with machine-named entries carrying a

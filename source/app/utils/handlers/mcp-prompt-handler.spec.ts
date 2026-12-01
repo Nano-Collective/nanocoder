@@ -101,6 +101,61 @@ test('sends the resolved prompt text as the next chat message', async t => {
 	t.is(sentPrompt, 'hello there');
 });
 
+test('runs the prompt through gateExpandedPrompt and sends what it returns', async t => {
+	let sentPrompt = '';
+	setToolManagerGetter(() =>
+		mockToolManager(
+			mockMCPClient({
+				prompts: [{name: 'greet', serverName: 'docs', arguments: []}],
+				getPrompt: async () => ({
+					messages: [{role: 'user', content: {type: 'text', text: 'hello there'}}],
+				}),
+			}),
+		),
+	);
+
+	await handleMCPPromptCommand(
+		'mcp:docs:greet',
+		[],
+		createOptions({
+			gateExpandedPrompt: async prompt => `gated: ${prompt}`,
+			onHandleChatMessage: async prompt => {
+				sentPrompt = prompt;
+			},
+		}),
+	);
+
+	t.is(sentPrompt, 'gated: hello there');
+});
+
+test('a blocked MCP prompt never reaches the model', async t => {
+	let sent = false;
+	setToolManagerGetter(() =>
+		mockToolManager(
+			mockMCPClient({
+				prompts: [{name: 'greet', serverName: 'docs', arguments: []}],
+				getPrompt: async () => ({
+					messages: [{role: 'user', content: {type: 'text', text: 'hello there'}}],
+				}),
+			}),
+		),
+	);
+
+	const handled = await handleMCPPromptCommand(
+		'mcp:docs:greet',
+		[],
+		createOptions({
+			gateExpandedPrompt: async () => null,
+			onHandleChatMessage: async () => {
+				sent = true;
+			},
+		}),
+	);
+
+	t.is(handled, 'done');
+	t.false(sent);
+});
+
 test('maps positional args onto the prompt arguments in declared order (not all onto the first)', async t => {
 	let receivedArgs: Record<string, string> | undefined;
 	setToolManagerGetter(() =>
