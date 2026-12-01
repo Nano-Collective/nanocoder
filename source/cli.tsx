@@ -13,6 +13,7 @@
 import {readFileSync} from 'node:fs';
 import nodeModule from 'node:module';
 import type {JsonSchemaDocument} from '@/tools/runtime/schema-validate.js';
+import {applyNoColor} from './color-env.js';
 import {
 	composePromptWithStdin,
 	parseRunPrompt,
@@ -21,6 +22,10 @@ import {
 	wantsHelp,
 	wantsVersion,
 } from './run-prompt-args.js';
+
+// Must run before chalk/Ink load (all heavy imports below are dynamic). chalk
+// ignores NO_COLOR, so translate it, and --no-color, to FORCE_COLOR=0.
+applyNoColor(process.argv.slice(2), process.env);
 
 // Enable V8 compile cache (Node 22.8+). After the first run, Node caches
 // bytecode for every module on disk so subsequent launches skip parsing
@@ -343,6 +348,7 @@ Options:
   --plain             Use a lightweight, Ink-free runtime for non-interactive runs.
                       Only valid with the "run" command. Auto-enables in CI / non-TTY.
   --no-plain          Force the Ink runtime even in CI / non-TTY environments.
+  --no-color          Disable colour in the TUI. NO_COLOR=1 does the same.
   --alt-screen        Fullscreen TUI on the alternate screen buffer with in-app
                       scrolling (mouse wheel / PgUp / PgDn). Enabled by default.
   --no-alt-screen     Disable fullscreen TUI and force inline mode (main screen,
