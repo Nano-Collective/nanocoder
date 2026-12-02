@@ -229,3 +229,46 @@ test('parseMarkdownTable keeps a many-column table within the terminal width', t
 test('parseMarkdownTable leaves a table that cannot fit as markdown', t => {
 	t.is(parseMarkdownTable(wideTable, mockColors, 20), wideTable);
 });
+
+test('parseMarkdownTable keeps generic types inside code spans intact', t => {
+	const table = `| Function | Returns |
+|----------|---------|
+| \`load()\` | \`Promise<Config>\` |
+| \`keys()\` | \`Map<string, number>\` |`;
+	const result = parseMarkdownTable(table, mockColors, 80);
+	const cells = getRenderedCells(result);
+	t.is(cells[1]?.[1], 'Promise<Config>');
+	t.is(cells[2]?.[1], 'Map<string, number>');
+});
+
+test('parseMarkdownTable keeps bare angle-bracket expressions intact', t => {
+	const table = `| Expr | Result |
+|------|--------|
+| a < b > c | boolean |`;
+	const result = parseMarkdownTable(table, mockColors, 80);
+	const cells = getRenderedCells(result);
+	t.is(cells[1]?.[0], 'a < b > c');
+});
+
+test('parseMarkdownTable treats escaped pipe as cell content, not a column delimiter', t => {
+	const table = `| Option | Type |
+|--------|------|
+| timeout | \`number \\| null\` |
+| cmd | \`ls \\| wc -l\` |`;
+	const result = parseMarkdownTable(table, mockColors, 80);
+	const cells = getRenderedCells(result);
+	// Two columns only — the escaped pipe must not create a third column
+	t.is(cells[0]?.length, 2);
+	t.is(cells[1]?.[1], 'number | null');
+	t.is(cells[2]?.[1], 'ls | wc -l');
+});
+
+test('parseMarkdownTable handles escaped pipe in header', t => {
+	const table = `| A \\| B | C |
+|--------|---|
+| 1 | 2 |`;
+	const result = parseMarkdownTable(table, mockColors, 80);
+	const cells = getRenderedCells(result);
+	t.is(cells[0]?.[0], 'A | B');
+	t.is(cells[0]?.length, 2);
+});

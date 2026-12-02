@@ -27,14 +27,15 @@ export function parseMarkdownTable(
 	const lines = tableText.trim().split('\n');
 	if (lines.length < 2) return tableText;
 
-	// Extract rows (strip only optional outer pipes so empty inner cells are preserved)
+	// Extract rows (strip only optional outer pipes so empty inner cells are preserved).
+	// Split on | only when not preceded by \ (GFM escaped pipe inside a cell).
 	const rows = lines.map(line =>
 		line
 			.trim()
 			.replace(/^\|/, '')
 			.replace(/\|$/, '')
-			.split('|')
-			.map(cell => cell.trim()),
+			.split(/(?<!\\)\|/)
+			.map(cell => cell.trim().replace(/\\\|/g, '|')),
 	);
 
 	// Check if second row is separator (e.g., |---|---|)
@@ -42,13 +43,21 @@ export function parseMarkdownTable(
 	const isSeparator = separatorRow?.every(cell => /^:?-+:?$/.test(cell));
 	if (!isSeparator || rows.length < 3) return tableText;
 
-	// Helper to clean cell content - remove all markdown and HTML
+	// Helper to clean cell content - remove all markdown and HTML.
+	// HTML tags are stripped before backtick delimiters are removed so that
+	// angle brackets inside code spans (e.g. `Promise<Config>`) are not
+	// mistaken for HTML and silently deleted.
 	const cleanCell = (text: string): string => {
 		let result = text;
-		// Remove inline code backticks (extract the content)
+		// Strip HTML tags that appear outside code spans only. The alternation
+		// matches a code span first (kept as-is) or an HTML tag (replaced with '').
+		// Require the tag name to start immediately after < (no leading space) so
+		// comparison expressions like `a < b > c` are not mistaken for HTML.
+		result = result.replace(/`[^`]*`|<[^\s>][^>]*>/g, match =>
+			match.startsWith('`') ? match : '',
+		);
+		// Now extract code span content (remove backtick delimiters)
 		result = result.replace(/`([^`]+)`/g, '$1');
-		// Remove HTML tags
-		result = result.replace(/<[^>]+>/g, '');
 		// Strip markdown formatting (bold, italic, links)
 		result = stripMarkdown(result);
 		return result.trim();
