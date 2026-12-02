@@ -474,9 +474,8 @@ test('getValidCodexToken coalesces invalid_grant retry with an in-flight refresh
 	};
 
 	const mockFetch = async (_url: unknown, init?: RequestInit) => {
-		const rt = new URLSearchParams(String(init?.body ?? '')).get(
-			'refresh_token',
-		)!;
+		const rt =
+			new URLSearchParams(String(init?.body ?? '')).get('refresh_token') ?? '';
 		sentTokens.push(rt);
 		if (rt === 'coalesce-retry-t0') {
 			return mockTokenResponse(400, {error: 'invalid_grant'});
@@ -547,7 +546,7 @@ test('getValidCodexToken handles invalid_grant disk reload and rejects non-inval
 			expectedAccess: null,
 			expectedFetches: 1,
 			expectedUpdates: 0,
-			expectedReloads: 1,
+			expectedReloads: 3,
 		},
 		{
 			name: '400 invalid_request does not trigger disk reload',
@@ -623,4 +622,39 @@ test('getValidCodexToken handles invalid_grant disk reload and rejects non-inval
 		t.is(updates, c.expectedUpdates, c.name);
 		t.is(reloads, c.expectedReloads, c.name);
 	}
+});
+
+test('getValidCodexToken retries disk reload after invalid_grant when another process writes late', async t => {
+	let reloads = 0;
+	const cred = {
+		accessToken: 'expired',
+		refreshToken: 'delayed-write-rt-0',
+		expiresAt: Date.now() - 1000,
+		accountId: 'acc-1',
+	};
+
+	const res = await getValidCodexToken(
+		cred,
+		() => {},
+		(async () =>
+			mockTokenResponse(400, {error: 'invalid_grant'})) as typeof fetch,
+		{
+			reloadRetryDelayMs: 10,
+			reloadCredential: () => {
+				reloads++;
+				return reloads < 3
+					? {...cred}
+					: {
+							accessToken: 'late-disk-access',
+							refreshToken: 'delayed-write-rt-1',
+							expiresAt: Date.now() + 3600 * 1000,
+							accountId: 'acc-1',
+						};
+			},
+		},
+	);
+
+	t.is(res.accessToken, 'late-disk-access');
+	t.is(cred.refreshToken, 'delayed-write-rt-1');
+	t.is(reloads, 3);
 });

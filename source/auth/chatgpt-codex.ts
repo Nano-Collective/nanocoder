@@ -11,6 +11,7 @@ import {
 	type CodexCredential,
 	mergeCodexCredential,
 } from '@/config/codex-credentials';
+import {getLogger} from '@/utils/logging';
 
 const OPENAI_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
 const DEVICE_CODE_URL =
@@ -24,6 +25,8 @@ const DEVICE_AUTH_CALLBACK = 'https://auth.openai.com/deviceauth/callback';
 const POLL_INTERVAL_MS = 5000;
 const POLL_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
 const REFRESH_BUFFER_MS = 5 * 60 * 1000; // 5 minutes
+const RELOAD_RETRY_COUNT = 2;
+const RELOAD_RETRY_DELAY_MS = 150;
 
 export interface CodexDeviceFlowResult {
 	userCode: string;
@@ -295,6 +298,7 @@ export async function getValidCodexToken(
 	fetchFn: typeof fetch = fetch,
 	options?: {
 		reloadCredential?: () => CodexCredential | null;
+		reloadRetryDelayMs?: number;
 	},
 ): Promise<{accessToken: string; accountId: string}> {
 	// If no expiry tracked or still valid, return as-is
@@ -329,20 +333,47 @@ export async function getValidCodexToken(
 					return attempt.tokens;
 				}
 
-				// Another process may have rotated the refresh token on disk.
-				// Delegate through getValidCodexToken (without options) so a
-				// rotated-token retry still joins inFlightRefreshes and cannot loop.
-				const reloaded = attempt.invalidGrant
-					? options?.reloadCredential?.()
-					: null;
-				if (
-					reloaded &&
-					(isCredentialValid(reloaded) ||
-						(reloaded.refreshToken && reloaded.refreshToken !== refreshToken))
-				) {
-					await getValidCodexToken(reloaded, onUpdate, fetchFn);
-					Object.assign(credential, mergeCodexCredential(credential, reloaded));
-					return reloaded;
+				if (attempt.invalidGrant && options?.reloadCredential) {
+					// Another process may still be writing the rotated credential to disk.
+					const retryDelayMs =
+						options.reloadRetryDelayMs ?? RELOAD_RETRY_DELAY_MS;
+					for (let i = 0; i <= RELOAD_RETRY_COUNT; i++) {
+						if (i > 0) {
+							await new Promise(r => setTimeout(r, retryDelayMs));
+						}
+						const reloaded = options.reloadCredential();
+						if (
+							reloaded &&
+							(isCredentialValid(reloaded) ||
+								(reloaded.refreshToken &&
+									reloaded.refreshToken !== refreshToken))
+						) {
+							if (isCredentialValid(reloaded)) {
+								getLogger().info(
+									'Recovered Codex access token from disk after invalid_grant',
+								);
+							} else {
+								getLogger().info(
+									'Retrying Codex token refresh with rotated refresh token from disk',
+								);
+								// Delegate through getValidCodexToken (without options) so a
+								// rotated-token retry still joins inFlightRefreshes and cannot loop.
+								await getValidCodexToken(reloaded, onUpdate, fetchFn);
+							}
+							Object.assign(
+								credential,
+								mergeCodexCredential(credential, reloaded),
+							);
+							return reloaded;
+						}
+					}
+					getLogger().warn(
+						'Codex token refresh failed with invalid_grant and no updated credential was found on disk',
+					);
+				} else {
+					getLogger().warn('Codex token refresh failed', {
+						invalidGrant: attempt.invalidGrant,
+					});
 				}
 
 				throw new Error(
