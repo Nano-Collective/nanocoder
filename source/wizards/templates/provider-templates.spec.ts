@@ -640,6 +640,41 @@ test('runcrate template: uses default provider name and model default', t => {
 	t.is(config.name, 'Runcrate');
 });
 
+test('openllm template: sets local baseUrl, no API key, and parses models', t => {
+	const template = PROVIDER_TEMPLATES.find(t => t.id === 'openllm');
+	t.truthy(template);
+	t.falsy(template!.fields.find(f => f.name === 'apiKey'));
+
+	const config = template!.buildConfig({
+		providerName: 'OpenLLM',
+		baseUrl: 'http://127.0.0.1:8787/v1',
+		model: 'ultra, plus',
+	});
+
+	t.is(config.name, 'OpenLLM');
+	t.is(config.baseUrl, 'http://127.0.0.1:8787/v1');
+	t.is(config.apiKey, undefined);
+	t.deepEqual(config.models, ['ultra', 'plus']);
+});
+
+test('openllm template: uses default provider name and model default', t => {
+	const template = PROVIDER_TEMPLATES.find(t => t.id === 'openllm');
+	t.truthy(template);
+
+	const modelField = template!.fields.find(f => f.name === 'model');
+	t.is(modelField?.default, 'ultra');
+
+	const config = template!.buildConfig({
+		providerName: '',
+		baseUrl: '',
+		model: '',
+	});
+
+	t.is(config.name, 'OpenLLM');
+	t.is(config.baseUrl, 'http://127.0.0.1:8787/v1');
+	t.deepEqual(config.models, []);
+});
+
 // ============================================================================
 // Tests for template ID vs sdkProvider collision prevention
 // Providers that use sdkProvider: 'anthropic' (like MiniMax, Kimi) must not

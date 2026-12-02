@@ -332,6 +332,13 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 		defaultProviderName: 'LM Studio',
 		defaultBaseUrl: 'http://localhost:1234/v1',
 	}),
+	localServerTemplate({
+		id: 'openllm',
+		name: 'OpenLLM',
+		defaultProviderName: 'OpenLLM',
+		defaultBaseUrl: 'http://127.0.0.1:8787/v1',
+		modelDefault: 'ultra',
+	}),
 	apiKeyTemplate({
 		id: 'gemini',
 		name: 'Google Gemini',
