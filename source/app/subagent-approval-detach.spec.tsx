@@ -44,7 +44,27 @@ const wrap = (element: React.ReactElement) => (
 	</TitleShapeContext.Provider>
 );
 
-const tick = () => new Promise(resolve => setTimeout(resolve, 30));
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+// Poll until `predicate` holds instead of sleeping a fixed time: the detach
+// effect and ToolConfirmation's async validation settle on their own schedule,
+// and a fixed delay is flaky on slow CI runners. Always bounded so a real
+// regression fails fast with a clear message rather than hanging the suite.
+async function waitUntil(
+	predicate: () => boolean,
+	description: string,
+	timeoutMs = 5000,
+): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!predicate()) {
+		if (Date.now() > deadline) {
+			throw new Error(`Timed out waiting for: ${description}`);
+		}
+		await sleep(10);
+	}
+}
+
+const ATTACHED = /Press Esc to detach/;
 
 test.afterEach(() => {
 	cleanup();
@@ -165,114 +185,122 @@ function AttachedHarness({initialAgentId}: {initialAgentId: string}) {
 	return null;
 }
 
+const frameOf = (lastFrame: () => string | undefined) =>
+	stripAnsi(lastFrame() ?? '');
+
+/**
+ * Mounts the attached harness and guarantees teardown. Every Ink instance is
+ * unmounted and every pending queue request is aborted (which settles its
+ * promise) even when an assertion throws, so no render loop, timer or
+ * unresolved promise keeps the AVA worker alive.
+ */
+async function withAttachedHarness(
+	run: (ctx: {
+		lastFrame: () => string | undefined;
+		controller: AbortController;
+	}) => Promise<void>,
+): Promise<void> {
+	initSubagentSession('agent-a', 'explorer', [
+		{role: 'user', content: 'inspect files'},
+	]);
+	const controller = new AbortController();
+	const {lastFrame, unmount} = render(
+		wrap(<AttachedHarness initialAgentId="agent-a" />),
+	);
+	try {
+		await waitUntil(
+			() => ATTACHED.test(frameOf(lastFrame)),
+			'SubagentView to render',
+		);
+		await run({lastFrame, controller});
+	} finally {
+		controller.abort();
+		unmount();
+	}
+}
+
 test.serial(
 	'detaches from SubagentView and renders ToolConfirmation when a subagent approval arrives',
 	async t => {
-		initSubagentSession('agent-a', 'explorer', [
-			{role: 'user', content: 'inspect files'},
-		]);
-
-		const {lastFrame, unmount} = render(
-			wrap(<AttachedHarness initialAgentId="agent-a" />),
-		);
-		await tick();
-
-		t.regex(stripAnsi(lastFrame() ?? ''), /Press Esc to detach/);
-
-		const controller = new AbortController();
-		const approvalPromise = signalToolApproval(
-			{
-				toolCall: {
-					id: 'call-1',
-					function: {
-						name: 'execute_bash',
-						arguments: {command: 'echo hi'},
+		await withAttachedHarness(async ({lastFrame, controller}) => {
+			const approvalPromise = signalToolApproval(
+				{
+					toolCall: {
+						id: 'call-1',
+						function: {
+							name: 'execute_bash',
+							arguments: {command: 'echo hi'},
+						},
 					},
-				},
-				subagentName: 'explorer',
-			} as unknown as PendingToolApproval,
-			controller.signal,
-		);
-		await tick();
+					subagentName: 'explorer',
+				} as unknown as PendingToolApproval,
+				controller.signal,
+			);
 
-		const frame = stripAnsi(lastFrame() ?? '');
-		t.notRegex(frame, /Press Esc to detach/);
-		t.regex(frame, /execute_bash/);
+			await waitUntil(
+				() => /execute_bash/.test(frameOf(lastFrame)),
+				'ToolConfirmation to render the subagent approval',
+			);
+			t.notRegex(frameOf(lastFrame), ATTACHED);
 
-		controller.abort();
-		t.false(await approvalPromise);
-		unmount();
+			controller.abort();
+			t.false(await approvalPromise);
+		});
 	},
 );
 
 test.serial(
 	'detaches from SubagentView and renders ToolConfirmation when a main-agent confirmation arrives',
 	async t => {
-		initSubagentSession('agent-a', 'explorer', [
-			{role: 'user', content: 'inspect files'},
-		]);
-
-		const {lastFrame, unmount} = render(
-			wrap(<AttachedHarness initialAgentId="agent-a" />),
-		);
-		await tick();
-
-		t.regex(stripAnsi(lastFrame() ?? ''), /Press Esc to detach/);
-
-		const controller = new AbortController();
-		const confirmPromise = signalToolConfirm(
-			{
-				toolCall: {
-					id: 'call-2',
-					function: {
-						name: 'string_replace',
-						arguments: {path: 'foo.ts', old_str: 'a', new_str: 'b'},
+		await withAttachedHarness(async ({lastFrame, controller}) => {
+			const confirmPromise = signalToolConfirm(
+				{
+					toolCall: {
+						id: 'call-2',
+						function: {
+							name: 'string_replace',
+							arguments: {path: 'foo.ts', old_str: 'a', new_str: 'b'},
+						},
 					},
-				},
-			} as unknown as Parameters<typeof signalToolConfirm>[0],
-			controller.signal,
-		);
-		await tick();
+				} as unknown as Parameters<typeof signalToolConfirm>[0],
+				controller.signal,
+			);
 
-		const frame = stripAnsi(lastFrame() ?? '');
-		t.notRegex(frame, /Press Esc to detach/);
-		t.regex(frame, /string_replace/);
+			// ToolConfirmation first shows "Checking tool call..." while it
+			// validates asynchronously, so wait for the tool name to appear.
+			await waitUntil(
+				() => /string_replace/.test(frameOf(lastFrame)),
+				'ToolConfirmation to render the main-agent confirmation',
+			);
+			t.notRegex(frameOf(lastFrame), ATTACHED);
 
-		controller.abort();
-		t.false(await confirmPromise);
-		unmount();
+			controller.abort();
+			t.false(await confirmPromise);
+		});
 	},
 );
 
 test.serial(
 	'detaches from SubagentView when a question prompt becomes pending',
 	async t => {
-		initSubagentSession('agent-a', 'explorer', [
-			{role: 'user', content: 'inspect files'},
-		]);
+		await withAttachedHarness(async ({lastFrame, controller}) => {
+			const questionPromise = signalQuestion(
+				{
+					question: 'Proceed?',
+					options: ['Yes', 'No'],
+					allowFreeform: false,
+				},
+				controller.signal,
+			);
 
-		const {lastFrame, unmount} = render(
-			wrap(<AttachedHarness initialAgentId="agent-a" />),
-		);
-		await tick();
+			await waitUntil(
+				() => !ATTACHED.test(frameOf(lastFrame)),
+				'SubagentView to detach for the question prompt',
+			);
+			t.notRegex(frameOf(lastFrame), ATTACHED);
 
-		t.regex(stripAnsi(lastFrame() ?? ''), /Press Esc to detach/);
-
-		const controller = new AbortController();
-		const questionPromise = signalQuestion(
-			{
-				question: 'Proceed?',
-				options: ['Yes', 'No'],
-				allowFreeform: false,
-			},
-			controller.signal,
-		);
-		await tick();
-
-		t.notRegex(stripAnsi(lastFrame() ?? ''), /Press Esc to detach/);
-
-		controller.abort();
-		await questionPromise;
-		unmount();
+			controller.abort();
+			await questionPromise;
+		});
 	},
 );
