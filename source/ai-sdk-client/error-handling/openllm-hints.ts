@@ -3,6 +3,9 @@ import {commandExists} from '@/utils/command-exists';
 export const OPENLLM_INSTALL_COMMAND =
 	'curl -fsSL https://www.openllm.sh/install | bash';
 
+const OPENLLM_UNAUTHORIZED_MESSAGE =
+	'OpenLLM is not signed in. Run `openllm login` in a terminal, then try again.';
+
 /**
  * True for a local OpenLLM daemon: a loopback base URL on the default daemon
  * port, or on any port when the provider is named OpenLLM. Cloud base URLs
@@ -24,6 +27,16 @@ export function isOpenLLMProvider(
 	} catch {
 		return false;
 	}
+}
+
+/**
+ * The OpenLLM daemon answers 401 with an `openllm login` hint when it has no
+ * saved sign-in. Detected by content so it works for any provider name.
+ */
+export function openLLMSignInHint(details?: string): string | undefined {
+	return details?.toLowerCase().includes('openllm login')
+		? OPENLLM_UNAUTHORIZED_MESSAGE
+		: undefined;
 }
 
 /**

@@ -1,6 +1,7 @@
 import test from 'ava';
 import {APICallError, NoOutputGeneratedError} from 'ai';
-import {openLLMSignInHint, parseAPIError} from './error-parser.js';
+import {parseAPIError} from './error-parser.js';
+import {openLLMSignInHint} from './openllm-hints.js';
 
 test('parseAPIError handles non-Error values', t => {
 	const result = parseAPIError('not an error');

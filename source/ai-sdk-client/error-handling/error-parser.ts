@@ -1,6 +1,10 @@
 import {APICallError} from 'ai';
 import {extractRootError} from './error-extractor.js';
-import {isOpenLLMProvider, openLLMUnreachableHint} from './openllm-hints.js';
+import {
+	isOpenLLMProvider,
+	openLLMSignInHint,
+	openLLMUnreachableHint,
+} from './openllm-hints.js';
 
 interface APIErrorContext {
 	providerName?: string;
@@ -10,22 +14,12 @@ interface APIErrorContext {
 const GENERIC_UNAUTHORIZED_MESSAGE =
 	'Authentication failed: Invalid API key or credentials';
 
-const OPENLLM_UNAUTHORIZED_MESSAGE =
-	'OpenLLM is not signed in. Run `openllm login` in a terminal, then try again.';
-
-/**
- * The OpenLLM daemon answers 401 with an `openllm login` hint when it has no
- * saved sign-in. Detected by content so it works for any provider name.
- */
-export function openLLMSignInHint(details?: string): string | undefined {
-	return details?.toLowerCase().includes('openllm login')
-		? OPENLLM_UNAUTHORIZED_MESSAGE
-		: undefined;
-}
-
 function formatUnauthorizedMessage(details?: string): string {
 	return openLLMSignInHint(details) ?? GENERIC_UNAUTHORIZED_MESSAGE;
 }
+
+/** Re-export so existing imports from error-parser keep working. */
+export {openLLMSignInHint} from './openllm-hints.js';
 
 const NETWORK_ERROR_HINTS: Record<string, string> = {
 	ECONNREFUSED:

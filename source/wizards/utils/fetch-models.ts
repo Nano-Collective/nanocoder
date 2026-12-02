@@ -9,9 +9,9 @@
  * - google: GET {baseUrl}/models with x-goog-api-key header
  */
 
-import {openLLMSignInHint} from '@/ai-sdk-client/error-handling/error-parser.js';
 import {
 	isOpenLLMProvider,
+	openLLMSignInHint,
 	openLLMUnreachableHint,
 } from '@/ai-sdk-client/error-handling/openllm-hints.js';
 import {formatError} from '@/utils/error-formatter';
@@ -143,8 +143,10 @@ export async function fetchModels(
 		if (err instanceof Error && err.name === 'AbortError') {
 			return {success: false, models: [], error: 'Connection timed out'};
 		}
-		const causeCode = (err as {cause?: {code?: unknown}})?.cause?.code;
-		if (causeCode === 'ECONNREFUSED' && isOpenLLMProvider(undefined, baseUrl)) {
+		if (
+			hasNetworkErrorCode(err, 'ECONNREFUSED') &&
+			isOpenLLMProvider(undefined, baseUrl)
+		) {
 			return {success: false, models: [], error: openLLMUnreachableHint()};
 		}
 		return {
@@ -153,6 +155,19 @@ export async function fetchModels(
 			error: formatError(err),
 		};
 	}
+}
+
+/** Walk nested `cause` links the same way connection errors are reported. */
+function hasNetworkErrorCode(error: unknown, code: string): boolean {
+	const visited = new Set<unknown>();
+	let current: unknown = error;
+	while (current && typeof current === 'object' && !visited.has(current)) {
+		visited.add(current);
+		const candidate = current as {code?: unknown; cause?: unknown};
+		if (candidate.code === code) return true;
+		current = candidate.cause;
+	}
+	return false;
 }
 
 /**
