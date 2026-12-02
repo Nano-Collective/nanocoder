@@ -16,6 +16,8 @@
 
 /** A flag taking a value: `--flag value` or `--flag=value`. */
 const VALUED_FLAGS = [
+	'--add-dir',
+	'--add-dir-ro',
 	'--vscode-port',
 	'--provider',
 	'--model',
@@ -23,6 +25,7 @@ const VALUED_FLAGS = [
 	'--mode',
 	'--output-format',
 	'--prompt-file',
+	'--json-schema',
 	'--profile',
 ] as const;
 
@@ -40,6 +43,9 @@ const BARE_FLAGS = [
 	// the first two words of their prompt.
 	'--mouse',
 	'--no-mouse',
+	'--continue',
+	'-c',
+	'--save-session',
 ] as const;
 
 /**
@@ -66,9 +72,49 @@ export function parseRunPrompt(args: string[]): string | undefined {
 		if (BARE_FLAGS.some(flag => arg === flag)) {
 			continue;
 		}
+		if (arg === '--resume' || arg === '-r') {
+			i++; // session id, required for run
+			continue;
+		}
 		promptArgs.push(arg);
 	}
 	return promptArgs.join(' ');
+}
+
+/**
+ * The arguments that can be top-level options: everything before `run`. The
+ * words after it are prompt text, so `run go test -v` must not trigger the
+ * `--version` fast path.
+ */
+export function argsBeforeRun(args: readonly string[]): readonly string[] {
+	const runCommandIndex = args.indexOf('run');
+	return runCommandIndex === -1 ? args : args.slice(0, runCommandIndex);
+}
+
+/** The top-level `--version` / `-v` fast path: the flag before `run`. */
+export function wantsVersion(args: readonly string[]): boolean {
+	const options = argsBeforeRun(args);
+	return options.includes('--version') || options.includes('-v');
+}
+
+const isHelpFlag = (arg: string | undefined) =>
+	arg === '--help' || arg === '-h';
+
+/**
+ * The top-level `--help` / `-h` fast path: the flag before `run`, or as the
+ * only word after it. `nanocoder run --help` asks for help, not for an agent
+ * turn whose prompt is "--help"; with other words after `run` the flag is
+ * prompt text like any other.
+ */
+export function wantsHelp(args: readonly string[]): boolean {
+	const options = argsBeforeRun(args);
+	if (options.some(isHelpFlag)) return true;
+	const afterRun = args.slice(options.length + 1);
+	return (
+		options.length < args.length &&
+		afterRun.length === 1 &&
+		isHelpFlag(afterRun[0])
+	);
 }
 
 /** Flags taking a value. Exported so tests cover them from the source list. */
@@ -81,6 +127,8 @@ export const RUN_FLAGS_STANDALONE: readonly string[] = BARE_FLAGS;
 export const KNOWN_RUN_FLAGS: readonly string[] = [
 	...VALUED_FLAGS,
 	...BARE_FLAGS,
+	'--resume',
+	'-r',
 ];
 
 /**

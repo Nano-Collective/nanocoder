@@ -6,6 +6,7 @@ import type {
 } from '@agentclientprotocol/sdk';
 import type {AcpSession} from '@/acp/acp-session';
 import type {AcpToolCallMeta} from '@/acp/acp-tool-call';
+import {getFileMutationCheckpointWarning} from '@/tools/approval-policy';
 import type {ToolCall} from '@/types/core';
 
 const ALLOW_OPTION: PermissionOption = {
@@ -28,13 +29,24 @@ export async function requestToolPermission(
 	abortSignal?: AbortSignal,
 	requestMeta?: Record<string, unknown>,
 ): Promise<'approved' | 'denied' | 'cancelled'> {
+	const checkpointWarning = getFileMutationCheckpointWarning(
+		toolCall.function.name,
+		toolCall.function.arguments,
+	);
+	const content = [...(meta?.content ?? [])];
+	if (checkpointWarning) {
+		content.push({
+			type: 'content',
+			content: {type: 'text', text: checkpointWarning},
+		});
+	}
 	const toolCallUpdate: ToolCallUpdate = {
 		toolCallId: toolCall.id,
 		title: meta?.title ?? toolCall.function.name,
 		kind: meta?.kind,
 		rawInput: toolCall.function.arguments,
 		status: 'pending',
-		content: meta && meta.content.length > 0 ? meta.content : undefined,
+		content: content.length > 0 ? content : undefined,
 		locations: meta && meta.locations.length > 0 ? meta.locations : undefined,
 	};
 

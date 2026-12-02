@@ -57,7 +57,6 @@ import type {
 	ApiUsage,
 	DevelopmentMode,
 	LLMClient,
-	Message,
 	ToolCall,
 	ToolResult,
 } from '@/types/core';
@@ -241,33 +240,6 @@ export function clearAcpReadStubs(sessionId: string): void {
 
 const SUBAGENT_TOOL_CALL_PREFIX = 'subagent:';
 
-/**
- * Give every tool call of the latest assistant message a result, for a turn
- * that threw part way through its batch. History keeps the round-trips that
- * ran, and a stored tool call with no result would have the provider reject
- * every later prompt of the session.
- */
-export function settleUnansweredToolCalls(messages: Message[]): Message[] {
-	let index = messages.length - 1;
-	while (index >= 0 && messages[index].role === 'tool') index--;
-	const calls = index >= 0 ? (messages[index].tool_calls ?? []) : [];
-	const answered = new Set(
-		messages.slice(index + 1).map(message => message.tool_call_id),
-	);
-	const unanswered = calls.filter(call => !answered.has(call.id));
-	if (unanswered.length === 0) return messages;
-	return [
-		...messages,
-		...unanswered.map(call => ({
-			role: 'tool' as const,
-			tool_call_id: call.id,
-			name: call.function.name,
-			content:
-				'Error: the turn ended before the result of this tool call was recorded.',
-		})),
-	];
-}
-
 async function runTurn(
 	options: RunAcpConversationOptions,
 ): Promise<PromptResponse> {
@@ -344,6 +316,7 @@ async function runTurn(
 		const priced = await buildResponseUsage(
 			turnUsage,
 			client.getCurrentModel(),
+			{baseURL: client.getProviderConfig().config.baseURL},
 		);
 		const input = turnUsage.inputTokens ?? 0;
 		const output = turnUsage.outputTokens ?? 0;

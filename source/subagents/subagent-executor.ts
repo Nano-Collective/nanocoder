@@ -53,6 +53,7 @@ import {
 	updateSubagentSessionMessages,
 	updateSubagentSessionStreaming,
 } from '@/services/subagent-session-store';
+import {formatWorkingDirectoriesContext} from '@/services/working-directories';
 import {resolveToolApproval} from '@/tools/approval-policy';
 import {
 	clearReadContentScope,
@@ -396,7 +397,10 @@ export class SubagentExecutor {
 					index === 0
 						? {
 								...message,
-								content: appendTurnContext(message.content, [recalled.content]),
+								content: appendTurnContext(message.content, [
+									recalled.content,
+									formatWorkingDirectoriesContext(),
+								]),
 							}
 						: message,
 				),
@@ -888,6 +892,7 @@ export class SubagentExecutor {
 				}),
 				onModelResponse: response => {
 					if (onApiCallComplete && hasReportedUsage(response.usage)) {
+						const {baseURL} = client.getProviderConfig().config;
 						onApiCallComplete({
 							provider,
 							model,
@@ -900,6 +905,7 @@ export class SubagentExecutor {
 							...(response.usage.cacheWriteTokens !== undefined && {
 								cacheWriteTokens: response.usage.cacheWriteTokens,
 							}),
+							...(baseURL !== undefined && {baseURL}),
 							timestamp: Date.now(),
 						});
 					}

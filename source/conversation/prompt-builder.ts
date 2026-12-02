@@ -2,6 +2,7 @@ import {readFileSync} from 'fs';
 import {homedir, platform, release} from 'os';
 import {basename, dirname, isAbsolute, join, normalize, resolve} from 'path';
 import {fileURLToPath} from 'url';
+import {getAppConfig} from '@/config/index';
 import {getProfessionalTone} from '@/config/preferences';
 import {getSubagentDescriptions} from '@/input/prompt-processor';
 import {defineSessionValue} from '@/services/session-context';
@@ -13,6 +14,7 @@ import {TUNE_DEFAULTS} from '@/types/config';
 import type {DevelopmentMode} from '@/types/core';
 import {getLogger} from '@/utils/logging';
 import {appendAgentsMd} from './agents-md';
+import {getGitContextSection} from './git-context';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -113,8 +115,10 @@ function generateSystemInfo(slim = false): string {
 	const dateStr = now.toISOString().split('T')[0];
 
 	const getDefaultShell = (): string => {
+		// execute_bash runs commands through ComSpec on Windows, even when SHELL
+		// is set by Git Bash or MSYS2.
+		if (platform() === 'win32') return process.env.ComSpec || 'cmd.exe';
 		if (process.env.SHELL) return process.env.SHELL;
-		if (platform() === 'win32') return process.env.COMSPEC || 'cmd.exe';
 		if (platform() === 'darwin') return '/bin/zsh';
 		return '/bin/bash';
 	};
@@ -382,6 +386,12 @@ ${getSubagentDescriptions()}`;
 
 	// System info (dynamic) — slim variant under nano
 	sections.push(generateSystemInfo(nano));
+
+	// Git snapshot (dynamic, taken once per session) — skipped under nano to
+	// keep its prompt small, and when `nanocoder.gitContext` is false
+	if (!nano && getAppConfig().gitContext !== false) {
+		sections.push(getGitContextSection());
+	}
 
 	// Compose and (optionally) append the stable AGENTS.md layers: the config
 	// directory file followed by the project-root file. Nested files are added

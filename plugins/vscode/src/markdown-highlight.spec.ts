@@ -157,6 +157,16 @@ test('without the highlighter library marked keeps its default output', t => {
 	t.is(plain.marked.parse(input), '<pre><code class="language-python">x = 1\n</code></pre>\n');
 });
 
+test('raw HTML and images stay inert without the highlighter library too', t => {
+	const plain = loadPanel(false);
+
+	t.is(
+		plain.marked.parse('hi <img src="https://example.com/t.png"> ![p](https://example.com/p.png)'),
+		'<p>hi &lt;img src=&quot;https://example.com/t.png&quot;&gt; <a href="https://example.com/p.png">p</a></p>\n',
+	);
+	t.is(plain.marked.parse('<div style="x">a</div>\n'), '<p>&lt;div style=&quot;x&quot;&gt;a&lt;/div&gt;</p>\n');
+});
+
 test('an unknown language never reaches the highlighter', t => {
 	// Streaming re-renders every ~50ms; a half-typed name must not throw and
 	// catch on each tick.

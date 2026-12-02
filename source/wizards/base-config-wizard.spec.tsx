@@ -236,10 +236,17 @@ test.serial('blocks saving corrupted config', async t => {
 	);
 
 	stdin.write('\r');
-	await new Promise(r => setTimeout(r, 100));
-
-	stdin.write('\r');
+	const summaryDeadline = Date.now() + 2_000;
+	while (!lastFrame()?.includes('Configuration Summary') && Date.now() < summaryDeadline) {
+		await new Promise(r => setTimeout(r, 10));
+	}
+	t.true(lastFrame()?.includes('Configuration Summary'));
 	await new Promise(r => setTimeout(r, 50));
+	stdin.write('\r');
+	const errorDeadline = Date.now() + 2_000;
+	while (!lastFrame()?.includes('Cannot save:') && Date.now() < errorDeadline) {
+		await new Promise(r => setTimeout(r, 10));
+	}
 
 	const output = lastFrame()!;
 	t.regex(output, /Cannot save: the existing configuration file contains invalid/);

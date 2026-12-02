@@ -114,7 +114,7 @@ Override the default mode with `--mode` — works both interactively and with `r
 nanocoder --mode yolo                      # interactive, no approvals
 nanocoder --mode plan run "audit auth"     # run mode, plan only
 ```
-For structured output that's easy to parse in scripts, add `--json`: `nanocoder --plain --json run "..."` prints a single JSON object to `stdout` with the final answer, tool call log, and modified files. See [Commands → JSON Output](commands.md#json-output).
+For a JSON report with the final answer, tool call log, and modified files, add `--json`: `nanocoder --plain --json run "..."`. To make the answer itself conform to a schema, use `nanocoder run --json-schema ./schema.json "..."`; see [Commands → JSON Output](commands.md#json-output) and [Validated Structured Output](commands.md#validated-structured-output).
 
 See [Commands → Non-Interactive Mode](commands.md#non-interactive-mode) and [Development Modes](development-modes.md) for details.
 
@@ -181,6 +181,10 @@ persist its output as a dependency graph instead. The graph is written to
 Run `/init` or `nanocoder init` to analyze your project and generate an `AGENTS.md` file — a project-specific prompt that gives the AI context about your codebase, conventions, and tooling. Use `--preset react`, `--preset nextjs`, or `--preset rust` to add bundled stack guidance, a `.nanocoderignore`, and a `/check` command skill. Use `/init --force` to regenerate `AGENTS.md`; existing preset files are preserved.
 
 `AGENTS.md` is loaded in layers. `<config dir>/AGENTS.md` applies machine-wide rules to every project (it follows `NANOCODER_CONFIG_DIR`), the project-root file describes the repository, and nested `AGENTS.md` files are picked up from directories the AI actually reads or edits during the session. Files are ordered from broadest to closest, so a nested file wins when rules conflict. Each file is capped at 32,000 characters with a visible truncation note. All layers are controlled together by the [Tune](tune.md#include-agents-md) **Include AGENTS.md** setting.
+
+A long `AGENTS.md` can be split into focused files and pulled back in with `@path` imports. A line that is only a reference, such as `@docs/testing.md` or `@.nanocoder/rules/style.md`, is replaced by that file's contents when the prompt is built, recursively, so the model receives the guidance itself rather than a path it has to go read.
+
+Imports resolve relative to the importing file and must stay inside the project root, checked again after resolving symlinks, so an `AGENTS.md` from a repository you cloned cannot pull in files from elsewhere on your machine, including your Nanocoder config directory (which holds `agents.config.json` and any provider credentials in it). A `@~/...` reference is home-relative but still subject to that check, so in practice it resolves only if the target is inside the project. Paths inside `.git` and files covered by the project's `.gitignore` or `.nanocoderignore` are refused as well, so a cloned repository cannot get a token from the origin URL or a local `.env` sent to the provider. The line must start at the beginning of the line and nothing else may be on it; indented lines, inline mentions and lines inside fenced code blocks are left untouched, so the syntax can be documented in place. Nesting stops after five levels and each import and the expansion as a whole are size-capped; a file imported from two unrelated places is expanded both times, while a repeat along the same chain is reported as a cycle. Anything that cannot be loaded is reported as a warning instead of failing silently.
 
 ### Skills: the unified extension model
 
@@ -274,6 +278,8 @@ Run `/voice` to talk to Nanocoder instead of typing. [Voice mode](voice-mode.md)
 
 Extend Nanocoder's capabilities by connecting [MCP (Model Context Protocol) servers](../configuration/mcp-configuration.md). MCP servers add new tools the AI can use — from database queries to API calls to custom integrations.
 
+You can also run Nanocoder itself as an MCP server with [`nanocoder mcp serve`](mcp-server.md), so Codex and other stdio-capable MCP clients can call its task and review tools.
+
 ```bash
 /settings mcp   # interactive setup wizard
 /mcp            # see connected servers and tools
@@ -301,6 +307,7 @@ Extend Nanocoder's capabilities by connecting [MCP (Model Context Protocol) serv
 | [Image Attachments](image-attachments.md) | Send screenshots and images to vision-capable models |
 | [VS Code Extension](vscode-extension.md) | Editor integration with live diff previews |
 | [ACP](acp.md) | Run as an Agent Client Protocol server for editors like Zed |
+| [MCP Server](mcp-server.md) | Expose Nanocoder's task and review tools over MCP stdio |
 | [Tune](tune.md) | Runtime model tuning for tool profiles, parameters, and compaction |
 | [Desktop Notifications](notifications.md) | Get notified when Nanocoder needs your attention |
 | [Keyboard Shortcuts](keyboard-shortcuts.md) | Complete keyboard shortcut reference |
@@ -310,3 +317,7 @@ Extend Nanocoder's capabilities by connecting [MCP (Model Context Protocol) serv
 | [Edit Recovery](edit-recovery.md) | The evidence an edit tool returns when its search text does not match the file |
 | [Browser Tool](browser.md) | Headless Chromium the model can navigate, click, type into and screenshot |
 | [Voice Mode](voice-mode.md) | Push-to-talk or hands-free speech input and spoken replies |
+
+## Additional working directories
+
+Use trusted sibling repositories and read-only reference directories with `--add-dir`, `--add-dir-ro`, or `/add-dir`. See [Additional working directories](additional-directories.md).

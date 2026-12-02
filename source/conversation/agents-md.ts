@@ -29,6 +29,8 @@ import {defineSessionValue} from '@/services/session-context';
 import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
 import {loadGitignore} from '@/utils/fs/gitignore-loader';
 import {isPathInside, isRealPathInside} from '@/utils/fs/path-validation';
+import {notifyWarning} from '@/utils/message-queue-core';
+import {expandAgentsMdImports} from './agents-md-imports.js';
 
 const AGENTS_MD_FILENAME = 'AGENTS.md';
 // Marks an already-injected block. Re-appending the base layer (or rebuilding
@@ -85,10 +87,32 @@ interface AgentsMdFile {
 	content: string;
 }
 
+// Import warnings already shown, so a broken `@path` is reported once instead
+// of on every prompt rebuild or request.
+const reportedImportWarnings = new Set<string>();
+
+/** Clear reported import warnings (tests). */
+export function resetAgentsMdImportWarnings(): void {
+	reportedImportWarnings.clear();
+}
+
+function reportImportWarnings(warnings: string[], projectRoot: string): void {
+	for (const warning of warnings) {
+		const key = `${projectRoot}\0${warning}`;
+		if (reportedImportWarnings.has(key)) continue;
+		reportedImportWarnings.add(key);
+		notifyWarning(warning, true, {source: 'agents-md-imports'});
+	}
+}
+
 /**
  * Read one AGENTS.md, capped per file. The truncation note is part of the
  * content so the model can see that rules were omitted rather than silently
  * assuming it has the whole file.
+ *
+ * `@path` imports are expanded before the cap is applied, bounded to the
+ * project root and the project's ignore rules, so imported instructions reach
+ * the model the same way they do for the main AGENTS.md file.
  */
 function readAgentsMdFile(filePath: string): AgentsMdFile | null {
 	let content: string;
@@ -98,10 +122,18 @@ function readAgentsMdFile(filePath: string): AgentsMdFile | null {
 		return null;
 	}
 
-	if (!content.trim()) {
+	const projectRoot = resolve(getProjectRoot());
+	const {content: expanded, warnings} = expandAgentsMdImports(content, {
+		filePath,
+		projectRoot,
+	});
+	reportImportWarnings(warnings, projectRoot);
+
+	if (!expanded.trim()) {
 		return null;
 	}
 
+	content = expanded;
 	const originalLength = content.length;
 	if (originalLength > MAX_AGENTS_MD_FILE_CHARS) {
 		const omitted = originalLength - MAX_AGENTS_MD_FILE_CHARS;

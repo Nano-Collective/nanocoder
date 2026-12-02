@@ -38,6 +38,7 @@ import {
 	getAppConfig,
 	getDefaultPasteConfig,
 	loadDefaultMode,
+	parseDefaultMode,
 } from '@/config/index';
 import {loadAllMCPConfigs} from '@/config/mcp-config-loader';
 import {getConfigPath} from '@/config/paths';
@@ -362,7 +363,13 @@ function readRawLayers(cwd: string, configDir: string): RawLayer[] {
 				file: 'agents.config.json',
 				path: profileOrigin,
 				exists: true,
-				data: {nanocoder: active.profile},
+				data: {
+					nanocoder: {
+						...active.profile,
+						// Match the synthetic layer used by loadHierarchicalConfig.
+						defaultMode: active.profile.mode ?? active.profile.defaultMode,
+					},
+				},
 			});
 		}
 	} catch {
@@ -440,6 +447,8 @@ interface BlockSpec {
 	defaults?: Record<string, unknown>;
 	/** Treat the block as one value instead of flattening it into leaves. */
 	leaf?: boolean;
+	/** Skip layers whose raw value the loader would reject. */
+	accept?: (value: unknown) => boolean;
 	/** Environment variable that can override a leaf inside this block. */
 	env?: {variable: string; leaf: string};
 	/** How deep to flatten. Defaults to 2 (block field, plus one nesting). */
@@ -500,13 +509,20 @@ function blockSpecs(cwd?: string): BlockSpec[] {
 		{
 			path: ['nanocoder', 'defaultMode'],
 			file: agents,
-			effective: loadDefaultMode(),
+			effective: loadDefaultMode(cwd),
 			leaf: true,
+			accept: value => parseDefaultMode(value) !== undefined,
 		},
 		{
 			path: ['nanocoder', 'alwaysAllow'],
 			file: agents,
 			effective: config.alwaysAllow,
+			leaf: true,
+		},
+		{
+			path: ['nanocoder', 'additionalDirectories'],
+			file: agents,
+			effective: config.additionalDirectories,
 			leaf: true,
 		},
 		{
@@ -567,6 +583,12 @@ function blockSpecs(cwd?: string): BlockSpec[] {
 			leaf: true,
 		},
 		{
+			path: ['nanocoder', 'gitContext'],
+			file: agents,
+			effective: config.gitContext,
+			leaf: true,
+		},
+		{
 			path: ['nanocoder', 'defaultProfile'],
 			file: agents,
 			effective: loadDefaultProfileName(cwd),
@@ -589,7 +611,12 @@ function winningLayer(
 	const candidates = layers.filter(l => l.file === spec.file);
 	for (let i = candidates.length - 1; i >= 0; i--) {
 		const layer = candidates[i] as RawLayer;
-		if (hasAt(layer.data, spec.path)) return layer;
+		if (
+			hasAt(layer.data, spec.path) &&
+			(!spec.accept || spec.accept(getAt(layer.data, spec.path)))
+		) {
+			return layer;
+		}
 	}
 	return undefined;
 }
@@ -691,14 +718,13 @@ function resolveBlockEntries(
 		for (const loser of losers) pushRaw(loser);
 
 		const {value, redacted} = redactValue(leaf.value, keyHint);
+
 		return {
 			key,
 			value,
 			redacted,
-			layer: winnerSuppliesLeaf
-				? ((winner as RawLayer).layer as ConfigLayerId)
-				: ('default' as const),
-			origin: winnerSuppliesLeaf ? (winner as RawLayer).path : 'built-in',
+			layer: winnerSuppliesLeaf ? winner.layer : ('default' as const),
+			origin: winnerSuppliesLeaf ? winner.path : 'built-in',
 			hasDefault,
 			defaultValue,
 			shadowed,
@@ -862,7 +888,7 @@ function readEnvProviderNames(): Set<string> {
 }
 
 /**
- * Server definitions in one `.mcp.json`, keyed by name. Mirrors
+ * Raw server definitions from one layer, keyed by name. Mirrors
  * `parseMCPServers`, which only accepts the object form.
  */
 function readMcpServers(
@@ -923,8 +949,24 @@ function resolveMcpEntries(
 	configDir: string,
 ): EffectiveConfigEntry[] {
 	const env = readEnvMcpServers();
-	// Ascending precedence, matching `mergeMCPConfigs`: env beats project
-	// beats global, and only a server of the same name is displaced.
+	// Ascending precedence, matching `mergeMCPConfigs`: env beats profile
+	// beats project beats global, and only a server of the same name is
+	// displaced.
+	let profileOrigin = `profile: unknown`;
+	let profileServers = new Map<string, unknown>();
+	try {
+		const active = resolveActiveProfile(cwd);
+		if (active) {
+			profileOrigin = active.originFile ?? `profile: ${active.name}`;
+			profileServers = readMcpServers(
+				isObject(active.profile) ? active.profile : null,
+			);
+		}
+	} catch {
+		// A removed or renamed active profile is silently ignored so config
+		// loading keeps falling back to the files instead of crashing mid-session.
+	}
+
 	const mcpLayers: Array<{
 		layer: ConfigLayerId;
 		origin: string;
@@ -940,10 +982,11 @@ function resolveMcpEntries(
 			origin: join(cwd, '.mcp.json'),
 			servers: readMcpServers(parseJsonFile(join(cwd, '.mcp.json'))),
 		},
+		{layer: 'profile', origin: profileOrigin, servers: profileServers},
 		{layer: 'env', origin: env.origin, servers: env.servers},
 	];
 
-	return loadAllMCPConfigs().map(({server, source}) => {
+	return loadAllMCPConfigs(cwd).map(({server, source}) => {
 		const name = server.name;
 		const winnerIndex = mcpLayers.findIndex(l => l.layer === source);
 		const winner = mcpLayers[winnerIndex];

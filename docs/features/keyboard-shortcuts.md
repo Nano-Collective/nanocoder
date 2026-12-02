@@ -19,9 +19,9 @@ Press `?` in an empty prompt to open an in-app overlay listing the main shortcut
 | New line | Option+Enter (macOS) / Alt+Enter | Sends ESC+CR, which most terminals emit natively |
 | New line | Shift+Enter | Only in terminals that encode it distinctly; see below |
 
-**Why Shift+Enter is terminal-dependent.** Most terminals send Shift+Enter as a bare carriage return, byte-identical to plain Enter, so no application can tell the two apart. Nanocoder recognises every encoding that *is* distinguishable: a literal line feed (Ctrl+J), ESC+CR (Option/Alt+Enter), the kitty keyboard protocol's `CSI 13;2u`, and xterm's modifyOtherKeys form `CSI 27;2;13~`, which the VS Code integrated terminal can be configured to send.
+**Why Shift+Enter is terminal-dependent.** Most terminals send Shift+Enter as a bare carriage return, byte-identical to plain Enter, so no application can tell the two apart. Nanocoder recognises every encoding that *is* distinguishable: a literal line feed (Ctrl+J), ESC+CR (Option/Alt+Enter), and the kitty keyboard protocol's Shift+Enter encoding (`CSI 13;2u`). On startup the app asks the terminal to switch into the kitty keyboard protocol (`kittyKeyboardMode: "auto"`, the default): terminals that implement it — kitty, WezTerm, Ghostty, foot, and recent versions of the VS Code integrated terminal — then encode Shift+Enter distinctly, no configuration needed. Terminals that do not are unaffected and need a keybinding (see below).
 
-If Shift+Enter submits instead of adding a line, bind it in your terminal to send a line feed. In VS Code, add this to `keybindings.json`:
+If Shift+Enter submits instead of adding a line, either the terminal does not implement the protocol, or it does but the negotiation is being eaten by something in between — an ssh session, a container pty, a multiplexer. For the second case, set `"kittyKeyboardMode": "enabled"` in your [preferences](../configuration/preferences.md): the app then switches the protocol on without asking, and Shift+Enter works even though the probe never got its reply. If instead the transport *prints* the probe bytes at startup, set `"disabled"` to silence it. When the terminal cannot encode Shift+Enter distinctly at all, bind it in your terminal to send a line feed. In VS Code, add this to `keybindings.json`:
 
 ```json
 {
@@ -57,6 +57,7 @@ Take care to send a bare `\n`. A sequence such as `"\\\r\n"` sends a literal bac
 | Delete from cursor to start of line | Ctrl+U |
 | Delete from cursor to end of line | Ctrl+K |
 | Clear input | Esc (twice) |
+| Clear the typed text, keeping attachments (Ctrl+Z brings it back) | Ctrl+C |
 | Undo / redo the last input edit | Ctrl+Z / Ctrl+Y |
 
 ## Autocomplete
@@ -103,7 +104,7 @@ Note that Ctrl+V is bound to *image* paste, not text. Use your terminal's paste 
 |--------|----------|
 | Previous prompt | Up |
 | Next prompt | Down |
-| Reverse history search (Enter selects, Esc cancels, Ctrl+R again cycles older) | Ctrl+R |
+| Reverse history search (Enter selects, Esc or Ctrl+C cancels, Ctrl+R again cycles older) | Ctrl+R |
 | Select a queued message (empty input) | Down / Up |
 | Load the selected queued message back into the input | Enter |
 | Remove the selected queued message | Backspace / Delete |
@@ -118,8 +119,8 @@ Long prompts (more than 40 words or 300 characters) are shown collapsed in the t
 
 | Action | Shortcut |
 |--------|----------|
-| Cancel response | Esc |
-| Take back the prompt you just sent (before any output arrives) | Esc |
+| Cancel response | Esc or Ctrl+C |
+| Take back the prompt you just sent (before any output arrives) | Esc or Ctrl+C |
 
 Pressing Esc before the model has produced any output, and before any tool has started, cancels the turn and puts your prompt back in the input so you can edit it.
 
@@ -127,7 +128,10 @@ Pressing Esc before the model has produced any output, and before any tool has s
 
 | Action | Shortcut |
 |--------|----------|
-| Exit Nanocoder | Ctrl+C (or `/exit`) |
+| Exit Nanocoder | Ctrl+C twice |
+| Exit straight away | Ctrl+D (empty prompt, no attachments) or `/exit` |
+
+Ctrl+C never ends the session by accident. While a response is running it cancels it, even while a tool approval or a question is waiting (Esc there only declines), and with text in the prompt it clears it. Otherwise it shows `Press Ctrl+C again to exit`, and a second press within 2 seconds exits. Any other key in between resets this. If a cancel is already under way, the next Ctrl+C goes straight to the exit hint, so a response that won't stop can't keep you from exiting.
 
 ## Display
 
@@ -139,7 +143,7 @@ Pressing Esc before the model has produced any output, and before any tool has s
 | Collapse / expand the live task list | Ctrl+T |
 | Attach to a running subagent, or cycle to the next one | Ctrl+S |
 
-Ctrl+T works even while the agent is responding, which is when the task list is on screen. Ctrl+S switches the view to a running subagent's transcript; each further press moves to the next running subagent, and pressing it when none are running returns to the main conversation.
+Ctrl+T works even while the agent is responding, which is when the task list is on screen. Ctrl+S switches the view to a running subagent's transcript; each further press moves to the next running subagent, and pressing it when none are running returns to the main conversation. In that view, Esc returns to the main conversation, and Ctrl+C cancels the running turn (which stops the subagent) and returns there as well.
 
 ## Voice Mode
 
