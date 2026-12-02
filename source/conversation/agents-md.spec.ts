@@ -8,7 +8,7 @@ import {
 	writeFileSync,
 } from 'node:fs';
 import {tmpdir} from 'node:os';
-import {dirname, join} from 'node:path';
+import {dirname, join, relative, sep} from 'node:path';
 import {
 	MAX_AGENTS_MD_FILE_CHARS,
 	MAX_AGENTS_MD_NESTED_TOTAL_CHARS,
@@ -18,6 +18,7 @@ import {
 	runInSessionContext,
 } from '@/services/session-context';
 import {resetSessionCwd, setProjectRoot, setSessionCwd} from '@/services/session-cwd';
+import {setMessageQueueSink} from '@/utils/message-queue-core';
 import {
 	appendAgentsMd,
 	getDiscoveredAgentsMdPaths,
@@ -25,6 +26,7 @@ import {
 	noteAgentsMdAccess,
 	noteAgentsMdAccessForTool,
 	resetAgentsMdIgnoreCache,
+	resetAgentsMdImportWarnings,
 	resetAgentsMdTracker,
 } from './agents-md';
 
@@ -43,10 +45,15 @@ function cleanup(...dirs: string[]): void {
 	for (const dir of dirs) rmSync(dir, {recursive: true, force: true});
 }
 
+function importLine(fromDir: string, target: string): string {
+	return `@${relative(fromDir, target).split(sep).join('/')}`;
+}
+
 test.beforeEach(() => {
 	resetSessionCwd();
 	resetAgentsMdTracker();
 	resetAgentsMdIgnoreCache();
+	resetAgentsMdImportWarnings();
 	delete process.env.NANOCODER_CONFIG_DIR;
 });
 
@@ -54,6 +61,7 @@ test.afterEach(() => {
 	resetSessionCwd();
 	resetAgentsMdTracker();
 	resetAgentsMdIgnoreCache();
+	resetAgentsMdImportWarnings();
 	if (originalConfigDir === undefined) {
 		delete process.env.NANOCODER_CONFIG_DIR;
 	} else {
@@ -76,6 +84,78 @@ test('appendAgentsMd puts the config-dir file before the project root', t => {
 		t.true(result.indexOf('USER LEVEL RULES') < result.indexOf('PROJECT ROOT RULES'));
 	} finally {
 		cleanup(root, configDir);
+	}
+});
+
+test('appendAgentsMd inlines imports from the config-dir and project-root layers', t => {
+	const root = makeTempDir('import-root');
+	const configDir = makeTempDir('import-config');
+	try {
+		write(join(root, 'root-rules.md'), 'ROOT IMPORTED RULES');
+		write(join(root, 'user-rules.md'), 'USER IMPORTED RULES');
+		write(
+			join(root, 'AGENTS.md'),
+			`# Project\n${importLine(root, join(root, 'root-rules.md'))}`,
+		);
+		write(
+			join(configDir, 'AGENTS.md'),
+			`# User\n${importLine(configDir, join(root, 'user-rules.md'))}`,
+		);
+		process.env.NANOCODER_CONFIG_DIR = configDir;
+		setProjectRoot(root);
+
+		const result = appendAgentsMd('BASE PROMPT');
+
+		t.true(result.includes('ROOT IMPORTED RULES'));
+		t.true(result.includes('USER IMPORTED RULES'));
+		t.false(result.includes('@root-rules.md'));
+	} finally {
+		cleanup(root, configDir);
+	}
+});
+
+test('getNestedAgentsMdSection inlines imports relative to the nested file', t => {
+	const root = makeTempDir('nested-import');
+	try {
+		write(join(root, 'packages', 'api', 'rules', 'style.md'), 'NESTED IMPORTED RULES');
+		write(
+			join(root, 'packages', 'api', 'AGENTS.md'),
+			'# API\n@rules/style.md',
+		);
+		setProjectRoot(root);
+		setSessionCwd(root);
+		noteAgentsMdAccess('packages/api/src/handler.ts');
+
+		const section = getNestedAgentsMdSection();
+
+		t.truthy(section);
+		t.true(section?.includes('NESTED IMPORTED RULES') ?? false);
+		t.false(section?.includes('@rules/style.md') ?? false);
+	} finally {
+		cleanup(root);
+	}
+});
+
+test.serial('a nested AGENTS.md import warning is shown once', t => {
+	const root = makeTempDir('nested-warning');
+	const warnings: string[] = [];
+	setMessageQueueSink((type, message) => {
+		if (type === 'warning') warnings.push(message);
+	});
+	try {
+		write(join(root, 'packages', 'api', 'AGENTS.md'), '@rules/missing.md');
+		setProjectRoot(root);
+		setSessionCwd(root);
+		noteAgentsMdAccess('packages/api/src/handler.ts');
+
+		getNestedAgentsMdSection();
+		getNestedAgentsMdSection();
+
+		t.is(warnings.length, 1);
+		t.true(warnings[0]?.includes('@rules/missing.md') ?? false);
+	} finally {
+		setMessageQueueSink(null);
+		cleanup(root);
 	}
 });
 
