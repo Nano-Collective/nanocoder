@@ -1365,3 +1365,34 @@ test.serial(
 		}
 	},
 );
+
+test.serial('excludedDirectories hides directory entries and their children', async t => {
+	const testDir = createTempDir('test-file-search-excluded-directories-temp');
+	try {
+		mkdirSync(join(testDir, 'nested', 'empty'), {recursive: true});
+		writeFileSync(join(testDir, 'nested', 'f.ts'), 'export {};');
+		writeFileSync(join(testDir, 'nested', '.gitignore'), '!empty/\n');
+		writeFileSync(join(testDir, '.nanocoderignore'), '!nested/\n');
+		writeFileSync(join(testDir, 'kept.ts'), 'export {};');
+		const excludedDirectories = [join(testDir, 'nested')];
+
+		const matches = await findMatchingPaths('*', testDir, 50, excludedDirectories);
+		t.true(matches.files.includes('kept.ts'));
+		t.false(matches.files.some(file => file === 'nested' || file.startsWith('nested/')));
+
+		const entries: string[] = [];
+		await walkProjectEntries(
+			testDir,
+			undefined,
+			entry => {
+				entries.push(entry.relativePath);
+				return false;
+			},
+			{excludedDirectories},
+		);
+		t.true(entries.includes('kept.ts'));
+		t.false(entries.some(entry => entry === 'nested' || entry.startsWith('nested/')));
+	} finally {
+		rmSync(testDir, {recursive: true, force: true});
+	}
+});

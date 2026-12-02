@@ -99,20 +99,26 @@ export function matchesGlob(
 	);
 }
 
+function directoryExclusionRules(
+	cwd: string,
+	directories: readonly string[],
+): string[] {
+	return directories.map(directory => {
+		const relative = normalizePathForMatch(path.relative(cwd, directory));
+		const escaped = relative.replace(/[\\*?{}[\]]/g, '\\$&');
+		return `/${escaped}/`;
+	});
+}
+
 /** Prune separately searched roots before they consume result or traversal budgets. */
 function excludeDirectories(
 	cwd: string,
 	directories: readonly string[],
 	projectIgnore: ReturnType<typeof loadGitignore>,
 ): string[] {
-	const args: string[] = [];
-	for (const directory of directories) {
-		const relative = normalizePathForMatch(path.relative(cwd, directory));
-		const escaped = relative.replace(/[\\*?{}[\]]/g, '\\$&');
-		projectIgnore.add(`/${escaped}/`);
-		args.push('-g', `!/${escaped}`);
-	}
-	return args;
+	const rules = directoryExclusionRules(cwd, directories);
+	projectIgnore.add(rules);
+	return rules.flatMap(rule => ['-g', `!${rule.slice(0, -1)}`]);
 }
 
 function defaultIgnoreGlobs(
@@ -334,6 +340,7 @@ async function walkEmptyDirectories(
 	rootPath: string,
 	seenDirs: Set<string>,
 	onEntry: (entry: ProjectEntry) => boolean | Promise<boolean>,
+	excludedDirectories: readonly string[],
 	signal?: AbortSignal,
 	maxDirsWalked: number = MAX_RAW_FILES_SCANNED,
 ): Promise<{truncated: boolean}> {
@@ -341,8 +348,12 @@ async function walkEmptyDirectories(
 	// appended as the walk finds them. .nanocoderignore is kept in its own matcher.
 	const ig = ignore();
 	ig.add(loadGitignore(cwd, {nanocoderIgnore: false}));
+	// Explicit caller exclusions must survive both nested git negations and
+	// .nanocoderignore negations, just as they do in ripgrep's file stream.
+	const excludedIgnore = ignore();
+	excludedIgnore.add(directoryExclusionRules(cwd, excludedDirectories));
 	// .nanocoderignore lives only at the project root and never changes during
-	// the walk, so read it once. It is checked on its own, after git's layers, so it stays the final word.
+	// the walk, so read it once. It takes precedence over git's layers.
 	const nanocoderIgnore = loadNanocoderIgnore(cwd);
 	let loggedDepthCap = false;
 	let dirsWalked = 0;
@@ -375,7 +386,7 @@ async function walkEmptyDirectories(
 		}
 
 		const dirPrefix = normalizePathForMatch(path.relative(cwd, absolutePath));
-		// cwd's .gitignore is already in projectIgnore - re-reading it would duplicate and invert precedence
+		// cwd's .gitignore is already in ig - re-reading it would duplicate and invert precedence
 		// (addNestedGitignore skips an empty prefix).
 		await addNestedGitignore(ig, absolutePath, dirPrefix);
 
@@ -398,11 +409,13 @@ async function walkEmptyDirectories(
 
 			// child is a directory; ignore needs a trailing slash to match directory-only patterns like "dist/".
 			const dirPath = `${childRelativePath}/`;
-			// .nanocoderignore decides first: its ignore rules hide the directory and
-			// its `!` rules keep it, whatever git says. Otherwise git's layers decide.
+			// Explicit exclusions win first. Otherwise .nanocoderignore decides
+			// before git, including its `!` rules that re-include a directory.
 			const finalLayer = nanocoderIgnore.test(dirPath);
 			const hidden =
-				finalLayer.ignored || (!finalLayer.unignored && ig.ignores(dirPath));
+				excludedIgnore.ignores(dirPath) ||
+				finalLayer.ignored ||
+				(!finalLayer.unignored && ig.ignores(dirPath));
 			if (hidden) {
 				continue;
 			}
@@ -479,6 +492,7 @@ async function walkUnsortedFileStream(
 	onEntry: ProjectEntryVisitor,
 	includeDirectories: boolean,
 	projectIgnore: ReturnType<typeof loadGitignore>,
+	excludedDirectories: readonly string[],
 	signal: AbortSignal | undefined,
 	maxRawFilesScanned: number,
 ): Promise<{truncated: boolean}> {
@@ -555,6 +569,7 @@ async function walkUnsortedFileStream(
 			rootPath,
 			seenDirs,
 			onEntry,
+			excludedDirectories,
 			signal,
 			maxRawFilesScanned,
 		));
@@ -626,6 +641,7 @@ export async function walkProjectEntries(
 			onEntry,
 			includeDirectories,
 			projectIgnore,
+			excludedDirectories,
 			signal,
 			maxRawFilesScanned,
 		);
@@ -693,6 +709,7 @@ export async function walkProjectEntries(
 			rootPath,
 			seenDirs,
 			onEntry,
+			excludedDirectories,
 			signal,
 			maxRawFilesScanned,
 		));
