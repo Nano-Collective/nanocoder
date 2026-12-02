@@ -40,11 +40,41 @@ const MAX_FRAMED_URL_CHARS = 512;
  * the text stays readable (pages about HTML are summarised, not mangled) while
  * the delimiter is inert.
  *
+ * The match runs on a normalised copy, so fullwidth characters and format
+ * characters (zero-width spaces/joiners, soft hyphen) cannot smuggle a closer
+ * past it. The rewrite still happens on the original string, so no other
+ * character of the page changes.
+ *
  * Known limit: an entity-encoded form such as `&lt;/external_content&gt;` is
  * left alone. It is inert to this frame, and decoding entities inside a body
  * would corrupt the code samples the model is usually reading.
  */
 const LOOKALIKE_TAG = /<\s*\/?\s*external[\s_-]*content/gi;
+
+const FORMAT_CHAR = /[\p{Cf}\u00ad]/u;
+
+/**
+ * A copy of the body for delimiter matching, with format characters removed
+ * and compatibility characters folded to ASCII. `map` locates each output
+ * code unit in the original string, so a match can be neutralised in place
+ * without rewriting the page.
+ */
+function normaliseForScan(body: string): {text: string; map: number[]} {
+	let text = '';
+	const map: number[] = [];
+	let offset = 0;
+	for (const char of body) {
+		const start = offset;
+		offset += char.length;
+		if (FORMAT_CHAR.test(char)) continue;
+		const folded = char.normalize('NFKC');
+		text += folded;
+		for (let index = 0; index < folded.length; index++) {
+			map.push(start);
+		}
+	}
+	return {text, map};
+}
 
 /**
  * Attribute values travel inside double quotes on one line. `&` is deliberately
@@ -102,7 +132,22 @@ function frameOverheadFor(
 
 /** Neutralise lookalike delimiters so only this frame can close this frame. */
 function neutraliseExternalBody(body: string): string {
-	return body.replace(LOOKALIKE_TAG, match => `[${match.slice(1)}`);
+	const {text, map} = normaliseForScan(body);
+	const starts = [...text.matchAll(LOOKALIKE_TAG)]
+		.map(match => map[match.index ?? 0])
+		.filter((start): start is number => start !== undefined)
+		// Rewrite from the end so earlier offsets stay valid.
+		.sort((a, b) => b - a);
+
+	let neutralised = body;
+	for (const start of starts) {
+		const char = neutralised[start];
+		if (char === '<' || char === '＜') {
+			neutralised =
+				neutralised.slice(0, start) + '[' + neutralised.slice(start + 1);
+		}
+	}
+	return neutralised;
 }
 
 /** Whether this result carries text from outside the workspace. */
