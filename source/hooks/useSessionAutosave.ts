@@ -6,6 +6,7 @@ import {getAppConfig} from '@/config/index';
 import {BASH_OUTPUT_PREFIX} from '@/constants';
 import {
 	formatCorruptSessionMessage,
+	type Session,
 	sessionManager,
 } from '@/session/session-manager';
 import {deriveTitleFromFirstMessage} from '@/session/title-generator';
@@ -122,12 +123,19 @@ export function useSessionAutosave({
 	// chain, so a rename and an autosave can never overwrite each other.
 	const pendingTitleRef = useRef<string | null>(null);
 
+	// The session whose file this hook has already read in full or written
+	// itself. Its later saves take the metadata from the index instead of
+	// parsing the whole file again. The first save after start or resume still
+	// does the full read, which is what catches a corrupt file and backs it up.
+	const verifiedSessionIdRef = useRef<string | null>(null);
+
 	useEffect(() => {
 		// runSave updates the ref before setting a session it created, so a
 		// mismatch here means /resume or /clear switched sessions. A rename
 		// meant for the old conversation must not land on the new one.
 		if (currentSessionIdRef.current !== currentSessionId) {
 			pendingTitleRef.current = null;
+			verifiedSessionIdRef.current = null;
 		}
 		currentSessionIdRef.current = currentSessionId;
 	}, [currentSessionId]);
@@ -246,9 +254,23 @@ export function useSessionAutosave({
 				const titleManuallySet = pendingTitle !== null ? true : undefined;
 
 				if (liveSessionId) {
-					const read = await sessionManager.readSessionResult(liveSessionId);
-					if (read.ok) {
-						const session = read.session;
+					let session: Session | null = null;
+					if (verifiedSessionIdRef.current === liveSessionId) {
+						// The index entry holds every field but the messages, and the
+						// messages come from memory, so there is no need to read and
+						// parse the session file, which can be tens of megabytes.
+						const metadata =
+							await sessionManager.getSessionMetadata(liveSessionId);
+						if (metadata) session = {...metadata, messages: []};
+					}
+					// First save after start or resume, or no index entry: read the
+					// whole file so a corrupt one is found and backed up below.
+					const read = session
+						? null
+						: await sessionManager.readSessionResult(liveSessionId);
+					if (read?.ok) session = read.session;
+
+					if (session) {
 						// Write the full history — no truncation.
 						session.messages = persistedMessages;
 						session.messageCount = persistedMessages.length;
@@ -270,8 +292,11 @@ export function useSessionAutosave({
 						// reflects actual use, not just create/resume time.
 						session.lastAccessedAt = new Date().toISOString();
 						await sessionManager.saveSession(session);
+						verifiedSessionIdRef.current = liveSessionId;
 					} else {
-						if (read.reason === 'unreadable') {
+						// Only a failed full read reaches here.
+						const failure = read && !read.ok ? read : null;
+						if (failure?.reason === 'unreadable') {
 							// The bytes may be perfectly valid — a permission error,
 							// EMFILE or a Windows sharing violation just kept us from
 							// reading them. Never move a healthy file aside or replace
@@ -279,22 +304,22 @@ export function useSessionAutosave({
 							if (!warnedUnreadableRef.current.has(liveSessionId)) {
 								warnedUnreadableRef.current.add(liveSessionId);
 								notifyWarning(
-									`${formatCorruptSessionMessage(read.filePath)} Autosave skipped because the file could not be read right now; no changes were made.`,
+									`${formatCorruptSessionMessage(failure.filePath)} Autosave skipped because the file could not be read right now; no changes were made.`,
 								);
 							}
 							return;
 						}
-						if (read.reason === 'corrupt') {
+						if (failure?.reason === 'corrupt') {
 							const backupPath =
 								await sessionManager.quarantineCorruptSession(liveSessionId);
 							if (!backupPath) {
 								notifyWarning(
-									`${formatCorruptSessionMessage(read.filePath)} Autosave skipped because the file could not be backed up.`,
+									`${formatCorruptSessionMessage(failure.filePath)} Autosave skipped because the file could not be backed up.`,
 								);
 								return;
 							}
 							notifyWarning(
-								`${formatCorruptSessionMessage(read.filePath)} It was moved to ${backupPath} before the session was recreated.`,
+								`${formatCorruptSessionMessage(failure.filePath)} It was moved to ${backupPath} before the session was recreated.`,
 							);
 						}
 						// The stored session was deleted externally (or corrupt and
@@ -312,6 +337,7 @@ export function useSessionAutosave({
 						// Update the ref immediately so any subsequent save in this
 						// chain takes the update path, not another createSession().
 						currentSessionIdRef.current = newSession.id;
+						verifiedSessionIdRef.current = newSession.id;
 						setCurrentSessionId(newSession.id);
 						try {
 							const {recordSessionCreated} = await import('@/stats/record');
@@ -337,6 +363,7 @@ export function useSessionAutosave({
 					// Update the ref immediately so any subsequent save in this
 					// chain takes the update path, not another createSession().
 					currentSessionIdRef.current = newSession.id;
+					verifiedSessionIdRef.current = newSession.id;
 					setCurrentSessionId(newSession.id);
 					try {
 						const {recordSessionCreated} = await import('@/stats/record');
