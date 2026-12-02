@@ -605,6 +605,72 @@ test('TransportFactory.createTransport: stdio server with env still gets the saf
 	}
 });
 
+test('TransportFactory.createTransport: stdio server with env passes proxy and CA variables through by default', t => {
+	const passthrough = {
+		HTTP_PROXY: 'http://proxy.example:8080',
+		HTTPS_PROXY: 'http://proxy.example:8080',
+		NO_PROXY: 'localhost,example.com',
+		http_proxy: 'http://proxy.example:8080',
+		https_proxy: 'http://proxy.example:8080',
+		no_proxy: 'localhost',
+		NODE_EXTRA_CA_CERTS: '/etc/ssl/corp-ca.pem',
+		SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt',
+	};
+	const previous = new Map<string, string | undefined>();
+	try {
+		for (const [name, value] of Object.entries(passthrough)) {
+			previous.set(name, process.env[name]);
+			process.env[name] = value;
+		}
+		const transport = TransportFactory.createTransport({
+			name: 'test-stdio-env-passthrough',
+			transport: 'stdio',
+			command: 'node',
+			env: {FOO: 'bar'},
+		});
+		const env = (
+			transport as unknown as {_serverParams: {env?: Record<string, string>}}
+		)._serverParams.env;
+
+		t.truthy(env);
+		for (const [name, value] of Object.entries(passthrough)) {
+			t.is(env?.[name], value);
+		}
+	} finally {
+		for (const [name, value] of previous) {
+			if (value === undefined) {
+				delete process.env[name];
+			} else {
+				process.env[name] = value;
+			}
+		}
+	}
+});
+
+test('TransportFactory.createTransport: explicit server env wins over passed-through proxy variables', t => {
+	const previous = process.env.HTTPS_PROXY;
+	try {
+		process.env.HTTPS_PROXY = 'http://proxy.example:8080';
+		const transport = TransportFactory.createTransport({
+			name: 'test-stdio-env-passthrough-override',
+			transport: 'stdio',
+			command: 'node',
+			env: {HTTPS_PROXY: 'http://custom-proxy:3128'},
+		});
+		const env = (
+			transport as unknown as {_serverParams: {env?: Record<string, string>}}
+		)._serverParams.env;
+
+		t.is(env?.HTTPS_PROXY, 'http://custom-proxy:3128');
+	} finally {
+		if (previous === undefined) {
+			delete process.env.HTTPS_PROXY;
+		} else {
+			process.env.HTTPS_PROXY = previous;
+		}
+	}
+});
+
 test('TransportFactory.createTransport: stdio server without env passes undefined so the SDK uses its safe defaults', t => {
 	const transport = TransportFactory.createTransport({
 		name: 'test-stdio-no-env',

@@ -195,6 +195,37 @@ export interface TransportOptions {
 }
 
 /**
+ * Proxy and certificate variables passed through to stdio servers by
+ * default. Since servers no longer inherit the whole parent environment
+ * (issue #2329), these are forwarded explicitly so setups behind a
+ * corporate proxy or with a custom CA keep working without listing them
+ * in every server's `env`. Lowercase proxy names are included because
+ * they are the common spelling on Linux. Anything else must be listed
+ * in the server's `env` (e.g. `"GITHUB_TOKEN": "$GITHUB_TOKEN"`).
+ */
+const PASSTHROUGH_ENV_VARS = [
+	'HTTP_PROXY',
+	'HTTPS_PROXY',
+	'NO_PROXY',
+	'http_proxy',
+	'https_proxy',
+	'no_proxy',
+	'NODE_EXTRA_CA_CERTS',
+	'SSL_CERT_FILE',
+] as const;
+
+function getPassthroughEnvironment(): Record<string, string> {
+	const env: Record<string, string> = {};
+	for (const name of PASSTHROUGH_ENV_VARS) {
+		const value = process.env[name];
+		if (value !== undefined) {
+			env[name] = value;
+		}
+	}
+	return env;
+}
+
+/**
  * Factory for creating MCP client transports based on server configuration
  */
 export class TransportFactory {
@@ -250,11 +281,15 @@ export class TransportFactory {
 			// Spreading process.env here leaked every parent API key and
 			// token to the server as soon as any env entry was configured
 			// (issue #2329). Users who need a parent variable list it here.
+			// Proxy and certificate variables are passed through by
+			// default (see PASSTHROUGH_ENV_VARS); an explicit entry in
+			// server.env wins over a passed-through value.
 			env: server.env
-				? ({...getDefaultEnvironment(), ...server.env} as Record<
-						string,
-						string
-					>)
+				? ({
+						...getDefaultEnvironment(),
+						...getPassthroughEnvironment(),
+						...server.env,
+					} as Record<string, string>)
 				: undefined,
 			// Default 'inherit' lets server children write straight to the
 			// user's terminal — including crash dumps that land AFTER
