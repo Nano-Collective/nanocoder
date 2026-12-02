@@ -219,6 +219,7 @@ newlineNameTest(
 		const newlineName = 'first\nsecond.txt';
 
 		try {
+			mkdirSync(testDir, {recursive: true});
 			writeFileSync(join(testDir, newlineName), 'content');
 			writeFileSync(join(testDir, 'plain.txt'), 'content');
 
