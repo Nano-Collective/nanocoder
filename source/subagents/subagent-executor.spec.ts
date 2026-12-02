@@ -34,6 +34,7 @@ import type {
 	Message,
 	ToolExecutionContext,
 } from '@/types/core';
+import type {ModelPricingConfig} from '@/types/config';
 import {MAX_TOOL_RESULT_CHARS} from '@/constants';
 import {
 	resetAutoCompactSession,
@@ -116,6 +117,7 @@ function createMockClient(
 		usage?: LLMChatResponse['usage'];
 	}>,
 	onChat?: (messages: Message[]) => void,
+	pricing?: Record<string, ModelPricingConfig>,
 ): LLMClient {
 	let callIndex = 0;
 	let currentModel = 'test-model-sonnet-v1';
@@ -141,6 +143,7 @@ function createMockClient(
 			name: 'TestProvider',
 			type: 'openai',
 			models: ['test-model-sonnet-v1'],
+			pricing,
 			config: {},
 		}),
 		clearContext: async () => {},
@@ -189,6 +192,12 @@ test.serial('executes a simple task without tool calls', async t => {
 });
 
 test.serial('reports provider usage for every subagent model call', async t => {
+	const pricingOverride = {
+		input: 1.25,
+		output: 5,
+		cacheRead: 0.2,
+		cacheWrite: 1.5,
+	} satisfies ModelPricingConfig;
 	const toolManager = createMockToolManager({
 		read_file: {handler: async () => 'file contents', readOnly: true},
 	});
@@ -216,7 +225,7 @@ test.serial('reports provider usage for every subagent model call', async t => {
 			content: 'Done',
 			usage: {inputTokens: 150, outputTokens: 30, totalTokens: 180},
 		},
-	]);
+	], undefined, {'test-model-sonnet-v1': pricingOverride});
 	const records: ApiCallRecord[] = [];
 	let callbackFinished = false;
 	const executor = new SubagentExecutor(
@@ -250,6 +259,7 @@ test.serial('reports provider usage for every subagent model call', async t => {
 				totalTokens: 120,
 				cacheReadTokens: 10,
 				cacheWriteTokens: 5,
+				pricingOverride,
 			},
 			{
 				provider: 'TestProvider',
@@ -257,6 +267,7 @@ test.serial('reports provider usage for every subagent model call', async t => {
 				inputTokens: 150,
 				outputTokens: 30,
 				totalTokens: 180,
+				pricingOverride,
 			},
 		],
 	);
