@@ -69,6 +69,11 @@ export const COMPLETION_SUBCOMMANDS: readonly CompletionSubcommand[] = [
 		description: 'Inspect storage (read-only; --format json for scripts)',
 	},
 	{
+		name: 'mcp',
+		description: 'Run Nanocoder as an MCP server over stdio',
+		children: ['serve'],
+	},
+	{
 		name: 'daemon',
 		description: 'Manage the per-project skill daemon',
 		children: ['start', 'stop', 'status', 'logs', 'install', 'uninstall'],
@@ -118,6 +123,18 @@ export const COMPLETION_SUBCOMMANDS: readonly CompletionSubcommand[] = [
 ];
 
 export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
+	{
+		name: 'add-dir',
+		takesValue: true,
+		valueName: 'path',
+		description: 'Add a trusted working directory (repeatable)',
+	},
+	{
+		name: 'add-dir-ro',
+		takesValue: true,
+		valueName: 'path',
+		description: 'Add a trusted read-only directory (repeatable)',
+	},
 	{
 		name: 'profile',
 		takesValue: true,

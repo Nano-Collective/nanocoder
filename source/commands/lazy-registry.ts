@@ -20,6 +20,12 @@ import type {LazyCommand} from '@/types/commands';
 
 export const lazyCommands: LazyCommand[] = [
 	{
+		name: 'add-dir',
+		description:
+			'Add a trusted working directory (/add-dir [--read-only] <path>)',
+		load: () => import('@/commands/add-dir').then(m => m.addDirCommand),
+	},
+	{
 		name: 'help',
 		description: 'Show available commands',
 		load: () => import('@/commands/help').then(m => m.helpCommand),
@@ -28,6 +34,12 @@ export const lazyCommands: LazyCommand[] = [
 		name: 'exit',
 		description: 'Exit the application',
 		load: () => import('@/commands/exit').then(m => m.exitCommand),
+	},
+	{
+		name: 'btw',
+		description:
+			'Ask a quick side question without adding it to conversation history (/btw <question>)',
+		load: () => import('@/commands/btw').then(m => m.btwCommand),
 	},
 	{
 		name: 'clear',

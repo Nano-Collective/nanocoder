@@ -32,8 +32,11 @@ import {
 } from '@/services/lifecycle-hooks';
 import {getProjectRoot} from '@/services/session-cwd';
 import {buildSessionHistoryComponents} from '@/session/session-history-renderer';
-import type {Session} from '@/session/session-manager';
-import {sessionManager} from '@/session/session-manager';
+import {
+	formatCorruptSessionMessage,
+	type Session,
+	sessionManager,
+} from '@/session/session-manager';
 import {createTokenizer} from '@/tokenization/index';
 import {
 	type GitStatusSummary,
@@ -131,6 +134,7 @@ interface UseAppHandlersProps {
 	addToChatQueue: (component: React.ReactNode) => void;
 	setChatComponents: (components: React.ReactNode[]) => void;
 	setLiveComponent: (component: React.ReactNode) => void;
+	setBtwPanel?: (component: React.ReactNode) => void;
 	setLiveComponentCapturesInput: (value: boolean) => void;
 	client: LLMClient | null;
 	getMessageTokens: (message: Message) => number;
@@ -153,6 +157,8 @@ interface UseAppHandlersProps {
 	handleChatMessage: MessageSubmissionOptions['onHandleChatMessage'];
 	lastApiUsage?: ApiUsageSnapshot | null;
 	apiCallHistory?: ApiCallRecord[];
+	/** Record an out-of-band API call (e.g. /btw) so /usage and stats stay honest. */
+	onApiCallComplete?: (record: ApiCallRecord) => void;
 
 	// VS Code active editor dismissal (dropped on /clear)
 	dismissActiveEditor?: () => void;
@@ -227,6 +233,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 		lspServersStatus,
 		mcpServersStatus,
 		messages,
+		onApiCallComplete,
 		onClearCounterIncrement,
 		preferencesLoaded,
 		setActiveMode,
@@ -239,6 +246,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 		setIsConversationComplete,
 		setIsToolExecuting,
 		setLiveComponent,
+		setBtwPanel,
 		setLiveComponentCapturesInput,
 		setLiveTaskList,
 		setPendingPlanProceed,
@@ -691,14 +699,24 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 	const handleSessionSelect = React.useCallback(
 		async (sessionId: string) => {
 			try {
-				const session = await sessionManager.loadSession(sessionId);
+				// Check readability first: loadSession would read the same file
+				// again before returning null for a missing or corrupt session.
+				const read = await sessionManager.readSessionResult(sessionId);
+				const session = read.ok
+					? await sessionManager.loadSession(sessionId)
+					: null;
 				if (session) {
 					await resumeSession(session);
 				} else {
+					const message =
+						!read.ok &&
+						(read.reason === 'corrupt' || read.reason === 'unreadable')
+							? formatCorruptSessionMessage(read.filePath)
+							: 'Session not found';
 					addToChatQueue(
 						<ErrorMessage
 							key={generateKey('resume-error')}
-							message="Session not found"
+							message={message}
 							hideBox={true}
 						/>,
 					);
@@ -1056,6 +1074,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 					onSwitchMode: setDevelopmentMode,
 					onAddToChatQueue: addToChatQueue,
 					setLiveComponent: setLiveComponent,
+					setBtwPanel: setBtwPanel,
 					setLiveComponentCapturesInput: setLiveComponentCapturesInput,
 					setIsToolExecuting: setIsToolExecuting,
 					onCommandComplete: () => setIsConversationComplete(true),
@@ -1073,6 +1092,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 					developmentMode: developmentMode,
 					lastApiUsage: lastApiUsage,
 					apiCallHistory: apiCallHistory,
+					onApiCallComplete: onApiCallComplete,
 					sessionId: ensureCurrentSessionId(),
 				},
 				// Injected hook context must not reach the transcript — fall back to
@@ -1095,6 +1115,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			handleChatMessage,
 			addToChatQueue,
 			setLiveComponent,
+			setBtwPanel,
 			setIsToolExecuting,
 			updateMessages,
 			appendMessages,
@@ -1109,6 +1130,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			developmentMode,
 			lastApiUsage,
 			apiCallHistory,
+			onApiCallComplete,
 			ensureCurrentSessionId,
 			clearMessages,
 			enterCheckpointLoadMode,

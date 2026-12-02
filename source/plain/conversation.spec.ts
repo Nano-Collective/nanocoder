@@ -1,3 +1,4 @@
+import {resolve} from 'node:path';
 import test from "ava";
 import { dropOrphanedToolResults } from "@/ai-sdk-client/converters/message-converter";
 import { getAppConfig, reloadAppConfig } from "@/config/index";
@@ -159,6 +160,36 @@ test("tune's XML tool mode asks the client not to send native tools", async (t) 
 
 	t.is(outcome.kind, "success");
 	t.is(seen[0]?.nativeToolsDisabled, true);
+});
+
+test("passes tune's model parameters to the client only when tune is enabled", async (t) => {
+	const seen: Array<ModeOverrides | undefined> = [];
+	const client: LLMClient = {
+		...makeFakeClient({ responses: [] }),
+		chat: async (_messages, _tools, _callbacks, _signal, modeOverrides) => {
+			seen.push(modeOverrides);
+			return {
+				choices: [{ message: { role: "assistant", content: "done" } }],
+			};
+		},
+	};
+	const modelParameters = { temperature: 0.2, maxTokens: 512 };
+
+	for (const enabled of [true, false]) {
+		await runPlainConversation({
+			client,
+			toolManager: makeFakeToolManager(),
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "auto-accept",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+			tune: { ...TUNE_DEFAULTS, enabled, modelParameters },
+		});
+	}
+
+	t.deepEqual(seen[0]?.modelParameters, modelParameters);
+	t.is(seen[1]?.modelParameters, undefined);
 });
 
 test("nudges through empty responses up to the cap, then returns error", async (t) => {
@@ -2431,7 +2462,7 @@ test.serial(
 	async (t) => {
 		resetAutoCompactSession();
 		resetSessionContextLimit();
-		setSessionContextLimit(100);
+		setSessionContextLimit(500);
 		setAutoCompactStrategy("mechanical");
 		setAutoCompactThreshold(50);
 
@@ -3068,3 +3099,17 @@ test.serial(
 		}
 	},
 );
+
+
+test('architect stops before external mutations even when always allowed', async t => {
+	const call: ToolCall = {
+		id: 'external-write',
+		function: {name: 'write_file', arguments: {path: resolve(process.cwd(), '../external.txt'), content: 'change'}},
+	};
+	const client = makeFakeClient({responses: [{choices: [{message: {role: 'assistant', content: '', tool_calls: [call]}}]}]});
+	const toolManager = makeFakeToolManager({knownTools: new Set(['write_file']), needsApprovalByName: {write_file: false}});
+	const outcome = await runPlainConversation({client, toolManager, systemMessage: SYSTEM, initialMessages: [USER], developmentMode: 'architect', nonInteractiveAlwaysAllow: ['write_file'], abortSignal: new AbortController().signal});
+	t.is(outcome.kind, TOOL_APPROVAL_REQUIRED_KIND);
+	t.is(outcome.toolCalls.length, 0);
+	if (outcome.kind === TOOL_APPROVAL_REQUIRED_KIND) t.deepEqual(outcome.toolNames, ['write_file']);
+});

@@ -302,6 +302,7 @@ function listPermissionSettings(
 	): void => {
 		const settings: [string, unknown][] = [
 			['alwaysAllow', obj.alwaysAllow],
+			['additionalDirectories', obj.additionalDirectories],
 			['defaultMode', obj.defaultMode],
 			['mode', obj.mode],
 			['sandbox', obj.sandbox],

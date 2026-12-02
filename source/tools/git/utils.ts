@@ -6,18 +6,13 @@
  */
 
 import {execFileSync, spawn} from 'node:child_process';
-import {
-	accessSync,
-	constants,
-	existsSync,
-	readFileSync,
-	statSync,
-} from 'node:fs';
+import {existsSync, readFileSync} from 'node:fs';
 import {devNull} from 'node:os';
-import {delimiter, isAbsolute, join} from 'node:path';
+import {isAbsolute, join} from 'node:path';
 import {TIMEOUT_GH_METADATA_MS, TIMEOUT_GIT_PUSH_MS} from '@/constants';
 import {getProjectRoot} from '@/services/session-cwd';
 import {getLogger} from '@/utils/logging';
+import {resolveBinaryOnPath} from '@/utils/resolve-binary-on-path';
 
 const logger = getLogger();
 
@@ -73,50 +68,10 @@ export interface CommitInfo {
  */
 const binaryOnPathCache = new Map<string, boolean>();
 
-/**
- * Check whether an executable resolves on PATH without spawning a shell.
- * Mirrors shell resolution: every PATH entry is checked against the bare
- * name plus each PATHEXT extension on Windows (`.exe`, `.cmd`, ...).
- * cmd.exe accepts quoted PATH entries (`"C:\Program Files\Git\cmd"`), so
- * surrounding quotes are stripped before the directory is stat-ed — without
- * that, git could be installed and working while this scan misses it.
- */
 function isBinaryOnPath(name: string): boolean {
 	const cached = binaryOnPathCache.get(name);
 	if (cached !== undefined) return cached;
-
-	const pathEntries = (process.env.PATH ?? '')
-		.split(delimiter)
-		.map(entry => entry.replace(/^"(.*)"$/, '$1'))
-		.filter(Boolean);
-	const extensions =
-		process.platform === 'win32'
-			? (process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD')
-					.split(';')
-					.filter(Boolean)
-			: [''];
-
-	let found = false;
-	for (const dir of pathEntries) {
-		for (const ext of extensions) {
-			const candidate = join(dir, name + ext);
-			try {
-				// Regular file only: a directory named like the binary must not
-				// count as an installed executable.
-				if (!statSync(candidate).isFile()) continue;
-				// X_OK mirrors whether a shell could actually exec the file: it
-				// checks the executable bit on Unix and is a no-op on Windows
-				// (where PATHEXT above does the equivalent filtering).
-				accessSync(candidate, constants.X_OK);
-				found = true;
-				break;
-			} catch {
-				// Missing, not a file, or not executable — keep looking.
-			}
-		}
-		if (found) break;
-	}
-
+	const found = resolveBinaryOnPath(name) !== undefined;
 	binaryOnPathCache.set(name, found);
 	return found;
 }

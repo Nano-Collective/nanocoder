@@ -20,6 +20,7 @@ import {buildProjectContextSection} from '@/memory/project-context';
 import {SemanticMemoryManager} from '@/memory/semantic-memory-manager';
 import {processToolUse} from '@/message-handler';
 import {appendActivePlanContext} from '@/plans/context';
+import {formatWorkingDirectoriesContext} from '@/services/working-directories';
 import {bumpReadContentGeneration} from '@/tools/runtime/read-tracker';
 import {getTuneToolMode} from '@/types/config';
 import type {ImageAttachment, Message} from '@/types/core';
@@ -440,6 +441,7 @@ export function useChatHandler({
 			{...getProjectContextPreferences(), ...projectContextOptions},
 		);
 		const messageWithContext = appendTurnContext(message, [
+			formatWorkingDirectoriesContext(),
 			skillsSection,
 			projectContext.content,
 			replaceFrom === undefined
