@@ -180,8 +180,8 @@ const executeReadFile = async (args: {
 		const budget = MAX_TOOL_RESULT_CHARS - hint(endLine).length;
 		let length = 0;
 		for (let i = startLine - 1; i < endLine; i++) {
-			const nextLength =
-				length + (linesToReturn.length ? 1 : 0) + lines[i].length;
+			const line = lines[i] ?? '';
+			const nextLength = length + (linesToReturn.length ? 1 : 0) + line.length;
 			if (
 				nextLength > budget &&
 				!(
@@ -198,13 +198,17 @@ const executeReadFile = async (args: {
 				endLine = i;
 				break;
 			}
-			linesToReturn.push(lines[i]);
+			linesToReturn.push(line);
 			length = nextLength;
 		}
-		const truncated =
-			previewOnly ||
-			endLine <
-				(args.end_line ? Math.min(totalLines, args.end_line) : totalLines);
+		const requestedEnd = args.end_line
+			? Math.min(totalLines, args.end_line)
+			: totalLines;
+		const truncated = previewOnly || endLine < requestedEnd;
+		const fullFileReturned =
+			!truncated &&
+			args.start_line === undefined &&
+			args.end_line === undefined;
 
 		// Content (full file or an explicit range) has been returned to the model,
 		// so it has now "seen" this file for read-before-edit purposes.
@@ -216,8 +220,15 @@ const executeReadFile = async (args: {
 			truncated ? startLine : args.start_line,
 			truncated ? endLine : args.end_line,
 		);
-		// Record visibility receipt for the actual lines returned
-		recordVisibilityReceipt(absPath, stats, startLine, endLine);
+		// Only the lines actually returned are visible. A complete full-file
+		// read keeps the empty-range "whole file" receipt; everything else is
+		// recorded as an explicit range so truncated content cannot hide.
+		recordVisibilityReceipt(
+			absPath,
+			stats,
+			fullFileReturned ? undefined : startLine,
+			fullFileReturned ? undefined : endLine,
+		);
 
 		// Return content without line numbers for clean content-based editing
 		return linesToReturn.join('\n') + (truncated ? hint(endLine) : '');
