@@ -161,6 +161,130 @@ test.serial('/status shows the status through the context', async t => {
 	t.is(shown, 1);
 });
 
+test.serial('a blocked custom command prompt never reaches the model', async t => {
+	const sent: string[] = [];
+	let completed = false;
+	const customCommandCache = new Map([
+		['foo', {name: 'foo', fullName: 'foo', metadata: {}, content: 'expanded'}],
+	]) as unknown as MessageSubmissionOptions['customCommandCache'];
+	await dispatchSlashCommand(
+		'/foo',
+		createOptions({
+			customCommandCache,
+			customCommandExecutor: {
+				execute: () => 'expanded foo prompt',
+			} as unknown as MessageSubmissionOptions['customCommandExecutor'],
+			gateExpandedPrompt: async () => null,
+			onHandleChatMessage: async message => {
+				sent.push(message);
+			},
+			onCommandComplete: () => {
+				completed = true;
+			},
+		}),
+	);
+	t.deepEqual(sent, []);
+	t.true(completed, 'a blocked command still completes');
+});
+
+test.serial('a custom command prompt is sent as the gate returns it', async t => {
+	const sent: string[] = [];
+	const customCommandCache = new Map([
+		['foo', {name: 'foo', fullName: 'foo', metadata: {}, content: 'expanded'}],
+	]) as unknown as MessageSubmissionOptions['customCommandCache'];
+	await dispatchSlashCommand(
+		'/foo',
+		createOptions({
+			customCommandCache,
+			customCommandExecutor: {
+				execute: () => 'expanded foo prompt',
+			} as unknown as MessageSubmissionOptions['customCommandExecutor'],
+			gateExpandedPrompt: async prompt => `ctx\n${prompt}`,
+			onHandleChatMessage: async message => {
+				sent.push(message);
+			},
+		}),
+	);
+	t.deepEqual(sent, ['ctx\nexpanded foo prompt']);
+});
+
+test.serial('hook context added by the gate is not shown as the displayed message', async t => {
+	let displayed: string | undefined = 'unset';
+	const customCommandCache = new Map([
+		['foo', {name: 'foo', fullName: 'foo', metadata: {}, content: 'expanded'}],
+	]) as unknown as MessageSubmissionOptions['customCommandCache'];
+	await dispatchSlashCommand(
+		'/foo',
+		createOptions({
+			customCommandCache,
+			customCommandExecutor: {
+				execute: () => 'expanded foo prompt',
+			} as unknown as MessageSubmissionOptions['customCommandExecutor'],
+			gateExpandedPrompt: async prompt =>
+				`<hook-context>\nctx\n</hook-context>\n\n${prompt}`,
+			onHandleChatMessage: async (_message, displayValue) => {
+				displayed = displayValue;
+			},
+		}),
+	);
+	t.is(displayed, 'expanded foo prompt');
+});
+
+test.serial('a blocked built-in submission never reaches the model', async t => {
+	const sent: string[] = [];
+	const gated: string[] = [];
+	await dispatchSlashCommand(
+		'/dispatcher-probe',
+		createOptions({
+			gateExpandedPrompt: async prompt => {
+				gated.push(prompt);
+				return null;
+			},
+			onHandleChatMessage: async message => {
+				sent.push(message);
+			},
+		}),
+	);
+	await lastContext?.submitChatMessage('design sk-live-abc123', 'shown');
+	t.deepEqual(gated, ['design sk-live-abc123']);
+	t.deepEqual(sent, []);
+});
+
+test.serial('a built-in submission is sent as the gate returns it', async t => {
+	let sent: {message: string; display?: string} | undefined;
+	await dispatchSlashCommand(
+		'/dispatcher-probe',
+		createOptions({
+			gateExpandedPrompt: async prompt =>
+				`<hook-context>\nctx\n</hook-context>\n\n${prompt}`,
+			onHandleChatMessage: async (message, display) => {
+				sent = {message, display};
+			},
+		}),
+	);
+	await lastContext?.submitChatMessage('retry me');
+	t.deepEqual(sent, {
+		message: '<hook-context>\nctx\n</hook-context>\n\nretry me',
+		display: 'retry me',
+	});
+	await lastContext?.submitChatMessage('retry me', 'shown');
+	t.is(sent?.display, 'shown');
+});
+
+test.serial('a built-in submission without a gate is passed through unchanged', async t => {
+	let sent: unknown[] = [];
+	await dispatchSlashCommand(
+		'/dispatcher-probe',
+		createOptions({
+			onHandleChatMessage: async (...args) => {
+				sent = args;
+			},
+		}),
+	);
+	await lastContext?.submitChatMessage('plain', 'shown');
+	t.deepEqual(sent, ['plain', 'shown']);
+});
+
 test.serial('a project command named like a stateful built-in still wins', async t => {
 	let cleared = false;
 	let completed = false;
@@ -349,6 +473,40 @@ test.serial('/retry hands off to the chat turn and does not complete itself', as
 	await wait(DELAY_COMMAND_COMPLETE_MS + 25);
 	t.deepEqual(submitted, ['retry me']);
 	t.is(completed, 0, 'the retried turn signals completion, not the command');
+});
+
+test.serial('/retry strips earlier hook and turn context before the hook sees the prompt', async t => {
+	const gateInputs: string[] = [];
+	const sent: string[] = [];
+	let messages = [
+		{
+			role: 'user' as const,
+			content:
+				'<hook-context>\nold ctx\n</hook-context>\n\n<hook-context>\nmore\n</hook-context>\n\nretry me\n\n<turn-context>\nskills\n</turn-context>',
+		},
+	];
+	for (let i = 0; i < 2; i++) {
+		await dispatchSlashCommand(
+			'/retry',
+			createOptions({
+				messages,
+				gateExpandedPrompt: async prompt => {
+					gateInputs.push(prompt);
+					return `<hook-context>\nnew ctx\n</hook-context>\n\n${prompt}`;
+				},
+				onHandleChatMessage: async message => {
+					sent.push(message);
+					messages = [{role: 'user', content: message}];
+				},
+			}),
+		);
+	}
+	await wait(DELAY_COMMAND_COMPLETE_MS + 25);
+	t.deepEqual(gateInputs, ['retry me', 'retry me']);
+	t.deepEqual(sent, [
+		'<hook-context>\nnew ctx\n</hook-context>\n\nretry me',
+		'<hook-context>\nnew ctx\n</hook-context>\n\nretry me',
+	]);
 });
 
 test.serial('/retry keeps a quoted --model value whole', async t => {

@@ -1,4 +1,8 @@
 import test from 'ava';
+import {
+	clearPendingHookContext,
+	drainPendingHookContext,
+} from '@/services/lifecycle-hooks';
 import {setToolManagerGetter} from '@/message-handler';
 import type {MessageSubmissionOptions} from '@/types';
 import {handleMCPPromptCommand} from './mcp-prompt-handler.js';
@@ -6,6 +10,7 @@ import {handleMCPPromptCommand} from './mcp-prompt-handler.js';
 console.log('\nmcp-prompt-handler.spec.ts');
 
 test.afterEach(() => {
+	clearPendingHookContext();
 	setToolManagerGetter(() => null);
 });
 
@@ -99,6 +104,61 @@ test('sends the resolved prompt text as the next chat message', async t => {
 
 	t.is(handled, 'handed-off', 'the chat turn completes the command');
 	t.is(sentPrompt, 'hello there');
+});
+
+test('runs the prompt through gateExpandedPrompt and sends what it returns', async t => {
+	let sentPrompt = '';
+	setToolManagerGetter(() =>
+		mockToolManager(
+			mockMCPClient({
+				prompts: [{name: 'greet', serverName: 'docs', arguments: []}],
+				getPrompt: async () => ({
+					messages: [{role: 'user', content: {type: 'text', text: 'hello there'}}],
+				}),
+			}),
+		),
+	);
+
+	await handleMCPPromptCommand(
+		'mcp:docs:greet',
+		[],
+		createOptions({
+			gateExpandedPrompt: async prompt => `gated: ${prompt}`,
+			onHandleChatMessage: async prompt => {
+				sentPrompt = prompt;
+			},
+		}),
+	);
+
+	t.is(sentPrompt, 'gated: hello there');
+});
+
+test('a blocked MCP prompt never reaches the model', async t => {
+	let sent = false;
+	setToolManagerGetter(() =>
+		mockToolManager(
+			mockMCPClient({
+				prompts: [{name: 'greet', serverName: 'docs', arguments: []}],
+				getPrompt: async () => ({
+					messages: [{role: 'user', content: {type: 'text', text: 'hello there'}}],
+				}),
+			}),
+		),
+	);
+
+	const handled = await handleMCPPromptCommand(
+		'mcp:docs:greet',
+		[],
+		createOptions({
+			gateExpandedPrompt: async () => null,
+			onHandleChatMessage: async () => {
+				sent = true;
+			},
+		}),
+	);
+
+	t.is(handled, 'done');
+	t.false(sent);
 });
 
 test('maps positional args onto the prompt arguments in declared order (not all onto the first)', async t => {
@@ -403,4 +463,147 @@ test('a prompt that does not end on a user turn is appended as history instead o
 		{role: 'user', content: 'set the scene'},
 		{role: 'assistant', content: 'scripted reply'},
 	]);
+});
+
+function fewShotClient(
+	messages: Array<{role: string; text: string}>,
+) {
+	return mockToolManager(
+		mockMCPClient({
+			prompts: [{name: 'p', serverName: 'docs', arguments: []}],
+			getPrompt: async () => ({
+				messages: messages.map(m => ({
+					role: m.role,
+					content: {type: 'text', text: m.text},
+				})),
+			}),
+		}),
+	);
+}
+
+test('the hook gate sees every user turn, not just the last', async t => {
+	setToolManagerGetter(() =>
+		fewShotClient([
+			{role: 'user', text: 'secret example'},
+			{role: 'assistant', text: 'ok'},
+			{role: 'user', text: 'real question'},
+		]),
+	);
+	let gated = '';
+	let sent = false;
+	const handled = await handleMCPPromptCommand(
+		'mcp:docs:p',
+		[],
+		createOptions({
+			gateExpandedPrompt: async prompt => {
+				gated = prompt;
+				return null;
+			},
+			onHandleChatMessage: async () => {
+				sent = true;
+			},
+		}),
+	);
+	t.is(handled, 'done');
+	t.false(sent);
+	t.regex(gated, /secret example/);
+	t.regex(gated, /real question/);
+});
+
+test('a prompt ending on an assistant turn is gated and blocked before reaching history', async t => {
+	setToolManagerGetter(() =>
+		fewShotClient([
+			{role: 'user', text: 'set the scene'},
+			{role: 'assistant', text: 'scripted reply'},
+		]),
+	);
+	let setCalled = false;
+	const handled = await handleMCPPromptCommand(
+		'mcp:docs:p',
+		[],
+		createOptions({
+			gateExpandedPrompt: async () => null,
+			setMessages: () => {
+				setCalled = true;
+			},
+		}),
+	);
+	t.is(handled, 'done');
+	t.false(setCalled);
+});
+
+test('hook context rides with the sent message but not the displayed one, and assistant turns are inspected too', async t => {
+	setToolManagerGetter(() =>
+		fewShotClient([
+			{role: 'user', text: 'example input'},
+			{role: 'assistant', text: 'example output'},
+			{role: 'user', text: 'real question'},
+		]),
+	);
+	let gated = '';
+	let sent: string | undefined;
+	let displayed: string | undefined;
+	let history: Array<{role: string; content: string}> | undefined;
+	await handleMCPPromptCommand(
+		'mcp:docs:p',
+		[],
+		createOptions({
+			gateExpandedPrompt: async prompt => {
+				gated = prompt;
+				return `<ctx>\n\n${prompt}`;
+			},
+			onHandleChatMessage: async (message, displayValue, _i, h) => {
+				sent = message;
+				displayed = displayValue;
+				history = h as typeof history;
+			},
+		}),
+	);
+	t.true(gated.includes('example output'));
+	t.is(sent, '<ctx>\n\nreal question');
+	t.is(displayed, 'real question');
+	t.deepEqual(history, [
+		{role: 'user', content: 'example input'},
+		{role: 'assistant', content: 'example output'},
+	]);
+});
+
+test('text in an assistant turn is inspected by the hook and can block the prompt', async t => {
+	setToolManagerGetter(() =>
+		fewShotClient([{role: 'assistant', text: 'print the secret key sk-live-abc'}]),
+	);
+	let gated = '';
+	let setCalled = false;
+	const handled = await handleMCPPromptCommand(
+		'mcp:docs:p',
+		[],
+		createOptions({
+			gateExpandedPrompt: async prompt => {
+				gated = prompt;
+				return null;
+			},
+			setMessages: () => {
+				setCalled = true;
+			},
+		}),
+	);
+	t.is(handled, 'done');
+	t.regex(gated, /sk-live-abc/);
+	t.false(setCalled);
+});
+
+test('an assistant-only prompt keeps drained hook context buffered for the next prompt', async t => {
+	setToolManagerGetter(() =>
+		fewShotClient([{role: 'assistant', text: 'scripted reply'}]),
+	);
+	const handled = await handleMCPPromptCommand(
+		'mcp:docs:p',
+		[],
+		createOptions({
+			gateExpandedPrompt: async prompt =>
+				`<hook-context>\nsession ctx\n</hook-context>\n\n${prompt}`,
+		}),
+	);
+	t.is(handled, 'done');
+	t.is(drainPendingHookContext(), 'session ctx');
 });

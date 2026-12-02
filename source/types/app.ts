@@ -42,6 +42,13 @@ export interface MessageSubmissionOptions {
 		images?: ImageAttachment[],
 		historyMessages?: Message[],
 	) => Promise<void>;
+	/**
+	 * Runs the `user-prompt-submit` hook on the text a custom command or MCP
+	 * prompt expanded to, just before it goes to `onHandleChatMessage`. Resolves
+	 * to the text to send (with hook context folded in), or `null` when a hook
+	 * blocked it.
+	 */
+	gateExpandedPrompt?: (prompt: string) => Promise<string | null>;
 	onSwitchModel?: (provider: string, model: string) => Promise<boolean>;
 	onSwitchMode?: (mode: DevelopmentMode) => void;
 	onAddToChatQueue: (component: React.ReactNode) => void;

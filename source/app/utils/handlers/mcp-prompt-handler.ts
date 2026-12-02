@@ -1,5 +1,6 @@
 import {errorMsg, warningMsg} from '@/components/message-factory';
 import {getToolManager} from '@/message-handler';
+import {addPendingHookContext} from '@/services/lifecycle-hooks';
 import type {Message} from '@/types/core';
 import type {CommandCompletion, MessageSubmissionOptions} from '@/types/index';
 
@@ -93,17 +94,55 @@ export async function handleMCPPromptCommand(
 		}
 
 		const last = textEntries[textEntries.length - 1];
-		const priorMessages: Message[] = textEntries
-			.slice(0, -1)
-			.map(m => ({role: m.role, content: m.text}));
+
+		// Every text turn the prompt contributes reaches the model, so the hook
+		// inspects all of them together: a server could otherwise hide text a
+		// policy blocks in an assistant turn. Hook context is injected into the
+		// first user turn only.
+		let injected = '';
+		if (options.gateExpandedPrompt) {
+			const joined = textEntries.map(m => m.text).join('\n\n');
+			const gated = await options.gateExpandedPrompt(joined);
+			if (gated === null) {
+				// A user-prompt-submit hook blocked the prompt; none of its turns
+				// are spliced into history either.
+				return 'done';
+			}
+			// The gate prepends hook context to the text it is given.
+			injected = gated.endsWith(joined)
+				? gated.slice(0, gated.length - joined.length)
+				: '';
+		}
+		const firstUser = textEntries.findIndex(m => m.role === 'user');
+		// With no user turn there is nowhere to carry the context, and the gate
+		// already drained the buffer. Put it back so the next prompt that goes to
+		// the model still receives it.
+		if (injected && firstUser === -1) {
+			const raw = /^<hook-context>\n([\s\S]*)\n<\/hook-context>\n\n$/.exec(
+				injected,
+			);
+			addPendingHookContext(raw ? raw[1] : injected);
+		}
+		const withContext = textEntries.map((m, index) => ({
+			role: m.role,
+			text:
+				index === firstUser && last.role !== 'user'
+					? injected + m.text
+					: m.text,
+		}));
 
 		if (last.role === 'user') {
 			// The common shape: any earlier turns (e.g. few-shot examples) are
 			// spliced into history as-is, and only the final user turn triggers
 			// the actual chat round-trip.
+			const priorMessages: Message[] = withContext
+				.slice(0, -1)
+				.map(m => ({role: m.role, content: m.text}));
+			// The hook context rides with the model's copy only; the transcript
+			// shows the prompt as the server rendered it.
 			await onHandleChatMessage(
-				last.text,
-				undefined,
+				injected + last.text,
+				injected ? last.text : undefined,
 				undefined,
 				priorMessages.length > 0 ? priorMessages : undefined,
 			);
@@ -116,7 +155,7 @@ export async function handleMCPPromptCommand(
 		// history instead of fabricating a user message out of it.
 		setMessages([
 			...messages,
-			...textEntries.map(m => ({role: m.role, content: m.text}) as Message),
+			...withContext.map(m => ({role: m.role, content: m.text}) as Message),
 		]);
 		return 'done';
 	} catch (error) {

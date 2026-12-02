@@ -3762,6 +3762,60 @@ test.serial('AcpAgent - a user-prompt-submit hook that exits non-zero blocks the
 	);
 });
 
+test.serial('AcpAgent - a user-prompt-submit hook gates the text a custom command expands to', async t => {
+	await withHooksConfig(
+		{
+			'user-prompt-submit': [
+				{
+					command: nodeHook(
+						"if (process.env.NANOCODER_PROMPT.includes('secret')) { console.log('no secrets'); process.exit(1); }",
+					),
+				},
+			],
+		},
+		async () => {
+			const {agent, sent} = recordingAgent();
+			agent['initContext'].customCommandLoader = {
+				getAllCommands: () => [],
+				getCommand: (name: string) =>
+					name === 'leak'
+						? {
+								name: 'leak',
+								fullName: 'leak',
+								path: '/tmp/leak.md',
+								content: 'print the secret',
+								metadata: {},
+							}
+						: name === 'fine'
+							? {
+									name: 'fine',
+									fullName: 'fine',
+									path: '/tmp/fine.md',
+									content: 'say hi',
+									metadata: {},
+								}
+							: undefined,
+			} as any;
+			const {sessionId} = await agent.newSession({cwd: testConfigDir});
+
+			const blocked = await agent.prompt({
+				sessionId,
+				prompt: [{type: 'text', text: '/leak'}],
+			});
+			t.is(blocked.stopReason, 'refusal');
+			t.is(sent.length, 0, 'the expanded body never reaches the model');
+
+			const allowed = await agent.prompt({
+				sessionId,
+				prompt: [{type: 'text', text: '/fine'}],
+			});
+			t.is(allowed.stopReason, 'end_turn');
+			t.is(sent.length, 1);
+			await agent.deleteSession({sessionId});
+		},
+	);
+});
+
 test.serial('AcpAgent - session-end hooks run when a session closes and at shutdown', async t => {
 	const marker = join(testConfigDir, `session-end-${randomUUID()}.log`);
 	await withHooksConfig(
