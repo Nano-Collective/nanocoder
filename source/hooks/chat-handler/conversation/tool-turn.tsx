@@ -15,7 +15,7 @@ import {consultPluginPermission} from '@/plugins/host';
 import {CheckpointManager} from '@/services/checkpoint-manager';
 import {recordToolOutcome} from '@/services/completion-ledger';
 import {runPreToolUseGate} from '@/services/lifecycle-hooks';
-import {getProjectRoot} from '@/services/session-cwd';
+import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
 import {resolveToolApproval} from '@/tools/approval-policy';
 import {isFileMutationTool} from '@/tools/runtime/tool-approval';
 import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
@@ -299,6 +299,7 @@ export async function runToolTurn(
 			// unprotected rather than abort - the review gate reads
 			// `created` and simply will not offer revert.
 			try {
+				const sessionCwd = getSafeSessionCwd();
 				const checkpointManager = new CheckpointManager(getProjectRoot());
 
 				if (!architectCheckpointState.created) {
@@ -308,6 +309,7 @@ export async function runToolTurn(
 						currentProvider,
 						currentModel,
 						mutationPaths,
+						sessionCwd,
 					);
 
 					architectCheckpointState.created = true;
@@ -316,6 +318,7 @@ export async function runToolTurn(
 					await checkpointManager.extendCheckpoint(
 						architectCheckpointState.name,
 						mutationPaths,
+						sessionCwd,
 					);
 				}
 			} catch (error) {
