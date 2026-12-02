@@ -1338,6 +1338,21 @@ test('parseToolCalls: call-shaped text inside unclosed reasoning is not a call',
 	}
 });
 
+test('parseToolCalls: a wrapper around a think block is prose, not a call', t => {
+	// `<think>` used to count as a nested parameter tag, so a wrapper such as
+	// `<answer>` became a call to an `answer` tool that doesn't exist.
+	for (const wrapper of ['answer', 'output', 'reasoning', 'thinking', 'b']) {
+		const content = `<${wrapper}>\n<think>\nsecret plan\n</think>\nThe answer is 4.\n</${wrapper}>`;
+		const result = parseToolCalls(content);
+		t.true(result.success, wrapper);
+		if (result.success) {
+			t.is(result.toolCalls.length, 0, wrapper);
+			t.notRegex(result.cleanedContent, /secret plan/, wrapper);
+			t.regex(result.cleanedContent, /The answer is 4\./, wrapper);
+		}
+	}
+});
+
 test('parseToolCalls: a think block is never a tool call named think', t => {
 	// The XML range finder used to accept `<think>...<path>...</path>...</think>`
 	// as a call to a tool called `think`, which also protected it from being

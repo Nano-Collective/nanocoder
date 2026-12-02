@@ -388,8 +388,13 @@ export class XMLToolCallParser {
 		}
 
 		// Valid tool calls should contain parameter tags (other XML tags inside)
-		// This prevents matching on standalone parameter tags from malformed XML
-		const hasNestedTags = /<\w+>/.test(innerContent);
+		// This prevents matching on standalone parameter tags from malformed XML.
+		// A `<think>` block is reasoning, not a parameter tag: a wrapper such as
+		// `<answer><think>...</think>The answer</answer>` must stay prose, not
+		// become a call to a tool named `answer`.
+		const hasNestedTags = /<\w+>/.test(
+			innerContent.replace(/<think>[\s\S]*?<\/think>/gi, ''),
+		);
 
 		// Tool names should contain underscores (snake_case convention for tools)
 		// or be reasonably long compound words
