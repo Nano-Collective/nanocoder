@@ -39,7 +39,7 @@ for (const totalLines of [600, 1600]) {
 			const path = join(dir, 'wide.ts');
 			const lines = Array.from(
 				{length: totalLines},
-				(_, i) => `line-${i + 1}: ${'🙂'.repeat(45)}`,
+				(_, i) => `line-${i + 1}: ${'あ'.repeat(45)}`,
 			);
 			writeFileSync(path, lines.join('\n'));
 			const read = (start_line?: number, end_line?: number) =>
