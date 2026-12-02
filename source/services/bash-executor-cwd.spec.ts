@@ -1,4 +1,4 @@
-import {mkdirSync, mkdtempSync, realpathSync, rmSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {platform} from 'node:process';
@@ -117,4 +117,54 @@ test.serial('a command that reads stdin gets EOF instead of hanging', async t =>
 	clearTimeout(timer);
 	t.not(result, 'hung', 'cat returned instead of waiting on an open stdin pipe');
 	if (result !== 'hung') t.regex(result.fullOutput, /done/);
+});
+
+test.serial('a background job that changes directory does not move the session cwd', async t => {
+	const base = realpathSync(mkdtempSync(join(tmpdir(), 'nc-bash-bg-')));
+	const sub = join(base, 'nested');
+	mkdirSync(sub);
+	try {
+		setSessionCwd(base);
+		const r = await bashExecutor.execute('cd nested', {background: true}).promise;
+		t.is(r.exitCode, 0, 'the background job itself succeeded');
+		t.is(getSessionCwd(), base, 'a background cd must not move the session cwd');
+	} finally {
+		resetSessionCwd();
+		rmSync(base, {recursive: true, force: true});
+	}
+});
+
+test.serial('a background job finishing later does not pull the session cwd back', async t => {
+	if (platform === 'win32') {
+		t.pass('the later-exit timing is checked on unix only');
+		return;
+	}
+	const base = realpathSync(mkdtempSync(join(tmpdir(), 'nc-bash-bg-late-')));
+	const sub = join(base, 'nested');
+	const release = join(base, 'release');
+	mkdirSync(sub);
+	try {
+		setSessionCwd(base);
+		// The background job spins until the test releases it, so it is
+		// guaranteed to capture its cwd (base) only after the foreground cd.
+		const bg = bashExecutor.execute(
+			`for i in $(seq 1 600); do [ -f '${release}' ] && break; sleep 0.1; done`,
+			{background: true},
+		).promise;
+		// Meanwhile the foreground shell moves the session elsewhere.
+		await run('cd nested');
+		t.is(getSessionCwd(), sub, 'the foreground cd moved the session cwd');
+		writeFileSync(release, '');
+		const r = await bg;
+		t.is(r.exitCode, 0, 'the background job itself succeeded');
+		t.is(getSessionCwd(), sub, 'the background job finishing must not pull the cwd back');
+	} finally {
+		try {
+			writeFileSync(release, '');
+		} catch {
+			// best effort: let a still-running job exit before teardown
+		}
+		resetSessionCwd();
+		rmSync(base, {recursive: true, force: true});
+	}
 });
