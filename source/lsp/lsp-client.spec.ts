@@ -1,4 +1,7 @@
 import {EventEmitter} from 'node:events';
+import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {Writable} from 'stream';
 import test from 'ava';
 import {LSPClient, type LSPServerConfig} from './lsp-client';
@@ -1456,4 +1459,61 @@ test('LSPClient - timeout ID is stored in pending request', async t => {
 
 	// Verify timeout was cleared
 	global.clearTimeout = originalClearTimeout;
+});
+
+// --- shutdown timeout test (regression for #2515) ---
+
+// A minimal LSP server that answers `initialize` but silently ignores `shutdown`.
+const SILENT_SHUTDOWN_SERVER = `
+let buf = '';
+const reply = (id, result) => {
+	const body = JSON.stringify({jsonrpc:'2.0', id, result});
+	process.stdout.write('Content-Length: ' + Buffer.byteLength(body) + '\\r\\n\\r\\n' + body);
+};
+process.stdin.on('data', chunk => {
+	buf += chunk;
+	for (;;) {
+		const end = buf.indexOf('\\r\\n\\r\\n');
+		if (end === -1) return;
+		const len = Number(/Content-Length: (\\d+)/i.exec(buf.slice(0, end))[1]);
+		if (buf.length < end + 4 + len) return;
+		const msg = JSON.parse(buf.slice(end + 4, end + 4 + len));
+		buf = buf.slice(end + 4 + len);
+		if (msg.method === 'initialize') reply(msg.id, {capabilities: {}});
+		// shutdown is intentionally not answered — simulates a hung server
+	}
+});
+`;
+
+let silentShutdownDir: string;
+
+test.before('create silent-shutdown server script', () => {
+	silentShutdownDir = mkdtempSync(join(tmpdir(), 'nanocoder-lsp-silent-'));
+	writeFileSync(join(silentShutdownDir, 'silent-lsp.js'), SILENT_SHUTDOWN_SERVER);
+});
+
+test.after.always('clean up silent-shutdown server dir', () => {
+	rmSync(silentShutdownDir, {recursive: true, force: true});
+});
+
+test('LSPClient - stop() resolves within 4 s even when the server never answers shutdown', async t => {
+	const client = new LSPClient({
+		name: 'silent-shutdown',
+		command: process.execPath,
+		args: [join(silentShutdownDir, 'silent-lsp.js')],
+		languages: ['ts'],
+	});
+
+	await client.start();
+	t.true(client.isReady());
+
+	const start = Date.now();
+	await client.stop();
+	const elapsed = Date.now() - start;
+
+	t.true(
+		elapsed < 4000,
+		`stop() took ${elapsed} ms — expected < 4000 ms (shutdown timeout not capped)`,
+	);
+	t.false(client.isReady());
 });

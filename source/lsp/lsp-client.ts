@@ -187,8 +187,10 @@ export class LSPClient extends EventEmitter {
 		this.stopping = true;
 
 		try {
-			// Send shutdown request
-			await this.sendRequest(LSPMethods.Shutdown, null);
+			// Use a short timeout for shutdown: the app's total shutdown budget is
+			// 5 s, so a hung server must not block the LSP handler past that or the
+			// app exits before the server process is killed.
+			await this.sendRequest(LSPMethods.Shutdown, null, 3000);
 			// Send exit notification
 			this.sendNotification(LSPMethods.Exit, null);
 		} catch (error) {
@@ -525,7 +527,11 @@ export class LSPClient extends EventEmitter {
 		};
 	}
 
-	private sendRequest(method: string, params: unknown): Promise<unknown> {
+	private sendRequest(
+		method: string,
+		params: unknown,
+		timeoutMs = 30000,
+	): Promise<unknown> {
 		return new Promise((resolve, reject) => {
 			if (!this.process?.stdin) {
 				reject(new Error('LSP process not running'));
@@ -540,13 +546,12 @@ export class LSPClient extends EventEmitter {
 				params,
 			};
 
-			// Timeout after 30 seconds
 			const timeoutId = setTimeout(() => {
 				if (this.pendingRequests.has(id)) {
 					this.pendingRequests.delete(id);
 					reject(new Error(`LSP request timeout: ${method}`));
 				}
-			}, 30000);
+			}, timeoutMs);
 
 			this.pendingRequests.set(id, {resolve, reject, method, timeoutId});
 			this.send(request);
