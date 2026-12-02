@@ -1338,6 +1338,21 @@ test('parseToolCalls: call-shaped text inside unclosed reasoning is not a call',
 	}
 });
 
+test('parseToolCalls: an opening in prose closed inside reasoning is not a call', t => {
+	// The opening is outside `<think>`, so it is prose that mentions a call. It
+	// only finds its closing tag inside the block, which must not turn the
+	// reasoning into the call's arguments (or execute it).
+	const content =
+		'I might run <execute_bash><command>ls\n<think>\nnever mind, </execute_bash>\n</think>\nDone.';
+	const result = parseToolCalls(content, ['execute_bash']);
+	t.true(result.success);
+	if (result.success) {
+		t.is(result.toolCalls.length, 0);
+		t.notRegex(result.cleanedContent, /never mind/);
+		t.regex(result.cleanedContent, /Done\./);
+	}
+});
+
 test('parseToolCalls: a wrapper around a think block is prose, not a call', t => {
 	// `<think>` used to count as a nested parameter tag, so a wrapper such as
 	// `<answer>` became a call to an `answer` tool that doesn't exist.

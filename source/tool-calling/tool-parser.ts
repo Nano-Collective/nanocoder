@@ -98,8 +98,13 @@ export function stripThinkTagsOutsideToolCalls(content: string): string {
 	const blocks = findThinkBlocks(content);
 	// Order decides. A block that opens outside any call is reasoning, and
 	// everything in it goes, even call-shaped text. A block inside a call that
-	// opened first is argument content and stays.
-	const reasoning = blocks.filter(([start]) => !containsIndex(calls, start));
+	// opened first is argument content and stays, but the call has to close
+	// after the block: a call-shaped opening in prose that only finds its
+	// closing tag inside the block is not a call around the block.
+	const reasoning = blocks.filter(
+		([start, end]) =>
+			!calls.some(([callStart, callEnd]) => callStart < start && end < callEnd),
+	);
 	const keptCalls = calls.filter(([start]) => !containsIndex(reasoning, start));
 	const removals: Range[] = [...reasoning];
 	for (const match of content.matchAll(/<\/think>/gi)) {
