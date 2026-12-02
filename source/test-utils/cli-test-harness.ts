@@ -145,6 +145,8 @@ export class CLITestHarness extends EventEmitter {
 
 		const env: NodeJS.ProcessEnv = {
 			NODE_ENV: 'test',
+			// Keep the developer's global providers and MCP servers out of the CLI.
+			NANOCODER_SKIP_GLOBAL_CONFIG: '1',
 			FORCE_COLOR: '0',
 			NO_COLOR: '1',
 			...(opts.inheritEnv ? process.env : {}),

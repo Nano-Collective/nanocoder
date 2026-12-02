@@ -4,6 +4,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	writeFileSync,
 } from 'node:fs';
@@ -11,6 +12,10 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
 import type {McpServer} from '@agentclientprotocol/sdk';
+import {RequestError} from '@agentclientprotocol/sdk';
+import {ACP_TRUST_REQUIRED_ERROR_CODE} from '@/acp/acp-capabilities';
+import {runInSessionContext} from '@/services/session-context';
+import {getWorkingRoots, setCliDirectories} from '@/services/working-directories';
 import {artifactManager} from '@/artifacts/artifact-manager';
 import {AcpAgent} from '@/acp/acp-agent';
 import type {AcpInitContext} from '@/acp/acp-types';
@@ -3091,6 +3096,70 @@ test('AcpAgent - sessions start in the init context mode on new, load and resume
 	}
 });
 
+/** A project folder whose agents.config.json sets `nanocoder.defaultMode`. */
+const projectWithDefaultMode = (defaultMode: string): string => {
+	const dir = join(tmpdir(), `nanocoder-acp-mode-${randomUUID()}`);
+	mkdirSync(dir, {recursive: true});
+	writeFileSync(
+		join(dir, 'agents.config.json'),
+		JSON.stringify({nanocoder: {defaultMode}}),
+	);
+	return dir;
+};
+
+test.serial("AcpAgent - sessions start in the project's defaultMode on new, load and resume", async t => {
+	const projectDir = projectWithDefaultMode('plan');
+	const agent = new AcpAgent(createMockInitContext(), createMockConn());
+	const created = await agent.newSession({cwd: projectDir});
+
+	try {
+		await agent.prompt({
+			sessionId: created.sessionId,
+			prompt: [{type: 'text', text: 'Persist this session.'}],
+		});
+		const restarted = new AcpAgent(createMockInitContext(), createMockConn());
+		const params = {sessionId: created.sessionId, cwd: projectDir};
+		const loaded = await restarted.loadSession({...params, mcpServers: []});
+		const resumed = await restarted.resumeSession(params);
+
+		t.is(created.modes?.currentModeId, 'plan');
+		t.is(loaded.modes?.currentModeId, 'plan');
+		t.is(resumed.modes?.currentModeId, 'plan');
+	} finally {
+		await agent.deleteSession({sessionId: created.sessionId});
+		rmSync(projectDir, {recursive: true, force: true});
+	}
+});
+
+test.serial('AcpAgent - a --mode flag outranks the project defaultMode', async t => {
+	const projectDir = projectWithDefaultMode('plan');
+	const agent = new AcpAgent(
+		{...createMockInitContext(), initialMode: 'yolo'},
+		createMockConn(),
+	);
+	const created = await agent.newSession({cwd: projectDir});
+
+	try {
+		t.is(created.modes?.currentModeId, 'yolo');
+	} finally {
+		await agent.deleteSession({sessionId: created.sessionId});
+		rmSync(projectDir, {recursive: true, force: true});
+	}
+});
+
+test.serial('AcpAgent - an unknown project defaultMode falls back to auto-accept', async t => {
+	const projectDir = projectWithDefaultMode('smurf');
+	const agent = new AcpAgent(createMockInitContext(), createMockConn());
+	const created = await agent.newSession({cwd: projectDir});
+
+	try {
+		t.is(created.modes?.currentModeId, 'auto-accept');
+	} finally {
+		await agent.deleteSession({sessionId: created.sessionId});
+		rmSync(projectDir, {recursive: true, force: true});
+	}
+});
+
 // ============================================================================
 // Client-supplied MCP servers
 // ============================================================================
@@ -3959,3 +4028,62 @@ test.serial('AcpAgent - a session in another project starts on that project\'s p
 		}
 	});
 });
+
+for (const source of ['config', 'cli'] as const) {
+	for (const operation of ['new', 'load', 'resume'] as const) {
+		test.serial(
+			`AcpAgent - ${operation} reports trust errors and honors the bypass for ${source} additional directories`,
+			async t => {
+				const launch = realpathSync(freshDir('additional-launch'));
+				const additional = realpathSync(freshDir('additional-untrusted'));
+				const writer = trustAgent(launch);
+				let reader: AcpAgent | undefined;
+				try {
+					const {sessionId} = await writer.newSession({cwd: launch});
+					await writer.prompt({
+						sessionId,
+						prompt: [{type: 'text', text: 'hi'}],
+					});
+					if (source === 'config') {
+						writeFileSync(
+							join(launch, 'agents.config.json'),
+							JSON.stringify({
+								nanocoder: {additionalDirectories: [{path: additional}]},
+							}),
+						);
+					} else {
+						setCliDirectories([{path: additional}]);
+					}
+					const context = createMockInitContext();
+					context.launchDirectory = launch;
+					reader = new AcpAgent(context, createMockConn());
+					const open = () =>
+						operation === 'new'
+							? reader!.newSession({cwd: launch})
+							: operation === 'load'
+								? reader!.loadSession({sessionId, cwd: launch, mcpServers: []})
+								: reader!.resumeSession({sessionId, cwd: launch});
+					const error = await t.throwsAsync(open(), {instanceOf: RequestError});
+					t.is((error as RequestError).code, ACP_TRUST_REQUIRED_ERROR_CODE);
+					t.deepEqual((error as RequestError).data, {
+						'nanocoder/trustRequired': {cwd: additional, status: 'not-trusted'},
+					});
+					context.trustDirectory = true;
+					const result = await open();
+					const openedId = 'sessionId' in result ? result.sessionId : sessionId;
+					const session = (reader as any).sessions.get(openedId);
+					t.deepEqual(runInSessionContext(session.context, getWorkingRoots), [
+						launch,
+						additional,
+					]);
+				} finally {
+					setCliDirectories([]);
+					await reader?.endAllSessions();
+					await writer.endAllSessions();
+					rmSync(launch, {recursive: true, force: true});
+					rmSync(additional, {recursive: true, force: true});
+				}
+			},
+		);
+	}
+}

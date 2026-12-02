@@ -13,10 +13,8 @@ import {join} from 'node:path';
 import test from 'ava';
 import type {AgentSideConnection} from '@agentclientprotocol/sdk';
 import {AcpSession} from '@/acp/acp-session';
-import {
-	runAcpConversation,
-	settleUnansweredToolCalls,
-} from '@/acp/acp-conversation';
+import {runAcpConversation} from '@/acp/acp-conversation';
+import {settleUnansweredToolCalls} from '@/conversation/settle-tool-calls';
 import {MCPClient} from '@/mcp/mcp-client';
 import {
 	getSessionCwd,
@@ -1899,31 +1897,6 @@ test('runAcpConversation - a throw part way through a batch keeps the assistant 
 	);
 });
 
-test('settleUnansweredToolCalls - answers only the calls with no result yet', t => {
-	const messages: Message[] = [
-		{role: 'user', content: 'go'},
-		{
-			role: 'assistant',
-			content: '',
-			tool_calls: [
-				createMockToolCall('read_file', {}, 'done'),
-				createMockToolCall('read_file', {}, 'open'),
-			],
-		},
-		{role: 'tool', tool_call_id: 'done', name: 'read_file', content: 'ok'},
-	];
-	const settled = settleUnansweredToolCalls(messages);
-	t.is(settled.length, 4);
-	t.is(settled[3].tool_call_id, 'open');
-	t.regex(String(settled[3].content), /^Error:/);
-	// Nothing to do once every call has a result.
-	t.is(settleUnansweredToolCalls(settled), settled);
-	t.is(
-		settleUnansweredToolCalls([{role: 'user', content: 'hi'}]).length,
-		1,
-	);
-});
-
 // ============================================================================
 // Retry guards (nanocoder.retries)
 // ============================================================================
@@ -1940,6 +1913,7 @@ const scriptedClient = (responses: any[]) => {
 			);
 		},
 		getCurrentModel: () => 'test-model',
+		getProviderConfig: () => ({config: {}}),
 	} as unknown as LLMClient;
 	return {client, sent};
 };
@@ -2210,6 +2184,7 @@ test('runAcpConversation - accumulates provider-reported usage across the turn o
 	let callCount = 0;
 	const client = {
 		getCurrentModel: () => 'test-model',
+		getProviderConfig: () => ({config: {}}),
 		chat: async () => {
 			callCount++;
 			if (callCount === 1) {
@@ -2255,6 +2230,7 @@ test('runAcpConversation - a total-only provider still reports usage on the Prom
 	const session = createMockSession(conn);
 	const client = {
 		getCurrentModel: () => 'test-model',
+		getProviderConfig: () => ({config: {}}),
 		chat: async () => ({
 			choices: [{message: {content: 'Hello'}}],
 			usage: {totalTokens: 1500},
@@ -2287,6 +2263,7 @@ test('runAcpConversation - an input-only provider does not fabricate output toke
 	const session = createMockSession(conn);
 	const client = {
 		getCurrentModel: () => 'test-model',
+		getProviderConfig: () => ({config: {}}),
 		chat: async () => ({
 			choices: [{message: {content: 'Hello'}}],
 			usage: {inputTokens: 800},
@@ -2314,6 +2291,7 @@ test('runAcpConversation - omits usage from the PromptResponse when the provider
 	const session = createMockSession(conn);
 	const client = {
 		getCurrentModel: () => 'test-model',
+		getProviderConfig: () => ({config: {}}),
 		chat: async () => ({
 			choices: [{message: {content: 'Hello'}}],
 		}),
@@ -2649,6 +2627,7 @@ test.serial('runAcpConversation - auto-commit writes its message with the sessio
 				: {choices: [{message: {content: 'done'}}]};
 		},
 		getCurrentModel: () => 'test-model',
+		getProviderConfig: () => ({config: {}}),
 	} as unknown as LLMClient;
 
 	await runAcpConversation({

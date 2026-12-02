@@ -1,6 +1,7 @@
 import {readFile, stat} from 'node:fs/promises';
 import {extname, resolve} from 'node:path';
 import {BINARY_FILE_EXTENSIONS, MAX_FILE_TAG_SIZE_BYTES} from '@/constants.js';
+import {getProjectRoot} from '@/services/session-cwd';
 import {formatError} from '@/utils/error-formatter';
 import {estimateTokens} from '@/utils/token-calculator';
 
@@ -27,7 +28,7 @@ export async function loadFileContent(
 	lineRange?: {start: number; end?: number},
 ): Promise<FileContentResult> {
 	try {
-		const absPath = resolve(filePath);
+		const absPath = resolve(getProjectRoot(), filePath);
 
 		// Check if file exists and get stats
 		const fileStats = await stat(absPath);
@@ -167,8 +168,8 @@ export async function loadFileContent(
 			},
 		};
 	} catch (error) {
-		// File doesn't exist or other error
-		const absPath = resolve(filePath);
+		// Preserve metadata when the explicitly mentioned file cannot be loaded.
+		const absPath = resolve(getProjectRoot(), filePath);
 		return {
 			success: false,
 			error: formatError(error),

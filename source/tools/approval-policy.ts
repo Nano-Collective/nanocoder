@@ -1,3 +1,5 @@
+import {resolve} from 'node:path';
+import {getProjectRoot, getSessionCwd} from '@/services/session-cwd';
 import {isFileMutationTool} from '@/tools/runtime/tool-approval';
 import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
 import type {
@@ -5,6 +7,7 @@ import type {
 	ExternalToolSource,
 	ToolApprovalPolicy,
 } from '@/types/core';
+import {isPathInside, realResolvedPrefix} from '@/utils/fs/path-validation';
 
 /**
  * Whether external content is in the model's view this run, and whether the
@@ -27,7 +30,8 @@ export interface ApprovalContext {
 	mode: DevelopmentMode;
 	/**
 	 * Tool names the caller has pre-authorized (the top-level
-	 * `nanocoder.alwaysAllow` list). Membership short-circuits to "no approval".
+	 * `nanocoder.alwaysAllow` list). Architect still asks for mutations outside
+	 * the primary project because its checkpoints cannot restore them.
 	 */
 	alwaysAllow?: readonly string[];
 	/** Set when the model has read text from outside the workspace. */
@@ -123,6 +127,37 @@ export async function escalationExplainsApproval(
 	return !withoutEscalation;
 }
 
+/** Warn before mutations the primary project's checkpoints cannot restore. */
+export function getFileMutationCheckpointWarning(
+	toolName: string,
+	rawArguments: unknown,
+): string | undefined {
+	if (!isFileMutationTool(toolName)) return undefined;
+	try {
+		const args = parseToolArguments(rawArguments, {strict: true});
+		const paths =
+			toolName === 'file_op' && args.operation === 'copy'
+				? [args.destination]
+				: [args.path, args.destination];
+		const primary = realResolvedPrefix(getProjectRoot());
+		if (
+			paths.some(
+				path =>
+					typeof path === 'string' &&
+					!isPathInside(
+						realResolvedPrefix(resolve(getSessionCwd(), path)),
+						primary,
+					),
+			)
+		) {
+			return 'This changes files outside the primary project. Undo and checkpoints will not cover those files.';
+		}
+	} catch {
+		return 'Checkpoint coverage could not be determined. Undo and checkpoints may not cover these files.';
+	}
+	return undefined;
+}
+
 /**
  * Single authority for "does this tool call need user approval?".
  *
@@ -135,6 +170,7 @@ export async function escalationExplainsApproval(
  *
  *   | # | Condition                          | Result            |
  *   |---|------------------------------------|-------------------|
+ *   | 0 | architect mutation outside primary | approval          |
  *   | 1 | ctx.mode === 'yolo'                | no approval       |
  *   | 2 | external content is in context     | approval          |
  *   | 3 | toolName in ctx.alwaysAllow        | no approval       |
@@ -142,8 +178,12 @@ export async function escalationExplainsApproval(
  *   | 5 | approval is (args, mode) => bool   | call it           |
  *   | 6 | otherwise (no explicit policy)     | !readOnly         |
  *
- *   - #1 is the global "yolo runs everything" invariant - kept first so the
- *     mode means what it says: nothing below it can raise a prompt in yolo.
+ *   - #0 is the architect checkpoint invariant: a mutation outside the primary
+ *     project cannot be restored by the turn's checkpoint, so it asks even when
+ *     `alwaysAllow` or the mode's waiver would otherwise let it run.
+ *   - #1 is the global "yolo runs everything" invariant - kept first among the
+ *     mode rules so the mode means what it says: nothing below it can raise a
+ *     prompt in yolo.
  *   - #2 covers only auto-accept and architect, and only tools that act outside
  *     the workspace (see `escalatedByExternalContent`). It sits *above* the
  *     pre-authorization list on purpose: `alwaysAllow` was granted before any
@@ -151,7 +191,8 @@ export async function escalationExplainsApproval(
  *     instruction reaches for. This is the same stance `mcp/tool-approval.ts`
  *     takes about a server-supplied `readOnlyHint`. The global switch is the
  *     escape hatch; there is deliberately no per-tool one.
- *   - #3 lets a caller pre-authorize a tool for the calls #2 does not escalate.
+ *   - #3 lets a caller pre-authorize a tool for the calls #0 and #2 do not
+ *     escalate.
  *   - #6 means read-only tools default to no approval; anything else (or an
  *     unknown tool) defaults to requiring it.
  *
@@ -164,6 +205,17 @@ export async function resolveToolApproval(
 	rawArguments: unknown,
 	ctx: ApprovalContext,
 ): Promise<boolean> {
+	// Architect only auto-approves mutations the turn's checkpoint can restore.
+	// This outranks the pre-authorization list: a file outside the primary
+	// project is not covered by the checkpoint, so `alwaysAllow` must not turn
+	// an unrevertable edit into an automatic one.
+	if (
+		ctx.mode === 'architect' &&
+		getFileMutationCheckpointWarning(toolName, rawArguments)
+	) {
+		return true;
+	}
+
 	// Yolo executes every tool without exception.
 	if (ctx.mode === 'yolo') {
 		return false;

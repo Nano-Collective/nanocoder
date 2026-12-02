@@ -6,6 +6,7 @@ import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
 import {useTerminalWidth} from '@/hooks/useTerminalWidth';
 import {useTheme} from '@/hooks/useTheme';
 import {getToolManager} from '@/message-handler';
+import {getFileMutationCheckpointWarning} from '@/tools/approval-policy';
 import {
 	getToolJsonSchema,
 	validateArgsAgainstSchema,
@@ -215,6 +216,11 @@ export default function ToolConfirmation({
 		}
 	}, [hasFormatterError, hasValidationError, onConfirm, answerOnce]);
 
+	const checkpointWarning = getFileMutationCheckpointWarning(
+		toolCall.function.name,
+		toolCall.function.arguments,
+	);
+
 	const options: ConfirmationOption[] = [
 		{label: '✓ Yes, execute this tool', value: true},
 		{label: '✗ No, cancel execution', value: false},
@@ -237,6 +243,12 @@ export default function ToolConfirmation({
 				{isChecking && !isLoadingPreview && (
 					<Box marginBottom={1}>
 						<Text color={colors.secondary}>Checking tool call...</Text>
+					</Box>
+				)}
+
+				{checkpointWarning && (
+					<Box marginBottom={1}>
+						<Text color={colors.warning}>{checkpointWarning}</Text>
 					</Box>
 				)}
 

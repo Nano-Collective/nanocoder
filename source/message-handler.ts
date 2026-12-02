@@ -84,6 +84,7 @@ export async function processToolUse(
 		toolCall.function.name,
 	)?.externalSource;
 
+	let handlerStarted = false;
 	try {
 		const toolRegistry =
 			options?.toolManager?.getToolRegistry() ?? toolRegistryGetter?.();
@@ -118,7 +119,11 @@ export async function processToolUse(
 				isError: true,
 			};
 		}
+		if (options?.abortSignal?.aborted) {
+			return {...createCancellationResults([toolCall])[0], isError: true};
+		}
 
+		handlerStarted = true;
 		const result = await handler(parsedArgs, options);
 
 		// A handler may declare that this particular answer came from outside
@@ -205,6 +210,9 @@ export async function processToolUse(
 			...(failed ? {isError: true} : {}),
 		};
 	} catch (error) {
+		if (!handlerStarted && options?.abortSignal?.aborted) {
+			return {...createCancellationResults([toolCall])[0], isError: true};
+		}
 		// Convert exceptions (including an unknown tool, validation failures
 		// thrown by the validated handler, and argument-parsing failures above)
 		// into content the model can see and correct. `isError: true` lets callers
