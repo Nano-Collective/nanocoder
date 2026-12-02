@@ -141,9 +141,7 @@ function loadHierarchicalConfig<T>(
 			const synthetic = {
 				nanocoder: {
 					...activeProfile,
-					defaultMode:
-						activeProfile.mode ??
-						(activeProfile as Record<string, unknown>).defaultMode,
+					defaultMode: activeProfile.mode ?? activeProfile.defaultMode,
 				},
 			};
 			const profileResult = extract(synthetic);
@@ -520,6 +518,41 @@ function loadAlwaysAllowConfig(cwd: string): string[] | undefined {
 			}
 			return null;
 		}) ?? undefined
+	);
+}
+
+export function loadAdditionalDirectoriesConfig(
+	cwd = getConfigRoot(),
+): NonNullable<AppConfig['additionalDirectories']> {
+	return (
+		loadHierarchicalConfig(
+			cwd,
+			'agents.config.json',
+			'additionalDirectories',
+			config => {
+				const directories = config.nanocoder?.additionalDirectories;
+				if (directories === undefined) return null;
+				if (!Array.isArray(directories))
+					throw new Error('additionalDirectories must be a list');
+				return directories.map((entry: unknown) => {
+					if (typeof entry === 'string' && entry.trim()) return {path: entry};
+					if (
+						entry &&
+						typeof entry === 'object' &&
+						'path' in entry &&
+						typeof entry.path === 'string' &&
+						entry.path.trim()
+					) {
+						const mode = 'mode' in entry ? entry.mode : 'read-write';
+						if (mode === 'read-only' || mode === 'read-write')
+							return {path: entry.path, mode};
+					}
+					throw new Error(
+						'Invalid additionalDirectories entry: expected a path or {path, mode: "read-only" | "read-write"}',
+					);
+				});
+			},
+		) ?? []
 	);
 }
 
@@ -949,20 +982,22 @@ function loadCiWatchConfig(cwd: string): CiWatchConfig | undefined {
 	};
 }
 
+export function parseDefaultMode(value: unknown): CliMode | undefined {
+	if (typeof value !== 'string') return undefined;
+	const mode = value.toLowerCase().trim() as CliMode;
+	return VALID_MODES.includes(mode) ? mode : undefined;
+}
+
 export function loadDefaultMode(
 	cwd: string = getConfigRoot(),
 ): CliMode | undefined {
 	return (
-		loadHierarchicalConfig(cwd, 'agents.config.json', 'defaultMode', config => {
-			const defaultMode = config.nanocoder?.defaultMode;
-			if (typeof defaultMode === 'string') {
-				const normalized = defaultMode.toLowerCase().trim();
-				if ((VALID_MODES as readonly string[]).includes(normalized)) {
-					return normalized as CliMode;
-				}
-			}
-			return null;
-		}) ?? undefined
+		loadHierarchicalConfig(
+			cwd,
+			'agents.config.json',
+			'defaultMode',
+			config => parseDefaultMode(config.nanocoder?.defaultMode) ?? null,
+		) ?? undefined
 	);
 }
 
@@ -1051,6 +1086,7 @@ function loadAppConfig(cwd: string): AppConfig {
 		nanocoderTools,
 		alwaysAllow,
 		disabledTools,
+		additionalDirectories: loadAdditionalDirectoriesConfig(cwd),
 		systemPrompt,
 		hooks,
 		formatters,

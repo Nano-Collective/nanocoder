@@ -54,6 +54,7 @@ export async function runAcpServer(
 			})),
 			initialMode: options.mode,
 			launchDirectory: process.cwd(),
+			trustDirectory: options.trustDirectory,
 		};
 	} catch (error) {
 		const msg = `ACP initialization failed: ${error instanceof Error ? error.message : String(error)}`;

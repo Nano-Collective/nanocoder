@@ -11,6 +11,9 @@ import {
 	setProjectRoot,
 	setSessionCwd,
 } from '../services/session-cwd';
+import {stringReplaceTool} from './file-ops/string-replace';
+import {readFileTool} from './read-file';
+import {clearReadTracker} from './runtime/read-tracker';
 import {searchFileContentsTool} from './search-file-contents';
 
 // ============================================================================
@@ -1874,6 +1877,164 @@ test.serial(
 	},
 );
 
+test.serial(
+	'search_file_contents treats negative contextLines as 0',
+	async t => {
+		t.timeout(10000);
+		const testDir = join(process.cwd(), 'test-search-context-negative-temp');
+
+		try {
+			mkdirSync(testDir, {recursive: true});
+			const lines = Array.from({length: 400}, (_, i) => `line${i + 1}`);
+			lines[1] = 'NEGATIVE_CONTEXT_MATCH';
+			writeFileSync(join(testDir, 'app.ts'), lines.join('\n'));
+
+			const originalCwd = process.cwd();
+
+			try {
+				process.chdir(testDir);
+				clearReadTracker();
+
+				await readFileTool.tool.execute!(
+					{path: 'app.ts', start_line: 1, end_line: 5},
+					{toolCallId: 'test', messages: []},
+				);
+
+				const editLine350 = () =>
+					stringReplaceTool.validator!({
+						path: 'app.ts',
+						old_str: 'line350',
+						new_str: 'changed',
+					});
+
+				t.false((await editLine350()).valid);
+
+				const result = await searchFileContentsTool.tool.execute!(
+					{
+						query: 'NEGATIVE_CONTEXT_MATCH',
+						contextLines: -1,
+						maxResults: 30,
+					},
+					{toolCallId: 'test', messages: []},
+				);
+
+				t.true(result.includes('NEGATIVE_CONTEXT_MATCH'));
+				t.false(result.includes('app.ts:2-'));
+				t.false((await editLine350()).valid);
+			} finally {
+				process.chdir(originalCwd);
+				clearReadTracker();
+			}
+		} finally {
+			rmSync(testDir, {recursive: true, force: true});
+		}
+	},
+);
+
+test.serial(
+	'search_file_contents rounds a fractional contextLines down',
+	async t => {
+		t.timeout(10000);
+		const testDir = join(process.cwd(), 'test-search-context-fraction-temp');
+
+		try {
+			mkdirSync(testDir, {recursive: true});
+			const lines = Array.from({length: 400}, (_, i) => `line${i + 1}`);
+			lines[1] = 'FRACTION_CONTEXT_MATCH';
+			writeFileSync(join(testDir, 'app.ts'), lines.join('\n'));
+
+			const originalCwd = process.cwd();
+
+			try {
+				process.chdir(testDir);
+				clearReadTracker();
+
+				await readFileTool.tool.execute!(
+					{path: 'app.ts', start_line: 1, end_line: 5},
+					{toolCallId: 'test', messages: []},
+				);
+
+				const editLine350 = () =>
+					stringReplaceTool.validator!({
+						path: 'app.ts',
+						old_str: 'line350',
+						new_str: 'changed',
+					});
+
+				t.false((await editLine350()).valid);
+
+				const result = await searchFileContentsTool.tool.execute!(
+					{
+						query: 'FRACTION_CONTEXT_MATCH',
+						contextLines: 2.7,
+						maxResults: 30,
+					},
+					{toolCallId: 'test', messages: []},
+				);
+
+				t.true(result.includes('FRACTION_CONTEXT_MATCH'));
+				t.true(result.includes('4: line4'), '2.7 rounds down to 2 lines');
+				t.false(result.includes('5: line5'));
+				t.false((await editLine350()).valid);
+			} finally {
+				process.chdir(originalCwd);
+				clearReadTracker();
+			}
+		} finally {
+			rmSync(testDir, {recursive: true, force: true});
+		}
+	},
+);
+
+test.serial(
+	'search_file_contents treats a non-numeric contextLines as 0',
+	async t => {
+		t.timeout(10000);
+		const testDir = join(process.cwd(), 'test-search-context-nan-temp');
+
+		try {
+			mkdirSync(testDir, {recursive: true});
+			const lines = Array.from({length: 400}, (_, i) => `line${i + 1}`);
+			lines[1] = 'NAN_CONTEXT_MATCH';
+			writeFileSync(join(testDir, 'app.ts'), lines.join('\n'));
+
+			const originalCwd = process.cwd();
+
+			try {
+				process.chdir(testDir);
+				clearReadTracker();
+
+				await readFileTool.tool.execute!(
+					{path: 'app.ts', start_line: 1, end_line: 5},
+					{toolCallId: 'test', messages: []},
+				);
+
+				const result = await searchFileContentsTool.tool.execute!(
+					{
+						query: 'NAN_CONTEXT_MATCH',
+						contextLines: 'abc' as unknown as number,
+						maxResults: 30,
+					},
+					{toolCallId: 'test', messages: []},
+				);
+
+				t.true(result.includes('app.ts:2:NAN_CONTEXT_MATCH'));
+				const edit = await stringReplaceTool.validator!({
+					path: 'app.ts',
+					old_str: 'line350',
+					new_str: 'changed',
+				});
+				t.false(edit.valid);
+			} finally {
+				process.chdir(originalCwd);
+				clearReadTracker();
+			}
+		} finally {
+			rmSync(testDir, {recursive: true, force: true});
+		}
+	},
+);
+
 // ============================================================================
 // Tests for Binary File Skipping (-I flag)
 // ============================================================================
@@ -2101,4 +2262,39 @@ test('SearchFileContentsFormatter caps a long hit list like bash output', t => {
 	t.regex(output, /src\/file20\.ts:1:match/);
 	t.notRegex(output, /src\/file21\.ts/);
 	t.regex(output, /\+5 more lines/);
+});
+
+test.serial('search_file_contents handles negative and fractional maxResults safely', async t => {
+	const {mkdtempSync, rmSync, writeFileSync} = await import('node:fs');
+	const {tmpdir} = await import('node:os');
+	const {join} = await import('node:path');
+	const testDir = mkdtempSync(join(tmpdir(), 'nanocoder-search-limit-'));
+	try {
+		writeFileSync(
+			join(testDir, 'sample.ts'),
+			'const hit1 = 1;\nconst hit2 = 2;\nconst hit3 = 3;\n',
+		);
+		const originalCwd = process.cwd();
+		process.chdir(testDir);
+		try {
+			// biome-ignore lint/suspicious/noExplicitAny: Test calling tool execute directly
+			const execute = (searchFileContentsTool.tool as any).execute;
+			const negResult = await execute(
+				{query: 'hit', maxResults: -1},
+				{toolCallId: 'test', messages: []},
+			);
+			t.true(negResult.includes('Found 3 matches'));
+
+			const fracResult = await execute(
+				{query: 'hit', maxResults: 2.5},
+				{toolCallId: 'test', messages: []},
+			);
+			t.true(fracResult.includes('(showing first 2)'));
+			t.false(fracResult.includes('2.5'));
+		} finally {
+			process.chdir(originalCwd);
+		}
+	} finally {
+		rmSync(testDir, {recursive: true, force: true});
+	}
 });

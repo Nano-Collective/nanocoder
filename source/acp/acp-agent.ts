@@ -52,11 +52,7 @@ import {
 	parseDisabledTools,
 } from '@/acp/acp-capabilities';
 import {acpContentToUserMessage} from '@/acp/acp-content';
-import {
-	clearAcpReadStubs,
-	runAcpConversation,
-	settleUnansweredToolCalls,
-} from '@/acp/acp-conversation';
+import {clearAcpReadStubs, runAcpConversation} from '@/acp/acp-conversation';
 import {
 	acpCustomCommandText,
 	builtinCommandReply,
@@ -69,7 +65,11 @@ import {appendToolDefinitionsToPrompt} from '@/ai-sdk-client/tools/system-prompt
 import {artifactManager} from '@/artifacts/artifact-manager';
 import {isInternalWalkthroughMessage} from '@/artifacts/walkthrough-lifecycle';
 import {createLLMClient} from '@/client-factory';
-import {getAppConfig} from '@/config/index';
+import {
+	getAppConfig,
+	loadAdditionalDirectoriesConfig,
+	loadDefaultMode,
+} from '@/config/index';
 import {
 	getLastUsedModel,
 	getProjectContextPreferences,
@@ -85,6 +85,7 @@ import {
 	buildSystemPrompt,
 	setLastBuiltPrompt,
 } from '@/conversation/prompt-builder';
+import {settleUnansweredToolCalls} from '@/conversation/settle-tool-calls';
 import {resolveStartupProvider} from '@/hooks/startup-provider';
 import {buildProjectContextSection} from '@/memory/project-context';
 import {appendActivePlanContext} from '@/plans/context';
@@ -99,6 +100,12 @@ import {
 } from '@/services/session-context';
 import {cancelSubagentRun} from '@/services/subagent-events';
 import {TimelineManager} from '@/services/timeline-manager';
+import {
+	addWorkingDirectory,
+	formatWorkingDirectoriesContext,
+	getCliDirectories,
+	setCliDirectories,
+} from '@/services/working-directories';
 import {maybeGenerateTitle} from '@/session/maybe-generate-title';
 import {sessionManager} from '@/session/session-manager';
 import {
@@ -198,6 +205,7 @@ export class AcpAgent implements Agent {
 	async newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
 		this.assertDirectoryTrusted(params.cwd);
 		const context = createSessionContext(params.cwd);
+		this.initializeWorkingDirectories(context);
 		return runInSessionContext(context, () =>
 			this.openNewSession(params, context),
 		);
@@ -252,6 +260,10 @@ export class AcpAgent implements Agent {
 	async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
 		const existing = this.sessions.get(params.sessionId);
 		const context = existing?.context ?? createSessionContext(params.cwd);
+		if (!existing) {
+			this.assertDirectoryTrusted(params.cwd);
+			this.initializeWorkingDirectories(context);
+		}
 		return runInSessionContext(context, () =>
 			this.openLoadedSession(params, existing, context),
 		);
@@ -510,6 +522,7 @@ export class AcpAgent implements Agent {
 				);
 			}
 			contextualUserText = appendTurnContext(contextualUserText, [
+				formatWorkingDirectoriesContext(),
 				projectContext.content,
 			]);
 
@@ -1033,6 +1046,7 @@ export class AcpAgent implements Agent {
 		// Refused before anything is retired: a live copy keeps running.
 		this.assertDirectoryTrusted(workingDirectory);
 		const context = createSessionContext(workingDirectory);
+		this.initializeWorkingDirectories(context);
 		return runInSessionContext(context, () =>
 			this.reopenSession(params, context, live),
 		);
@@ -1320,6 +1334,23 @@ export class AcpAgent implements Agent {
 		return {};
 	}
 
+	private initializeWorkingDirectories(context: SessionContext): void {
+		const cliDirectories = getCliDirectories();
+		runInSessionContext(context, () => {
+			setCliDirectories(cliDirectories);
+			for (const directory of [
+				...loadAdditionalDirectoriesConfig(),
+				...cliDirectories,
+			]) {
+				addWorkingDirectory(
+					directory,
+					this.initContext.trustDirectory ?? false,
+					(cwd, bypass) => this.requireDirectoryTrust(cwd, bypass),
+				);
+			}
+		});
+	}
+
 	/**
 	 * A session's tools, bash and AGENTS.md all come from its own `cwd`, and
 	 * its project plugins load from there. The server checked only the folder
@@ -1330,8 +1361,13 @@ export class AcpAgent implements Agent {
 		if (launchDirectory === undefined) return;
 		const resolved = path.resolve(cwd);
 		if (resolved === path.resolve(launchDirectory)) return;
-		const trust = ensureDirectoryTrust(resolved, false);
-		if (trust.trusted) return;
+		this.requireDirectoryTrust(resolved);
+	}
+
+	private requireDirectoryTrust(cwd: string, bypass = false) {
+		const resolved = path.resolve(cwd);
+		const trust = ensureDirectoryTrust(resolved, bypass);
+		if (trust.trusted) return trust;
 		const status =
 			trust.recheck === 'changed'
 				? 'changed'
@@ -1463,7 +1499,9 @@ export class AcpAgent implements Agent {
 			cwd,
 			conn: this.conn,
 			clientCapabilities: this.clientCapabilities,
-			initialMode: this.initContext.initialMode,
+			// Called inside the session's context, so this reads the session
+			// folder's defaultMode, not the launch directory's.
+			initialMode: this.initContext.initialMode ?? loadDefaultMode(),
 			context,
 		});
 		session.disabledTools = disabledTools;

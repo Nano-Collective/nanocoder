@@ -199,15 +199,24 @@ export function mergeMCPConfigs(
 }
 
 /**
+ * True when the test suite asked to leave out the user's global config layer.
+ * A dedicated `NANOCODER_*` flag rather than `NODE_ENV === 'test'`: `NODE_ENV`
+ * is commonly set by projects and CI, and a project `.env` cannot set any
+ * `NANOCODER_*` key (see `isProtectedEnvKey`), so only the real environment
+ * can turn this on.
+ */
+function skipGlobalConfig(): boolean {
+	return process.env.NANOCODER_SKIP_GLOBAL_CONFIG === '1';
+}
+
+/**
  * Load all MCP configurations with proper hierarchy and merging
  */
 export function loadAllMCPConfigs(
 	cwd: string = getConfigRoot(),
 ): MCPServerWithSource[] {
 	const projectServers = loadProjectMCPConfig(cwd);
-	// Skip loading global servers in test environment to allow test isolation
-	const globalServers =
-		process.env.NODE_ENV === 'test' ? [] : loadGlobalMCPConfig();
+	const globalServers = skipGlobalConfig() ? [] : loadGlobalMCPConfig();
 	const envServers = loadEnvMCPConfigs();
 
 	// Profile MCP servers are merged like profile providers: higher priority
@@ -216,20 +225,9 @@ export function loadAllMCPConfigs(
 	// not an array.
 	let profileServers: MCPServerWithSource[] = [];
 	try {
-		const activeProfile = getActiveProfile(cwd);
-		const rawProfileServers = (activeProfile as Record<string, unknown>)
-			?.mcpServers;
-		if (
-			rawProfileServers &&
-			typeof rawProfileServers === 'object' &&
-			!Array.isArray(rawProfileServers)
-		) {
-			profileServers = Object.entries(
-				rawProfileServers as Record<string, unknown>,
-			).map(([name, serverConfig]) =>
-				mapAndSubstituteServer({name, ...(serverConfig as object)}, 'profile'),
-			);
-		}
+		const parsed = parseMCPServers(getActiveProfile(cwd));
+		profileServers =
+			parsed?.map(server => mapAndSubstituteServer(server, 'profile')) ?? [];
 	} catch {
 		// A removed or renamed active profile is silently ignored so MCP
 		// config loading keeps falling back to the files instead of crashing.
@@ -297,9 +295,7 @@ export function loadAllProviderConfigs(
 	cwd: string = getConfigRoot(),
 ): ProviderConfig[] {
 	const projectProviders = loadProjectProviderConfigs(cwd);
-	// Skip loading global providers in test environment to allow test isolation
-	const globalProviders =
-		process.env.NODE_ENV === 'test' ? [] : loadGlobalProviderConfigs();
+	const globalProviders = skipGlobalConfig() ? [] : loadGlobalProviderConfigs();
 	const envProviders = loadEnvProviderConfigs();
 
 	// Merge providers with env providers taking highest precedence
