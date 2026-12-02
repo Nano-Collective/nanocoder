@@ -17,10 +17,10 @@ import {buildProviderConfigObject} from './validation';
 const CONFIG_FILE = 'agents.config.json';
 const PROBE_TIMEOUT_MS = 500;
 const MAX_PROBE_RESPONSE_BYTES = 1024 * 1024;
-const NON_CHAT_MODEL_MARKER =
-	/(?:^|[-_.])(?:embed|embeddings?|rerank(?:er|ing)?)(?:$|[-_.])/i;
+// No trailing boundary: names like embeddinggemma and arctic-embed2 run on.
+const NON_CHAT_MODEL_MARKER = /(?:^|[-_.])(?:embed|rerank)/i;
 const EMBEDDING_MODEL_FAMILY =
-	/^(?:all-minilm|all-mpnet|bge-(?:small|base|large|m3)|(?:multilingual-)?e5-(?:small|base|large)|gte-(?:small|base|large))(?:$|[-_.])/i;
+	/^(?:all-minilm|all-mpnet|bge-(?:small|base|large|m3)|(?:multilingual-)?e5-(?:small|base|large)|gte-(?:small|base|large)|paraphrase-multilingual)(?:$|[-_.])/i;
 
 const LOCAL_TEMPLATES = [
 	{id: 'ollama', api: 'ollama'},
