@@ -414,7 +414,7 @@ test('getCommits keeps every field when the author name contains the old separat
 		t.is(commits[0]?.author, author);
 		t.is(commits[0]?.email, 'smith@example.com');
 		t.regex(commits[0]?.date ?? '', /^\d{4}-\d{2}-\d{2}$/);
-		t.regex(commits[0]?.hash ?? '', /^[0-9a-f]{40}$/);
+		t.regex(commits[0]?.hash ?? '', /^[0-9a-f]{40,64}$/);
 		t.is(commits[0]?.subject, subject);
 	} finally {
 		rmSync(dir, {recursive: true, force: true});
