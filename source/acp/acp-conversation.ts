@@ -378,6 +378,7 @@ async function runTurn(
 		client,
 		signal: abortController.signal,
 		maxTurns,
+		sessionId: session.sessionId,
 		// The `nanocoder.retries` caps the plain shell applies. Nobody is there
 		// to ask whether to carry on, so a model stuck repeating a call,
 		// answering with nothing or emitting broken tool calls is stopped well

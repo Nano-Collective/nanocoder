@@ -79,6 +79,8 @@ import type {ToolSchemas} from '@/tool-calling/xml-parser';
 import type {ExternalContentPresence} from '@/tools/runtime/external-content';
 import {
 	externalContentIn,
+	markSessionExternalContent,
+	sessionExternalContentTouched,
 	toToolMessage,
 } from '@/tools/runtime/external-content';
 import {getToolJsonSchema} from '@/tools/runtime/schema-validate';
@@ -314,6 +316,8 @@ export interface TurnEngineOptions<S> {
 	 * model looking at that content, so delegation must not clear the mark.
 	 */
 	initialExternalContentTouched?: boolean;
+	/** Session whose mark survives compaction and later user turns. */
+	sessionId?: string;
 }
 
 export type TurnEngineStop<S> =
@@ -350,6 +354,7 @@ export async function runTurnEngine<S>(
 		retryLimits,
 		adapter,
 		initialExternalContentTouched = false,
+		sessionId,
 	} = options;
 	const {
 		textToolCalls = 'fallback',
@@ -374,7 +379,8 @@ export async function runTurnEngine<S>(
 	// the framed tool messages, and the message cap hides them; re-deriving the
 	// answer from the view alone would let either one quietly clear the mark
 	// mid-run, which is precisely when a later write would run unguarded.
-	let externalContentTouched = initialExternalContentTouched;
+	let externalContentTouched =
+		initialExternalContentTouched || sessionExternalContentTouched(sessionId);
 	const stop = (result: TurnEngineStop<S>): TurnEngineResult<S> => ({
 		...result,
 		modelCalls,
@@ -436,6 +442,9 @@ export async function runTurnEngine<S>(
 			: history.get();
 		const detected = externalContentIn(requestView);
 		externalContentTouched = externalContentTouched || detected.inContext;
+		if (detected.inContext) {
+			markSessionExternalContent(sessionId);
+		}
 		const context: TurnContext = {
 			turn,
 			finalTurn: turn === maxTurns - 1,

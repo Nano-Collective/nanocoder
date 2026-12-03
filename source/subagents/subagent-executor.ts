@@ -14,6 +14,7 @@ import {
 } from '@/config/index';
 import {getProjectContextPreferences} from '@/config/preferences';
 import {isUntrustedContentEscalationEnabled} from '@/config/untrusted-content';
+import {loadSection} from '@/conversation/prompt-builder';
 import {invalidArgumentsResult} from '@/hooks/chat-handler/utils/tool-filters';
 import {
 	buildProjectContextSection,
@@ -65,7 +66,6 @@ import {
 } from '@/tools/runtime/tool-approval-queue';
 import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
 import {toolErrorToContent} from '@/tools/runtime/tool-validation';
-import {truncateToolResult} from '@/tools/runtime/truncate-tool-result';
 import {SESSION_ARTIFACT_TOOLS, type ToolManager} from '@/tools/tool-manager';
 import type {
 	AISDKCoreTool,
@@ -523,10 +523,23 @@ export class SubagentExecutor {
 			mode,
 			sessionDisabled,
 		);
+		const hasExternalSourceTools = availableTools.some(name => {
+			const entry = this.toolManager.getToolEntry(name);
+			return (
+				entry?.externalSource !== undefined ||
+				name === 'fetch_url' ||
+				name === 'web_search' ||
+				name === 'browser' ||
+				name === 'load_tool_schema'
+			);
+		});
+		const systemMessage = hasExternalSourceTools
+			? `${config.systemPrompt}\n\n${loadSection('external-content')}`
+			: config.systemPrompt;
 
 		return {
 			availableTools,
-			systemMessage: config.systemPrompt,
+			systemMessage,
 			initialMessages,
 		};
 	}
@@ -824,6 +837,7 @@ export class SubagentExecutor {
 			// is nobody to ask inside a delegated run, so a stuck subagent stops
 			// with an error naming the setting.
 			retryLimits: getRetryLimits(),
+			sessionId: executionContext?.sessionId,
 			// A delegated run starts marked when the parent had read outside
 			// text: the task string it was handed was written by a model looking
 			// at that text, so delegation must not clear the escalation.
@@ -1271,6 +1285,10 @@ export class SubagentExecutor {
 			}
 		}
 
+		const declaredSource = externalSourceFor(
+			this.toolManager?.getToolEntry?.(toolName)?.externalSource,
+			parsedArgs,
+		);
 		try {
 			const result = await toolHandler(parsedArgs, {
 				...executionContext,
@@ -1305,10 +1323,7 @@ export class SubagentExecutor {
 				'externalSource' in result &&
 				result.externalSource !== undefined
 					? result.externalSource
-					: externalSourceFor(
-							this.toolManager?.getToolEntry?.(toolName)?.externalSource,
-							parsedArgs,
-						);
+					: declaredSource;
 			// Formatters run on a successful write, before post-tool-use, as in
 			// processToolUse. Bounded here with the frame's size in mind, for the
 			// same reason: the frame is added later and must not push the result
@@ -1353,8 +1368,13 @@ export class SubagentExecutor {
 					content: await appendPostToolUseOutput(
 						toolName,
 						parsedArgs,
-						truncateToolResult(toolErrorToContent(error)),
+						boundedToolResult(
+							toolErrorToContent(error),
+							toolName,
+							declaredSource,
+						),
 					),
+					...(declaredSource ? {externalSource: declaredSource} : {}),
 				},
 				true,
 			);

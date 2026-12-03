@@ -82,7 +82,14 @@ function normaliseForScan(body: string): {text: string; map: number[]} {
  * frame rather than a document anything re-parses as XML.
  */
 function escapeAttribute(value: string): string {
-	return value
+	// A URL cannot legitimately contain raw controls, and echoing them into a
+	// confirmation prompt lets a page rewrite the terminal. Cut at the first
+	// one rather than trying to escape an open-ended terminal grammar.
+	const control = value.search(
+		/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u2028\u2029]/,
+	);
+	const safe = control >= 0 ? value.slice(0, control) : value;
+	return safe
 		.replace(/\s+/g, ' ')
 		.replace(/"/g, '&quot;')
 		.replace(/</g, '&lt;')
@@ -130,6 +137,22 @@ function frameOverheadFor(
 	return openTagFor(toolName, source).length + CLOSE_TAG.length + 2;
 }
 
+/**
+ * Frame text that arrives outside a tool result: an MCP resource inlined into
+ * the prompt, or an MCP prompt submitted as the next user turn.
+ */
+export function frameExternalText(
+	text: string,
+	source: ExternalContentSource,
+): string {
+	const open = openTagFor('external', source);
+	const budget = Math.max(
+		0,
+		MAX_TOOL_RESULT_CHARS - open.length - CLOSE_TAG.length - 2,
+	);
+	return `${open}\n${neutraliseExternalBody(truncateToolResult(text, budget))}\n${CLOSE_TAG}`;
+}
+
 /** Neutralise lookalike delimiters so only this frame can close this frame. */
 function neutraliseExternalBody(body: string): string {
 	const {text, map} = normaliseForScan(body);
@@ -142,7 +165,7 @@ function neutraliseExternalBody(body: string): string {
 	let neutralised = body;
 	for (const start of starts) {
 		const char = neutralised[start];
-		if (char === '<' || char === '＜') {
+		if (char === '<' || char.normalize('NFKC') === '<') {
 			neutralised =
 				neutralised.slice(0, start) + '[' + neutralised.slice(start + 1);
 		}
@@ -170,6 +193,29 @@ const FRAME_PATTERN = /<external_content source="([^"]*)"(?: url="([^"]*)")?>/;
 const MAX_SUMMARY_URL_CHARS = 80;
 
 /**
+ * Runs that have read outside text, keyed by session id. This is deliberately
+ * separate from the framed messages: compaction rewrites them, and a summary
+ * is written as a user message, so deriving the mark from text alone would let
+ * either path clear it between turns.
+ */
+const sessionTaints = new Map<string, true>();
+
+/** Remember that this session read text from outside the workspace. */
+export function markSessionExternalContent(sessionId?: string): void {
+	if (sessionId) sessionTaints.set(sessionId, true);
+}
+
+/** Whether this session has already read outside text. */
+export function sessionExternalContentTouched(sessionId?: string): boolean {
+	return sessionId ? sessionTaints.get(sessionId) === true : false;
+}
+
+/** Forget a session's mark, for `/clear` and session teardown. */
+export function clearSessionExternalContent(sessionId?: string): void {
+	if (sessionId) sessionTaints.delete(sessionId);
+}
+
+/**
  * Read the frame back out of the message view the next request will send. The
  * tag is the marker: whatever the model can read, this finds, which is why the
  * flag needs no separate storage and cannot drift from the history.
@@ -182,7 +228,9 @@ export function externalContentIn(
 	messages: readonly Message[],
 ): ExternalContentPresence {
 	for (const message of messages) {
-		if (message.role !== 'tool') continue;
+		// MCP resources and prompts are delivered as user turns, and a
+		// compaction summary is a user message too. Any model-facing role can
+		// carry the frame, so none is skipped.
 		const match = FRAME_PATTERN.exec(message.content);
 		const source = match?.[1];
 		if (!source) continue;
@@ -309,6 +357,15 @@ export function toToolMessage(result: ToolResult): Message {
 
 	if (result.images && result.images.length > 0) {
 		message.images = result.images;
+		// Keep the images inside the frame: the provider converter emits the
+		// closing text after them instead of leaving them as trusted siblings.
+		if (external) {
+			const closeSuffix = `\n${CLOSE_TAG}`;
+			if (message.content.endsWith(closeSuffix)) {
+				message.content = message.content.slice(0, -closeSuffix.length);
+				message.externalFrameClose = CLOSE_TAG;
+			}
+		}
 	}
 
 	return message;

@@ -410,6 +410,7 @@ export const processAssistantResponse = async (
 		// No turn ceiling: the user is there to stop a run.
 		maxTurns: Number.POSITIVE_INFINITY,
 		retryLimits,
+		sessionId,
 		policy: {
 			// Open-weights models marketed as native-tool-capable sometimes
 			// regress and emit text-based tool calls instead. Without this

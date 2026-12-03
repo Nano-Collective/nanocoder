@@ -3,10 +3,13 @@ import {MAX_TOOL_RESULT_CHARS} from '@/constants';
 import type {ExternalToolSource, Message, ToolResult} from '@/types/core';
 import {
 	boundedToolResult,
+	clearSessionExternalContent,
 	externalContentIn,
 	externalSourceFor,
 	formatExternalContentReason,
 	isExternalResult,
+	markSessionExternalContent,
+	sessionExternalContentTouched,
 	toToolMessage,
 } from './external-content.js';
 
@@ -384,4 +387,16 @@ test('the reason names what was read, in one line', t => {
 	t.regex(reason, /fetch_url https:\/\/example\.test\/a/);
 	t.regex(reason, /change files or reach the network/);
 	t.false(reason.includes('\n'));
+});
+
+
+test('the session mark survives the framed message leaving the view', t => {
+	clearSessionExternalContent('session-a');
+	markSessionExternalContent('session-a');
+
+	t.true(sessionExternalContentTouched('session-a'));
+	t.false(sessionExternalContentTouched('session-b'));
+
+	clearSessionExternalContent('session-a');
+	t.false(sessionExternalContentTouched('session-a'));
 });

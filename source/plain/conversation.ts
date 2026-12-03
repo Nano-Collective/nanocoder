@@ -323,6 +323,7 @@ async function runPlainConversationBody(
 		signal: abortSignal,
 		maxTurns,
 		retryLimits,
+		sessionId,
 		adapter: {
 			history: {
 				get: () => messages,
