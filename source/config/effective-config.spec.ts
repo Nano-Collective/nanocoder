@@ -129,7 +129,7 @@ test('unset keys resolve to the built-in default layer', t => {
 	});
 });
 
-test("a profile's mode is reported as nanocoder.defaultMode from the profile layer", t => {
+test("a profile's mode is reported from its actual mode key and profile layer", t => {
 	withFixture(
 		{
 			projectAgents: {
@@ -144,7 +144,10 @@ test("a profile's mode is reported as nanocoder.defaultMode from the profile lay
 			const mode = entry(config, 'nanocoder.defaultMode');
 			t.is(mode?.value, 'yolo');
 			t.is(mode?.layer, 'profile');
-			t.true(typeof mode?.origin === 'string' && mode.origin.includes('agents.config.json'));
+			t.true(
+				typeof mode?.origin === 'string' &&
+					mode.origin.includes('nanocoder.profiles.fast.mode'),
+			);
 		},
 	);
 });
