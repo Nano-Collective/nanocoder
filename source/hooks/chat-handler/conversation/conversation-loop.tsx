@@ -469,10 +469,19 @@ export const processAssistantResponse = async (
 						undefined,
 						currentModel,
 					) ?? [];
+				// Under `nanocoder.promptLanes` the request offers the same tools
+				// in every mode, so Shift+Tab stops rewriting the schema array
+				// and costing the prefill (#1574). `availableNames` is untouched:
+				// it is still what `liveAvailableNames` re-reads and what every
+				// refusal path checks, so a masked tool is refused, not run.
+				const offeredNames =
+					getAppConfig().promptLanes === true && toolManager
+						? toolManager.getOfferedToolNames(tune, undefined, currentModel)
+						: availableNames;
 				const tools = toolManager
-					? toolManager.getFilteredTools(availableNames)
+					? toolManager.getFilteredTools(offeredNames)
 					: {};
-				return {tools, availableNames, modeOverrides};
+				return {tools, availableNames, offeredNames, modeOverrides};
 			},
 			beginModelCall: () => ({
 				callbacks: {

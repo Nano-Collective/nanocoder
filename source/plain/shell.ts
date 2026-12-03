@@ -20,7 +20,10 @@ import {
 	TOOL_APPROVAL_REQUIRED_PREFIX,
 } from '@/constants';
 import {applyTuneCompaction} from '@/conversation/compaction/auto-compact';
-import {setLastBuiltPrompt} from '@/conversation/prompt-builder';
+import {
+	modeTurnContext,
+	setLastBuiltPrompt,
+} from '@/conversation/prompt-builder';
 import {settleUnansweredToolCalls} from '@/conversation/settle-tool-calls';
 import {buildProjectContextSection} from '@/memory/project-context';
 import {SemanticMemoryManager} from '@/memory/semantic-memory-manager';
@@ -392,7 +395,15 @@ export async function runPlainShell(
 				hookContext
 					? `<hook-context>\n${hookContext}\n</hook-context>\n\n${prompt}`
 					: prompt,
-				[projectContext.content, formatWorkingDirectoriesContext()],
+				[
+					// Under `promptLanes` the system prompt carries no mode, so the
+					// guidance has to arrive here instead. A plain run never
+					// changes mode, so this costs it nothing either way — it is
+					// here so the flag means one thing on every surface (#1574).
+					modeTurnContext(developmentMode, tune, availableNames, model),
+					projectContext.content,
+					formatWorkingDirectoriesContext(),
+				],
 			),
 		},
 	];

@@ -392,9 +392,19 @@ async function runTurn(
 					session.developmentMode,
 					disabledTools,
 				);
+				// Under `nanocoder.promptLanes` the schemas are the same in
+				// every mode, so a session/set_mode mid-session no longer
+				// rewrites them and costs the prefill (#1574). `availableNames`
+				// still carries the mode, and the per-call check below re-reads
+				// it live, so a masked tool is refused rather than run.
+				const offeredNames =
+					getAppConfig().promptLanes === true
+						? toolManager.getOfferedToolNames(undefined, disabledTools)
+						: availableNames;
 				return {
-					tools: toolManager.getFilteredTools(availableNames),
+					tools: toolManager.getFilteredTools(offeredNames),
 					availableNames,
+					offeredNames,
 					modeOverrides: {
 						nonInteractiveMode: true,
 						nonInteractiveAlwaysAllow,

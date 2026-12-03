@@ -719,23 +719,7 @@ export class ToolManager {
 		disabledTools?: readonly string[],
 		model?: string,
 	): string[] {
-		// A scoped skill tool belongs to its bundle's subagent, which builds
-		// its own list from getAllTools({forSkill}). Every caller here is the
-		// main conversation (TUI, --plain, ACP), so leaving scoped tools in
-		// would let it run one that getAllTools() hides from it.
-		let names = this.getToolNames().filter(
-			name => !this.registry.getEntry(name)?.scoped,
-		);
-
-		if (tuneConfig?.enabled) {
-			const profile = resolveToolProfile(tuneConfig.toolProfile, model);
-			if (profile !== 'full') {
-				const profileTools = getToolsForProfile(profile);
-				if (profileTools.length > 0) {
-					names = profileTools;
-				}
-			}
-		}
+		let names = this.profileToolNames(tuneConfig, model);
 
 		// The plan artifact is a mode capability, not a general-purpose tool.
 		// Keep it available even when a slim profile filters the normal tool set.
@@ -756,16 +740,65 @@ export class ToolManager {
 			names = this.filterToolNamesForMode(names, developmentMode);
 		}
 
-		// Apply user-configured disable list (intersects with profile + mode).
-		// Defaults to global app config; callers may pass an override (mainly
-		// for tests). This is global policy every caller should observe.
-		const disabled = disabledTools ?? getAppConfig().disabledTools;
-		if (disabled && disabled.length > 0) {
-			const disabledSet = new Set(disabled);
-			names = names.filter(n => !disabledSet.has(n));
-		}
+		return this.applyDisabledTools(names, disabledTools);
+	}
 
-		return names;
+	/**
+	 * Every name this manager could offer, with no mode applied: scoped skill
+	 * tools removed, the tune profile applied, the user's disable list applied.
+	 *
+	 * This is what a request's tool schemas are built from under
+	 * `nanocoder.promptLanes`, so it must not depend on the mode — the whole
+	 * point is that Shift+Tab stops rewriting the schema array and costing the
+	 * prefill (#1574). Mode remains policy, enforced when a tool is called:
+	 * `getAvailableToolNames` is still the list every refusal path checks, so a
+	 * tool this list offers and that one does not is refused rather than run.
+	 */
+	getOfferedToolNames(
+		tuneConfig?: TuneConfig,
+		disabledTools?: readonly string[],
+		model?: string,
+	): string[] {
+		return this.applyDisabledTools(
+			this.profileToolNames(tuneConfig, model),
+			disabledTools,
+		);
+	}
+
+	/** Visible tool names narrowed to the active tune profile. */
+	private profileToolNames(tuneConfig?: TuneConfig, model?: string): string[] {
+		// A scoped skill tool belongs to its bundle's subagent, which builds
+		// its own list from getAllTools({forSkill}). Every caller here is the
+		// main conversation (TUI, --plain, ACP), so leaving scoped tools in
+		// would let it run one that getAllTools() hides from it.
+		const names = this.getToolNames().filter(
+			name => !this.registry.getEntry(name)?.scoped,
+		);
+
+		if (!tuneConfig?.enabled) return names;
+		const profile = resolveToolProfile(tuneConfig.toolProfile, model);
+		if (profile === 'full') return names;
+		const profileTools = getToolsForProfile(profile);
+		// Copied: `getToolsForProfile` hands back the shared, module-level
+		// profile array, and a caller that appends to what it is given would
+		// otherwise leak into every later lookup of that profile for the life
+		// of the process.
+		return profileTools.length > 0 ? [...profileTools] : names;
+	}
+
+	/**
+	 * Apply the user-configured disable list (intersects with profile + mode).
+	 * Defaults to global app config; callers may pass an override (mainly for
+	 * tests). This is global policy every caller should observe.
+	 */
+	private applyDisabledTools(
+		names: string[],
+		disabledTools?: readonly string[],
+	): string[] {
+		const disabled = disabledTools ?? getAppConfig().disabledTools;
+		if (!disabled || disabled.length === 0) return names;
+		const disabledSet = new Set(disabled);
+		return names.filter(n => !disabledSet.has(n));
 	}
 
 	/**
