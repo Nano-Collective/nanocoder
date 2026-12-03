@@ -67,7 +67,7 @@ Together these reduce the system prompt from ~500–700 tokens (`minimal`) to ro
 
 Toggles the layered `AGENTS.md` rules. When on, Nanocoder loads:
 
-1. `<config dir>/AGENTS.md` for machine-wide rules, so guidance follows you across projects. This respects `NANOCODER_CONFIG_DIR`.
+1. `<config dir>/AGENTS.md` for machine-wide rules, so guidance follows you across projects. This respects `NANOCODER_CONFIG_DIR`. Imports in this file only resolve inside the current project, so `@style.md` next to it in the config directory is refused.
 2. The project-root `AGENTS.md`.
 3. Nested `AGENTS.md` files from directories the AI reads or edits during the session. A file appears once its directory is touched; files are ordered shallow to deep so the closest file wins on conflicts. Ignored directories (`.gitignore`, `.nanocoderignore`, and built-in ignores such as `node_modules` and `dist`) are skipped.
 
@@ -77,7 +77,7 @@ The user-level and project-root files live in the system prompt. Nested files tr
 - Defaults **OFF** for the `nano` profile, including when `auto` resolves to `nano` for the active model.
 - Can be flipped explicitly per session, persisted via preferences, or pinned in `agents.config.json` via `tune.includeAgentsMd`.
 - Turns off every layer together. `systemPrompt.mode: "replace"` also skips them, because it replaces the built-in prompt entirely.
-- Caps each file at 32,000 characters. A truncated file includes a visible note describing how much was omitted.
+- Caps each file at 32,000 characters after imports are expanded, so the project-root file and everything it imports share that total. A truncated file includes a visible note for the model and a warning in the chat describing how much was omitted.
 - Caps the nested layer at 64,000 characters in total. When a session discovers more rules than fit, the closest files are kept and a note names the files that were dropped.
 
 Disabling this is useful on tiny models that get crowded out by long project guidelines.

@@ -26,7 +26,7 @@ import {
 	noteAgentsMdAccess,
 	noteAgentsMdAccessForTool,
 	resetAgentsMdIgnoreCache,
-	resetAgentsMdImportWarnings,
+	resetAgentsMdWarnings,
 	resetAgentsMdTracker,
 } from './agents-md';
 
@@ -53,7 +53,7 @@ test.beforeEach(() => {
 	resetSessionCwd();
 	resetAgentsMdTracker();
 	resetAgentsMdIgnoreCache();
-	resetAgentsMdImportWarnings();
+	resetAgentsMdWarnings();
 	delete process.env.NANOCODER_CONFIG_DIR;
 });
 
@@ -61,7 +61,7 @@ test.afterEach(() => {
 	resetSessionCwd();
 	resetAgentsMdTracker();
 	resetAgentsMdIgnoreCache();
-	resetAgentsMdImportWarnings();
+	resetAgentsMdWarnings();
 	if (originalConfigDir === undefined) {
 		delete process.env.NANOCODER_CONFIG_DIR;
 	} else {
@@ -256,19 +256,28 @@ test('discovery ignores AGENTS.md outside the project root', t => {
 	}
 });
 
-test('a file over the cap is truncated with a visible note', t => {
+test.serial('a file over the cap is truncated with a visible note and warning', t => {
 	const root = makeTempDir('truncated');
+	const warnings: string[] = [];
+	setMessageQueueSink((type, message) => {
+		if (type === 'warning') warnings.push(message);
+	});
 	try {
 		const content = 'a'.repeat(MAX_AGENTS_MD_FILE_CHARS + 100);
 		write(join(root, 'AGENTS.md'), content);
 		setProjectRoot(root);
 
 		const result = appendAgentsMd('BASE PROMPT');
+		appendAgentsMd('BASE PROMPT');
 
 		t.true(result.includes('[AGENTS.md truncated:'));
 		t.true(result.includes(`100 of ${content.length} characters omitted`));
 		t.true(result.includes('a'.repeat(MAX_AGENTS_MD_FILE_CHARS)));
+		t.is(warnings.length, 1);
+		t.true(warnings[0]?.includes(`100 of ${content.length} characters omitted`) ?? false);
+		t.true(warnings[0]?.includes(join(root, 'AGENTS.md')) ?? false);
 	} finally {
+		setMessageQueueSink(null);
 		cleanup(root);
 	}
 });

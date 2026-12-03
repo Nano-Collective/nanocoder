@@ -87,21 +87,28 @@ interface AgentsMdFile {
 	content: string;
 }
 
-// Import warnings already shown, so a broken `@path` is reported once instead
-// of on every prompt rebuild or request.
-const reportedImportWarnings = new Set<string>();
+// Warnings already shown, so a broken import or a truncated file is reported
+// once instead of on every prompt rebuild or request.
+const reportedWarnings = new Set<string>();
 
-/** Clear reported import warnings (tests). */
-export function resetAgentsMdImportWarnings(): void {
-	reportedImportWarnings.clear();
+/** Clear reported AGENTS.md warnings (tests). */
+export function resetAgentsMdWarnings(): void {
+	reportedWarnings.clear();
+}
+
+function reportWarningOnce(key: string, warning: string, source: string): void {
+	if (reportedWarnings.has(key)) return;
+	reportedWarnings.add(key);
+	notifyWarning(warning, true, {source});
 }
 
 function reportImportWarnings(warnings: string[], projectRoot: string): void {
 	for (const warning of warnings) {
-		const key = `${projectRoot}\0${warning}`;
-		if (reportedImportWarnings.has(key)) continue;
-		reportedImportWarnings.add(key);
-		notifyWarning(warning, true, {source: 'agents-md-imports'});
+		reportWarningOnce(
+			`import\0${projectRoot}\0${warning}`,
+			warning,
+			'agents-md-imports',
+		);
 	}
 }
 
@@ -137,10 +144,18 @@ function readAgentsMdFile(filePath: string): AgentsMdFile | null {
 	const originalLength = content.length;
 	if (originalLength > MAX_AGENTS_MD_FILE_CHARS) {
 		const omitted = originalLength - MAX_AGENTS_MD_FILE_CHARS;
+		const summary = `${omitted} of ${originalLength} characters omitted`;
 		content = `${content.slice(
 			0,
 			MAX_AGENTS_MD_FILE_CHARS,
-		)}\n\n[AGENTS.md truncated: ${omitted} of ${originalLength} characters omitted]`;
+		)}\n\n[AGENTS.md truncated: ${summary}]`;
+		reportWarningOnce(
+			`truncated\0${resolve(filePath)}\0${originalLength}`,
+			`AGENTS.md was truncated: ${summary} from ${resolve(
+				filePath,
+			)}. The model received only the first ${MAX_AGENTS_MD_FILE_CHARS} characters, including imports.`,
+			'agents-md',
+		);
 	}
 
 	return {path: resolve(filePath), content};

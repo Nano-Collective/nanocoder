@@ -201,6 +201,9 @@ export async function performAutoCompact(
 				conversationTokens += tokens;
 			}
 		}
+		// Native tool definitions occupy context but aren't in the message list
+		// (under XML/JSON fallback callers pass nothing because the definitions are
+		// already baked into systemMessage). Adding them keeps the trigger aligned
 		// with the displayed ctx% so it doesn't fire late on tool-heavy setups.
 		const toolDefTokens = nativeTools
 			? calculateToolDefinitionsTokensFromDefs(nativeTools, tokenizer)
