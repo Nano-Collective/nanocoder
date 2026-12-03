@@ -669,7 +669,9 @@ test.serial('MCP prompts and custom commands complete through the dispatcher', a
 		// A prompt that becomes a chat turn leaves completion to that turn.
 		await dispatchSlashCommand('/mcp:docs:greet', options);
 		await wait(DELAY_COMMAND_COMPLETE_MS + 25);
-		t.deepEqual(sent, ['hi']);
+		t.is(sent.length, 1);
+		t.regex(String(sent[0]), /<external_content source="mcp:docs">/);
+		t.regex(String(sent[0]), /\nhi\n/);
 		t.is(completed, 1);
 
 		// A custom command that renders nothing completes at once.
