@@ -94,7 +94,6 @@ export function loadGitignore(
 	const {nanocoderIgnore = true} = options;
 	const ig = ignore();
 	const gitignorePath = join(workspaceRoot, '.gitignore');
-	const nanocoderignorePath = join(workspaceRoot, NANOCODER_IGNORE_FILENAME);
 
 	// Always ignore common directories
 	ig.add(DEFAULT_IGNORE_DIRS);
@@ -112,13 +111,28 @@ export function loadGitignore(
 
 	// Load .nanocoderignore if it exists. Added last so its patterns layer on top
 	// of .gitignore and the defaults, including `!` negations of either.
-	if (nanocoderIgnore && existsSync(nanocoderignorePath)) {
+	if (nanocoderIgnore) ig.add(loadNanocoderIgnore(workspaceRoot));
+
+	return ig;
+}
+
+/**
+ * Loads only the .nanocoderignore rules into their own matcher. Walkers keep
+ * this apart from their git matcher (defaults + .gitignore files) and check it
+ * first, so nested .gitignore rules found later can never override it.
+ * Returns an empty matcher when there is no .nanocoderignore.
+ */
+export function loadNanocoderIgnore(
+	workspaceRoot: string,
+): ReturnType<typeof ignore> {
+	const ig = ignore();
+	const nanocoderIgnorePath = findNanocoderIgnoreFile(workspaceRoot);
+
+	if (nanocoderIgnorePath) {
 		try {
-			const nanocoderignoreContent = readFileSync(nanocoderignorePath, 'utf-8');
-			ig.add(nanocoderignoreContent);
+			ig.add(readFileSync(nanocoderIgnorePath, 'utf-8'));
 		} catch {
-			// Silently fail if we can't read .nanocoderignore
-			// The gitignore + hardcoded ignores above will still apply
+			// Unreadable file: skip it, same as loadGitignore does.
 		}
 	}
 
