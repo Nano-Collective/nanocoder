@@ -83,7 +83,10 @@ export async function walkDirectory(
 		}
 	}
 
-	const relTarget = relative(initialIgnoreBase, realDirPath).replace(/\\/g, '/');
+	const relTarget = relative(initialIgnoreBase, realDirPath).replace(
+		/\\/g,
+		'/',
+	);
 	const isIgnored =
 		Boolean(relTarget) &&
 		isInsideInitialRoot &&

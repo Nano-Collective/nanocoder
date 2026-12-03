@@ -2,6 +2,7 @@ import {isAbsolute, relative} from 'node:path';
 import {
 	FILE_MENTION_INLINE_MAX_LINES,
 	FILE_MENTION_PREVIEW_LINES,
+	MAX_DIRECTORY_ENTRIES,
 } from '@/constants';
 import type {InputState} from '../types/hooks';
 import {PlaceholderType} from '../types/hooks';
@@ -74,7 +75,7 @@ export function assemblePrompt(inputState: InputState): string {
 					segments[segments.length - 1] || placeholderContent.filePath;
 
 				if (isDirectory) {
-					// Directory listings are already capped at MAX_DIRECTORY_ENTRIES (200),
+					// Directory listings are already capped at MAX_DIRECTORY_ENTRIES,
 					// so inline whole and keep the list_directory hint when capped.
 					const relPath = (
 						isAbsolute(placeholderContent.filePath)
@@ -83,7 +84,7 @@ export function assemblePrompt(inputState: InputState): string {
 					).replace(/[/\\]+$/, '');
 					const header = `=== Directory: ${label} ===`;
 					const footer = placeholderContent.truncated
-						? `=== Capped at 200 entries, use list_directory('${relPath}') for the full listing ===`
+						? `=== Capped at ${MAX_DIRECTORY_ENTRIES} entries, use list_directory('${relPath}') for the full listing ===`
 						: '='.repeat(header.length);
 					replacementContent = `${header}\n${placeholderContent.content}\n${footer}`;
 				} else {

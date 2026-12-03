@@ -198,3 +198,74 @@ test('walkDirectory includes file sizes when showSizes=true', async t => {
 	t.truthy(fileEntry);
 	t.is(fileEntry?.size, 5);
 });
+
+test('walkDirectory does not set hitCap when extra entries are ignored or hidden', async t => {
+	const dir = mkdtempSync(join(tmpdir(), 'nanocoder-walker-falsecap-'));
+	t.teardown(() => {
+		rmSync(dir, {recursive: true, force: true});
+	});
+
+	writeFileSync(join(dir, '.gitignore'), '*.ignored\nignored-dir/\n');
+	mkdirSync(join(dir, 'ignored-dir'), {recursive: true});
+	writeFileSync(join(dir, 'a.txt'), '1');
+	writeFileSync(join(dir, 'b.txt'), '2');
+	writeFileSync(join(dir, 'c.ignored'), 'ignored');
+	writeFileSync(join(dir, '.hidden'), 'hidden');
+	writeFileSync(join(dir, 'ignored-dir', 'd.txt'), 'ignored');
+
+	const result = await walkDirectory({
+		root: dir,
+		dirPath: dir,
+		recursive: true,
+		maxEntries: 2,
+	});
+
+	t.is(result.entries.length, 2);
+	t.false(result.hitCap);
+});
+
+test('walkDirectory sets isIgnored when target directory itself is ignored', async t => {
+	const dir = mkdtempSync(join(tmpdir(), 'nanocoder-walker-isignored-'));
+	t.teardown(() => {
+		rmSync(dir, {recursive: true, force: true});
+	});
+
+	mkdirSync(join(dir, 'dist'), {recursive: true});
+	writeFileSync(join(dir, '.gitignore'), 'dist/\n');
+	writeFileSync(join(dir, 'dist', 'bundle.js'), 'js');
+
+	const result = await walkDirectory({
+		root: dir,
+		dirPath: join(dir, 'dist'),
+		recursive: true,
+	});
+
+	t.true(result.isIgnored);
+	t.deepEqual(result.entries, []);
+});
+
+test('walkDirectory switches root and ignore rules via getContainingRoot', async t => {
+	const dir = mkdtempSync(join(tmpdir(), 'nanocoder-walker-multiroot-'));
+	t.teardown(() => {
+		rmSync(dir, {recursive: true, force: true});
+	});
+
+	const nested = join(dir, 'nested');
+	mkdirSync(nested, {recursive: true});
+	writeFileSync(join(dir, 'root.txt'), 'root');
+	writeFileSync(join(nested, '.nanocoderignore'), 'secret.txt\n');
+	writeFileSync(join(nested, 'secret.txt'), 'secret');
+	writeFileSync(join(nested, 'public.txt'), 'public');
+
+	const result = await walkDirectory({
+		root: dir,
+		dirPath: dir,
+		getContainingRoot: target => (target.startsWith(nested) ? nested : dir),
+		recursive: true,
+	});
+
+	const relPaths = result.entries.map(e => e.relativePath);
+	t.true(relPaths.includes('root.txt'));
+	t.true(relPaths.includes('nested/public.txt'));
+	t.false(relPaths.includes('nested/secret.txt'));
+});

@@ -2,6 +2,7 @@ import test from 'ava';
 import {
 	FILE_MENTION_INLINE_MAX_LINES,
 	FILE_MENTION_PREVIEW_LINES,
+	MAX_DIRECTORY_ENTRIES,
 } from '../constants.js';
 import {assemblePrompt} from './prompt-processor.js';
 import type {InputState} from '../types/hooks';
@@ -196,7 +197,7 @@ test('assemblePrompt - inlines directory listing whole and emits list_directory 
 	t.true(result.includes(`file_${totalLines - 2}.ts`));
 	t.true(
 		result.includes(
-			"=== Capped at 200 entries, use list_directory('src/huge') for the full listing ===",
+			`=== Capped at ${MAX_DIRECTORY_ENTRIES} entries, use list_directory('src/huge') for the full listing ===`,
 		),
 	);
 });

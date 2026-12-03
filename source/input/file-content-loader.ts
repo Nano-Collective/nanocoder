@@ -1,9 +1,16 @@
 import {readFile, stat} from 'node:fs/promises';
 import {extname, resolve} from 'node:path';
-import {BINARY_FILE_EXTENSIONS, MAX_FILE_TAG_SIZE_BYTES} from '@/constants.js';
+import {
+	BINARY_FILE_EXTENSIONS,
+	MAX_DIRECTORY_ENTRIES,
+	MAX_DIRECTORY_MENTION_DEPTH,
+	MAX_FILE_TAG_SIZE_BYTES,
+} from '@/constants.js';
 import {getProjectRoot} from '@/services/session-cwd';
+import {getContainingWorkingRoot} from '@/services/working-directories';
 import {formatError} from '@/utils/error-formatter';
 import {walkDirectory} from '@/utils/fs/directory-walker';
+import {realResolvedPrefix} from '@/utils/fs/path-validation';
 import {estimateTokens} from '@/utils/token-calculator';
 
 interface FileContentResult {
@@ -214,20 +221,18 @@ function formatFileContent(
 	return `Path: ${filePath}${rangeText}\n\n${lines.join('\n')}`;
 }
 
-const MAX_DIRECTORY_ENTRIES = 200;
-const MAX_DIRECTORY_DEPTH = 3;
-
 async function loadDirectoryContent(
 	filePath: string,
 	absPath: string,
 ): Promise<FileContentResult> {
 	try {
-		const root = getProjectRoot();
-		const {entries, hitCap} = await walkDirectory({
+		const root = realResolvedPrefix(getContainingWorkingRoot(absPath));
+		const {entries, hitCap, isIgnored} = await walkDirectory({
 			root,
 			dirPath: absPath,
+			getContainingRoot: getContainingWorkingRoot,
 			recursive: true,
-			maxDepth: MAX_DIRECTORY_DEPTH,
+			maxDepth: MAX_DIRECTORY_MENTION_DEPTH,
 			showHiddenFiles: false,
 			showSizes: false,
 			maxEntries: MAX_DIRECTORY_ENTRIES,
@@ -240,16 +245,13 @@ async function loadDirectoryContent(
 
 		let body = '';
 		if (entries.length === 0) {
-			body = '(empty directory)';
+			body = isIgnored ? '(ignored directory)' : '(empty directory)';
 		} else {
 			body = entries
 				.map(e =>
 					e.type === 'directory' ? `${e.relativePath}/` : e.relativePath,
 				)
 				.join('\n');
-			if (hitCap) {
-				body += `\n\n[Showing first ${MAX_DIRECTORY_ENTRIES} entries up to depth ${MAX_DIRECTORY_DEPTH}]`;
-			}
 		}
 
 		const formattedContent = `Directory: ${displayPath}\n\n${body}`;

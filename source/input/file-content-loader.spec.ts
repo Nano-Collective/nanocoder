@@ -1,10 +1,12 @@
 import {createSessionContext, runInSessionContext} from '@/services/session-context';
 import {setProjectRoot, resetSessionCwd} from '@/services/session-cwd';
+import {addWorkingDirectory} from '@/services/working-directories';
 import {mkdir, rm, writeFile} from 'node:fs/promises';
+import {realpathSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
-import {MAX_FILE_TAG_SIZE_BYTES} from '@/constants.js';
+import {MAX_DIRECTORY_ENTRIES, MAX_FILE_TAG_SIZE_BYTES} from '@/constants.js';
 import {loadFileContent} from './file-content-loader.js';
 
 console.log(`\nfile-content-loader.spec.ts`);
@@ -287,13 +289,43 @@ test('respects .gitignore and .nanocoderignore in directory listings', async t =
 	await writeFile(join(ignoreTestDir, 'nanocodered.txt'), 'no');
 	await writeFile(join(ignoreTestDir, 'ignored-dir', 'hidden.txt'), 'no');
 
-	const result = await loadFileContent(ignoreTestDir);
+	await runInSessionContext(createSessionContext(ignoreTestDir), async () => {
+		const result = await loadFileContent(ignoreTestDir);
 
-	t.true(result.success);
-	t.true(result.content!.includes('keep/visible.txt'));
-	t.false(result.content!.includes('secret.secret'));
-	t.false(result.content!.includes('nanocodered.txt'));
-	t.false(result.content!.includes('ignored-dir'));
+		t.true(result.success);
+		t.true(result.content!.includes('keep/visible.txt'));
+		t.false(result.content!.includes('secret.secret'));
+		t.false(result.content!.includes('nanocodered.txt'));
+		t.false(result.content!.includes('ignored-dir'));
+
+		const ignoredResult = await loadFileContent(join(ignoreTestDir, 'ignored-dir'));
+		t.true(ignoredResult.success);
+		t.true(ignoredResult.content!.includes('(ignored directory)'));
+		t.false(ignoredResult.content!.includes('(empty directory)'));
+	});
+});
+
+test('directory mentions under an additional working root apply that root ignore rules', async t => {
+	const base = realpathSync(testDir);
+	const primary = join(base, 'multi-primary');
+	const extra = join(base, 'multi-extra');
+	await mkdir(join(primary), {recursive: true});
+	await mkdir(join(extra, 'sub'), {recursive: true});
+	await writeFile(join(extra, '.gitignore'), '*.secret\n');
+	await writeFile(join(extra, '.nanocoderignore'), 'nano.txt\n');
+	await writeFile(join(extra, 'sub', 'visible.ts'), 'export const v = 1;');
+	await writeFile(join(extra, 'sub', 'bad.secret'), 'shh');
+	await writeFile(join(extra, 'sub', 'nano.txt'), 'no');
+
+	await runInSessionContext(createSessionContext(primary), async () => {
+		addWorkingDirectory({path: extra}, true);
+		const result = await loadFileContent(join(extra, 'sub'));
+
+		t.true(result.success);
+		t.true(result.content!.includes('visible.ts'));
+		t.false(result.content!.includes('bad.secret'));
+		t.false(result.content!.includes('nano.txt'));
+	});
 });
 
 test('respects max depth limit (depth 3)', async t => {
@@ -314,10 +346,10 @@ test('respects max depth limit (depth 3)', async t => {
 	t.false(result.content!.includes('f4.txt'));
 });
 
-test('caps directory listing at 200 entries', async t => {
+test('caps directory listing at MAX_DIRECTORY_ENTRIES and sets truncated metadata', async t => {
 	const manyFilesDir = join(testDir, 'many-files');
 	await mkdir(manyFilesDir, {recursive: true});
-	for (let i = 0; i < 210; i++) {
+	for (let i = 0; i < MAX_DIRECTORY_ENTRIES + 10; i++) {
 		await writeFile(
 			join(manyFilesDir, `file_${String(i).padStart(3, '0')}.txt`),
 			'a',
@@ -327,7 +359,8 @@ test('caps directory listing at 200 entries', async t => {
 	const result = await loadFileContent(manyFilesDir);
 
 	t.true(result.success);
-	t.true(result.content!.includes('[Showing first 200 entries up to depth 3]'));
 	t.is(result.metadata.isDirectory, true);
 	t.is(result.metadata.truncated, true);
+	const bodyLines = result.content!.split('\n').slice(2);
+	t.is(bodyLines.length, MAX_DIRECTORY_ENTRIES);
 });

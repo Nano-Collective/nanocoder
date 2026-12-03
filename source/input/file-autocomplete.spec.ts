@@ -1,7 +1,9 @@
-import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
+import {createSessionContext, runInSessionContext} from '@/services/session-context';
+import {addWorkingDirectory} from '@/services/working-directories';
 import {
 	clearFileListCache,
 	getAllEntries,
@@ -256,6 +258,7 @@ test('getFileCompletions breaks score ties in favor of files', async t => {
 	// Create src/components/ (directory) and src/components.ts (file)
 	// Query "comp" prefix matches both filename/dirname, resulting in tied score 800
 	mkdirSync(join(dir, 'src', 'components'), {recursive: true});
+	writeFileSync(join(dir, 'src', 'components', 'Button.tsx'), 'export const Button = 1;');
 	writeFileSync(join(dir, 'src', 'components.ts'), 'export const comp = 1;');
 
 	const completions = await getFileCompletions('comp', dir);
@@ -265,4 +268,37 @@ test('getFileCompletions breaks score ties in favor of files', async t => {
 	t.true(compFileIdx !== -1);
 	t.true(compDirIdx !== -1);
 	t.true(compFileIdx < compDirIdx, 'file is ranked ahead of directory on score tie');
+});
+
+test('getAllEntries includes additional working directory files and directories', async t => {
+	const base = realpathSync(mkdtempSync(join(tmpdir(), 'nanocoder-autocomplete-multi-')));
+	const primary = join(base, 'primary');
+	const extra = join(base, 'extra');
+	mkdirSync(join(primary, 'src'), {recursive: true});
+	mkdirSync(join(extra, 'shared'), {recursive: true});
+	writeFileSync(join(primary, 'src', 'main.ts'), 'export const m = 1;');
+	writeFileSync(join(extra, 'shared', 'helper.ts'), 'export const h = 1;');
+	writeFileSync(join(extra, 'shared', 'ignored.ts'), 'export const i = 1;');
+	writeFileSync(join(extra, '.nanocoderignore'), 'ignored.ts\n');
+	t.teardown(() => {
+		clearFileListCache();
+		rmSync(base, {recursive: true, force: true});
+	});
+
+	await runInSessionContext(createSessionContext(primary), async () => {
+		clearFileListCache();
+		const initialEntries = await getAllEntries(primary);
+		t.false(initialEntries.some(e => e.path.includes('helper.ts')));
+
+		addWorkingDirectory({path: extra}, true);
+		const entries = await getAllEntries(primary);
+		const paths = entries.map(e => e.path);
+
+		t.true(paths.includes('src/'));
+		t.true(paths.includes('src/main.ts'));
+		t.true(paths.includes(`${extra.replace(/\\/g, '/')}/`));
+		t.true(paths.includes(`${join(extra, 'shared').replace(/\\/g, '/')}/`));
+		t.true(paths.includes(join(extra, 'shared', 'helper.ts')));
+		t.false(paths.some(p => p.endsWith('ignored.ts')));
+	});
 });

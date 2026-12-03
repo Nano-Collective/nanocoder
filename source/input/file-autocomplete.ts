@@ -64,6 +64,14 @@ export async function getAllEntries(cwd: string): Promise<ProjectEntryItem[]> {
 				entry => {
 					if (!ownsPath(entry.absolutePath)) return false;
 
+					if (root !== cwd) {
+						const rootDirPath = `${root.replace(/\\/g, '/')}/`;
+						if (!seenPaths.has(rootDirPath)) {
+							seenPaths.add(rootDirPath);
+							allEntries.push({path: rootDirPath, isDirectory: true});
+						}
+					}
+
 					const relNormalized = entry.relativePath.replace(/\\/g, '/');
 					const parts = relNormalized.split('/');
 
@@ -80,7 +88,9 @@ export async function getAllEntries(cwd: string): Promise<ProjectEntryItem[]> {
 					}
 
 					const filePath =
-						root === cwd ? relNormalized : path.resolve(root, entry.relativePath);
+						root === cwd
+							? relNormalized
+							: path.resolve(root, entry.relativePath);
 					if (!seenPaths.has(filePath)) {
 						seenPaths.add(filePath);
 						allEntries.push({path: filePath, isDirectory: false});
