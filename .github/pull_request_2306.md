@@ -6,6 +6,7 @@ Fixes named profile follow-ups reported in #2306. `nanocoder config show` now re
 - Profile MCP servers are loaded; removed active profiles fall back safely during config reload.
 - The profile docs use supported context-window keys.
 - Project trust fingerprints account for permission settings and the fingerprint version is bumped.
+- The dependency audit's vulnerable `ws` and `tar` packages are pinned to patched releases; the release-age exception is scoped to the exact `tar` version.
 
 ## Type of Change
 
@@ -35,6 +36,8 @@ Report named profile mode values against their actual profile setting in `nanoco
 - [x] Focused tests cover profile, MCP, trust, and config behavior
 
 Focused config, profile, MCP, and project-trust specs passed (155 tests). Biome check passed for the changed TypeScript files.
+
+`pnpm run test:audit`, `pnpm run test:types`, and `pnpm run build` pass after updating the vulnerable dependency versions.
 
 `pnpm run test:types` is blocked by the existing unrelated error `source/tools/read-file.tsx:148: Cannot find name 'getProjectRoot'`. Full `pnpm test:all` has not been run.
 
