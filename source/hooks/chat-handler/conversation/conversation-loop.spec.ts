@@ -4405,3 +4405,124 @@ test.serial('processAssistantResponse - records api call usage when auto-compact
 	t.is(records[0]?.totalTokens, 1100);
 	t.is(lastUsages.at(-1), null, 'lastApiUsage snapshot is cleared after compaction');
 });
+
+test.serial('an interrupt keeps the text already streamed in history', async t => {
+	const snapshots: Message[][] = [];
+	const controller = new AbortController();
+	const queued: string[] = [];
+
+	await processAssistantResponse(
+		createDefaultParams({
+			client: {
+				chat: async (
+					_messages: Message[],
+					_tools: unknown,
+					callbacks: {onToken?: (token: string) => void},
+				) => {
+					callbacks.onToken?.('Hello ');
+					callbacks.onToken?.('world');
+					controller.abort();
+					throw new Error('The operation was aborted');
+				},
+			} as never,
+			messages: [{role: 'user', content: 'Hi'}] as Message[],
+			abortController: controller,
+			setMessages: (next: Message[]) => {
+				snapshots.push(next);
+			},
+			addToChatQueue: (node: never) => {
+				queued.push(JSON.stringify(node));
+			},
+		}) as never,
+	).catch(() => {});
+
+	const last = snapshots.at(-1) ?? [];
+	t.is(last.at(-1)?.role, 'assistant', 'the partial reply is kept');
+	t.is(last.at(-1)?.content, 'Hello world');
+	t.true(
+		queued.some(entry => entry.includes('Hello world')),
+		'the partial reply is shown too',
+	);
+});
+
+test.serial('a cancel after the reply was recorded keeps its text once and the result right after the call', async t => {
+	const controller = new AbortController();
+	const snapshots: Message[][] = [];
+	const queued: string[] = [];
+	const ran: string[] = [];
+	setToolRegistryGetter(() => ({
+		write_tool: async () => {
+			ran.push('write_tool');
+			return 'written';
+		},
+	}));
+
+	const params = createDefaultParams({
+		client: {
+			getProviderConfig: () => ({config: {}}),
+			chat: async (
+				_messages: Message[],
+				_tools: unknown,
+				callbacks: {onToken?: (token: string) => void},
+			): Promise<LLMChatResponse> => {
+				callbacks.onToken?.('Checking ');
+				callbacks.onToken?.('the build');
+				// Escape lands after the provider returned but before the tool
+				// runs: the turn is recorded, then the loop unwinds.
+				controller.abort();
+				return {
+					choices: [
+						{
+							message: {
+								role: 'assistant',
+								content: 'Checking the build',
+								tool_calls: [
+									{id: 'call_write', function: {name: 'write_tool', arguments: '{}'}},
+								],
+							},
+						},
+					],
+					toolsDisabled: false,
+				};
+			},
+		} as never,
+		toolManager: createMockToolManager({
+			tools: ['write_tool'],
+			needsApproval: false,
+		}),
+		developmentMode: 'yolo' as const,
+		abortController: controller,
+		setMessages: (msgs: Message[]) => snapshots.push(msgs),
+		addToChatQueue: (node: never) => queued.push(JSON.stringify(node)),
+	});
+
+	try {
+		await t.throwsAsync(processAssistantResponse(params), {
+			message: 'Operation was cancelled',
+		});
+	} finally {
+		setToolRegistryGetter(() => ({}));
+	}
+
+	t.deepEqual(ran, [], 'the cancelled tool must not run');
+	const latest = snapshots.at(-1) ?? [];
+	const assistantIndex = latest.findIndex(
+		m => m.role === 'assistant' && m.content === 'Checking the build',
+	);
+	t.true(assistantIndex >= 0, 'the reply is in history');
+	t.is(
+		latest.filter(
+			m => m.role === 'assistant' && String(m.content).includes('Checking the build'),
+		).length,
+		1,
+		'the text is kept once',
+	);
+	const next = latest[assistantIndex + 1];
+	t.is(next?.role, 'tool', 'the cancellation result follows its call');
+	t.is(next?.tool_call_id, 'call_write');
+	t.is(
+		queued.filter(entry => entry.includes('Checking the build')).length,
+		1,
+		'the text is shown once',
+	);
+});

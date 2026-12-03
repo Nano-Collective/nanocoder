@@ -180,7 +180,7 @@ export async function runPlainConversation(
 		// --plain / headless runs don't lose the ledger.
 		try {
 			const {finalizeStatsForExit} = await import('@/stats/record');
-			finalizeStatsForExit();
+			await finalizeStatsForExit();
 		} catch {
 			// Stats must never fail the plain loop.
 		}
@@ -293,6 +293,10 @@ async function runPlainConversationBody(
 				cacheReadTokens: cacheReadTokens ?? undefined,
 				cacheWriteTokens: cacheWriteTokens ?? undefined,
 				baseURL: client.getProviderConfig().config.baseURL,
+				pricingOverride:
+					client.getProviderConfig().pricing?.[
+						options.model ?? client.getCurrentModel()
+					],
 			});
 		} catch {
 			// Stats must never fail the plain loop.
