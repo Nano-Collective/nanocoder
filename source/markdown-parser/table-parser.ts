@@ -42,23 +42,37 @@ export function parseMarkdownTable(
 	const isSeparator = separatorRow?.every(cell => /^:?-+:?$/.test(cell));
 	if (!isSeparator || rows.length < 3) return tableText;
 
-	// Only strip real HTML tags (not TypeScript generics like Promise<Config> or comparisons like a < b > c)
-	const htmlTagRegex =
-		/<\/?(?:br|b|i|em|strong|code|kbd|sub|sup|span|a|p|div|u|s|del|ins|mark|small|pre|tt|var|samp)(?:\s[^>]*)?\/?>/gi;
+	// Only strip real HTML tags (not TypeScript generics like Promise<Config>, Foo<A>, or comparisons like a < b > c)
+	const multiLetterHtmlTagRegex =
+		/<\/?(?:br|em|strong|code|kbd|sub|sup|span|div|del|ins|mark|small|pre|tt|var|samp)(?:\s[^>]*)?\/?>/gi;
+	const singleLetterHtmlTagRegex = /<\/?(?:b|i|a|p|u|s)(?:\s[^>]*)?\/?>/g;
 
 	// Helper to clean cell content - preserve inline code spans verbatim, strip HTML/markdown outside them
 	const cleanCell = (text: string): string => {
-		const codeSpans: string[] = [];
-		const withPlaceholders = text.replace(/`([^`]+)`/g, (_match, code: string) => {
-			const idx = codeSpans.length;
-			codeSpans.push(code);
-			return `\u0000CODE${idx}\u0000`;
-		});
+		let ns = 0;
+		let codePrefix = `__NANOCODER_TBL_CODE_${ns}_`;
+		while (text.includes(codePrefix)) {
+			ns++;
+			codePrefix = `__NANOCODER_TBL_CODE_${ns}_`;
+		}
 
-		let result = withPlaceholders.replace(htmlTagRegex, '');
+		const codeSpans: string[] = [];
+		const withPlaceholders = text.replace(
+			/`([^`]+)`/g,
+			(_match, code: string) => {
+				const idx = codeSpans.length;
+				codeSpans.push(code);
+				return `${codePrefix}${idx}__`;
+			},
+		);
+
+		let result = withPlaceholders
+			.replace(multiLetterHtmlTagRegex, '')
+			.replace(singleLetterHtmlTagRegex, '');
 		result = stripMarkdown(result);
+		const placeholderRegex = new RegExp(`${codePrefix}(\\d+)__`, 'g');
 		result = result.replace(
-			/\u0000CODE(\d+)\u0000/g,
+			placeholderRegex,
 			(_match, idx: string) => codeSpans[Number(idx)] ?? '',
 		);
 		return result.trim();

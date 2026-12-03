@@ -235,12 +235,16 @@ test('parseMarkdownTable preserves generic types and angle-bracket comparisons i
 |---|---|
 | \`load()\` | \`Promise<Config>\` |
 | \`keys()\` | \`Map<string, number>\` |
+| fn | Promise<Config> |
+| single | Foo<A> |
 | \`cmp(a, b)\` | a < b > c |`;
 	const result = parseMarkdownTable(table, mockColors, 100);
 	t.deepEqual(getRenderedCells(result), [
 		['Function', 'Returns'],
 		['load()', 'Promise<Config>'],
 		['keys()', 'Map<string, number>'],
+		['fn', 'Promise<Config>'],
+		['single', 'Foo<A>'],
 		['cmp(a, b)', 'a < b > c'],
 	]);
 });
