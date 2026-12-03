@@ -24,6 +24,12 @@ Welcome to Nanocoder! This section covers everything you need to install, config
 
 3. **Configure** a provider when prompted, or run `/settings providers` for the interactive wizard.
 
+### First-run provider detection
+
+On the first interactive setup, Nanocoder checks for local model servers on loopback ports 11434, 1234, and 8080. It also checks whether `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or `GROQ_API_KEY` is set in the launch environment.
+
+Apply the detected providers to your user config or the current project, or choose **Configure manually**. First-run setup filters out known embedding and reranking models and skips local servers with no models left. Hosted providers use the template's default models. Setup detects API keys by their environment variables and saves references to those variables. The keys are unverified, so keep valid values in the environment when you launch Nanocoder.
+
 ## CLI Options
 
 Nanocoder supports standard CLI arguments for quick information and help:
