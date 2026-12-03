@@ -134,6 +134,21 @@ test.serial('a rename before the first save names the new session', async t => {
 	view.unmount();
 });
 
+test.serial('a rename discarded by /clear does not name the next conversation', async t => {
+	const view = renderHook([]);
+	await wait(50);
+	view.hook.renameSession('Stale name');
+	view.hook.discardPendingRename();
+	view.setMessages([{role: 'user', content: 'add a search box'}]);
+
+	const saved = await sessionTitled('add a search box');
+	t.is(saved?.title, 'add a search box');
+	t.falsy(saved?.titleManuallySet);
+	const titles = (await sessionManager.listSessions()).map(s => s.title);
+	t.false(titles.includes('Stale name'));
+	view.unmount();
+});
+
 test.serial('a pending rename is dropped when another session is resumed', async t => {
 	const view = renderHook([]);
 	await wait(50);

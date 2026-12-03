@@ -569,7 +569,7 @@ export default function App({
 	}, [effectiveVscodeEnabled, appState.addToChatQueue, logger]);
 
 	// Setup session autosave
-	const {isSaving, renameSession} = useSessionAutosave({
+	const {isSaving, renameSession, discardPendingRename} = useSessionAutosave({
 		messages: appState.messages,
 		currentProvider: appState.currentProvider,
 		currentModel: appState.currentModel,
@@ -590,7 +590,8 @@ export default function App({
 	const handleResetSessionState = React.useCallback(() => {
 		setSessionName('');
 		setApiCallHistory([]);
-	}, [setSessionName, setApiCallHistory]);
+		discardPendingRename();
+	}, [setSessionName, setApiCallHistory, discardPendingRename]);
 
 	// Setup app handlers
 	const appHandlers = useAppHandlers({
