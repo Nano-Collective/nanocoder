@@ -1,3 +1,4 @@
+import type {TimelineManager} from '@/services/timeline-manager';
 import {
 	fileMutationPaths,
 	isFileMutatingTool,
@@ -7,7 +8,6 @@ import type {Message, ToolCall} from '@/types/core';
 import type {TimelineEntryMeta} from '@/types/timeline';
 import {formatError} from '@/utils/error-formatter';
 import {notifyWarning} from '@/utils/message-queue-core';
-import type {AcpSession} from './acp-session';
 
 /**
  * Tools that are not read-only but touch no workspace file, so there is
@@ -94,11 +94,21 @@ export type TimelineCaptureContext =
 	| DirectCaptureContext
 	| null;
 
+/**
+ * The parts of a session a capture needs. The ACP session qualifies, and so
+ * does the bare `{timeline}` the TUI passes: the timeline is the only state
+ * the capture reads.
+ */
+export interface TimelineCaptureSource {
+	timeline: TimelineManager;
+}
+
 export async function beginTimelineCapture(
-	session: AcpSession,
+	session: TimelineCaptureSource,
 	toolManager: ToolManager,
 	toolCall: ToolCall,
-	messages: Message[],
+	/** Messages to locate the tool call in, or the index directly. */
+	messagesOrIndex: Message[] | number,
 	title: string,
 	turnId?: string,
 ): Promise<TimelineCaptureContext> {
@@ -113,7 +123,10 @@ export async function beginTimelineCapture(
 		return null;
 	}
 
-	const truncateToMessageIndex = assistantToolCallIndex(messages);
+	const truncateToMessageIndex =
+		typeof messagesOrIndex === 'number'
+			? messagesOrIndex
+			: assistantToolCallIndex(messagesOrIndex);
 	const meta = {
 		toolCallId: toolCall.id,
 		toolName,
@@ -161,7 +174,7 @@ export async function beginTimelineCapture(
 }
 
 export async function finishTimelineCapture(
-	session: AcpSession,
+	session: TimelineCaptureSource,
 	context: TimelineCaptureContext,
 ): Promise<TimelineEntryMeta | null> {
 	if (!context || context.mode !== 'opaque') {
@@ -173,19 +186,48 @@ export async function finishTimelineCapture(
 		if (after.truncated || !after.available) {
 			return null;
 		}
+
+		const dirtyBefore = new Set<string>();
+		const newlyDirty: string[] = [];
 		for (const filePath of after.files) {
 			const relative = session.timeline.toRelativePath(filePath);
-			if (!relative || context.beforeKeys.has(relative)) {
+			if (!relative) {
 				continue;
 			}
-			// Clean before the call, dirty after it, so HEAD is the before-image.
+			if (context.beforeKeys.has(relative)) {
+				dirtyBefore.add(relative);
+			} else {
+				newlyDirty.push(relative);
+			}
+		}
+
+		// A file that was already dirty before the call is only the tool's
+		// doing if its bytes moved during the call. Without this, a user edit
+		// made between the command finishing and `/rewind` is snapshotted with
+		// its pre-command content and the later edit is silently lost.
+		if (dirtyBefore.size > 0) {
+			const now = await session.timeline.snapshotPaths([...dirtyBefore]);
+			for (const relative of dirtyBefore) {
+				if (
+					now.has(relative) &&
+					now.get(relative) === context.files.get(relative)
+				) {
+					context.files.delete(relative);
+				}
+			}
+		}
+
+		for (const relative of newlyDirty) {
+			// Clean before the call, dirty after it. HEAD is the before-image
+			// only if the path was already tracked; a path absent from HEAD is
+			// either the tool's new file or one the user created while the call
+			// ran, and the two cannot be told apart. Recording it as created
+			// would delete a user's file on revert, so leave it alone.
 			const head = session.timeline.readHeadSnapshot(relative);
-			if (head.kind === 'binary') {
-				// Recording it as created would make revert delete a tracked
-				// file the tool only edited.
+			if (head.kind !== 'text') {
 				continue;
 			}
-			context.files.set(relative, head.kind === 'text' ? head.content : null);
+			context.files.set(relative, head.content);
 		}
 
 		return await session.timeline.capture({
