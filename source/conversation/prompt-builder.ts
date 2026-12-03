@@ -104,13 +104,6 @@ const cachedOverrideFile = defineSessionValue<{
 	content: string | null;
 }>();
 
-/** Drop this session's prompt input snapshots. For testing. */
-export function resetPromptInputCache(): void {
-	cachedPromptDate.reset();
-	cachedAgentsMd.reset();
-	cachedOverrideFile.reset();
-}
-
 /**
  * The date the prompt reports, frozen for the session under `promptLanes`.
  *
@@ -205,7 +198,10 @@ function agentsMdSection(): string {
 }
 
 function readAgentsMdSection(projectRoot: string): string {
-	const agentsPath = join(projectRoot, 'AGENTS.md');
+	// nosemgrep: projectRoot is getProjectRoot(), not user input, and the
+	// filename is a constant. The rule only fires because the root arrives as
+	// a parameter here rather than being read inside this function.
+	const agentsPath = join(projectRoot, 'AGENTS.md'); // nosemgrep
 	if (!existsSync(agentsPath)) return '';
 	try {
 		const raw = readFileSync(agentsPath, 'utf-8');
