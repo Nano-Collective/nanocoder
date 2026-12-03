@@ -31,42 +31,54 @@ function containsIndex(ranges: Range[], index: number): boolean {
 }
 
 /**
- * Where the reasoning blocks in `content` are. A `<think>` paired with a
- * closing tag is a block wherever it appears. An opener with no closing tag
- * only counts when it starts a line: a reply that merely mentions the tag in
- * prose keeps its text instead of being cut off at the mention.
+ * Where the reasoning blocks in `content` are.
  *
- * A second opener before the closing tag means the earlier one was a mention,
- * so the pair starts at the later opener and the mention is not swallowed with
- * the real block.
+ * A closer ends the block that has been open longest, so a reasoning block
+ * that mentions the tag again stays one block instead of ending at the
+ * mention. Only when the oldest opener is mid-sentence does the closer bind to
+ * the latest opener, keeping a prose mention from swallowing the real block
+ * that follows it.
+ *
+ * An opener left with no closing tag suppresses the rest of the reply. A
+ * cut-off stream looks exactly like an inline mention, and running a call out
+ * of unfinished reasoning is worse than dropping prose that mentions the tag.
  */
 function findThinkBlocks(content: string): Range[] {
 	const blocks: Range[] = [];
 	const token = /<\/?think>/gi;
-	let opener: number | null = null;
+	// Openers not yet closed, oldest first.
+	const openers: number[] = [];
 	let match: RegExpExecArray | null;
 	while ((match = token.exec(content)) !== null) {
 		if (!match[0].startsWith('</')) {
-			opener = match.index;
+			openers.push(match.index);
 			continue;
 		}
-		if (opener === null) continue;
-		blocks.push([opener, token.lastIndex]);
-		opener = null;
-	}
-	if (opener !== null) {
-		const lineStart = content.lastIndexOf('\n', opener) + 1;
-		if (/^[ \t]*$/.test(content.slice(lineStart, opener))) {
-			blocks.push([opener, content.length]);
+		if (openers.length === 0) continue;
+		const bottom = openers[0] as number;
+		const lineStart = content.lastIndexOf('\n', bottom) + 1;
+		if (/^[ \t]*$/.test(content.slice(lineStart, bottom))) {
+			// A block that starts a line owns every opener inside it.
+			blocks.push([bottom, token.lastIndex]);
+			openers.length = 0;
+			continue;
 		}
+		// Mid-sentence: bind the closer to the latest opener, so a mention in
+		// prose does not swallow the block that follows it.
+		const opener = openers.pop() as number;
+		blocks.push([opener, token.lastIndex]);
+	}
+	if (openers.length > 0) {
+		// Unclosed openers suppress everything after the first one.
+		blocks.push([openers[0] as number, content.length]);
 	}
 	return blocks;
 }
 
 /**
  * Strip `<think>` tags from content (some models output thinking that
- * shouldn't be shown). Complete pairs are reasoning wherever they appear; a
- * lone inline mention is prose and stays.
+ * shouldn't be shown). Complete pairs are reasoning wherever they appear, and
+ * an opener with no closing tag suppresses the rest of the reply.
  */
 export function stripThinkTags(content: string): string {
 	const blocks = findThinkBlocks(content);

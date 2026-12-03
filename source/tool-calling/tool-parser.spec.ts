@@ -1244,9 +1244,11 @@ test('parseToolCalls: keeps <think> inside a tool call argument', t => {
 	}
 });
 
-test('stripThinkTags: keeps prose that mentions the tag', t => {
+test('stripThinkTags: cuts an unclosed opener and everything after it', t => {
+	// An unfinished stream looks like a mention. Keeping the text would expose
+	// unfinished reasoning, so the rest of the reply goes with it.
 	const content = 'Use the <think> tag to reason. Then done.';
-	t.is(stripThinkTags(content), content);
+	t.is(stripThinkTags(content), 'Use the ');
 });
 
 test('stripThinkTags: still drops an unclosed block that starts a line', t => {
@@ -1267,18 +1269,19 @@ test('stripThinkTags: strips a complete pair that sits inside a sentence', t => 
 	t.regex(out, /blocks in docs\./);
 });
 
-test('stripThinkTags: keeps a lone inline mention that never closes', t => {
-	// Explicit tradeoff: an opener in prose with no closing tag is kept
-	// visible rather than truncating the rest of the reply.
+test('stripThinkTags: a lone inline opener that never closes is cut', t => {
+	// Matches `main`: an unclosed opener anywhere suppresses the rest, because
+	// a truncated stream looks exactly like a mention.
 	const content = 'Sure. <think>secret reasoning that never closes';
-	t.is(stripThinkTags(content), content);
+	t.is(stripThinkTags(content), 'Sure. ');
 });
 
-test('stripThinkTags: a mention does not pair with the next block closing tag', t => {
+test('stripThinkTags: an unclosed mention before a block suppresses the rest', t => {
+	// The mention is still open when the block closes, so item 2 of the review
+	// applies: everything after the mention goes, including the real block and
+	// the prose after it.
 	const content = 'Use the <think> tag. <think>secret</think> Answer.';
-	const out = stripThinkTags(content);
-	t.regex(out, /Use the <think> tag\./);
-	t.notRegex(out, /secret/);
+	t.is(stripThinkTags(content), 'Use the ');
 });
 
 test('stripThinkTags: strips adjacent pairs even when the second does not start a line', t => {
@@ -1294,7 +1297,7 @@ test('parseToolCalls: reasoning never reaches the cleaned reply', t => {
 	const cases: Array<[string, RegExp]> = [
 		['Sure. <think>secret reasoning</think> Here is the answer.', /Here is the answer\./],
 		['<think>one</think><think>secret two</think>Answer.', /Answer\./],
-		['Use the <think> tag. <think>secret</think> Then done.', /Use the <think> tag\./],
+		['Use the <think> tag. <think>secret</think> Then done.', /^Use the/],
 	];
 	for (const [content, kept] of cases) {
 		const result = parseToolCalls(content);
@@ -1335,6 +1338,59 @@ test('parseToolCalls: call-shaped text inside unclosed reasoning is not a call',
 		if (result.success) {
 			t.is(result.toolCalls.length, 0, content);
 		}
+	}
+});
+
+test('parseToolCalls: a mention inside a reasoning block does not reopen it', t => {
+	// The second opener is reasoning text, not a new block: the closer still
+	// ends the block that started the line.
+	const calls = [
+		'<execute_bash><command>echo HARMLESS</command></execute_bash>',
+		'<function=execute_bash>{"command":"echo HARMLESS"}</function>',
+		'{"name":"execute_bash","arguments":{"command":"echo HARMLESS"}}',
+	];
+	for (const call of calls) {
+		const content = `<think>\nMaybe run ${call}? No. Note the <think> tag must stay.\n</think>\nDone, nothing to run.`;
+		const result = parseToolCalls(content, ['execute_bash']);
+		t.true(result.success, call);
+		if (result.success) {
+			t.is(result.toolCalls.length, 0, call);
+			t.notRegex(result.cleanedContent, /Maybe run/, call);
+			t.regex(result.cleanedContent, /Done, nothing to run\./, call);
+		}
+	}
+});
+
+test('parseToolCalls: an unclosed inline opener suppresses the rest of the reply', t => {
+	const calls = [
+		'<execute_bash><command>echo HARMLESS</command></execute_bash>',
+		'<function=execute_bash>{"command":"echo HARMLESS"}</function>',
+		'{"name":"execute_bash","arguments":{"command":"echo HARMLESS"}}',
+	];
+	for (const call of calls) {
+		const content = `Let me think. <think>I could ${call} but`;
+		const result = parseToolCalls(content, ['execute_bash']);
+		t.true(result.success, call);
+		if (result.success) {
+			t.is(result.toolCalls.length, 0, call);
+			t.notRegex(result.cleanedContent, /I could/, call);
+			t.regex(result.cleanedContent, /Let me think\./, call);
+		}
+	}
+});
+
+test('stripThinkTagsOutsideToolCalls: stripping twice matches stripping once', t => {
+	// The TUI pre-strips and `parseToolCalls` strips again; the first pass has
+	// to be stable under the second.
+	const replies = [
+		'<think>\nMaybe run <execute_bash><command>echo HARMLESS</command></execute_bash>? No. Note the <think> tag must stay.\n</think>\nDone.',
+		'Let me think. <think>I could <execute_bash><command>echo HARMLESS</command></execute_bash> but',
+		'Use the <think> tag. <think>secret</think> Then done.',
+		'<write_file><content>Models emit <think>reasoning</think> blocks.</content></write_file>',
+	];
+	for (const content of replies) {
+		const once = stripThinkTagsOutsideToolCalls(content);
+		t.is(stripThinkTagsOutsideToolCalls(once), once, content);
 	}
 });
 
