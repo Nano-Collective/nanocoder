@@ -103,6 +103,72 @@ test.serial('a record from another fingerprint version needs re-approval', t => 
 	t.is(statusJson().status, 'needs-re-approval');
 });
 
+const savePreferences = (preferences: unknown) => {
+	writeFileSync(
+		join(configDir, 'nanocoder-preferences.json'),
+		JSON.stringify(preferences),
+	);
+	resetPreferencesCache();
+};
+const listed = () =>
+	JSON.parse(runTrustCli(['--list', '--json']).output).trustedDirectories.map(
+		(entry: {path: string}) => entry.path,
+	);
+
+test.serial('--list shows the trusted folders and reads only the global file', t => {
+	savePreferences({});
+	t.deepEqual(JSON.parse(runTrustCli(['--list', '--json']).output), {
+		trustedDirectories: [],
+	});
+	t.is(runTrustCli(['--list']).output, 'No folders are trusted.');
+
+	// A hand-edited entry with no path is skipped, a bare path is listed, and a
+	// preferences file in the folder cannot add to the list.
+	savePreferences({
+		trustedDirectories: [
+			'/bare/path',
+			{fingerprint: 'no path'},
+			{path: project, fingerprint: 'x'},
+		],
+	});
+	writeFileSync(
+		join(project, 'nanocoder-preferences.json'),
+		JSON.stringify({trustedDirectories: ['/from-project']}),
+	);
+	t.teardown(() => rmSync(join(project, 'nanocoder-preferences.json')));
+	t.deepEqual(listed(), ['/bare/path', project]);
+	t.is(runTrustCli(['--list']).output, `/bare/path\n${project}`);
+});
+
+test.serial('--revoke removes this folder only, and the folder is asked about again', t => {
+	savePreferences({trustedDirectories: ['/elsewhere']});
+	t.is(runTrustCli(['--grant', describeProjectTrust(project).fingerprint]).exitCode, 0);
+	t.is(statusJson().status, 'trusted');
+
+	const result = runTrustCli(['--revoke']);
+	t.is(result.exitCode, 0);
+	t.is(result.output, `Removed trust for ${project}.`);
+	t.is(statusJson().status, 'not-trusted');
+	t.deepEqual(listed(), ['/elsewhere']);
+
+	const again = runTrustCli(['--revoke']);
+	t.is(again.exitCode, 0);
+	t.is(again.output, `No trust was saved for ${project}.`);
+	t.deepEqual(listed(), ['/elsewhere']);
+});
+
+test.serial('--revoke <path> removes a folder that no longer exists', t => {
+	const gone = join(tmpdir(), 'nanocoder-trust-cli-deleted-folder');
+	savePreferences({
+		trustedDirectories: [
+			{path: gone, fingerprint: 'x'},
+			{path: project, fingerprint: 'y'},
+		],
+	});
+	t.is(runTrustCli(['--revoke', gone]).exitCode, 0);
+	t.deepEqual(listed(), [project]);
+});
+
 test("does not load the folder's .env into the environment", t => {
 	const folder = mkdtempSync(join(tmpdir(), 'nanocoder-trust-cli-env-'));
 	t.teardown(() => rmSync(folder, {recursive: true, force: true}));
@@ -277,6 +343,11 @@ test('rejects unknown or incomplete arguments and prints usage for none', t => {
 		['--status', '--json', 'extra'],
 		['--status', '--json', '--json'],
 		['--grant', 'abc', '--json'],
+		['--list', 'extra'],
+		['--list', '--json', '--json'],
+		['--list', '--status'],
+		['--revoke', 'a', 'b'],
+		['--revoke', '--json'],
 	]) {
 		const result = runTrustCli(args);
 		t.is(result.exitCode, 1);
