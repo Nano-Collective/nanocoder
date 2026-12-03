@@ -548,7 +548,7 @@ test('usage command shows Estimated Cost for a priced model', async t => {
 
 	const output = lastFrame();
 	t.truthy(output);
-	t.regex(output!, /Estimated Cost/);
+	 t.regex(output!, /Cost/);
 	t.regex(output!, /\$/);
 });
 
@@ -561,9 +561,9 @@ test('usage command shows placeholder for a model without pricing', async t => {
 
 	const output = lastFrame();
 	t.truthy(output);
-	t.regex(output!, /Estimated Cost/);
-	t.regex(output!, /Current Context:.*—/);
-	t.regex(output!, /Cumulative Session:.*—/);
+	t.regex(output!, /Cost/);
+	t.regex(output!, /Current Context \(estimated\):.*—/);
+	t.regex(output!, /Cumulative Session \(estimated\):.*—/);
 });
 
 test('usage command shows per-provider breakdown for multi-provider history', async t => {
@@ -639,7 +639,7 @@ test('an unpriced call does not hide the cost of the priced calls (#2390)', asyn
 			apiCallHistory: [pricedCall, unpricedCall('my-proxy')],
 		})) as React.ReactElement,
 	);
-	t.regex(lastFrame()!, /Cumulative Session:.*\$/);
+	t.regex(lastFrame()!, /Cumulative Session.*\$/);
 	t.regex(lastFrame()!, /my-proxy:.*—/);
 });
 
@@ -671,6 +671,19 @@ test('a session of only unpriced hosted calls shows "—", not $0.00 (#2390)', a
 		unpricedCall('other-proxy'),
 	]);
 	t.true(Number.isNaN(cost.cumulativeSession));
+});
+
+test('configured history pricing prices custom and local model calls', async t => {
+	const custom: ApiCallRecord = {
+		...unpricedCall('gateway'),
+		pricingOverride: {input: 2, output: 4},
+	};
+	const localConfigured: ApiCallRecord = {
+		...localCall('ollama'),
+		pricingOverride: {input: 1, output: 3},
+	};
+	const cost = await sessionCost([custom, localConfigured]);
+	t.true(Math.abs(cost.cumulativeSession - 0.0037) < 1e-12);
 });
 
 // Review of #2442: the totals come from the history, whatever the active model is.
@@ -713,7 +726,7 @@ test('switching to an unpriced model keeps the session total and breakdown (#244
 	t.true(after.cost.cumulativeSession > 0);
 	t.is(after.cost.cumulativeSession, before.cost.cumulativeSession);
 	t.deepEqual({...after.cost.perProvider}, {...before.cost.perProvider});
-	t.regex(after.frame, /Cumulative Session:.*\$/);
+	t.regex(after.frame, /Cumulative Session.*\$/);
 	t.regex(after.frame, /azure:.*\$/);
 });
 
@@ -737,14 +750,14 @@ test('a free local call beside an unpriced hosted call keeps the total at "—" 
 	t.true(Number.isNaN(cost.cumulativeSession));
 	t.is(cost.perProvider?.ollama, 0);
 	t.true(Number.isNaN(cost.perProvider?.['my-proxy']));
-	t.regex(frame, /Cumulative Session:.*—/);
+	t.regex(frame, /Cumulative Session.*—/);
 });
 
 test('a session of only local calls still costs $0.00 (#2442)', async t => {
 	const {cost, frame} = await costWith([localCall('ollama'), localCall('ollama')]);
 	t.is(cost.cumulativeSession, 0);
 	t.false(cost.sessionPartial);
-	t.regex(frame, /Cumulative Session:.*\$0\.0+(?!\d)/);
+	t.regex(frame, /Cumulative Session.*\$0\.0+(?!\d)/);
 	t.notRegex(frame, /excludes unpriced calls/);
 });
 
@@ -756,7 +769,7 @@ test('a total that leaves out unpriced calls says so (#2442)', async t => {
 	]);
 	t.true(cost.sessionPartial);
 	t.deepEqual(cost.partialProviders, ['openai']);
-	t.regex(frame, /Cumulative Session:.*\$[\d.]+ \(excludes unpriced calls\)/);
+	t.regex(frame, /Cumulative Session.*\$[\d.]+ \(excludes unpriced calls\)/);
 	t.regex(frame, /openai:.*\$[\d.]+ \(excludes unpriced calls\)/);
 	t.regex(frame, /my-proxy:.*—/);
 	t.notRegex(frame, /my-proxy:.*excludes/);
@@ -852,7 +865,7 @@ test('usage command keeps token display unchanged when pricing is missing', asyn
 
 	const output = lastFrame();
 	t.truthy(output);
-	t.regex(output!, /Estimated Cost/);
+	t.regex(output!, /Cost/);
 	t.regex(output!, /—/);
 	t.regex(output!, /Context Usage/);
 	t.regex(output!, /Overall Usage/);
@@ -880,8 +893,8 @@ test('usage command computes cost from totalTokens-only history entries', async 
 
 	const output = lastFrame();
 	t.truthy(output);
-	t.regex(output!, /Cumulative Session:.*\$/);
-	t.notRegex(output!, /Cumulative Session:.*—/);
+	t.regex(output!, /Cumulative Session \(estimated\):.*\$/);
+	t.notRegex(output!, /Cumulative Session \(estimated\):.*—/);
 });
 
 test('usage command computes cost from partial inputTokens-only history entries', async t => {
@@ -903,6 +916,6 @@ test('usage command computes cost from partial inputTokens-only history entries'
 
 	const output = lastFrame();
 	t.truthy(output);
-	t.regex(output!, /Cumulative Session:.*\$/);
-	t.notRegex(output!, /Cumulative Session:.*—/);
+	t.regex(output!, /Cumulative Session \(estimated\):.*\$/);
+	t.notRegex(output!, /Cumulative Session \(estimated\):.*—/);
 });

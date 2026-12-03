@@ -2,6 +2,7 @@ import type {
 	ApiCallRecord,
 	ApiUsageSnapshot,
 	DevelopmentMode,
+	ImageAttachment,
 	Message,
 } from '@/types/core';
 
@@ -131,7 +132,11 @@ export interface CommandContext {
 	/** Record an out-of-band API call so /usage and stats stay honest. */
 	onApiCallComplete?: (record: ApiCallRecord) => void;
 	/** Send a prompt to the model as a new chat turn. */
-	submitChatMessage: (message: string, displayValue?: string) => Promise<void>;
+	submitChatMessage: (
+		message: string,
+		displayValue?: string,
+		options?: {images?: ImageAttachment[]; replaceFrom?: number},
+	) => Promise<void>;
 }
 
 /**

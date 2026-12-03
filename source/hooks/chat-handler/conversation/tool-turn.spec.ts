@@ -101,6 +101,7 @@ test.serial(
 		const toolManager = {
 			getToolEntry: (name: string) => registry.getEntry(name),
 			getToolFormatter: () => undefined,
+			getToolValidator: () => undefined,
 			getStreamingFormatter: () => undefined,
 			isReadOnly: () => false,
 			hasTool: (name: string) => registry.hasTool(name),

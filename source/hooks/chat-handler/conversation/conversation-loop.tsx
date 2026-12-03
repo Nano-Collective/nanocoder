@@ -16,7 +16,7 @@ import {infoMsg} from '@/components/message-factory';
 import {displayCompactCountsSummary} from '@/components/tool-result-display';
 import {getAppConfig, getRetryLimits} from '@/config/index';
 import {getShowUsageFooter} from '@/config/preferences';
-import {MAX_COMPACT_RETRIES} from '@/constants';
+import {COMPACTION_RETRY_NOTICE, MAX_COMPACT_RETRIES} from '@/constants';
 import {compressionBackup} from '@/conversation/compaction/compression-backup';
 import {compressMessages} from '@/conversation/compaction/message-compression';
 import {buildCompletionNote} from '@/conversation/completion-note';
@@ -48,6 +48,11 @@ import type {
 import {buildResponseUsageBounded} from '@/usage/response-usage';
 import {generateKey} from '@/utils/key-generator';
 import {estimateTokens} from '@/utils/token-calculator';
+import {
+	EMPTY_TURN_NUDGE,
+	REASONING_ONLY_NUDGE,
+	TOOL_RESULTS_NUDGE,
+} from '../utils/headless-retry-guards';
 import {filterValidToolCalls} from '../utils/tool-filters';
 import {
 	type ArchitectCheckpointState,
@@ -308,6 +313,11 @@ export const processAssistantResponse = async (
 	let turnUsage: LLMChatResponse['usage'];
 	let rejectedToolCalls: ToolCall[] = [];
 	let recordedToolCalls: ToolCall[] = [];
+	// Whether this turn's assistant message is already in history. A cancel
+	// that lands after the reply was recorded must not add the streamed text
+	// again: history already holds it, and a second message would split the
+	// tool call from its result.
+	let turnRecorded = false;
 
 	// Per-run state.
 	let compactRetryCount = 0;
@@ -442,6 +452,7 @@ export const processAssistantResponse = async (
 				turnUsage = undefined;
 				rejectedToolCalls = [];
 				recordedToolCalls = [];
+				turnRecorded = false;
 
 				// Use streaming with callbacks
 				setIsGenerating(true);
@@ -516,6 +527,7 @@ export const processAssistantResponse = async (
 						cacheReadTokens: usage.cacheReadTokens,
 						cacheWriteTokens: usage.cacheWriteTokens,
 						baseURL: client.getProviderConfig().config.baseURL,
+						pricingOverride: client.getProviderConfig().pricing?.[currentModel],
 						timestamp: Date.now(),
 					});
 				}
@@ -590,6 +602,8 @@ export const processAssistantResponse = async (
 					const responseUsage = showUsageFooter
 						? await buildResponseUsageBounded(turnUsage, currentModel, {
 								baseURL: client.getProviderConfig().config.baseURL,
+								pricingOverride:
+									client.getProviderConfig().pricing?.[currentModel],
 							})
 						: undefined;
 					addToChatQueue(
@@ -620,6 +634,7 @@ export const processAssistantResponse = async (
 				model: currentModel,
 			}),
 			onTurnRecorded: ({assistantMessage, compacted}) => {
+				turnRecorded = assistantMessage !== undefined;
 				if (assistantMessage) {
 					conversationStateManager.current.updateAssistantMessage(
 						assistantMessage,
@@ -690,12 +705,12 @@ export const processAssistantResponse = async (
 			emptyTurnNudge: currentHistory => {
 				const lastMessage = currentHistory[currentHistory.length - 1];
 				if (fullReasoning && fullReasoning.trim()) {
-					return 'You produced reasoning but no final response. Please provide your answer based on your reasoning above.';
+					return REASONING_ONLY_NUDGE;
 				}
 				if (lastMessage?.role === 'tool') {
-					return 'Please provide a summary or response based on the tool results above.';
+					return TOOL_RESULTS_NUDGE;
 				}
-				return 'Please continue with the task.';
+				return EMPTY_TURN_NUDGE;
 			},
 			onEmptyRetry: async (attempt, nudge) => {
 				// Coalesce auto-nudge notices into a single live counter that
@@ -762,8 +777,7 @@ export const processAssistantResponse = async (
 
 					const retryNudge: Message = {
 						role: 'user',
-						content:
-							'Context has been compacted. Please continue with the task.',
+						content: COMPACTION_RETRY_NOTICE,
 					};
 					const retryBuilder = new MessageBuilder(compressedUser);
 					retryBuilder.addMessage(retryNudge);
@@ -847,7 +861,25 @@ export const processAssistantResponse = async (
 			onConversationComplete?.();
 			return;
 		}
-		case 'aborted':
+		case 'aborted': {
+			// Keep what the model had already streamed. After an interrupt the
+			// user needs to read it back, and the next request needs it in
+			// history so the model knows what it had said. This runs before the
+			// error unwinds: a real Esc surfaces as an abort *error* from the
+			// client, so the throw below would otherwise skip it. A turn that
+			// finished recording before the cancel already holds its text (and
+			// its tool calls), so only a turn cut off mid-stream adds it here.
+			const partial = turnRecorded ? '' : streamedContent.trim();
+			if (partial) {
+				setHistory([...history, {role: 'assistant', content: partial}]);
+				addToChatQueue(
+					<AssistantMessage
+						key={generateKey('assistant-aborted')}
+						message={partial}
+						model={currentModel}
+					/>,
+				);
+			}
 			// The model call raised the abort: unwind with its error.
 			if (result.error !== undefined) {
 				throw result.error;
@@ -864,6 +896,7 @@ export const processAssistantResponse = async (
 				]);
 			}
 			throw new Error('Operation was cancelled');
+		}
 		case 'model-error':
 			throw result.error;
 		case 'no-response':
