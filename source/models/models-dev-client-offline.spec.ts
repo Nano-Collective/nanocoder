@@ -12,6 +12,7 @@ console.log(`\nmodels-dev-client-offline.spec.ts`);
 // module-level memo has not cached anything yet when this test runs.
 
 let previousDispatcher: Dispatcher;
+let mockAgent: MockAgent;
 
 test.before(() => {
 	// Expire the fixture cache seeded by source/test-utils/isolated-models-cache.ts.
@@ -22,13 +23,14 @@ test.before(() => {
 
 	// models.dev is unreachable: every request fails.
 	previousDispatcher = getGlobalDispatcher();
-	const mockAgent = new MockAgent();
+	mockAgent = new MockAgent();
 	mockAgent.disableNetConnect();
 	setGlobalDispatcher(mockAgent);
 });
 
-test.after.always(() => {
+test.after.always(async () => {
 	setGlobalDispatcher(previousDispatcher);
+	await mockAgent.close();
 });
 
 test('an expired cache is used when models.dev is unreachable (#2514)', async t => {

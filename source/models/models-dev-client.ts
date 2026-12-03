@@ -178,7 +178,7 @@ async function fetchModelsData(): Promise<ModelsDevDatabase | null> {
 			logger.info(
 				{
 					stale: Date.now() > cached.expiresAt,
-					fetchedAt: new Date(cached.fetchedAt).toISOString(),
+					fetchedAt: cached.fetchedAt,
 				},
 				'Using cached models data',
 			);
