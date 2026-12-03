@@ -553,12 +553,13 @@ test('a tool that would ask anyway is not blamed on the page', async t => {
 		await resolveToolApproval('execute_bash', executeBashTool, {}, ctx),
 		'bash still prompts',
 	);
-	t.false(
+	t.true(
 		await escalatedByExternalContent('execute_bash', executeBashTool, 'auto-accept', ctx),
-		'but not because of external content',
+		'bash is in the escalation set, so an alwaysAllow entry cannot silence it',
 	);
 	t.false(
 		await escalationExplainsApproval('execute_bash', executeBashTool, {}, ctx),
+		'without alwaysAllow, bash would have prompted anyway',
 	);
 
 	const write = {mode: 'auto-accept' as const, externalContent: TAINTED};

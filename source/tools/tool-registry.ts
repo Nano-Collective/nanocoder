@@ -344,6 +344,7 @@ export class ToolRegistry {
 			readOnly: t.readOnly,
 			approval: t.approval,
 			externalSource: t.externalSource,
+			escalateWithExternalContent: t.escalateWithExternalContent,
 		});
 	}
 

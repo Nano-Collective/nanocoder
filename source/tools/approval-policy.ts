@@ -44,6 +44,8 @@ export interface ApprovalTarget {
 	readOnly?: boolean;
 	/** Set on tools whose output comes from outside the workspace. */
 	externalSource?: ExternalToolSource;
+	/** Opt out for benign state tools (`ask_user`, task/plan bookkeeping). */
+	escalateWithExternalContent?: boolean;
 }
 
 /**
@@ -72,13 +74,32 @@ const ESCALATION_MODES: ReadonlySet<DevelopmentMode> = new Set<DevelopmentMode>(
  * a question would be a regression, not a guard. `execute_bash` and the git
  * tools already prompt in these modes through their own policy.
  */
+const BENIGN_STATE_TOOLS: ReadonlySet<string> = new Set([
+	'ask_user',
+	'write_tasks',
+	'write_plan',
+	'update_plan_node',
+	'write_walkthrough',
+]);
+
 function actsOutsideWorkspace(
 	toolName: string,
 	target: ApprovalTarget | undefined,
 ): boolean {
+	if (target?.escalateWithExternalContent === false) return false;
+	if (BENIGN_STATE_TOOLS.has(toolName)) return false;
 	if (target?.externalSource !== undefined) return true;
-	if (toolName === 'agent') return true;
-	return isFileMutationTool(toolName);
+	if (
+		toolName === 'agent' ||
+		toolName === 'execute_bash' ||
+		toolName === 'git_add'
+	) {
+		return true;
+	}
+	if (isFileMutationTool(toolName)) return true;
+	// A custom tool that is not read-only can run arbitrary code. Built-ins
+	// that are benign state (`ask_user`, tasks, plans) opt out explicitly.
+	return target?.approval === false && target?.readOnly !== true;
 }
 
 /**

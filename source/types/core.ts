@@ -38,6 +38,12 @@ export interface Message {
 	reasoning?: string;
 	structuredContent?: JSONValue;
 	images?: ImageAttachment[];
+	/**
+	 * Set on a framed external result that also carries images: the provider
+	 * converter appends this after the image parts, so the frame encloses the
+	 * images instead of leaving them as trusted siblings.
+	 */
+	externalFrameClose?: string;
 	durationMs?: number;
 	outcome?: 'completed' | 'cancelled' | 'failed';
 	/**
@@ -262,6 +268,8 @@ export interface NanocoderToolExport {
 	approval?: ToolApprovalPolicy;
 	/** Set for tools whose output comes from outside the workspace. */
 	externalSource?: ExternalToolSource;
+	/** Opt out of external-content approval escalation (benign state tools). */
+	escalateWithExternalContent?: boolean;
 }
 
 /**
@@ -285,6 +293,12 @@ export interface ToolEntry {
 	approval?: ToolApprovalPolicy;
 	/** Set for tools whose output comes from outside the workspace. */
 	externalSource?: ExternalToolSource;
+	/**
+	 * Whether a page in context should make this call ask for confirmation.
+	 * Defaults to true for tools that are not read-only and do not declare
+	 * `approval: false`; benign state tools set it to false explicitly.
+	 */
+	escalateWithExternalContent?: boolean;
 	ownerSkill?: string;
 	scoped?: boolean;
 	source?: ToolSource;
