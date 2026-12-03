@@ -175,7 +175,13 @@ async function fetchModelsData(): Promise<ModelsDevDatabase | null> {
 		// Try to use cached data as fallback, even if it has expired
 		const cached = await readCache({allowExpired: true});
 		if (cached) {
-			logger.info('Using cached models data');
+			logger.info(
+				{
+					stale: Date.now() > cached.expiresAt,
+					fetchedAt: new Date(cached.fetchedAt).toISOString(),
+				},
+				'Using cached models data',
+			);
 			return cached.data;
 		}
 
