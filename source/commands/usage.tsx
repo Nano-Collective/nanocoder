@@ -18,6 +18,7 @@ import {
 	getSessionContextLimit,
 } from '@/models/index';
 import {createTokenizer} from '@/tokenization/index';
+import {toolCallsText} from '@/tokenization/tool-calls-text';
 import type {Command} from '@/types/commands';
 import type {TuneConfig} from '@/types/config';
 import {getTuneToolMode} from '@/types/config';
@@ -148,7 +149,11 @@ export const usageCommand: Command = {
 			tokenizer = {
 				encode: (text: string) => estimateTokens(text || ''),
 				countTokens: (message: Message) =>
-					estimateTokens((message.content || '') + (message.role || '')),
+					estimateTokens(
+						(message.content || '') +
+							toolCallsText(message) +
+							(message.role || ''),
+					),
 				getName: () => 'fallback',
 			};
 			tokenizerName = 'fallback (error)';
@@ -228,7 +233,11 @@ export const usageCommand: Command = {
 						: 0;
 				} catch {
 					// Fallback to simple estimation if tokenization fails
-					return estimateTokens((message.content || '') + (message.role || ''));
+					return estimateTokens(
+						(message.content || '') +
+							toolCallsText(message) +
+							(message.role || ''),
+					);
 				}
 			},
 		);
