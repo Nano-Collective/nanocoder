@@ -8,6 +8,8 @@ trustPolicy: no-downgrade
 
 overrides:
   tmp: ">=0.2.6"
+  ws: ">=8.23.0 <8.24.0"
+  tar: "8.0.2"
   # Security floors for transitive dependencies, each kept within the major
   # its parents already allow (pnpm update cannot move these on its own).
   "fast-uri@^3": "^3.1.9"
@@ -55,6 +57,7 @@ trustPolicyExclude:
   - semver@5.7.2
 
 minimumReleaseAgeExclude:
+  - tar@8.0.2
   - brace-expansion@1.1.14
   - '@hono/node-server@1.19.14'
   - fast-uri@3.1.2
