@@ -456,5 +456,12 @@ export function useSessionAutosave({
 		[runSave],
 	);
 
-	return {isSaving, renameSession};
+	// /clear: forget a /rename that no save has written yet. With no messages
+	// there is no session, so the session ID does not change on /clear and the
+	// effect above never drops it; the next conversation would take the name.
+	const discardPendingRename = useCallback(() => {
+		pendingTitleRef.current = null;
+	}, []);
+
+	return {isSaving, renameSession, discardPendingRename};
 }
