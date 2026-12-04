@@ -107,6 +107,9 @@ importers:
       ink-tab:
         specifier: ^5.2.0
         version: 5.2.0(@types/react@19.3.0)(ink@8.0.0(@types/react@19.3.0)(react@19.3.1))(react@19.3.1)
+      jsonc-parser:
+        specifier: 3.3.1
+        version: 3.3.1
       llama-tokenizer-js:
         specifier: ^1.2.2
         version: 1.2.2
@@ -135,8 +138,8 @@ importers:
         specifier: ^10.0.0
         version: 10.0.1
       ws:
-        specifier: ^8.18.0
-        version: 8.22.1
+        specifier: ^8.23.0
+        version: 8.23.0
       yaml:
         specifier: ^2.8.3
         version: 2.9.1
@@ -210,8 +213,8 @@ importers:
         specifier: ^9.0.0
         version: 9.0.0
       ws:
-        specifier: ^8.16.0
-        version: 8.22.1
+        specifier: ^8.23.0
+        version: 8.23.0
     devDependencies:
       '@tailwindcss/cli':
         specifier: ^4.3.3
@@ -4450,8 +4453,8 @@ packages:
     resolution: {integrity: sha512-OTIk8iR8/aCRWBqvxrzxR0hgxWpnYBblY1S5hDWBQfk/VFmJwzmJgQFN3WsoUKHISv2eAwe+PpbUzyL1CKTLXg==}
     engines: {node: ^20.17.0 || >=22.9.0}
 
-  ws@8.22.1:
-    resolution: {integrity: sha512-oyL6OPYme/CmiFvNuGzeoxCJ4nOrZE2O1FwM9MWM1AsGri6nLXB2pg+lNA8aLeXMSav0J6eIVS1j6vUPzUtK9g==}
+  ws@8.23.0:
+    resolution: {integrity: sha512-wCkmX8QMOrKjgO8HW2WyDbTSGeqkocxgDzS9iR79rEAexty6/2qzilx3Ag8Tqf9ykop3irLKle0MtVn5qjVnoQ==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -8588,7 +8591,7 @@ snapshots:
     dependencies:
       signal-exit: 4.1.0
 
-  ws@8.22.1: {}
+  ws@8.23.0: {}
 
   wsl-utils@0.1.0:
     dependencies:

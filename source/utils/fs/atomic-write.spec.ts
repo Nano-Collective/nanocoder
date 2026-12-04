@@ -103,6 +103,19 @@ test.serial('publishFileNoClobber publishes when the destination is absent', asy
 	}
 });
 
+test.serial('publishFileNoClobber creates a file with a long notebook name', async t => {
+	const tempDir = await createTempDir();
+	try {
+		const name = `${'a'.repeat(249)}.ipynb`;
+		const filePath = path.join(tempDir, name);
+		t.true(publishFileNoClobber(filePath, 'notebook contents'));
+		t.is(await fs.readFile(filePath, 'utf-8'), 'notebook contents');
+		t.deepEqual(await fs.readdir(tempDir), [name]);
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
+
 test.serial('publishFileNoClobber keeps the existing file when a peer won the race', async t => {
 	// The concurrent-publish window (destination appearing between the
 	// exists check and the publish) cannot be staged single-threaded —

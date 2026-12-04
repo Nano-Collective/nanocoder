@@ -376,7 +376,7 @@ export function publishFileNoClobber(
 	newPath: string,
 	data: string | Buffer,
 ): boolean {
-	const tmpPath = `${newPath}.${process.pid}.${randomUUID()}.tmp`;
+	const tmpPath = join(dirname(newPath), userFileTempName(basename(newPath)));
 	try {
 		writeFileSync(tmpPath, data, 'utf-8');
 		try {

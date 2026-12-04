@@ -153,7 +153,7 @@ Spawns a local process and communicates via stdin/stdout. Used for most MCP serv
 | `transport` | Yes | `"stdio"` |
 | `command` | Yes | Command to execute (e.g. `npx`, `uvx`, `python`) |
 | `args` | No | Array of command-line arguments |
-| `env` | No | Environment variables passed to the process |
+| `env` | No | Extra environment variables passed to the process (see below) |
 
 ```json
 {
@@ -167,6 +167,8 @@ Spawns a local process and communicates via stdin/stdout. Used for most MCP serv
   }
 }
 ```
+
+> **Note:** A stdio server receives only a small safe default environment (`PATH`, `HOME`, ...) plus the variables listed in `env` — it no longer inherits the whole parent environment. Proxy and certificate variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, and lowercase `http_proxy`, `https_proxy`, `no_proxy`) are still passed through by default. To forward any other parent variable, list it explicitly, e.g. `"GITHUB_TOKEN": "$GITHUB_TOKEN"`. Note that `$VAR` references only match uppercase names, so a lowercase variable cannot be forwarded this way (see [Environment Variables](#environment-variables)).
 
 > **Note:** For `uvx` commands, Nanocoder automatically adds `--native-tls` to use system certificates, fixing TLS issues in corporate proxy environments.
 

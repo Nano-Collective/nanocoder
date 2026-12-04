@@ -16,8 +16,10 @@ import {
 	getModelContextLimit,
 	getModelPricing,
 	getSessionContextLimit,
+	isValidModelPricingOverride,
 } from '@/models/index';
 import {createTokenizer} from '@/tokenization/index';
+import {toolCallsText} from '@/tokenization/tool-calls-text';
 import type {Command} from '@/types/commands';
 import type {TuneConfig} from '@/types/config';
 import {getTuneToolMode} from '@/types/config';
@@ -57,24 +59,47 @@ async function historyCost(
 ): Promise<Omit<CostBreakdown, 'currentContext'>> {
 	if (history.length === 0) return {cumulativeSession: NaN};
 
-	// Calls made on a local server are free, whatever models.dev lists
-	// under the same id.
+	// Local calls are free unless the provider has an explicit configured rate.
+	const providers = getAppConfig().providers ?? [];
+	const configuredPricing = (record: ApiCallRecord) =>
+		record.pricingOverride ??
+		providers.find(p => p.name === record.provider)?.pricing?.[record.model];
 	const isLocalCall = (r: ApiCallRecord) =>
-		Boolean(r.baseURL && isLocalURL(r.baseURL));
-	const hostedModels = [
-		...new Set(history.filter(r => !isLocalCall(r)).map(r => r.model)),
+		Boolean(
+			r.baseURL &&
+				isLocalURL(r.baseURL) &&
+				!isValidModelPricingOverride(configuredPricing(r)),
+		);
+	const pricedCalls = [
+		...new Map(
+			history
+				.filter(r => !isLocalCall(r))
+				.map(record => [`${record.provider}\0${record.model}`, record]),
+		).values(),
 	];
 	const pricing = new Map(
 		await Promise.all(
-			hostedModels.map(async m => [m, await getModelPricing(m)] as const),
+			pricedCalls.map(async record => {
+				const key = `${record.provider}\0${record.model}`;
+				const override = configuredPricing(record);
+				return [
+					key,
+					[
+						await getModelPricing(record.model, override),
+						isValidModelPricingOverride(override),
+					],
+				] as const;
+			}),
 		),
 	);
 
 	const session: CostTally = {known: 0, pricedHosted: false, unpriced: false};
 	const byProvider = new Map<string, CostTally>();
+	const sessionPricingSources = new Set<'configured' | 'estimated'>();
 	for (const record of history) {
 		const local = isLocalCall(record);
-		const recordPricing = pricing.get(record.model);
+		const pricingResult = pricing.get(`${record.provider}\0${record.model}`);
+		const recordPricing = pricingResult?.[0];
 		const callCost = local
 			? 0
 			: recordPricing
@@ -92,7 +117,12 @@ async function historyCost(
 				continue;
 			}
 			tally.known += callCost;
-			if (!local) tally.pricedHosted = true;
+			if (!local) {
+				tally.pricedHosted = true;
+				sessionPricingSources.add(
+					pricingResult?.[1] ? 'configured' : 'estimated',
+				);
+			}
 		}
 	}
 
@@ -107,6 +137,10 @@ async function historyCost(
 	const total = settle(session);
 	return {
 		cumulativeSession: total.value,
+		cumulativeSessionSource:
+			sessionPricingSources.size > 1
+				? 'mixed'
+				: (sessionPricingSources.values().next().value ?? 'estimated'),
 		sessionPartial: total.partial,
 		perProvider: byProvider.size > 1 ? perProvider : undefined,
 		partialProviders,
@@ -148,7 +182,11 @@ export const usageCommand: Command = {
 			tokenizer = {
 				encode: (text: string) => estimateTokens(text || ''),
 				countTokens: (message: Message) =>
-					estimateTokens((message.content || '') + (message.role || '')),
+					estimateTokens(
+						(message.content || '') +
+							toolCallsText(message) +
+							(message.role || ''),
+					),
 				getName: () => 'fallback',
 			};
 			tokenizerName = 'fallback (error)';
@@ -228,7 +266,11 @@ export const usageCommand: Command = {
 						: 0;
 				} catch {
 					// Fallback to simple estimation if tokenization fails
-					return estimateTokens((message.content || '') + (message.role || ''));
+					return estimateTokens(
+						(message.content || '') +
+							toolCallsText(message) +
+							(message.role || ''),
+					);
 				}
 			},
 		);
@@ -274,11 +316,17 @@ export const usageCommand: Command = {
 			// A local server (Ollama, LM Studio) is free, whatever models.dev
 			// lists under the same id.
 			const baseURL = client?.getProviderConfig()?.config.baseURL;
+			const activePricingOverride =
+				client?.getProviderConfig()?.pricing?.[model] ??
+				providerConfig?.pricing?.[model];
 			const pricing =
-				baseURL && isLocalURL(baseURL) ? null : await getModelPricing(model);
+				baseURL &&
+				isLocalURL(baseURL) &&
+				!isValidModelPricingOverride(activePricingOverride)
+					? null
+					: await getModelPricing(model, activePricingOverride);
 			let currentContext = NaN;
 			if (pricing) {
-				// ---- Current-context cost (same as Phase 2) ----
 				const snapshot = metadata.lastApiUsage;
 				const isSnapshotFresh =
 					snapshot && snapshot.atMessageCount >= messages.length;
@@ -293,6 +341,15 @@ export const usageCommand: Command = {
 			// whether the active model has a price.
 			cost = {
 				currentContext,
+				...(Number.isFinite(currentContext)
+					? {
+							currentContextSource: isValidModelPricingOverride(
+								activePricingOverride,
+							)
+								? ('configured' as const)
+								: ('estimated' as const),
+						}
+					: {}),
 				...(await historyCost(metadata.apiCallHistory ?? [])),
 			};
 		} catch {
