@@ -2,9 +2,10 @@
  * Git Utils Tests
  */
 
-import {execSync} from 'node:child_process';
+import {execFileSync, execSync} from 'node:child_process';
 import {
 	chmodSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	realpathSync,
@@ -15,18 +16,22 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
 import {
-	createSessionCwdScope,
-	runInSessionCwdScope,
-} from '@/services/session-cwd';
+	createSessionContext,
+	runInSessionContext,
+} from '@/services/session-context';
 import {
 	parseGitStatus,
 	execGit,
+	execGitBuffer,
+	execGitReadOnly,
+	getCommits,
 	isGitAvailable,
 	isGhAvailable,
 	resetBinaryAvailabilityCacheForTests,
 	getCurrentBranchSync,
 	getDefaultBranchSync,
 	getGitStatusSummarySync,
+	isRebaseInProgress,
 	pushBranch,
 	truncateDiff,
 } from './utils';
@@ -36,6 +41,64 @@ import {
 // ============================================================================
 
 console.log('\nutils.spec.ts – Git Utilities');
+
+test('execGitBuffer preserves binary stdout and execGit honors cancellation', async t => {
+	const env = {
+		...process.env,
+		GIT_CONFIG_GLOBAL: '/dev/null',
+		GIT_CONFIG_NOSYSTEM: '1',
+		GIT_TERMINAL_PROMPT: '0',
+	};
+	const directory = mkdtempSync(join(tmpdir(), 'nanocoder-git-buffer-'));
+	const repository = join(directory, 'repo');
+	const hooks = join(repository, '.empty-hooks');
+	mkdirSync(hooks, {recursive: true});
+	t.teardown(() => rmSync(directory, {recursive: true, force: true}));
+	execFileSync('git', ['init', '--initial-branch=main', repository], {
+		stdio: 'ignore',
+		env,
+	});
+	execFileSync('git', ['-C', repository, 'config', 'user.name', 'Git test'], {env});
+	execFileSync('git', [
+		'-C',
+		repository,
+		'config',
+		'user.email',
+		'git-test@example.test',
+	], {env});
+	execFileSync('git', ['-C', repository, 'config', 'core.hooksPath', hooks], {env});
+	const contents = Buffer.concat([
+		Buffer.alloc(65_535, 0x61),
+		Buffer.from('€\0'),
+		Buffer.alloc(70_000, 0x62),
+		Buffer.from('\n'),
+	]);
+	writeFileSync(join(repository, 'binary.bin'), contents);
+	execFileSync('git', ['-C', repository, 'add', '--', 'binary.bin'], {env});
+	execFileSync('git', ['-C', repository, 'commit', '-m', 'test binary output'], {
+		stdio: 'ignore',
+		env,
+	});
+	const oid = execFileSync('git', ['-C', repository, 'rev-parse', 'HEAD'], {
+		encoding: 'utf8',
+		env,
+	}).trim();
+	const output = await execGitBuffer([
+		'-C',
+		repository,
+		'cat-file',
+		'blob',
+		`${oid}:binary.bin`,
+	]);
+	t.deepEqual(output, contents);
+
+	const controller = new AbortController();
+	controller.abort();
+	await t.throwsAsync(
+		execGit(['--version'], undefined, {signal: controller.signal}),
+		{message: 'Git command cancelled'},
+	);
+});
 
 // ============================================================================
 // Availability Check Tests
@@ -277,10 +340,115 @@ test('execGit runs in the session project inside a session scope', async t => {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'nanocoder-git-scope-')));
 	try {
 		execSync('git init -q', {cwd: dir});
-		const topLevel = await runInSessionCwdScope(createSessionCwdScope(dir), () =>
+		const topLevel = await runInSessionContext(createSessionContext(dir), () =>
 			execGit(['rev-parse', '--show-toplevel']),
 		);
 		t.is(realpathSync(topLevel.trim()), dir);
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
+// A commit subject may contain `|`; the subject must come back whole.
+test('getCommits keeps a subject that contains the field separator', async t => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'nanocoder-git-log-')));
+	const subject = 'fix: handle a || b and c | d';
+	try {
+		execSync('git init -q', {cwd: dir});
+		execFileSync(
+			'git',
+			[
+				'-c',
+				'user.name=Test',
+				'-c',
+				'user.email=test@example.com',
+				'-c',
+				'commit.gpgsign=false',
+				'commit',
+				'-q',
+				'--allow-empty',
+				'-m',
+				subject,
+			],
+			{cwd: dir},
+		);
+		const commits = await runInSessionContext(createSessionContext(dir), () =>
+			getCommits({count: 1}),
+		);
+		t.is(commits.length, 1);
+		t.is(commits[0]?.subject, subject);
+		t.is(commits[0]?.author, 'Test');
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
+// An author name may contain `|` too; it must not shift the fields after it.
+test('getCommits keeps every field when the author name contains the old separator', async t => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'nanocoder-git-log-')));
+	const author = 'Smith | Jones';
+	const subject = 'docs: a | b';
+	try {
+		execSync('git init -q', {cwd: dir});
+		execFileSync(
+			'git',
+			[
+				'-c',
+				`user.name=${author}`,
+				'-c',
+				'user.email=smith@example.com',
+				'-c',
+				'commit.gpgsign=false',
+				'commit',
+				'-q',
+				'--allow-empty',
+				'-m',
+				subject,
+			],
+			{cwd: dir},
+		);
+		const commits = await runInSessionContext(createSessionContext(dir), () =>
+			getCommits({count: 1}),
+		);
+		t.is(commits.length, 1);
+		t.is(commits[0]?.author, author);
+		t.is(commits[0]?.email, 'smith@example.com');
+		t.regex(commits[0]?.date ?? '', /^\d{4}-\d{2}-\d{2}$/);
+		t.regex(commits[0]?.hash ?? '', /^[0-9a-f]{40,64}$/);
+		t.is(commits[0]?.subject, subject);
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
+// Read-only git backs tools that run without approval, so a repo whose
+// config names a core.fsmonitor hook must not get it executed.
+test('execGitReadOnly does not run a core.fsmonitor hook from repo config', async t => {
+	if (process.platform === 'win32') {
+		t.pass();
+		return;
+	}
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'nanocoder-git-fsmon-')));
+	try {
+		execSync('git init -q', {cwd: dir});
+		const marker = join(dir, 'fsmonitor-ran');
+		const hook = join(dir, 'hook.sh');
+		writeFileSync(hook, `#!/bin/sh\ntouch '${marker}'\nexit 1\n`);
+		chmodSync(hook, 0o755);
+		execFileSync('git', ['-C', dir, 'config', 'core.fsmonitor', hook]);
+		writeFileSync(join(dir, 'file.txt'), 'x');
+		const scope = createSessionContext(dir);
+
+		await runInSessionContext(scope, () =>
+			execGitReadOnly(['status', '--porcelain']),
+		);
+		t.false(existsSync(marker));
+
+		// Sanity: the same call without the override does run it.
+		await runInSessionContext(scope, () =>
+			execGit(['status', '--porcelain']),
+		).catch(() => undefined);
+		t.true(existsSync(marker));
 	} finally {
 		rmSync(dir, {recursive: true, force: true});
 	}
@@ -554,5 +722,92 @@ test.serial('pushBranch with an explicit cwd pushes from that directory, not pro
 	} finally {
 		rmSync(remoteDir, {recursive: true, force: true});
 		rmSync(cloneDir, {recursive: true, force: true});
+	}
+});
+
+test.serial('isRebaseInProgress returns true while paused and false after rebase completes', async t => {
+	if (!isGitAvailable()) {
+		t.pass('git not available; skipping');
+		return;
+	}
+	const repoDir = mkdtempSync(join(tmpdir(), 'nanocoder-rebase-status-'));
+	const env = {
+		...process.env,
+		GIT_CONFIG_GLOBAL: '/dev/null',
+		GIT_CONFIG_NOSYSTEM: '1',
+		GIT_TERMINAL_PROMPT: '0',
+		GIT_EDITOR: 'true',
+	};
+	try {
+		execFileSync('git', ['init', '-q', '-b', 'main', repoDir], {env});
+		execFileSync('git', ['-C', repoDir, 'config', 'user.name', 'Test'], {env});
+		execFileSync('git', ['-C', repoDir, 'config', 'user.email', 'test@example.test'], {env});
+		writeFileSync(join(repoDir, 'f.txt'), 'base\n');
+		execFileSync('git', ['-C', repoDir, 'add', 'f.txt'], {env});
+		execFileSync('git', ['-C', repoDir, 'commit', '-qm', 'base'], {env});
+		execFileSync('git', ['-C', repoDir, 'checkout', '-qb', 'topic'], {env});
+		writeFileSync(join(repoDir, 'f.txt'), 'topic\n');
+		execFileSync('git', ['-C', repoDir, 'commit', '-qam', 'topic'], {env});
+		execFileSync('git', ['-C', repoDir, 'checkout', '-q', 'main'], {env});
+		writeFileSync(join(repoDir, 'f.txt'), 'main\n');
+		execFileSync('git', ['-C', repoDir, 'commit', '-qam', 'main'], {env});
+		execFileSync('git', ['-C', repoDir, 'checkout', '-q', 'topic'], {env});
+
+		// Rebase conflicts and pauses.
+		try {
+			execFileSync('git', ['-C', repoDir, 'rebase', 'main'], {env, stdio: 'ignore'});
+		} catch {
+			// expected conflict
+		}
+		await runInSessionContext(createSessionContext(repoDir), async () => {
+			t.true(await isRebaseInProgress());
+		});
+
+		// Resolve conflict and continue until rebase finishes.
+		writeFileSync(join(repoDir, 'f.txt'), 'resolved\n');
+		execFileSync('git', ['-C', repoDir, 'add', 'f.txt'], {env});
+		execFileSync('git', ['-C', repoDir, 'rebase', '--continue'], {env, stdio: 'ignore'});
+
+		await runInSessionContext(createSessionContext(repoDir), async () => {
+			t.false(await isRebaseInProgress());
+		});
+
+		// Rebase paused on `rebase -x false` is also detected.
+		try {
+			execFileSync('git', ['-C', repoDir, 'rebase', '-x', 'false', 'HEAD~1'], {
+				env,
+				stdio: 'ignore',
+			});
+		} catch {
+			// expected pause
+		}
+		await runInSessionContext(createSessionContext(repoDir), async () => {
+			t.true(await isRebaseInProgress());
+		});
+		execFileSync('git', ['-C', repoDir, 'rebase', '--abort'], {env, stdio: 'ignore'});
+
+		// Apply-backend rebase (`rebase-apply/rebasing`) is also detected.
+		execFileSync('git', ['-C', repoDir, 'checkout', '-q', 'main'], {env});
+		writeFileSync(join(repoDir, 'f.txt'), 'main-apply\n');
+		execFileSync('git', ['-C', repoDir, 'commit', '-qam', 'main-apply'], {env});
+		execFileSync('git', ['-C', repoDir, 'checkout', '-q', 'topic'], {env});
+		try {
+			execFileSync(
+				'git',
+				['-C', repoDir, '-c', 'rebase.backend=apply', 'rebase', 'main'],
+				{env, stdio: 'ignore'},
+			);
+		} catch {
+			// expected conflict
+		}
+		await runInSessionContext(createSessionContext(repoDir), async () => {
+			t.true(await isRebaseInProgress());
+		});
+		execFileSync('git', ['-C', repoDir, 'rebase', '--abort'], {env, stdio: 'ignore'});
+		await runInSessionContext(createSessionContext(repoDir), async () => {
+			t.false(await isRebaseInProgress());
+		});
+	} finally {
+		rmSync(repoDir, {recursive: true, force: true});
 	}
 });

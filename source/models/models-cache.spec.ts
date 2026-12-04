@@ -1,9 +1,10 @@
 import test from 'ava';
 import { unlink, writeFile, readFile, mkdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import type { CachedModelsData } from './models-types.js';
+import { getCachePath } from '../config/platform-dirs.js';
 import {
 	readCache,
 	writeCache,
@@ -14,17 +15,7 @@ import {
 let actualCachePath: string;
 
 async function getCacheFilePath(): Promise<string> {
-	// Import dynamically to avoid module resolution issues during testing
-	const { xdgCache } = await import('xdg-basedir');
-	const path = await import('node:path');
-
-	const DEFAULT_CACHE_DIR =
-		process.platform === 'darwin'
-			? path.join(homedir(), 'Library', 'Caches')
-			: path.join(homedir(), '.cache');
-
-	const cacheBase = xdgCache || DEFAULT_CACHE_DIR;
-	return path.join(cacheBase, 'nanocoder', 'models.json');
+	return join(getCachePath(), 'models.json');
 }
 
 // ============================================================================
@@ -105,6 +96,31 @@ test('readCache returns null when cache is expired', async t => {
 	const result = await readCache();
 
 	t.is(result, null);
+});
+
+test('readCache returns expired data when allowExpired is set', async t => {
+	const expiredData: CachedModelsData = {
+		data: { models: [] } as any,
+		fetchedAt: Date.now() - 1000000,
+		expiresAt: Date.now() - 1000, // Expired
+	};
+
+	const dir = join(actualCachePath, '..');
+	await mkdir(dir, { recursive: true });
+	await writeFile(actualCachePath, JSON.stringify(expiredData), 'utf-8');
+
+	const result = await readCache({ allowExpired: true });
+
+	t.deepEqual(result?.data, expiredData.data);
+	t.is(result?.expiresAt, expiredData.expiresAt);
+});
+
+test('readCache with allowExpired still returns null when there is no cache', async t => {
+	if (existsSync(actualCachePath)) {
+		await unlink(actualCachePath);
+	}
+
+	t.is(await readCache({ allowExpired: true }), null);
 });
 
 test('readCache returns null on JSON parse error', async t => {
@@ -251,14 +267,10 @@ test('os.homedir() resolves correctly when HOME env is undefined (unlike process
 });
 
 test('actual cache path does not contain literal ~', async t => {
-	const {xdgCache} = await import('xdg-basedir');
-	const DEFAULT_CACHE_DIR =
-		process.platform === 'darwin'
-			? join(homedir(), 'Library', 'Caches')
-			: join(homedir(), '.cache');
-	const cacheBase = xdgCache || DEFAULT_CACHE_DIR;
-	const cachePath = join(cacheBase, 'nanocoder', 'models.json');
+	const cachePath = join(getCachePath(), 'models.json');
 
 	t.false(cachePath.includes('~'), `Cache path must not contain literal ~: ${cachePath}`);
-	t.true(cachePath.startsWith(homedir()), `Cache path must be under home directory: ${cachePath}`);
+	// The suite points XDG_CACHE_HOME at a temp dir (test-utils/isolated-models-cache),
+	// so assert the path is fully expanded rather than that it sits under $HOME.
+	t.true(isAbsolute(cachePath), `Cache path must be absolute: ${cachePath}`);
 });

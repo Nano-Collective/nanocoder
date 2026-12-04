@@ -18,6 +18,10 @@ import {
 } from '@/models/index';
 import {SubagentLoader, getSubagentLoader} from './subagent-loader.js';
 import type {MemoryFinder} from '@/memory/project-context';
+import {
+	createSessionContext,
+	runInSessionContext,
+} from '@/services/session-context';
 import {setProjectRoot} from '@/services/session-cwd';
 import {loadPlugins, resetPluginsForTests} from '@/plugins/host';
 import {filterToolNamesForMode, type ToolManager} from '@/tools/tool-manager';
@@ -30,13 +34,14 @@ import type {
 	Message,
 	ToolExecutionContext,
 } from '@/types/core';
+import type {ModelPricingConfig} from '@/types/config';
 import {MAX_TOOL_RESULT_CHARS} from '@/constants';
 import {
 	resetAutoCompactSession,
 	setAutoCompactEnabled,
 	setAutoCompactStrategy,
 	setAutoCompactThreshold,
-} from '@/utils/auto-compact';
+} from '@/conversation/compaction/auto-compact';
 import {
 	cancelSubagentRun,
 	onSubagentRunEvent,
@@ -46,14 +51,14 @@ import {
 	registerSubagentToolBridge,
 	setGlobalToolApprovalHandler,
 	type SubagentToolBridge,
-} from '@/utils/tool-approval-queue';
+} from '@/tools/runtime/tool-approval-queue';
 import {
 	clearReadTracker,
 	forgetReadContent,
 	matchReadContent,
 	rememberReadContent,
 	runWithReadContentScope,
-} from '@/utils/read-tracker';
+} from '@/tools/runtime/read-tracker';
 
 console.log('\nsubagent-executor.spec.ts');
 
@@ -112,6 +117,7 @@ function createMockClient(
 		usage?: LLMChatResponse['usage'];
 	}>,
 	onChat?: (messages: Message[]) => void,
+	pricing?: Record<string, ModelPricingConfig>,
 ): LLMClient {
 	let callIndex = 0;
 	let currentModel = 'test-model-sonnet-v1';
@@ -137,6 +143,7 @@ function createMockClient(
 			name: 'TestProvider',
 			type: 'openai',
 			models: ['test-model-sonnet-v1'],
+			pricing,
 			config: {},
 		}),
 		clearContext: async () => {},
@@ -151,6 +158,21 @@ test.before(async () => {
 
 	// Auto-approve all tool calls in tests (mirrors auto-accept mode)
 	setGlobalToolApprovalHandler(async () => true);
+});
+
+test.serial('an executor with no fixed root uses the active session folder', t => {
+	const toolManager = createMockToolManager();
+	const client = createMockClient([]);
+	const follows = new SubagentExecutor(toolManager, client);
+	const fixed = new SubagentExecutor(toolManager, client, '/tmp/fixed-root');
+	const session = createSessionContext('/tmp/session-root');
+
+	runInSessionContext(session, () => {
+		t.is(follows['projectRoot'], session.projectRoot);
+		t.is(fixed['projectRoot'], '/tmp/fixed-root');
+		t.is(follows['memoryFinder'], follows['memoryFinder']);
+	});
+	t.not(follows['projectRoot'], session.projectRoot);
 });
 
 test.serial('executes a simple task without tool calls', async t => {
@@ -170,6 +192,12 @@ test.serial('executes a simple task without tool calls', async t => {
 });
 
 test.serial('reports provider usage for every subagent model call', async t => {
+	const pricingOverride = {
+		input: 1.25,
+		output: 5,
+		cacheRead: 0.2,
+		cacheWrite: 1.5,
+	} satisfies ModelPricingConfig;
 	const toolManager = createMockToolManager({
 		read_file: {handler: async () => 'file contents', readOnly: true},
 	});
@@ -197,7 +225,7 @@ test.serial('reports provider usage for every subagent model call', async t => {
 			content: 'Done',
 			usage: {inputTokens: 150, outputTokens: 30, totalTokens: 180},
 		},
-	]);
+	], undefined, {'test-model-sonnet-v1': pricingOverride});
 	const records: ApiCallRecord[] = [];
 	let callbackFinished = false;
 	const executor = new SubagentExecutor(
@@ -231,6 +259,7 @@ test.serial('reports provider usage for every subagent model call', async t => {
 				totalTokens: 120,
 				cacheReadTokens: 10,
 				cacheWriteTokens: 5,
+				pricingOverride,
 			},
 			{
 				provider: 'TestProvider',
@@ -238,6 +267,7 @@ test.serial('reports provider usage for every subagent model call', async t => {
 				inputTokens: 150,
 				outputTokens: 30,
 				totalTokens: 180,
+				pricingOverride,
 			},
 		],
 	);
@@ -583,7 +613,7 @@ test.serial('tools needing approval are surfaced via signalToolApproval', async 
 
 	// Track whether approval was requested
 	let approvalRequested = false;
-	const {setGlobalToolApprovalHandler} = await import('@/utils/tool-approval-queue.js');
+	const {setGlobalToolApprovalHandler} = await import('@/tools/runtime/tool-approval-queue.js');
 	setGlobalToolApprovalHandler(async () => {
 		approvalRequested = true;
 		return true; // Approve
@@ -684,6 +714,113 @@ test.serial('handles unknown tool calls', async t => {
 	t.is(result.output, 'Handled missing tool');
 });
 
+test.serial('a call with unparsable arguments is neither approved nor run', async t => {
+	// Such a call carries `{}` in place of its arguments (see
+	// convertAISDKToolCall). git_status would run on that, so the model gets
+	// the parse error instead.
+	let ran = false;
+	let approvalRequested = false;
+	const toolManager = createMockToolManager({
+		git_status: {
+			handler: async () => {
+				ran = true;
+				return 'clean';
+			},
+			readOnly: false,
+			needsApproval: true,
+		},
+	});
+	setGlobalToolApprovalHandler(async () => {
+		approvalRequested = true;
+		return true;
+	});
+	const sent: Message[][] = [];
+	const client = createMockClient(
+		[
+			{
+				content: '',
+				tool_calls: [
+					{
+						id: 'tc-bad',
+						function: {name: 'git_status', arguments: {}},
+						argumentsError: 'not valid JSON: Unexpected end of JSON input',
+					},
+				],
+			} as never,
+			{content: 'Done'},
+		],
+		messages => sent.push([...messages]),
+	);
+
+	try {
+		const executor = new SubagentExecutor(toolManager, client);
+		const result = await executor.execute({
+			subagent_type: 'explore',
+			description: 'Broken call',
+		});
+		t.true(result.success);
+	} finally {
+		setGlobalToolApprovalHandler(async () => true);
+	}
+
+	t.false(ran);
+	t.false(approvalRequested);
+	const toolResult = sent
+		.at(-1)
+		?.find(m => m.role === 'tool' && m.tool_call_id === 'tc-bad');
+	t.regex(
+		String(toolResult?.content),
+		/^Invalid arguments for tool "git_status": not valid JSON: Unexpected end of JSON input\./,
+	);
+});
+
+test.serial('unparsable arguments for a tool the subagent may not use are refused as not available', async t => {
+	// Fixing the JSON would not make write_file usable by `explore`, so the
+	// model must be told the tool is not available, not that its JSON broke.
+	let wrote = false;
+	const toolManager = createMockToolManager({
+		write_file: {
+			handler: async () => {
+				wrote = true;
+				return 'written';
+			},
+			readOnly: false,
+		},
+	});
+	const sent: Message[][] = [];
+	const client = createMockClient(
+		[
+			{
+				content: '',
+				tool_calls: [
+					{
+						id: 'tc-bad',
+						function: {name: 'write_file', arguments: {}},
+						argumentsError: 'not valid JSON: Unexpected end of JSON input',
+					},
+				],
+			} as never,
+			{content: 'Done'},
+		],
+		messages => sent.push([...messages]),
+	);
+
+	const executor = new SubagentExecutor(toolManager, client);
+	const result = await executor.execute({
+		subagent_type: 'explore',
+		description: 'Broken call to a tool it may not use',
+	});
+
+	t.true(result.success);
+	t.false(wrote);
+	const toolResult = String(
+		sent.at(-1)?.find(m => m.role === 'tool' && m.tool_call_id === 'tc-bad')
+			?.content,
+	);
+	t.regex(toolResult, /not available to this subagent/);
+	t.notRegex(toolResult, /Invalid arguments/);
+});
+
 // --- Agent-loop retry limits (nanocoder.retries) — issue #897 ---
 
 const repeatedCallResponse = (name = 'read_file') => ({
@@ -777,6 +914,48 @@ test.serial('repeated unknown-tool calls trip the retry cap', async t => {
 
 	t.false(result.success);
 	t.regex(result.error || '', /repeated the same tool call 3 times/i);
+});
+
+test.serial('repeated calls with unparsable arguments trip the retry cap', async t => {
+	// Different broken text each turn still reads as the same call: the
+	// arguments are `{}` in every one.
+	let ran = false;
+	const toolManager = createMockToolManager({
+		read_file: {
+			handler: async () => {
+				ran = true;
+				return 'content';
+			},
+			readOnly: true,
+		},
+	});
+	const brokenCall = (position: number) =>
+		({
+			content: '',
+			tool_calls: [
+				{
+					id: `tc-bad-${position}`,
+					function: {name: 'read_file', arguments: {}},
+					argumentsError: `not valid JSON: Unterminated string in JSON at position ${position}`,
+				},
+			],
+		}) as never;
+	const client = createMockClient([
+		brokenCall(20),
+		brokenCall(31),
+		brokenCall(44),
+		{content: 'never reached'},
+	]);
+	const executor = new SubagentExecutor(toolManager, client);
+
+	const result = await executor.execute({
+		subagent_type: 'explore',
+		description: 'Loop on broken arguments',
+	});
+
+	t.false(result.success);
+	t.regex(result.error || '', /repeated the same tool call 3 times/i);
+	t.false(ran);
 });
 
 test.serial('retry cap honors a custom configured maxRepeatedToolCalls', async t => {
@@ -1615,13 +1794,15 @@ test.serial('a subagent cannot execute a tool outside its allow-list', async t =
 	t.regex(toolResult, /not available to this subagent/);
 });
 
-test.serial('injects relevant project memories into the subagent system prompt', async t => {
+test.serial('injects relevant project memories into the subagent task message', async t => {
 	const toolManager = createMockToolManager();
 	const client = createMockClient([{content: 'Here are the results'}]);
 	let systemPrompt = '';
+	let taskMessage = '';
 	const originalChat = client.chat.bind(client);
 	client.chat = async (messages: Message[], tools, callbacks, signal, modeOverrides) => {
 		systemPrompt = String(messages[0]?.content ?? '');
+		taskMessage = String(messages[1]?.content ?? '');
 		return originalChat(messages, tools, callbacks, signal, modeOverrides);
 	};
 
@@ -1647,8 +1828,12 @@ test.serial('injects relevant project memories into the subagent system prompt',
 	});
 
 	t.true(result.success);
-	t.true(systemPrompt.includes('## Project Context'));
-	t.true(systemPrompt.includes('Auth flow uses Clerk and avoids middleware.'));
+	// The recall rides on the task message so the subagent's system block stays
+	// byte-stable across its steps (#1574).
+	t.false(systemPrompt.includes('## Project Context'));
+	t.true(taskMessage.startsWith('Task: Refactor Clerk auth'));
+	t.true(taskMessage.includes('## Project Context'));
+	t.true(taskMessage.includes('Auth flow uses Clerk and avoids middleware.'));
 });
 
 test.serial('skips subagent memory recall when semantic memory is disabled', async t => {
@@ -1762,12 +1947,12 @@ test.serial(
 
 test.serial('compacts subagent history after a tool turn', async t => {
 	resetSessionContextLimit();
-	setSessionContextLimit(80);
+	setSessionContextLimit(1500);
 	setAutoCompactEnabled(true);
 	setAutoCompactStrategy('mechanical');
 	setAutoCompactThreshold(50);
 
-	const blob = 'old context sentence. '.repeat(80);
+	const blob = 'old context sentence. '.repeat(120);
 	const payloads: Message[][] = [];
 	let reads = 0;
 	const toolManager = createMockToolManager({
@@ -2661,6 +2846,46 @@ test.serial('a bridge sees a call refused before it runs, settled as failed', as
 	t.true(events[3].startsWith('end agent-1:tc2 failed'));
 });
 
+test.serial('a bridge sees a call with unparsable arguments, refused and settled as failed', async t => {
+	let ran = false;
+	const toolManager = createMockToolManager({
+		read_file: {
+			handler: async () => {
+				ran = true;
+				return 'content';
+			},
+			readOnly: true,
+		},
+	});
+	const {bridge, events} = createRecordingBridge();
+	const executor = new SubagentExecutor(
+		toolManager,
+		createMockClient([
+			{
+				content: '',
+				tool_calls: [
+					{
+						id: 'tc1',
+						function: {name: 'read_file', arguments: {}},
+						argumentsError: 'not valid JSON: Unexpected end of JSON input',
+					},
+				],
+			} as never,
+			{content: 'Done'},
+		]),
+	);
+
+	await runExploreWithBridge(toolManager, [], bridge, executor);
+
+	t.false(ran);
+	t.is(events.length, 2);
+	t.is(events[0], 'begin agent-1:tc1');
+	t.regex(
+		events[1],
+		/^end agent-1:tc1 failed Invalid arguments for tool "read_file": not valid JSON/,
+	);
+});
+
 test.serial('a subagent is limited to the tools of the bridge session mode', async t => {
 	// The shared executor is in 'normal' mode, as the ACP one is; only the
 	// session's own mode decides what its subagents may use.
@@ -3235,4 +3460,77 @@ test.serial('a subagent started with a session\'s tool manager uses that session
 	});
 	t.true(plain.success);
 	t.deepEqual(calls, ['session']);
+});
+
+// --- Turn engine guards and turn ceiling for subagents ---
+
+test.serial('a subagent that keeps calling tools stops at its turn limit', async t => {
+	const original = getAppConfig().headless;
+	getAppConfig().headless = {maxTurns: 200, subagentMaxTurns: 2};
+	const toolManager = createMockToolManager({
+		read_file: {handler: async () => 'contents', readOnly: true},
+	});
+	const offered: number[] = [];
+	const responses = [
+		{
+			content: 'Reading the first file.',
+			tool_calls: [
+				{id: 'tc-1', function: {name: 'read_file', arguments: '{"path":"a"}'}},
+			],
+		},
+		// The final turn offers no tools, but the model calls one anyway.
+		{
+			content: '',
+			tool_calls: [
+				{id: 'tc-2', function: {name: 'read_file', arguments: '{"path":"b"}'}},
+			],
+		},
+	];
+	let index = 0;
+	const client = {
+		...createMockClient([]),
+		chat: async (_messages: Message[], tools: Record<string, unknown>) => {
+			offered.push(Object.keys(tools).length);
+			return {
+				choices: [{message: responses[index++]}],
+				toolsDisabled: false,
+			} as unknown as LLMChatResponse;
+		},
+	} as unknown as LLMClient;
+
+	try {
+		const result = await new SubagentExecutor(toolManager, client).execute({
+			subagent_type: 'explore',
+			description: 'Read everything',
+		});
+		t.false(result.success);
+		t.regex(result.error || '', /turn limit \(2\)/);
+		t.regex(result.error || '', /subagentMaxTurns/);
+		t.is(result.output, 'Reading the first file.');
+		t.true(offered[0] > 0);
+		t.is(offered[1], 0, 'the last allowed turn offers no tools');
+	} finally {
+		getAppConfig().headless = original;
+	}
+});
+
+test.serial('a subagent nudges an empty reply instead of returning it', async t => {
+	const sent: Message[][] = [];
+	const client = createMockClient(
+		[{content: ''}, {content: 'Found it.'}],
+		messages => sent.push(messages),
+	);
+	const result = await new SubagentExecutor(
+		createMockToolManager(),
+		client,
+	).execute({subagent_type: 'explore', description: 'Look around'});
+
+	t.true(result.success);
+	t.is(result.output, 'Found it.');
+	t.is(sent.length, 2);
+	t.deepEqual(sent[1].at(-1), {
+		role: 'user',
+		content: 'Please continue with the task.',
+		synthetic: true,
+	});
 });

@@ -1,14 +1,21 @@
+import path from 'node:path';
 import {Box, Text} from 'ink';
 import React from 'react';
 import ToolMessage from '@/components/tool-message';
 import {DEFAULT_FIND_FILES_RESULTS, MAX_FIND_FILES_RESULTS} from '@/constants';
 import {ThemeContext} from '@/hooks/useTheme';
 import {getContainedSessionCwd} from '@/services/session-cwd';
+import {
+	createWorkingDirectoryFilter,
+	getContainingWorkingRoot,
+	getNestedWorkingRoots,
+	getWorkingDirectories,
+} from '@/services/working-directories';
 import type {NanocoderToolExport} from '@/types/core';
 import {jsonSchema, tool} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
-import {findMatchingPaths} from '@/utils/file-search';
-import {calculateTokens} from '@/utils/token-calculator';
+import {findMatchingPaths, normalizeMaxResults} from '@/utils/fs/file-search';
+import {estimateTokens} from '@/utils/token-calculator';
 
 /**
  * Find files matching a glob pattern using a cross-platform Node.js traversal
@@ -18,7 +25,13 @@ async function findFilesByPattern(
 	cwd: string,
 	maxResults: number,
 ): Promise<{files: string[]; truncated: boolean}> {
-	return findMatchingPaths(pattern, cwd, maxResults);
+	return findMatchingPaths(
+		pattern,
+		cwd,
+		maxResults,
+		getNestedWorkingRoots(cwd),
+		getContainingWorkingRoot(cwd),
+	);
 }
 
 interface FindFilesArgs {
@@ -30,17 +43,41 @@ const executeFindFiles = async (args: FindFilesArgs): Promise<string> => {
 	// Clamp to the project root: a bash `cd` outside the project must not turn a
 	// pathless find into a glob over the whole filesystem.
 	const cwd = getContainedSessionCwd();
-	const maxResults = Math.min(
-		args.maxResults || DEFAULT_FIND_FILES_RESULTS,
+	const maxResults = normalizeMaxResults(
+		args.maxResults,
+		DEFAULT_FIND_FILES_RESULTS,
 		MAX_FIND_FILES_RESULTS,
 	);
 
 	try {
-		const {files, truncated} = await findFilesByPattern(
-			args.pattern,
+		const files: string[] = [];
+		const seen = new Set<string>();
+		let truncated = false;
+		for (const root of [
 			cwd,
-			maxResults,
-		);
+			...getWorkingDirectories()
+				.slice(1)
+				.map(directory => directory.path),
+		]) {
+			const ownsPath = createWorkingDirectoryFilter(root);
+			const result = await findFilesByPattern(
+				args.pattern,
+				root,
+				maxResults + 1,
+			);
+			truncated ||= result.truncated;
+			for (const file of result.files) {
+				const absolute = path.resolve(root, file);
+				if (!ownsPath(absolute)) continue;
+				if (seen.has(absolute)) continue;
+				seen.add(absolute);
+				if (files.length === maxResults) {
+					truncated = true;
+					break;
+				}
+				files.push(root === cwd ? file : absolute);
+			}
+		}
 
 		if (files.length === 0) {
 			return `No files or directories found matching pattern "${args.pattern}"`;
@@ -71,6 +108,7 @@ const findFilesCoreTool = tool({
 			},
 			maxResults: {
 				type: 'number',
+				minimum: 1,
 				description:
 					'Maximum number of results to return (default: 50, max: 100)',
 			},
@@ -109,7 +147,7 @@ const FindFilesFormatter = React.memo(
 		}
 
 		// Calculate tokens
-		const tokens = result ? calculateTokens(result) : 0;
+		const tokens = result ? estimateTokens(result) : 0;
 
 		const messageContent = (
 			<Box flexDirection="column">

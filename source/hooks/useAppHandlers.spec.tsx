@@ -22,7 +22,7 @@ import {
 import {
 	getKeyGeneratorSessionId,
 	setKeyGeneratorSessionId,
-} from '@/session/key-generator';
+} from '@/utils/key-generator';
 import {clearAppConfig} from '@/config/index';
 import {
 	addPendingHookContext,
@@ -30,9 +30,21 @@ import {
 	drainPendingHookContext,
 } from '@/services/lifecycle-hooks';
 import {resetPreferencesCache} from '@/config/preferences';
+import {
+	formatCorruptSessionMessage,
+	type Session,
+	sessionManager,
+} from '@/session/session-manager';
+import {bashExecutor} from '@/services/bash-executor';
 import {readFileTool} from '@/tools/read-file';
-import {clearReadTracker} from '@/utils/read-tracker';
+import {clearReadTracker} from '@/tools/runtime/read-tracker';
 import {writeFileSync} from 'fs';
+import {commandRegistry} from '@/commands';
+import {lazyCommands} from '@/commands/lazy-registry';
+
+// The app registers built-in commands at init; slash commands that reach the
+// registry (such as /resume) need them here too.
+commandRegistry.registerLazy(lazyCommands);
 
 console.log('\nuseAppHandlers.spec.tsx');
 
@@ -60,6 +72,8 @@ interface ProbeOverrides {
 		filesChanged: string[];
 		filesMissing: string[];
 	} | null;
+	handleModelSelect?: () => Promise<boolean>;
+	cancelSessionAutosave?: () => Promise<void>;
 }
 
 let captured: AppHandlers | null = null;
@@ -85,12 +99,11 @@ function makeProps(overrides: ProbeOverrides) {
 	const setShowAllSessions = spy<[boolean]>();
 	const setCurrentSessionId = spy<[string | null]>();
 	const setSessionName = spy<[string]>();
-	const setCurrentProvider = spy<[string]>();
-	const setCurrentModel = spy<[string]>();
 	const setLiveTaskList = spy<[unknown]>();
 	const setPlanReviewState = spy<
 	    [{show: boolean; originalMessage: string} | null]
 	>();
+	const setPendingPlanProceed = spy<[string | null]>();
 	const setArchitectReviewState = spy<
 		[
 			{
@@ -114,7 +127,8 @@ function makeProps(overrides: ProbeOverrides) {
 	const enterSchedulerMode = spy<[]>();
 	const handleChatMessage = spy<[string, (string | undefined)?]>();
 	const dismissActiveEditor = spy<[]>();
-	const handleModelSelect = spy<[string, string, boolean?]>();
+	const handleModelSelect = spy<[string, string, boolean?, Message[]?]>();
+	const cancelSessionAutosave = spy<[]>();
 
 	const baseProps = {
 		messages: overrides.messages ?? [],
@@ -134,6 +148,11 @@ function makeProps(overrides: ProbeOverrides) {
 		currentSessionId: '11111111-1111-4111-8111-111111111111',
 		ensureCurrentSessionId: () =>
 			'11111111-1111-4111-8111-111111111111',
+		cancelSessionAutosave:
+			overrides.cancelSessionAutosave ??
+			(async () => {
+				cancelSessionAutosave();
+			}),
 		updateMessages,
 		setIsCancelling,
 		setDevelopmentMode,
@@ -144,10 +163,9 @@ function makeProps(overrides: ProbeOverrides) {
 		setShowAllSessions,
 		setCurrentSessionId,
 		setSessionName,
-		setCurrentProvider,
-		setCurrentModel,
 		setLiveTaskList,
 		setPlanReviewState,
+		setPendingPlanProceed,
 		setArchitectReviewState,
 		addToChatQueue,
 		setChatComponents,
@@ -170,8 +188,14 @@ function makeProps(overrides: ProbeOverrides) {
 		dismissActiveEditor: () => dismissActiveEditor(),
 		developmentMode: overrides.developmentMode ?? 'normal',
 		architectReviewState: overrides.architectReviewState ?? null,
-		handleModelSelect: async (provider: string, model: string, isProgrammatic?: boolean) => {
-			handleModelSelect(provider, model, isProgrammatic);
+		handleModelSelect: async (
+			provider: string,
+			model: string,
+			isProgrammatic?: boolean,
+			history?: Message[],
+		) => {
+			handleModelSelect(provider, model, isProgrammatic, history);
+			return (await overrides.handleModelSelect?.()) ?? true;
 		},
 	};
 
@@ -190,10 +214,12 @@ function makeProps(overrides: ProbeOverrides) {
 			setChatComponents,
 			addToChatQueue,
 			setPlanReviewState,
+			setPendingPlanProceed,
 			dismissActiveEditor,
 			handleModelSelect,
 			handleChatMessage,
 			setArchitectReviewState,
+			cancelSessionAutosave,
 		},
 	};
 }
@@ -579,6 +605,77 @@ test.serial('handleToggleDevelopmentMode suppresses identical repeated model toa
 	});
 });
 
+test.serial('handlePlanProceed calls handleModelSelect using modeProviders.normal', async t => {
+	const config = {
+		nanocoder: {
+			providers: [{name: 'test-provider', models: ['model-1']}],
+			modeProviders: {
+				normal: {provider: 'test-provider', model: 'model-1'}
+			}
+		}
+	};
+
+	await withMockConfig(config, {}, async () => {
+		// Approving a plan lands on normal mode, so the modeProviders entry for
+		// normal has to apply — the same as pressing Shift+Tab to get there.
+		let spiesRef: ReturnType<typeof setup>['spies'] | null = null;
+		// The mode flip is what releases the implement turn (the effect in
+		// InteractiveApp dispatches once developmentMode is 'normal'), so the
+		// switch has to have run first or the turn would start on the
+		// plan-mode client.
+		let modeFlippedBeforeSwitch = false;
+		const {handlers, spies} = setup({
+			developmentMode: 'plan',
+			handleModelSelect: async () => {
+				modeFlippedBeforeSwitch =
+					(spiesRef?.setDevelopmentMode.calls.length ?? 0) > 0;
+				return true;
+			},
+		});
+		spiesRef = spies;
+		await handlers.handlePlanProceed();
+
+		t.is(spies.handleModelSelect.calls.length, 1);
+		t.is(spies.handleModelSelect.calls[0]![0], 'test-provider');
+		t.is(spies.handleModelSelect.calls[0]![1], 'model-1');
+		t.is(spies.handleModelSelect.calls[0]![2], true);
+		t.false(
+			modeFlippedBeforeSwitch,
+			'the model switch must settle before the mode flips',
+		);
+		t.deepEqual(spies.setDevelopmentMode.calls, [['normal']]);
+		t.is(spies.setPendingPlanProceed.calls.length, 1);
+	});
+});
+
+test.serial('handlePlanProceed uses the fallback if modeProviders.normal is not configured', async t => {
+	const config = {
+		nanocoder: {
+			providers: [{name: 'fallback-provider', models: ['fallback-model']}]
+		}
+	};
+
+	const prefs = {
+		lastProvider: 'fallback-provider',
+		lastModel: 'fallback-model',
+	};
+
+	await withMockConfig(config, prefs, async () => {
+		// No override for normal: the user's own default model is the correct
+		// one to implement with, and landing back on it is not news, so no toast.
+		const {handlers, spies} = setup({developmentMode: 'plan'});
+		await handlers.handlePlanProceed();
+
+		t.is(spies.handleModelSelect.calls.length, 1);
+		t.is(spies.handleModelSelect.calls[0]![0], 'fallback-provider');
+		t.is(spies.handleModelSelect.calls[0]![1], 'fallback-model');
+		t.is(spies.handleModelSelect.calls[0]![2], true);
+		t.is(spies.addToChatQueue.calls.length, 0);
+		t.deepEqual(spies.setDevelopmentMode.calls, [['normal']]);
+		t.is(spies.setPendingPlanProceed.calls.length, 1);
+	});
+});
+
 test('handleToggleDevelopmentMode preserves headless mode', t => {
 	// Headless is entered by the daemon for triggered runs, not by the user.
 	// Shift+Tab cycles only through user-facing modes; if `developmentMode`
@@ -604,6 +701,61 @@ test('handleSessionCancel clears active mode', t => {
 	handlers.handleSessionCancel();
 
 	t.deepEqual(spies.setActiveMode.calls, [[null]]);
+});
+
+test.serial('deleteSession on the current session cancels autosave before deleting', async t => {
+	const {initialize, deleteSession} = sessionManager;
+	const {stopSessionJobs} = bashExecutor;
+	const events: string[] = [];
+	sessionManager.initialize = async () => {};
+	sessionManager.deleteSession = async id => {
+		events.push(`delete:${id}`);
+	};
+	bashExecutor.stopSessionJobs = async () => {
+		events.push('stop-jobs');
+	};
+	try {
+		const {handlers, spies} = setup({
+			cancelSessionAutosave: async () => {
+				events.push('cancel-autosave');
+			},
+		});
+		const id = '11111111-1111-4111-8111-111111111111';
+
+		await handlers.deleteSession(id);
+
+		// Autosave is drained before the unlink, and jobs are stopped only
+		// once, by clearMessages (not again by deleteSession).
+		t.deepEqual(events, ['cancel-autosave', `delete:${id}`, 'stop-jobs']);
+		t.deepEqual(spies.setCurrentSessionId.calls, [[null]]);
+		t.deepEqual(spies.setActiveMode.calls, [[null]]);
+	} finally {
+		Object.assign(sessionManager, {initialize, deleteSession});
+		Object.assign(bashExecutor, {stopSessionJobs});
+	}
+});
+
+test.serial('setSessionPinned delegates to the session manager', async t => {
+	const {initialize, setPinned} = sessionManager;
+	const calls: Array<[string, boolean]> = [];
+	sessionManager.initialize = async () => {};
+	sessionManager.setPinned = async (id, pinned) => {
+		calls.push([id, pinned]);
+		return null;
+	};
+	try {
+		const {handlers} = setup();
+
+		await handlers.setSessionPinned('session-a', true);
+		await handlers.setSessionPinned('session-a', false);
+
+		t.deepEqual(calls, [
+			['session-a', true],
+			['session-a', false],
+		]);
+	} finally {
+		Object.assign(sessionManager, {initialize, setPinned});
+	}
 });
 
 test('enterCheckpointLoadMode sets data then activates the mode', t => {
@@ -939,4 +1091,160 @@ test.serial('applySession makes the next read_file return the file', async t => 
 		clearReadTracker();
 		rmSync(dir, {recursive: true, force: true});
 	}
+});
+
+const otherProviderSession = {
+	id: '33333333-3333-4333-8333-333333333333',
+	title: 'Session on another provider',
+	messages: [
+		{role: 'user', content: 'earlier question'},
+		{role: 'assistant', content: 'earlier answer'},
+	],
+	provider: 'other-provider',
+	model: 'other-model',
+} as unknown as Session;
+
+async function withStoredSession(session: Session, run: () => Promise<void>) {
+	const {initialize, listSessions, loadSession, readSessionResult} =
+		sessionManager;
+	sessionManager.initialize = async () => {};
+	sessionManager.listSessions = async () => [];
+	sessionManager.loadSession = async id => (id === session.id ? session : null);
+	sessionManager.readSessionResult = async id =>
+		id === session.id
+			? {ok: true, session}
+			: {ok: false, reason: 'missing'};
+	try {
+		await run();
+	} finally {
+		Object.assign(sessionManager, {
+			initialize,
+			listSessions,
+			loadSession,
+			readSessionResult,
+		});
+	}
+}
+
+test.serial('the session picker switches the client to the resumed session', async t => {
+	await withStoredSession(otherProviderSession, async () => {
+		let appliedBeforeSwitch = false;
+		const {handlers, spies} = setup({
+			handleModelSelect: async () => {
+				appliedBeforeSwitch = spies.updateMessages.calls.length === 1;
+				return true;
+			},
+		});
+
+		await handlers.handleSessionSelect(otherProviderSession.id);
+
+		t.deepEqual(spies.updateMessages.calls, [[otherProviderSession.messages]]);
+		t.deepEqual(spies.handleModelSelect.calls, [
+			['other-provider', 'other-model', true, otherProviderSession.messages],
+		]);
+		t.true(appliedBeforeSwitch, 'the conversation is applied before the switch');
+	});
+});
+
+test.serial('the session picker names a corrupt file instead of saying not found', async t => {
+	const filePath = join(
+		process.cwd(),
+		'sessions',
+		`${otherProviderSession.id}.json`,
+	);
+	const {initialize, listSessions, loadSession, readSessionResult} =
+		sessionManager;
+	sessionManager.initialize = async () => {};
+	sessionManager.listSessions = async () => [];
+	sessionManager.loadSession = async () => null;
+	sessionManager.readSessionResult = async () => ({
+		ok: false,
+		reason: 'corrupt',
+		filePath,
+		error: new Error('bad json'),
+	});
+	try {
+		const {handlers, spies} = setup({});
+
+		await handlers.handleSessionSelect(otherProviderSession.id);
+
+		const message = spies.addToChatQueue
+			.calls[0]?.[0] as React.ReactElement<{message: string}>;
+		t.is(message.props.message, formatCorruptSessionMessage(filePath));
+		t.deepEqual(spies.setActiveMode.calls, [[null]]);
+	} finally {
+		Object.assign(sessionManager, {
+			initialize,
+			listSessions,
+			loadSession,
+			readSessionResult,
+		});
+	}
+});
+
+test.serial('/resume <id> switches the client before the command completes', async t => {
+	await withStoredSession(otherProviderSession, async () => {
+		let finishSwitch!: (switched: boolean) => void;
+		const {handlers, spies} = setup({
+			handleModelSelect: () =>
+				new Promise<boolean>(resolve => {
+					finishSwitch = resolve;
+				}),
+		});
+
+		const submitted = handlers.handleMessageSubmit(
+			`/resume ${otherProviderSession.id}`,
+		);
+		// /resume loads its command module first, which is real I/O, so poll on
+		// a timer rather than a fixed number of event-loop turns.
+		for (let i = 0; i < 400 && spies.handleModelSelect.calls.length === 0; i++) {
+			await new Promise(resolve => setTimeout(resolve, 5));
+		}
+
+		t.deepEqual(spies.handleModelSelect.calls, [
+			['other-provider', 'other-model', true, otherProviderSession.messages],
+		]);
+		// A queued prompt starts on completion, so it must wait for the new client.
+		t.deepEqual(spies.setIsConversationComplete.calls, [[false]]);
+
+		finishSwitch(true);
+		await submitted;
+		t.deepEqual(spies.setIsConversationComplete.calls, [[false], [true]]);
+	});
+});
+
+test.serial('resuming still loads the conversation when the switch fails', async t => {
+	await withStoredSession(otherProviderSession, async () => {
+		const {handlers, spies} = setup({handleModelSelect: async () => false});
+
+		await handlers.handleSessionSelect(otherProviderSession.id);
+
+		t.deepEqual(spies.updateMessages.calls, [[otherProviderSession.messages]]);
+		t.deepEqual(spies.setCurrentSessionId.calls, [[otherProviderSession.id]]);
+	});
+});
+
+// App rebuilds the props object on every render. The handlers, and the
+// object holding them, must only change when a value they use changes.
+test('the handlers keep their identity when only the props object is rebuilt', t => {
+	const {props} = makeProps({});
+	let latest: AppHandlers | null = null;
+	function Probe({extra}: {extra: Record<string, unknown>}) {
+		latest = useAppHandlers({...props, ...extra} as never);
+		return null;
+	}
+
+	const instance = render(<Probe extra={{}} />);
+	const first = latest!;
+	instance.rerender(<Probe extra={{}} />);
+	t.is(latest, first, 'same object for an identical set of values');
+
+	instance.rerender(<Probe extra={{abortController: new AbortController()}} />);
+	t.not(latest, first);
+	t.not(latest!.handleCancel, first.handleCancel, 'handleCancel reads it');
+	t.is(
+		latest!.handlePlanModify,
+		first.handlePlanModify,
+		'handlers that do not read it are untouched',
+	);
 });

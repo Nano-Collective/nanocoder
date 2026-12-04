@@ -7,7 +7,7 @@ import {
 } from 'ai';
 import React from 'react';
 import type {ToolManager} from '@/tools/tool-manager';
-import type {AIProviderConfig} from '@/types/config';
+import type {AIProviderConfig, ModelPricingConfig} from '@/types/config';
 import type {ResponseUsage} from '@/types/usage';
 
 export {asSchema, jsonSchema, tool};
@@ -40,6 +40,8 @@ export interface Message {
 	images?: ImageAttachment[];
 	durationMs?: number;
 	outcome?: 'completed' | 'cancelled' | 'failed';
+	/** A harness-authored user-role message that still goes to the model. */
+	synthetic?: boolean;
 	/**
 	 * Harness-authored chrome: rendered in chat and persisted with session
 	 * history, but filtered out of the provider payload (see
@@ -65,6 +67,13 @@ export interface ToolCall {
 		name: string;
 		arguments: Record<string, unknown>;
 	};
+	/**
+	 * Set when the model's arguments were not a JSON object, such as text cut
+	 * off at the output-token limit. `arguments` is then `{}`, so the broken
+	 * text is never run or replayed. The call must not be run: it is answered
+	 * with this error so the model can retry.
+	 */
+	argumentsError?: string;
 }
 
 export interface ToolResult {
@@ -134,6 +143,12 @@ export interface ToolExecutionContext {
 	toolCallId?: string;
 	/** Set for a subagent's own tool calls: the run executing them. */
 	subagentRunId?: string;
+	/**
+	 * The client the call's turn runs on, when it is not the process-wide one:
+	 * an ACP session that picked its own model. Auto-commit writes its message
+	 * with it.
+	 */
+	client?: LLMClient;
 }
 
 export type ToolHandler = (
@@ -184,6 +199,16 @@ export interface NanocoderToolExport {
 	approval?: ToolApprovalPolicy;
 }
 
+/**
+ * Where a registered tool came from. The registry orders the tools it offers
+ * by this, so the schema array a request carries does not depend on the order
+ * things happened to register in (#1574): MCP servers connect in parallel and
+ * custom tools arrive in readdir order, neither of which is stable between
+ * sessions. Built-ins keep their authored order; every other group is sorted
+ * by name. An entry without a source counts as a built-in.
+ */
+export type ToolSource = 'builtin' | 'custom' | 'skill' | 'mcp';
+
 export interface ToolEntry {
 	name: string;
 	tool: AISDKCoreTool;
@@ -195,6 +220,7 @@ export interface ToolEntry {
 	approval?: ToolApprovalPolicy;
 	ownerSkill?: string;
 	scoped?: boolean;
+	source?: ToolSource;
 }
 
 interface LLMMessage {
@@ -232,6 +258,10 @@ export interface ApiCallRecord {
 	totalTokens?: number;
 	cacheReadTokens?: number;
 	cacheWriteTokens?: number;
+	/** Provider base URL at call time; a local one (Ollama, LM Studio) is never priced. */
+	baseURL?: string;
+	/** Configured per-model rates captured at call time for accurate session totals. */
+	pricingOverride?: ModelPricingConfig;
 	timestamp: number;
 }
 
@@ -290,6 +320,11 @@ export interface ModeOverrides {
 		Record<string, string>
 	>;
 	privacyEnabled?: boolean;
+	/**
+	 * Tune's tool mode is XML or JSON: the caller's system prompt carries the
+	 * tool definitions as text, so native tools must not be sent as well.
+	 */
+	nativeToolsDisabled?: boolean;
 }
 
 export interface LLMClient {

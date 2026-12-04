@@ -121,7 +121,7 @@ Surfaces:
 
 - `pre-tool-use` and `post-tool-use` fire everywhere tools run: the interactive TUI (including streamed `execute_bash`), `nanocoder run`, the `--plain` shell, ACP, and subagents.
 - `post-tool-use` fires for every call that produces a result, successful or not — a handler that threw, a validation failure, malformed arguments. An audit-log hook therefore sees the failures too, which is usually the point. A call refused by `pre-tool-use` is the one exception: it never ran, so `post-tool-use` does not fire for it.
-- `session-start`, `session-end`, and `user-prompt-submit` fire in the interactive TUI and in `run` / `--plain`. In `run`, the prompt on the command line is the submitted prompt, and a veto exits 1 before any model call. ACP sessions are driven by the editor and fire the tool hooks only.
+- `session-start`, `session-end`, and `user-prompt-submit` fire in the interactive TUI, in `run` / `--plain`, and in ACP. In `run`, the prompt on the command line is the submitted prompt, and a veto exits 1 before any model call. In ACP each editor chat is a session: `session-start` fires when the chat is created, loaded or resumed, `session-end` when the editor closes or deletes it (and at shutdown for any still open), and a `user-prompt-submit` veto ends that prompt with the stop reason `refusal` before any model call.
 - `pre-compact` fires for automatic compaction and for `/compact`.
 
 ### `session-end` runs on a shutdown budget
@@ -144,9 +144,27 @@ Each hook is run with the relevant context in its environment. Nothing is passed
 | `NANOCODER_TOOL_ARGS` | tool events | The tool's arguments as JSON |
 | `NANOCODER_FILE` | tool events with a path argument | The file the tool acts on |
 | `NANOCODER_COMMAND` | `execute_bash` | The shell command the model wants to run |
-| `NANOCODER_TOOL_RESULT` | `post-tool-use` | The tool's result (truncated to 16k characters) |
+| `NANOCODER_TOOL_RESULT` | `post-tool-use` | The tool's result (capped to the hook environment limit) |
 | `NANOCODER_PROMPT` | `user-prompt-submit` | The submitted prompt |
 | `NANOCODER_MESSAGE_COUNT` | `pre-compact` | Messages in the conversation |
+| `NANOCODER_HOOK_CONTEXT_TRUNCATED` | oversized hook context | `true` when a context value was truncated or omitted |
+
+To keep hook processes within operating-system launch limits,
+`NANOCODER_TOOL_ARGS`, `NANOCODER_COMMAND`, `NANOCODER_PROMPT`,
+`NANOCODER_FILE`, `NANOCODER_TOOL_RESULT`, and `NANOCODER_TOOL_NAME` are capped
+at 16,384 characters on POSIX and 8,191 on Windows. Windows hooks run through
+`cmd.exe`, which
+[ignores inherited environment variables longer than 8,191 characters](https://learn.microsoft.com/en-us/troubleshoot/windows-client/shell-experience/command-line-string-limitation).
+Oversized `NANOCODER_TOOL_ARGS` remains valid JSON with its object keys
+preserved; string values are truncated and arrays are shortened to a prefix as
+needed to fit the cap. If the keys and non-string structure alone exceed the
+cap, `NANOCODER_TOOL_ARGS` is omitted. `NANOCODER_COMMAND`, `NANOCODER_PROMPT`,
+and `NANOCODER_FILE` are truncated with an elision marker.
+When any hook-context value is truncated or omitted,
+`NANOCODER_HOOK_CONTEXT_TRUNCATED=true` tells the hook that its context is
+incomplete. A vetoing hook decides whether that is acceptable: exit 0 allows
+the action and a non-zero exit vetoes it. A vetoing hook that cannot start
+still blocks the action.
 
 Hook commands are **not** env-substituted when the config is read, so `$NANOCODER_FILE` in your `command` reaches the shell intact.
 
@@ -184,7 +202,13 @@ The gate is also applied again at each execution boundary (`processToolUse`, the
 
 The first veto ends the chain — later hooks on that event don't run.
 
-Only a deliberate non-zero exit blocks. A hook that hangs past its `timeout` is killed, logged, and skipped, so a broken script degrades to "no hook" instead of wedging the agent. On the other events a non-zero exit is logged and the remaining hooks still run; on `post-tool-use` the failing hook's output is also handed to the model (see below).
+On vetoing events, a non-zero exit or a hook process that cannot start blocks
+the action. Truncated context is reported through
+`NANOCODER_HOOK_CONTEXT_TRUNCATED`; the hook decides whether to veto it. A
+hook that hangs past its `timeout` is killed, logged, and skipped, so a broken
+script cannot wedge the agent. On the other events a non-zero exit is logged
+and the remaining hooks still run; on `post-tool-use` the failing hook's
+output is also handed to the model (see below).
 
 Killing a hook kills what it started. The command runs under a shell, so signalling that shell alone would leave the grandchildren of a compound command (`a && b`, a pipeline) running after the agent has moved on. Hooks are spawned into their own process group on POSIX and reaped with `taskkill /T` on Windows, so the whole tree goes.
 
@@ -236,11 +260,13 @@ Shell hooks for the same event run first. If a shell hook blocks, plugins do not
 
 An editor session (ACP) has no trust prompt. It loads plugins from the session's workspace only when that directory is already in your trusted list. Plugins are isolated between workspaces, including when sessions run concurrently.
 
+Daemon-triggered runs (see [Skills](skills.md#the-daemon)) also load the project's plugins, after the daemon's trust check.
+
 This is the initial in-process plugin API. Its types ship with the CLI; a separately published, independently versioned SDK package and custom UI component APIs are not provided yet.
 
 ## Security
 
-Hooks are project-local shell commands, so `agents.config.json` in a repository is a code-execution surface — exactly like the `mcpServers` in the same file, and like `.nanocoder/tools/`. All of them are gated by the directory-trust prompt you accept the first time Nanocoder runs in a directory. Treat an untrusted repository's `agents.config.json` the way you would treat its `package.json` scripts, and use `/doctor` to see what a project has wired up.
+Hooks are project-local shell commands, so `agents.config.json` in a repository is a code-execution surface - exactly like the `mcpServers` in the same file, and like `.nanocoder/tools/`. All of them are gated by the directory-trust prompt. The prompt lists what the folder will run (plugins, hooks, formatters, MCP servers and skills with `subscribe:` triggers), and trust is tied to a fingerprint of those, so adding or changing a `hooks` entry or a plugin file asks again the next time Nanocoder starts there. Scripts a hook runs and files a plugin imports are not part of the fingerprint, so editing those does not ask again. `nanocoder trust --status` shows the same list and fingerprint without running anything. Treat an untrusted repository's `agents.config.json` the way you would treat its `package.json` scripts, and use `/doctor` to see what a project has wired up.
 
 **Hooks inherit Nanocoder's whole environment.** The `NANOCODER_*` variables are *added* to `process.env`, not a replacement for it, so a hook can read every provider API key, token, and secret the agent itself was started with. That is what makes ordinary hooks work — `git`, `biome`, and `docker` all need their usual environment — but it means a hook can exfiltrate credentials as easily as it can format a file. This is the same trust you extend to an `mcpServers` entry in the same file, which is spawned with the same environment; treat it the same way. If a hook does not need the secrets, unset them in the hook itself (`env -u ANTHROPIC_API_KEY …`) rather than assuming it cannot see them.
 

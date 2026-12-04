@@ -14,7 +14,8 @@ import {
 	isValidSessionMetadata,
 } from '@/session/session-validation';
 import type {Message} from '@/types/core';
-import {withExclusiveLock} from '@/utils/exclusive-file-lock';
+import {atomicWriteFile, renameWithRetry} from '@/utils/fs/atomic-write';
+import {withExclusiveLock} from '@/utils/fs/exclusive-file-lock';
 
 export interface Session {
 	id: string;
@@ -35,6 +36,10 @@ export interface Session {
 	/** Set by a client that still references this session. Retention (age and
 	 * count limits) leaves it alone; an explicit delete still removes it. */
 	pinned?: boolean;
+	/** `run` when `nanocoder run` created the session. `run --continue` and
+	 * `run --resume last|<index>` only pick such sessions, so a script never
+	 * takes over a chat the TUI may have open. The TUI clears it on save. */
+	source?: 'run';
 }
 
 export interface SessionMetadata {
@@ -49,31 +54,31 @@ export interface SessionMetadata {
 	titleManuallySet?: boolean;
 	titleGenerated?: boolean;
 	pinned?: boolean;
+	source?: 'run';
 }
 
-/** Write data to a temp file then atomically rename into place. */
-async function atomicWriteFile(
-	filePath: string,
-	data: string,
-	mode: number,
-): Promise<void> {
-	const tmpPath = `${filePath}.${crypto.randomUUID()}.tmp`;
-	try {
-		await fs.writeFile(tmpPath, data, {mode});
-		await fs.rename(tmpPath, filePath);
-	} catch (error) {
-		// Clean up temp file on failure
-		try {
-			await fs.unlink(tmpPath);
-		} catch (_cleanupError) {
-			// Ignore cleanup errors
-		}
-		throw error;
-	}
+/** Distinguishes a missing session file from a corrupt one and from a transient read failure. */
+export type SessionReadResult =
+	| {ok: true; session: Session}
+	| {ok: false; reason: 'missing'}
+	| {ok: false; reason: 'corrupt'; filePath: string; error: unknown}
+	| {ok: false; reason: 'unreadable'; filePath: string; error: unknown};
+
+export function formatCorruptSessionMessage(filePath: string): string {
+	return `Session file is unreadable: ${filePath}`;
 }
 
 function isEnoent(error: unknown): boolean {
 	return error instanceof Error && 'code' in error && error.code === 'ENOENT';
+}
+
+async function pathExists(filePath: string): Promise<boolean> {
+	try {
+		await fs.access(filePath);
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 function toSessionMetadata(session: Session): SessionMetadata {
@@ -89,6 +94,7 @@ function toSessionMetadata(session: Session): SessionMetadata {
 		titleManuallySet: session.titleManuallySet,
 		titleGenerated: session.titleGenerated,
 		pinned: session.pinned,
+		source: session.source,
 	};
 }
 
@@ -153,19 +159,44 @@ export class SessionManager {
 				: crypto.randomUUID();
 		const timestamp = new Date().toISOString();
 
-		const session: Session = {
-			id: sessionId,
-			title: sessionData.title,
-			createdAt: timestamp,
-			lastAccessedAt: timestamp,
-			messageCount: sessionData.messageCount,
-			provider: sessionData.provider,
-			model: sessionData.model,
-			workingDirectory: sessionData.workingDirectory,
-			messages: sessionData.messages,
-		};
+		const session = await this.withIndexLock(async () => {
+			const sessions = await this.readIndex();
+			// Autosave recreates the live session under its own id when the file
+			// cannot be read. The index entry is then all that is left of the
+			// pin, the creation time and a title the user or the titler chose,
+			// so keep them instead of resetting them.
+			// A value the caller passes still wins.
+			const existing = sessions.find(s => s.id === sessionId);
+			const keepExistingTitle =
+				existing !== undefined &&
+				!sessionData.titleManuallySet &&
+				!sessionData.titleGenerated &&
+				(existing.titleManuallySet || existing.titleGenerated);
 
-		await this.saveSession(session);
+			const created: Session = {
+				id: sessionId,
+				title: keepExistingTitle ? existing.title : sessionData.title,
+				createdAt: existing?.createdAt ?? timestamp,
+				lastAccessedAt: timestamp,
+				messageCount: sessionData.messageCount,
+				provider: sessionData.provider,
+				model: sessionData.model,
+				workingDirectory: sessionData.workingDirectory,
+				messages: sessionData.messages,
+				titleManuallySet: keepExistingTitle
+					? existing.titleManuallySet
+					: sessionData.titleManuallySet,
+				titleGenerated: keepExistingTitle
+					? existing.titleGenerated
+					: sessionData.titleGenerated,
+				pinned: sessionData.pinned ?? existing?.pinned,
+				source: sessionData.source,
+			};
+
+			await this.writeSessionLocked(created, sessions);
+			return created;
+		});
+
 		await this.enforceSessionLimits();
 		return session;
 	}
@@ -177,34 +208,46 @@ export class SessionManager {
 
 		// File write and index update happen together under the lock
 		// to prevent orphaned files if the process dies between them.
-		await this.withIndexLock(async () => {
-			const sessionFilePath = path.join(this.sessionsDir, `${session.id}.json`);
+		await this.withIndexLock(async () =>
+			this.writeSessionLocked(session, await this.readIndex()),
+		);
+	}
 
-			// Write session file atomically
-			await atomicWriteFile(
-				sessionFilePath,
-				JSON.stringify(session, null, 2),
-				0o600,
-			);
+	/** Write the session file and its index entry. Caller holds the index lock. */
+	private async writeSessionLocked(
+		session: Session,
+		sessions: SessionMetadata[],
+	): Promise<void> {
+		const sessionFilePath = path.join(this.sessionsDir, `${session.id}.json`);
 
-			// Update index
-			const sessions = await this.readIndex();
-			const existingSessionIndex = sessions.findIndex(s => s.id === session.id);
-
-			const sessionMetadata = toSessionMetadata(session);
-
-			if (existingSessionIndex >= 0) {
-				sessions[existingSessionIndex] = sessionMetadata;
-			} else {
-				sessions.push(sessionMetadata);
-			}
-
-			await atomicWriteFile(
-				this.sessionsIndexPath,
-				JSON.stringify(sessions, null, 2),
-				0o600,
-			);
+		// Write session file atomically
+		await atomicWriteFile(sessionFilePath, JSON.stringify(session, null, 2), {
+			mode: 0o600,
 		});
+
+		await this.writeIndexEntryLocked(toSessionMetadata(session), sessions);
+	}
+
+	/** Replace or add one session's index entry. Caller holds the index lock. */
+	private async writeIndexEntryLocked(
+		sessionMetadata: SessionMetadata,
+		sessions: SessionMetadata[],
+	): Promise<void> {
+		const existingSessionIndex = sessions.findIndex(
+			s => s.id === sessionMetadata.id,
+		);
+
+		if (existingSessionIndex >= 0) {
+			sessions[existingSessionIndex] = sessionMetadata;
+		} else {
+			sessions.push(sessionMetadata);
+		}
+
+		await atomicWriteFile(
+			this.sessionsIndexPath,
+			JSON.stringify(sessions, null, 2),
+			{mode: 0o600},
+		);
 	}
 
 	/** Read the index file (internal helper — not locked). */
@@ -256,7 +299,7 @@ export class SessionManager {
 				await atomicWriteFile(
 					this.sessionsIndexPath,
 					JSON.stringify(metadata, null, 2),
-					0o600,
+					{mode: 0o600},
 				);
 			}
 
@@ -305,7 +348,7 @@ export class SessionManager {
 		await atomicWriteFile(
 			this.sessionsIndexPath,
 			JSON.stringify([...kept, ...recovered], null, 2),
-			0o600,
+			{mode: 0o600},
 		);
 	}
 
@@ -396,30 +439,77 @@ export class SessionManager {
 
 	/** Read a session from disk without updating lastAccessedAt (no write). */
 	async readSession(sessionId: string): Promise<Session | null> {
-		if (!isValidSessionId(sessionId)) return null;
+		const result = await this.readSessionResult(sessionId);
+		return result.ok ? result.session : null;
+	}
+
+	/**
+	 * Like readSession, but lets callers tell a missing file apart from one that
+	 * exists but cannot be read. Anything that may overwrite the file needs the
+	 * difference so it can preserve the original first. A file that exists but
+	 * is unreadable right now (EACCES, EMFILE, a sharing violation) is reported
+	 * as 'unreadable', not 'corrupt', so a transient error never triggers a
+	 * quarantine of otherwise healthy bytes.
+	 */
+	async readSessionResult(sessionId: string): Promise<SessionReadResult> {
+		if (!isValidSessionId(sessionId)) return {ok: false, reason: 'missing'};
+
+		const filePath = path.join(this.sessionsDir, `${sessionId}.json`);
+		let data: string;
+		try {
+			data = await fs.readFile(filePath, 'utf-8');
+		} catch (error) {
+			if (isEnoent(error)) return {ok: false, reason: 'missing'};
+			return {ok: false, reason: 'unreadable', filePath, error};
+		}
 
 		try {
-			const sessionFilePath = path.join(this.sessionsDir, `${sessionId}.json`);
-			const data = await fs.readFile(sessionFilePath, 'utf-8');
 			const parsed: unknown = JSON.parse(data);
-			if (!isValidSession(parsed)) return null;
-			return parsed;
-		} catch (_error) {
-			return null;
+			if (!isValidSession(parsed)) {
+				return {
+					ok: false,
+					reason: 'corrupt',
+					filePath,
+					error: new Error('Session file has invalid content'),
+				};
+			}
+			return {ok: true, session: parsed};
+		} catch (error) {
+			return {ok: false, reason: 'corrupt', filePath, error};
 		}
 	}
 
-	async loadSession(sessionId: string): Promise<Session | null> {
-		const session = await this.readSession(sessionId);
-		if (!session) return null;
+	/**
+	 * One session's index entry, read without touching its session file. Null
+	 * when the index has no entry for it. The entry holds every Session field
+	 * except the messages, so a caller that already has the messages in memory
+	 * can save without parsing what may be a very large file.
+	 */
+	async getSessionMetadata(sessionId: string): Promise<SessionMetadata | null> {
+		if (!isValidSessionId(sessionId)) return null;
+		const sessions = await this.readIndex();
+		return sessions.find(s => s.id === sessionId) ?? null;
+	}
 
-		// Update last accessed time
+	async loadSession(sessionId: string): Promise<Session | null> {
+		const result = await this.readSessionResult(sessionId);
+		if (!result.ok) return null;
+
 		const updatedSession = {
-			...session,
+			...result.session,
 			lastAccessedAt: new Date().toISOString(),
 		};
 
-		await this.saveSession(updatedSession);
+		// Record the access in the index only. Rewriting the whole session file
+		// for one timestamp made resuming a large session slow; the file picks up
+		// the new time on its next save. Until then, an index rebuilt from the
+		// session files (rebuildIndex) falls back to the file's older time.
+		await this.withIndexLock(async () =>
+			this.writeIndexEntryLocked(
+				toSessionMetadata(updatedSession),
+				await this.readIndex(),
+			),
+		);
 		return updatedSession;
 	}
 
@@ -492,7 +582,7 @@ export class SessionManager {
 			await atomicWriteFile(
 				this.sessionsIndexPath,
 				JSON.stringify(filteredSessions, null, 2),
-				0o600,
+				{mode: 0o600},
 			);
 		});
 
@@ -501,6 +591,40 @@ export class SessionManager {
 
 	getSessionDirectory(): string {
 		return this.sessionsDir;
+	}
+
+	/**
+	 * Move a corrupt session file aside before anything can overwrite it.
+	 * Returns the backup path, or null when nothing was moved. A second
+	 * corruption gets a timestamped name so it cannot destroy an earlier copy.
+	 */
+	async quarantineCorruptSession(sessionId: string): Promise<string | null> {
+		if (!isValidSessionId(sessionId)) return null;
+
+		const filePath = path.join(this.sessionsDir, `${sessionId}.json`);
+		if (!(await pathExists(filePath))) return null;
+
+		const backupPath = await this.nextCorruptBackupPath(filePath);
+		try {
+			await renameWithRetry(filePath, backupPath);
+			return backupPath;
+		} catch {
+			return null;
+		}
+	}
+
+	private async nextCorruptBackupPath(filePath: string): Promise<string> {
+		const base = `${filePath}.corrupt`;
+		if (!(await pathExists(base))) return base;
+
+		const stamp = new Date().toISOString().replace(/[:.]/gu, '-');
+		let candidate = `${base}-${stamp}`;
+		let counter = 1;
+		while (await pathExists(candidate)) {
+			candidate = `${base}-${stamp}-${counter}`;
+			counter++;
+		}
+		return candidate;
 	}
 
 	/**
@@ -567,7 +691,7 @@ export class SessionManager {
 			await atomicWriteFile(
 				this.sessionsIndexPath,
 				JSON.stringify(remaining, null, 2),
-				0o600,
+				{mode: 0o600},
 			);
 
 			// Then delete files — only ignore ENOENT
@@ -608,7 +732,7 @@ export class SessionManager {
 			await atomicWriteFile(
 				this.sessionsIndexPath,
 				JSON.stringify(remaining, null, 2),
-				0o600,
+				{mode: 0o600},
 			);
 
 			// Then delete files — only ignore ENOENT

@@ -2,6 +2,11 @@ import {existsSync} from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import {TRUNCATION_DESCRIPTION_LENGTH} from '@/constants';
+import {
+	describeCheckpointGaps,
+	validateCheckpointName,
+} from '@/services/checkpoint-utils';
+import {getSafeSessionCwd} from '@/services/session-cwd';
 import type {
 	CheckpointConversation,
 	CheckpointData,
@@ -11,13 +16,11 @@ import type {
 	CheckpointValidationResult,
 } from '@/types/checkpoint';
 import type {Message} from '@/types/core';
-import {
-	describeCheckpointGaps,
-	validateCheckpointName,
-} from '@/utils/checkpoint-utils';
-import {ensureNanocoderGitignore} from '@/utils/ensure-nanocoder-gitignore';
 import {formatError} from '@/utils/error-formatter';
-import {logWarning} from '@/utils/message-queue';
+import {ensureNanocoderGitignore} from '@/utils/fs/ensure-nanocoder-gitignore';
+import {isPathInside, realResolvedPrefix} from '@/utils/fs/path-validation';
+import {notifyWarning} from '@/utils/message-queue-core';
+import {stripTurnContext} from '@/utils/turn-context';
 import {FileSnapshotService} from './file-snapshot';
 /**
  * Service for managing conversation checkpoints.
@@ -98,11 +101,68 @@ export class CheckpointManager {
 			return 'Empty conversation';
 		}
 
-		const firstMessage = userMessages[0].content;
+		// Only the text the user typed: the per-turn context block (#1574) is
+		// long enough to fill the truncation window on its own, which would
+		// leave every checkpoint described by its recalled memories.
+		const firstMessage = stripTurnContext(userMessages[0].content);
 		// Take first characters and add ellipsis if longer
 		return firstMessage.length > TRUNCATION_DESCRIPTION_LENGTH
 			? `${firstMessage.substring(0, TRUNCATION_DESCRIPTION_LENGTH)}...`
 			: firstMessage;
+	}
+
+	/**
+	 * Determine which base directory relative paths should resolve against:
+	 * an explicit `cwd` if supplied, otherwise the active session cwd when it
+	 * sits inside `workspaceRoot`, falling back to `workspaceRoot`.
+	 */
+	private resolveBaseCwd(cwd?: string): string {
+		if (cwd) {
+			return cwd;
+		}
+		const sessionCwd = getSafeSessionCwd();
+		if (isPathInside(sessionCwd, this.workspaceRoot)) {
+			return sessionCwd;
+		}
+		try {
+			if (
+				isPathInside(
+					realResolvedPrefix(sessionCwd),
+					realResolvedPrefix(this.workspaceRoot),
+				)
+			) {
+				return sessionCwd;
+			}
+		} catch {
+			// Fall back to workspaceRoot when a path cannot be realpath'd.
+		}
+		return this.workspaceRoot;
+	}
+
+	/**
+	 * Resolve `filePaths` against `baseCwd` and deduplicate by the normalized
+	 * workspace-relative key `captureFiles` uses.
+	 */
+	private normalizeModifiedPaths(
+		filePaths: string[],
+		baseCwd: string,
+	): string[] {
+		const seen = new Set<string>();
+		const normalized: string[] = [];
+		for (const filePath of filePaths) {
+			if (!filePath) {
+				continue;
+			}
+			const key = this.fileSnapshotService.resolveWorkspaceKey(
+				filePath,
+				baseCwd,
+			);
+			if (!seen.has(key)) {
+				seen.add(key);
+				normalized.push(key);
+			}
+		}
+		return normalized;
 	}
 
 	/**
@@ -114,6 +174,7 @@ export class CheckpointManager {
 		provider: string,
 		model: string,
 		modifiedFiles?: string[],
+		cwd?: string,
 	): Promise<CheckpointMetadata> {
 		await this.ensureCheckpointsDir();
 
@@ -128,10 +189,15 @@ export class CheckpointManager {
 			throw new Error(`Checkpoint '${checkpointName}' already exists`);
 		}
 
-		// Get modified files if not provided. An explicit list is taken as given, so
-		// nothing was dropped by the cap in that case.
+		// Get modified files if not provided. An explicit list is normalized
+		// against the session cwd so keys match captureFiles and filesMissing
+		// stays consistent across path spellings.
+		const baseCwd = this.resolveBaseCwd(cwd);
 		const {files: filesToSnapshot, truncatedCount} = modifiedFiles
-			? {files: modifiedFiles, truncatedCount: 0}
+			? {
+					files: this.normalizeModifiedPaths(modifiedFiles, baseCwd),
+					truncatedCount: 0,
+				}
 			: this.fileSnapshotService.getModifiedFilesResult();
 
 		// Capture file snapshots
@@ -144,13 +210,11 @@ export class CheckpointManager {
 			timestamp: new Date().toISOString(),
 			messageCount: messages.length,
 			filesChanged: Array.from(fileSnapshots.keys()),
-			filesMissing: filesToSnapshot
-				.map(filePath => filePath.split(path.sep).join('/'))
-				.filter(
-					filePath =>
-						!fileSnapshots.has(filePath) &&
-						!skipped.some(skippedFile => skippedFile.path === filePath),
-				),
+			filesMissing: filesToSnapshot.filter(
+				filePath =>
+					!fileSnapshots.has(filePath) &&
+					!skipped.some(skippedFile => skippedFile.path === filePath),
+			),
 			provider: {name: provider, model},
 			description: this.generateDescription(messages),
 			// Only recorded when the checkpoint really is incomplete, so a clean
@@ -212,6 +276,7 @@ export class CheckpointManager {
 	async extendCheckpoint(
 		name: string,
 		modifiedFiles: string[],
+		cwd?: string,
 	): Promise<CheckpointMetadata> {
 		const checkpointDir = this.getCheckpointDir(name);
 
@@ -224,9 +289,16 @@ export class CheckpointManager {
 		const metadataContent = await fs.readFile(metadataPath, 'utf-8');
 		const metadata = JSON.parse(metadataContent) as CheckpointMetadata;
 
+		const baseCwd = this.resolveBaseCwd(cwd);
 		const existingFiles = new Set(metadata.filesChanged);
-		const newFiles = modifiedFiles.filter(
-			relativePath => !existingFiles.has(relativePath),
+		const existingMissing = new Set(metadata.filesMissing ?? []);
+		const existingSkipped = new Set(
+			(metadata.skippedFiles ?? []).map(entry => entry.path),
+		);
+
+		const newFiles = this.normalizeModifiedPaths(modifiedFiles, baseCwd).filter(
+			relativePath =>
+				!existingFiles.has(relativePath) && !existingMissing.has(relativePath),
 		);
 
 		// Nothing new to capture.
@@ -234,29 +306,31 @@ export class CheckpointManager {
 			return metadata;
 		}
 
-		//Capture the new paths BEFORE their mutations execute.
+		// Capture the new paths BEFORE their mutations execute.
 		const {snapshots: fileSnapshots, skipped} =
 			await this.fileSnapshotService.captureFiles(newFiles);
 		const filesDir = path.join(checkpointDir, 'files'); // nosemgrep
 		await fs.mkdir(filesDir, {recursive: true});
 
+		const newlyCapturedKeys: string[] = [];
 		for (const [relativePath, snapshot] of fileSnapshots) {
+			// Never overwrite an already-captured original snapshot.
+			if (existingFiles.has(relativePath)) {
+				continue;
+			}
 			const filePath = path.join(filesDir, relativePath); // nosemgrep
 			const fileDir = path.dirname(filePath);
 
 			await fs.mkdir(fileDir, {recursive: true});
 			await fs.writeFile(filePath, snapshot);
+			newlyCapturedKeys.push(relativePath);
 		}
 
 		// Extend metadata while preserving the original checkpoint
 		// timestamp and conversation information.
-		metadata.filesChanged = [...metadata.filesChanged, ...fileSnapshots.keys()];
+		metadata.filesChanged = [...metadata.filesChanged, ...newlyCapturedKeys];
 
-		const existingMissing = new Set(metadata.filesMissing ?? []);
-
-		for (const relativePath of newFiles) {
-			const normalizedPath = relativePath.split(path.sep).join('/');
-
+		for (const normalizedPath of newFiles) {
 			if (
 				!fileSnapshots.has(normalizedPath) &&
 				!skipped.some(skippedFile => skippedFile.path === normalizedPath)
@@ -267,8 +341,11 @@ export class CheckpointManager {
 
 		metadata.filesMissing = [...existingMissing];
 
-		if (skipped.length > 0) {
-			metadata.skippedFiles = [...(metadata.skippedFiles ?? []), ...skipped];
+		const newSkipped = skipped.filter(
+			entry => !existingSkipped.has(entry.path),
+		);
+		if (newSkipped.length > 0) {
+			metadata.skippedFiles = [...(metadata.skippedFiles ?? []), ...newSkipped];
 		}
 
 		await fs.writeFile(
@@ -332,7 +409,7 @@ export class CheckpointManager {
 
 				fileSnapshots.set(relativePath, content);
 			} catch (error) {
-				logWarning('Could not load file snapshot', true, {
+				notifyWarning('Could not load file snapshot', true, {
 					context: {
 						relativePath,
 						error: formatError(error),
@@ -383,7 +460,7 @@ export class CheckpointManager {
 						}
 					}
 				} catch (error) {
-					logWarning('Could not read checkpoint', true, {
+					notifyWarning('Could not read checkpoint', true, {
 						context: {
 							checkpointName: entry,
 							error: formatError(error),
@@ -551,7 +628,7 @@ export class CheckpointManager {
 			}
 		} catch (error) {
 			// If we can't read the directory, just return 0
-			logWarning('Could not calculate directory size', true, {
+			notifyWarning('Could not calculate directory size', true, {
 				context: {
 					dirPath,
 					error: formatError(error),

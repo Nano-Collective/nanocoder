@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type ExecutionContext } from "ava";
@@ -6,7 +6,7 @@ import { clearAppConfig, reloadAppConfig } from "@/config/index";
 import {
 	describeProjectTrust,
 	TRUST_FINGERPRINT_VERSION,
-} from "@/config/project-trust";
+} from "@/config/trust/project-trust";
 import {
 	clearPendingHookContext,
 	resetSessionStartHooks,
@@ -17,9 +17,11 @@ import { setProjectRoot } from "@/services/session-cwd";
 import type { HooksConfig } from "@/types/config";
 import { TOOL_APPROVAL_REQUIRED_KIND } from "@/constants";
 import type { ToolManager } from "@/tools/tool-manager";
-import type { LLMClient } from "@/types/core";
+import type { DevelopmentMode, LLMClient, Message } from "@/types/core";
+import { notifyError, notifyWarning } from "@/components/message-queue";
 import { ShutdownManager } from "@/utils/shutdown";
 import type { PlainConversationOutcome } from "./conversation.js";
+import { type Session, SessionManager } from "@/session/session-manager";
 import { runPlainShell } from "./shell.js";
 import type { RunPlainShellDeps } from "./shell.js";
 
@@ -278,6 +280,413 @@ test.serial("plain shell marks and cleans its ephemeral artifact session", async
 	]);
 });
 
+test.serial("saved plain run keeps its history and reports a reusable session id", async t => {
+	const stdout = capturingStdout();
+	let saved: Session | undefined;
+	const calls: string[] = [];
+	try {
+		await runPlainShell({
+			prompt: "first step",
+			developmentMode: "yolo",
+			trustDirectory: true,
+			outputFormat: "json",
+			saveSession: true,
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				runPlainConversation: async options => ({
+					kind: "success", finalText: "done", reasoning: null, steps: 1, toolCalls: [],
+					messages: [...options.initialMessages, {role: "assistant", content: "done"}],
+				}),
+				sessionManager: {
+					initialize: async () => undefined,
+					createSession: async data => {
+						saved = {...data, id: data.id!, createdAt: new Date().toISOString(), lastAccessedAt: new Date().toISOString()};
+						return saved;
+					},
+				} as SessionManager,
+				artifacts: {
+					cleanupStaleEphemeralSessions: async () => {calls.push("sweep");},
+					markEphemeralSession: async () => {calls.push("mark");},
+					deleteSessionArtifacts: async () => {calls.push("delete");},
+				},
+			}),
+		});
+		const report = JSON.parse(stdout.get());
+		t.is(report.sessionId, saved?.id);
+		t.deepEqual(saved?.messages.map(message => message.role), ["user", "assistant"]);
+		t.deepEqual(calls, ["sweep"]);
+	} finally {
+		stdout.restore();
+	}
+});
+
+test.serial("resumed plain run sends prior history and updates the same session", async t => {
+	const stdout = capturingStdout();
+	const original: Session = {
+		id: "11111111-1111-4111-8111-111111111111", title: "Earlier work",
+		createdAt: new Date().toISOString(), lastAccessedAt: new Date().toISOString(),
+		messageCount: 2, provider: "old", model: "old", workingDirectory: process.cwd(),
+		messages: [{role: "user", content: "first"}, {role: "assistant", content: "finding"}],
+	};
+	let saved: Session | undefined;
+	let received: string[] = [];
+	try {
+		await runPlainShell({
+			prompt: "next step", developmentMode: "yolo", trustDirectory: true,
+			outputFormat: "json", resumeArg: original.id,
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				resolveSession: async () => ({ok: true, session: original}),
+				runPlainConversation: async options => {
+					received = options.initialMessages.map(message => message.content);
+					return {kind: "success", finalText: "done", reasoning: null, steps: 1,
+						toolCalls: [], messages: [...options.initialMessages, {role: "assistant", content: "done"}]};
+				},
+				sessionManager: {
+					initialize: async () => undefined,
+					saveSession: async session => {saved = session;},
+				} as SessionManager,
+			}),
+		});
+		t.deepEqual(received.slice(0, 2), ["first", "finding"]);
+		t.is(received[2], "next step");
+		t.is(saved?.id, original.id);
+		t.is(saved?.messageCount, 4);
+		t.is(JSON.parse(stdout.get()).sessionId, original.id);
+	} finally {
+		stdout.restore();
+	}
+});
+
+test.serial("--continue starts and saves a new session when none exists", async t => {
+	const stdout = capturingStdout();
+	let created = false;
+	try {
+		await runPlainShell({
+			prompt: "first step", developmentMode: "yolo", trustDirectory: true,
+			outputFormat: "json", continueRequested: true,
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				resolveSession: async () => ({ok: false, reason: "empty", message: "No sessions found."}),
+				runPlainConversation: makeFakeRunPlainConversation({
+					kind: "success", finalText: "done", reasoning: null, steps: 1, toolCalls: [],
+				}),
+				sessionManager: {
+					initialize: async () => undefined,
+					createSession: async data => {
+						created = true;
+						return {...data, id: data.id!, createdAt: "now", lastAccessedAt: "now"};
+					},
+				} as SessionManager,
+			}),
+		});
+		t.true(created);
+		t.is(JSON.parse(stdout.get()).kind, "success");
+	} finally {
+		stdout.restore();
+	}
+});
+
+test.serial("--resume reports a missing session before running the conversation", async t => {
+	const stdout = capturingStdout();
+	let conversationCalled = false;
+	try {
+		await runPlainShell({
+			prompt: "next step", developmentMode: "yolo", trustDirectory: true,
+			outputFormat: "json", resumeArg: "last",
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				resolveSession: async () => ({ok: false, reason: "empty", message: "No sessions found."}),
+				runPlainConversation: async () => {
+					conversationCalled = true;
+					return {kind: "success", finalText: "done", reasoning: null, steps: 1, toolCalls: []};
+				},
+				sessionManager: {initialize: async () => undefined} as SessionManager,
+			}),
+		});
+		t.false(conversationCalled);
+		t.is(JSON.parse(stdout.get()).exitCode, 1);
+	} finally {
+		stdout.restore();
+	}
+});
+
+test.serial("saved run resumes through the real session store", async t => {
+	const root = mkdtempSync(join(tmpdir(), "nanocoder-run-resume-"));
+	const manager = new SessionManager(join(root, "sessions"));
+	const seen: string[][] = [];
+	const run = async (prompt: string, sessionOptions: {saveSession?: boolean; resumeArg?: string; continueRequested?: boolean}) => {
+		const stdout = capturingStdout();
+		try {
+			await runPlainShell({
+				prompt,
+				developmentMode: "yolo", trustDirectory: true, outputFormat: "json",
+				...sessionOptions,
+				deps: baseDeps({
+					initializePlain: makeFakeInitializePlain(),
+					sessionManager: manager,
+					runPlainConversation: async options => {
+						seen.push(options.initialMessages.map(message => message.content));
+						return {kind: "success", finalText: "done", reasoning: null, steps: 1,
+							toolCalls: [], messages: [...options.initialMessages, {role: "assistant", content: "done"}]};
+					},
+				}),
+			});
+			return JSON.parse(stdout.get()) as {sessionId: string};
+		} finally {
+			stdout.restore();
+		}
+	};
+	try {
+		const first = await run("first step", {saveSession: true});
+		const second = await run("second step", {resumeArg: first.sessionId});
+		const third = await run("third step", {continueRequested: true});
+		const stored = await manager.readSession(first.sessionId);
+		t.is(second.sessionId, first.sessionId);
+		t.is(third.sessionId, first.sessionId);
+		t.deepEqual(seen[1], ["first step", "done", "second step"]);
+		t.deepEqual(seen[2], ["first step", "done", "second step", "done", "third step"]);
+		t.is(stored?.messageCount, 6);
+		t.deepEqual(stored?.messages.map(message => message.role), ["user", "assistant", "user", "assistant", "user", "assistant"]);
+	} finally {
+		rmSync(root, {recursive: true, force: true});
+	}
+});
+
+test.serial("--continue skips a newer TUI session and resumes the last run session", async t => {
+	const root = mkdtempSync(join(tmpdir(), "nanocoder-run-source-"));
+	const manager = new SessionManager(join(root, "sessions"));
+	let received: Message[] = [];
+	const run = async (prompt: string, sessionOptions: {saveSession?: boolean; continueRequested?: boolean}) => {
+		const stdout = capturingStdout();
+		try {
+			await runPlainShell({
+				prompt, developmentMode: "yolo", trustDirectory: true, outputFormat: "json",
+				...sessionOptions,
+				deps: baseDeps({
+					initializePlain: makeFakeInitializePlain(),
+					sessionManager: manager,
+					runPlainConversation: async options => {
+						received = options.initialMessages;
+						return {kind: "success", finalText: "done", reasoning: null, steps: 1, toolCalls: [],
+							messages: [...options.initialMessages, {role: "assistant", content: "done"}]};
+					},
+				}),
+			});
+			return JSON.parse(stdout.get()) as {sessionId: string};
+		} finally {
+			stdout.restore();
+		}
+	};
+	try {
+		const first = await run("first step", {saveSession: true});
+		// A TUI chat in the same folder, used more recently than the run.
+		const tui = await manager.createSession({
+			title: "live chat", messageCount: 1, provider: "p", model: "m",
+			workingDirectory: process.cwd(), messages: [{role: "user", content: "my chat"}],
+		});
+		await manager.saveSession({...(await manager.readSession(tui.id))!, lastAccessedAt: new Date(Date.now() + 60_000).toISOString()});
+
+		const second = await run("second step", {continueRequested: true});
+		t.is(second.sessionId, first.sessionId);
+		t.false(received.some(message => message.content === "my chat"));
+		t.is((await manager.readSession(tui.id))?.messages.length, 1);
+	} finally {
+		rmSync(root, {recursive: true, force: true});
+	}
+});
+
+test.serial("an ephemeral run leaves sessionId out of its JSON report", async t => {
+	const stdout = capturingStdout();
+	try {
+		await runPlainShell({
+			prompt: "one-off", developmentMode: "yolo", trustDirectory: true, outputFormat: "json",
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				runPlainConversation: makeFakeRunPlainConversation({
+					kind: "success", finalText: "done", reasoning: null, steps: 1, toolCalls: [],
+				}),
+			}),
+		});
+		const report = JSON.parse(stdout.get());
+		t.is(report.kind, "success");
+		t.false("sessionId" in report);
+	} finally {
+		stdout.restore();
+	}
+});
+
+test.serial("a run whose session fails to save leaves sessionId out of its JSON report", async t => {
+	const stdout = capturingStdout();
+	try {
+		await runPlainShell({
+			prompt: "first step", developmentMode: "yolo", trustDirectory: true,
+			outputFormat: "json", saveSession: true,
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				runPlainConversation: makeFakeRunPlainConversation({
+					kind: "success", finalText: "done", reasoning: null, steps: 1, toolCalls: [],
+				}),
+				sessionManager: {
+					initialize: async () => undefined,
+					createSession: async () => {throw new Error("disk full");},
+				} as unknown as SessionManager,
+			}),
+		});
+		const report = JSON.parse(stdout.get());
+		t.is(report.kind, "error");
+		t.regex(report.message, /Failed to save session: .*disk full/);
+		t.false("sessionId" in report);
+	} finally {
+		stdout.restore();
+	}
+});
+
+test.serial("resuming a session from another directory warns and moves it here", async t => {
+	const stdout = capturingStdout();
+	let saved: Session | undefined;
+	const elsewhere: Session = {
+		id: "33333333-3333-4333-8333-333333333333", title: "Other project",
+		createdAt: new Date().toISOString(), lastAccessedAt: new Date().toISOString(),
+		messageCount: 1, provider: "old", model: "old", workingDirectory: "/somewhere/else",
+		messages: [{role: "user", content: "earlier"}], source: "run",
+	};
+	try {
+		await runPlainShell({
+			prompt: "next step", developmentMode: "yolo", trustDirectory: true,
+			outputFormat: "json", resumeArg: elsewhere.id,
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				resolveSession: async () => ({ok: true, session: elsewhere}),
+				runPlainConversation: makeFakeRunPlainConversation({
+					kind: "success", finalText: "done", reasoning: null, steps: 1, toolCalls: [],
+				}),
+				sessionManager: {
+					initialize: async () => undefined,
+					saveSession: async session => {saved = session;},
+				} as unknown as SessionManager,
+			}),
+		});
+		const report = JSON.parse(stdout.get());
+		t.true(report.warnings.some((w: string) => w.includes("/somewhere/else")));
+		t.is(saved?.workingDirectory, process.cwd());
+		t.is(report.sessionId, elsewhere.id);
+	} finally {
+		stdout.restore();
+	}
+});
+
+test.serial("resuming a session from this directory does not warn", async t => {
+	const stdout = capturingStdout();
+	const here: Session = {
+		id: "44444444-4444-4444-8444-444444444444", title: "Here",
+		createdAt: new Date().toISOString(), lastAccessedAt: new Date().toISOString(),
+		messageCount: 1, provider: "old", model: "old", workingDirectory: process.cwd(),
+		messages: [{role: "user", content: "earlier"}], source: "run",
+	};
+	try {
+		await runPlainShell({
+			prompt: "next step", developmentMode: "yolo", trustDirectory: true,
+			outputFormat: "json", resumeArg: here.id,
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				resolveSession: async () => ({ok: true, session: here}),
+				runPlainConversation: makeFakeRunPlainConversation({
+					kind: "success", finalText: "done", reasoning: null, steps: 1, toolCalls: [],
+				}),
+				sessionManager: {initialize: async () => undefined, saveSession: async () => undefined} as unknown as SessionManager,
+			}),
+		});
+		t.deepEqual(JSON.parse(stdout.get()).warnings, []);
+	} finally {
+		stdout.restore();
+	}
+});
+
+test.serial("a run stopped for approval resumes with its held tool call answered", async t => {
+	const root = mkdtempSync(join(tmpdir(), "nanocoder-run-approval-"));
+	const manager = new SessionManager(join(root, "sessions"));
+	const seen: Message[][] = [];
+	const heldCall = {id: "call-held", function: {name: "execute_bash", arguments: {command: "rm -rf build"}}};
+	const run = async (prompt: string, sessionOptions: {saveSession?: boolean; continueRequested?: boolean}, stopForApproval: boolean) => {
+		const stdout = capturingStdout();
+		try {
+			await runPlainShell({
+				prompt,
+				developmentMode: "normal", trustDirectory: true, outputFormat: "json",
+				...sessionOptions,
+				deps: baseDeps({
+					initializePlain: makeFakeInitializePlain(),
+					sessionManager: manager,
+					runPlainConversation: async options => {
+						seen.push(options.initialMessages);
+						// The engine appends the assistant's tool calls before the
+						// approval gate stops the run, so the held call has no result.
+						return stopForApproval
+							? {kind: TOOL_APPROVAL_REQUIRED_KIND, toolNames: ["execute_bash"], autoAcceptWouldRun: false,
+								finalText: "", reasoning: null, steps: 1, toolCalls: [],
+								messages: [...options.initialMessages, {role: "assistant", content: "", tool_calls: [heldCall]}]}
+							: {kind: "success", finalText: "done", reasoning: null, steps: 1, toolCalls: [],
+								messages: [...options.initialMessages, {role: "assistant", content: "done"}]};
+					},
+				}),
+			});
+			return JSON.parse(stdout.get()) as {sessionId: string; exitCode: number};
+		} finally {
+			stdout.restore();
+		}
+	};
+	try {
+		const first = await run("clean the build", {saveSession: true}, true);
+		t.is(first.exitCode, 2);
+		const stored = await manager.readSession(first.sessionId);
+		t.deepEqual(stored?.messages.map(message => message.role), ["user", "assistant", "tool"]);
+		t.is(stored?.messages[2].tool_call_id, "call-held");
+
+		await run("ok, go ahead", {continueRequested: true}, false);
+		const resumed = seen[1];
+		t.deepEqual(resumed.map(message => message.role), ["user", "assistant", "tool", "user"]);
+		t.is(resumed[2].tool_call_id, "call-held");
+		t.regex(String(resumed[2].content), /^Error:/);
+		t.is(resumed[3].content, "ok, go ahead");
+	} finally {
+		rmSync(root, {recursive: true, force: true});
+	}
+});
+
+test.serial("resuming a session that ends on unanswered tool calls answers them first", async t => {
+	const stdout = capturingStdout();
+	let received: Message[] = [];
+	const interrupted: Session = {
+		id: "22222222-2222-4222-8222-222222222222", title: "Interrupted",
+		createdAt: new Date().toISOString(), lastAccessedAt: new Date().toISOString(),
+		messageCount: 2, provider: "old", model: "old", workingDirectory: process.cwd(),
+		messages: [
+			{role: "user", content: "read it"},
+			{role: "assistant", content: "", tool_calls: [{id: "call-open", function: {name: "read_file", arguments: {path: "a.ts"}}}]},
+		],
+	};
+	try {
+		await runPlainShell({
+			prompt: "next step", developmentMode: "yolo", trustDirectory: true,
+			outputFormat: "json", resumeArg: interrupted.id,
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				resolveSession: async () => ({ok: true, session: interrupted}),
+				runPlainConversation: async options => {
+					received = options.initialMessages;
+					return {kind: "success", finalText: "done", reasoning: null, steps: 1, toolCalls: []};
+				},
+				sessionManager: {initialize: async () => undefined, saveSession: async () => undefined} as unknown as SessionManager,
+			}),
+		});
+		t.deepEqual(received.map(message => message.role), ["user", "assistant", "tool", "user"]);
+		t.is(received[2].tool_call_id, "call-open");
+	} finally {
+		stdout.restore();
+	}
+});
+
 test.serial("plain shell reports a conversation that throws and still cleans its ephemeral session", async (t) => {
 	const shutdown: CapturedShutdown = {code: null};
 	const stdout = capturingStdout();
@@ -441,7 +850,7 @@ test.serial(
 );
 
 test.serial(
-	"--json tool-approval-required outcome emits exit code 2 and toolNames",
+	"--json tool-approval-required outcome emits exit code 2, toolNames and autoAcceptWouldRun",
 	async (t) => {
 		const shutdown: CapturedShutdown = { code: null };
 		const stdout = capturingStdout();
@@ -456,6 +865,7 @@ test.serial(
 					runPlainConversation: makeFakeRunPlainConversation({
 						kind: TOOL_APPROVAL_REQUIRED_KIND,
 						toolNames: ["risky_tool"],
+						autoAcceptWouldRun: false,
 						finalText: "",
 						reasoning: null,
 						steps: 1,
@@ -472,12 +882,13 @@ test.serial(
 		t.is(report.kind, TOOL_APPROVAL_REQUIRED_KIND);
 		t.is(report.exitCode, 2);
 		t.deepEqual(report.toolNames, ["risky_tool"]);
+		t.is(report.autoAcceptWouldRun, false);
 		t.is(shutdown.code, 2);
 	},
 );
 
 test.serial(
-	"filesChanged collects paths only from mutating tool calls, deduped",
+	"filesChanged collects paths only from successful mutating tool calls, deduped",
 	async (t) => {
 		const shutdown: CapturedShutdown = { code: null };
 		const stdout = capturingStdout();
@@ -523,15 +934,31 @@ test.serial(
 								error: null,
 							},
 							{
-								// Mutating tool that failed: still logs result/error
-								// pass-through, but contributes no file since the call
-								// itself errored before any path-bearing args mattered
-								// for this assertion (failure handling is covered by
-								// the isError tests in conversation.spec.ts).
+								// Mutating tool that failed: its result/error still pass
+								// through, but it changed nothing, so no file.
 								name: "string_replace",
 								arguments: { path: "/repo/d.ts" },
 								result: null,
 								error: "failed to apply patch",
+							},
+							{
+								// file_op is a file tool too: a move changes both ends.
+								name: "file_op",
+								arguments: {
+									operation: "move",
+									path: "/repo/e.ts",
+									destination: "/repo/f.ts",
+								},
+								result: "File moved",
+								error: null,
+							},
+							{
+								// A relative path above the cwd the tool accepted is
+								// still a changed file, not dropped.
+								name: "write_file",
+								arguments: { path: "../sibling/g.ts" },
+								result: "ok",
+								error: null,
 							},
 						],
 					}),
@@ -546,9 +973,15 @@ test.serial(
 		t.is(report.kind, "success");
 		t.deepEqual(
 			new Set(report.filesChanged),
-			new Set(["/repo/a.ts", "/repo/b.ts", "/repo/d.ts"]),
+			new Set([
+				"/repo/a.ts",
+				"/repo/b.ts",
+				"/repo/e.ts",
+				"/repo/f.ts",
+				"../sibling/g.ts",
+			]),
 		);
-		t.is(report.filesChanged.length, 3);
+		t.is(report.filesChanged.length, 5);
 
 		const failedCall = report.toolCalls.find(
 			(tc: { name: string }) => tc.name === "string_replace",
@@ -647,6 +1080,7 @@ test.serial(
 								{
 									path: cwd,
 									fingerprint: describeProjectTrust(cwd).fingerprint,
+									fingerprintVersion: TRUST_FINGERPRINT_VERSION,
 								},
 							],
 						}) as never,
@@ -757,6 +1191,81 @@ test.serial(
 	},
 );
 
+test.serial(
+	'text schema outcome prints only the structured document to stdout',
+	async t => {
+		const shutdown: CapturedShutdown = {code: null};
+		const stdout = capturingStdout();
+		const stderr = capturingStderr();
+		try {
+			await runPlainShell({
+				prompt: 'classify this',
+				developmentMode: 'auto-accept',
+				trustDirectory: true,
+				outputFormat: 'text',
+				jsonSchema: {type: 'object'},
+				deps: baseDeps({
+					initializePlain: makeFakeInitializePlain(),
+					runPlainConversation: makeFakeRunPlainConversation({
+						kind: 'success',
+						finalText: '{\n  "label": "bug"\n}',
+						structured: {label: 'bug'},
+						reasoning: null,
+						steps: 1,
+						toolCalls: [],
+					}),
+					getShutdownManager: makeFakeShutdownManager(shutdown),
+				}),
+			});
+		} finally {
+			stdout.restore();
+			stderr.restore();
+		}
+
+		t.deepEqual(JSON.parse(stdout.get()), {label: 'bug'});
+		t.true(stdout.get().endsWith('\n'));
+		t.is(stdout.get().trim().split('\n').length, 3);
+		t.is(shutdown.code, 0);
+		t.regex(stderr.get(), /done/);
+	},
+);
+
+test.serial(
+	'--json schema outcome includes the structured key in the report',
+	async t => {
+		const shutdown: CapturedShutdown = {code: null};
+		const stdout = capturingStdout();
+		try {
+			await runPlainShell({
+				prompt: 'classify this',
+				developmentMode: 'auto-accept',
+				trustDirectory: true,
+				outputFormat: 'json',
+				jsonSchema: {type: 'object'},
+				deps: baseDeps({
+					initializePlain: makeFakeInitializePlain(),
+					runPlainConversation: makeFakeRunPlainConversation({
+						kind: 'success',
+						finalText: '{\n  "label": "bug"\n}',
+						structured: {label: 'bug'},
+						reasoning: null,
+						steps: 1,
+						toolCalls: [],
+					}),
+					getShutdownManager: makeFakeShutdownManager(shutdown),
+				}),
+			});
+		} finally {
+			stdout.restore();
+		}
+
+		const report = JSON.parse(stdout.get());
+		t.deepEqual(report.structured, {label: 'bug'});
+		t.is(report.finalText, '{\n  "label": "bug"\n}');
+		t.is(shutdown.code, 0);
+	},
+);
+
 // --- Text mode (outputFormat: 'text') ---
 //
 // Unlike --json, text mode writes status/boot/error/"done" lines to stderr
@@ -807,12 +1316,52 @@ test.serial(
 );
 
 test.serial(
+	"plain mode appends the persisted plan to the system prompt",
+	async (t) => {
+		const shutdown: CapturedShutdown = {code: null};
+		const stdout = capturingStdout();
+		const stderr = capturingStderr();
+		let systemContent = "";
+		try {
+			await runPlainShell({
+				prompt: "continue the plan",
+				developmentMode: "auto-accept",
+				trustDirectory: true,
+				outputFormat: "text",
+				deps: baseDeps({
+					initializePlain: makeFakeInitializePlain(),
+					runPlainConversation: async (options) => {
+						systemContent = String(options.systemMessage.content);
+						return {
+							kind: "success",
+							finalText: "all done",
+							reasoning: null,
+							steps: 1,
+							toolCalls: [],
+						};
+					},
+					getShutdownManager: makeFakeShutdownManager(shutdown),
+					appendActivePlanContext: async (systemPrompt) =>
+						`${systemPrompt}\n\n## ACTIVE PLAN (persisted)\n\n- api`,
+				}),
+			});
+		} finally {
+			stdout.restore();
+			stderr.restore();
+		}
+
+		t.true(systemContent.includes("## ACTIVE PLAN (persisted)"));
+		t.is(shutdown.code, 0);
+	},
+);
+
+test.serial(
 	"text mode recalls relevant project memories and surfaces the count on stderr",
 	async (t) => {
 		const shutdown: CapturedShutdown = { code: null };
 		const stdout = capturingStdout();
 		const stderr = capturingStderr();
-		const calls: Array<{ systemPrompt: string; query: string }> = [];
+		const calls: Array<{ query: string }> = [];
 		try {
 			await runPlainShell({
 				prompt: "refactor the auth module",
@@ -829,10 +1378,10 @@ test.serial(
 						toolCalls: [],
 					}),
 					getShutdownManager: makeFakeShutdownManager(shutdown),
-					appendRelevantProjectContextWithCount: async (systemPrompt, query) => {
-						calls.push({ systemPrompt, query });
+					buildProjectContextSection: async (query) => {
+						calls.push({ query });
 						return {
-							systemPrompt: `${systemPrompt}\n\n## Project Context\n\n- Auth uses Clerk.`,
+							content: "## Project Context\n\n- Auth uses Clerk.",
 							memoryCount: 2,
 						};
 					},
@@ -872,8 +1421,8 @@ test.serial(
 						toolCalls: [],
 					}),
 					getShutdownManager: makeFakeShutdownManager(shutdown),
-					appendRelevantProjectContextWithCount: async (systemPrompt) => ({
-						systemPrompt,
+					buildProjectContextSection: async () => ({
+						content: "",
 						memoryCount: 0,
 					}),
 				}),
@@ -923,39 +1472,87 @@ test.serial(
 	},
 );
 
+async function runTextApprovalRequired(
+	developmentMode: DevelopmentMode,
+	toolNames: string[],
+	autoAcceptWouldRun: boolean,
+): Promise<{ stderr: string; code: number | null }> {
+	const shutdown: CapturedShutdown = { code: null };
+	const stdout = capturingStdout();
+	const stderr = capturingStderr();
+	try {
+		await runPlainShell({
+			prompt: "do the thing",
+			developmentMode,
+			trustDirectory: true,
+			outputFormat: "text",
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				runPlainConversation: makeFakeRunPlainConversation({
+					kind: TOOL_APPROVAL_REQUIRED_KIND,
+					toolNames,
+					autoAcceptWouldRun,
+					finalText: "",
+					reasoning: null,
+					steps: 1,
+					toolCalls: [],
+				}),
+				getShutdownManager: makeFakeShutdownManager(shutdown),
+			}),
+		});
+	} finally {
+		stdout.restore();
+		stderr.restore();
+	}
+	return { stderr: stderr.get(), code: shutdown.code };
+}
+
 test.serial(
 	"text tool-approval-required outcome writes guidance to stderr with exit code 2",
 	async (t) => {
-		const shutdown: CapturedShutdown = { code: null };
-		const stdout = capturingStdout();
-		const stderr = capturingStderr();
-		try {
-			await runPlainShell({
-				prompt: "do the thing",
-				developmentMode: "auto-accept",
-				trustDirectory: true,
-				outputFormat: "text",
-				deps: baseDeps({
-					initializePlain: makeFakeInitializePlain(),
-					runPlainConversation: makeFakeRunPlainConversation({
-						kind: TOOL_APPROVAL_REQUIRED_KIND,
-						toolNames: ["risky_tool"],
-						finalText: "",
-						reasoning: null,
-						steps: 1,
-						toolCalls: [],
-					}),
-					getShutdownManager: makeFakeShutdownManager(shutdown),
-				}),
-			});
-		} finally {
-			stdout.restore();
-			stderr.restore();
-		}
+		const { stderr, code } = await runTextApprovalRequired(
+			"normal",
+			["risky_tool"],
+			true,
+		);
 
-		t.regex(stderr.get(), /Tool approval required for: risky_tool/);
-		t.regex(stderr.get(), /auto-accept|yolo/);
-		t.is(shutdown.code, 2);
+		t.regex(stderr, /Tool approval required for: risky_tool/);
+		t.regex(stderr, /--mode auto-accept or --mode yolo/);
+		t.is(code, 2);
+	},
+);
+
+test.serial(
+	"text tool-approval-required in auto-accept does not suggest --mode auto-accept",
+	async (t) => {
+		const { stderr, code } = await runTextApprovalRequired(
+			"auto-accept",
+			["execute_bash"],
+			false,
+		);
+
+		t.regex(stderr, /Tool approval required for: execute_bash/);
+		t.false(stderr.includes("--mode auto-accept"));
+		t.regex(stderr, /--mode yolo/);
+		t.is(code, 2);
+	},
+);
+
+test.serial(
+	"text tool-approval-required shows alwaysAllow nested under nanocoder",
+	async (t) => {
+		const { stderr } = await runTextApprovalRequired(
+			"auto-accept",
+			["execute_bash", "file_op", "execute_bash"],
+			false,
+		);
+
+		t.true(
+			stderr.includes(
+				'{"nanocoder": {"alwaysAllow": ["execute_bash", "file_op"]}}',
+			),
+		);
+		t.regex(stderr, /Tool approval required for: execute_bash, file_op\./);
 	},
 );
 
@@ -1419,3 +2016,122 @@ test.serial("plain shell initializes with the run's development mode", async (t)
 	// the editing tools its own agent is not offered.
 	t.is(initOptions?.developmentMode, "plan");
 });
+
+test.serial(
+	"plain shell captures notifyWarning and notifyError to stderr and includes warnings in json report",
+	async (t) => {
+		const stdout = capturingStdout();
+		const stderr = capturingStderr();
+		try {
+			await runPlainShell({
+				prompt: "test warning capture",
+				developmentMode: "yolo",
+				trustDirectory: true,
+				outputFormat: "json",
+				deps: baseDeps({
+					initializePlain: async () => {
+						notifyWarning("Invalid hooks config: unknown lifecycle event 'post-tool-uze'.");
+						notifyWarning("Invalid formatters config: entries need a 'command' string.");
+						notifyError("Plugin bad.mjs failed to load: boom from plugin");
+						return {
+							client: FAKE_CLIENT,
+							toolManager: FAKE_TOOL_MANAGER,
+							provider: "fake-provider",
+							model: "fake-model",
+						};
+					},
+					runPlainConversation: async () => ({
+						kind: "success",
+						finalText: "done",
+						reasoning: null,
+						steps: 1,
+						toolCalls: [],
+					}),
+				}),
+			});
+		} finally {
+			stdout.restore();
+			stderr.restore();
+		}
+
+		const stderrOutput = stderr.get();
+		t.true(stderrOutput.includes("unknown lifecycle event 'post-tool-uze'"));
+		t.true(stderrOutput.includes("entries need a 'command' string"));
+		t.true(stderrOutput.includes("Plugin bad.mjs failed to load: boom from plugin"));
+
+		const jsonOutput = JSON.parse(stdout.get());
+		t.is(jsonOutput.kind, "success");
+		t.truthy(jsonOutput.warnings);
+		t.is(jsonOutput.warnings.length, 3);
+		t.true(jsonOutput.warnings[0].includes("unknown lifecycle event 'post-tool-uze'"));
+		t.true(jsonOutput.warnings[1].includes("entries need a 'command' string"));
+		t.true(jsonOutput.warnings[2].includes("Plugin bad.mjs failed to load: boom from plugin"));
+	},
+);
+
+test.serial(
+	"plain shell includes collected warnings in prompt-gate-blocked json report",
+	async (t) => {
+		const previousCwd = process.cwd();
+		const previousConfigDir = process.env.NANOCODER_CONFIG_DIR;
+		mkdirSync(HOOK_DIR, { recursive: true });
+		process.env.NANOCODER_CONFIG_DIR = join(HOOK_DIR, "no-global-config");
+		process.chdir(HOOK_DIR);
+		setProjectRoot(HOOK_DIR);
+		clearPendingHookContext();
+		resetSessionStartHooks();
+
+		const stdout = capturingStdout();
+		const stderr = capturingStderr();
+		try {
+			withPlainHooks({
+				"user-prompt-submit": [
+					{
+						name: "veto-guard",
+						command: hookNode("console.log('prompt rejected by policy');process.exit(1)"),
+					},
+				],
+			});
+			await runPlainShell({
+				prompt: "blocked prompt",
+				developmentMode: "yolo",
+				trustDirectory: true,
+				outputFormat: "json",
+				deps: baseDeps({
+					initializePlain: async () => {
+						notifyWarning("Some startup warning");
+						return {
+							client: FAKE_CLIENT,
+							toolManager: FAKE_TOOL_MANAGER,
+							provider: "fake-provider",
+							model: "fake-model",
+						};
+					},
+				}),
+			});
+		} finally {
+			stdout.restore();
+			stderr.restore();
+			process.chdir(previousCwd);
+			if (previousConfigDir === undefined) {
+				delete process.env.NANOCODER_CONFIG_DIR;
+			} else {
+				process.env.NANOCODER_CONFIG_DIR = previousConfigDir;
+			}
+			setProjectRoot(previousCwd);
+			clearAppConfig();
+			clearPendingHookContext();
+			resetSessionStartHooks();
+		}
+
+		const stderrOutput = stderr.get();
+		t.true(stderrOutput.includes("Some startup warning"));
+
+		const jsonOutput = JSON.parse(stdout.get());
+		t.is(jsonOutput.kind, "error");
+		t.truthy(jsonOutput.warnings);
+		t.is(jsonOutput.warnings.length, 1);
+		t.is(jsonOutput.warnings[0], "Some startup warning");
+		t.true(jsonOutput.message.includes("prompt rejected by policy"));
+	},
+);

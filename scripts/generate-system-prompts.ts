@@ -10,13 +10,13 @@ import {existsSync, mkdirSync, readdirSync, rmSync, writeFileSync} from 'fs';
 import {dirname, join} from 'path';
 import {fileURLToPath} from 'url';
 import {formatToolsForPrompt} from '@/ai-sdk-client/tools/tool-prompt-formatter';
+import {buildSystemPrompt, loadSection} from '@/conversation/prompt-builder';
 import {getAllToolExports} from '@/tools/index';
 import {MODE_EXCLUDED_TOOLS} from '@/tools/tool-manager';
 import {getToolsForProfile} from '@/tools/tool-profiles';
 import {ToolRegistry} from '@/tools/tool-registry';
 import type {ToolProfile, TuneConfig} from '@/types/config';
 import type {AISDKCoreTool, DevelopmentMode} from '@/types/core';
-import {buildSystemPrompt, loadSection} from '@/utils/prompt-builder';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);

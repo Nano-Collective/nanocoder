@@ -11,10 +11,14 @@ import {join} from 'node:path';
 import test from 'ava';
 import {clearAppConfig, reloadAppConfig} from '@/config/index';
 import {processToolUse, setToolRegistryGetter} from '@/message-handler';
+import {
+	createSessionContext,
+	runInSessionContext,
+} from '@/services/session-context';
 import {setProjectRoot, setSessionCwd} from '@/services/session-cwd';
 import type {HooksConfig} from '@/types/config';
 import type {ToolCall} from '@/types/core';
-import {truncateToolResult} from '@/utils/truncate-tool-result';
+import {truncateToolResult} from '@/tools/runtime/truncate-tool-result';
 import {
 	addPendingHookContext,
 	beginSessionStartHooks,
@@ -33,6 +37,7 @@ console.log(`\nlifecycle-hooks.spec.ts`);
 const testDir = join(tmpdir(), `nanocoder-hooks-${Date.now()}`);
 const originalCwd = process.cwd();
 const originalConfigDir = process.env.NANOCODER_CONFIG_DIR;
+const maxHookEnvValueChars = process.platform === 'win32' ? 8_191 : 16 * 1024;
 
 /**
  * Point the config loader at an isolated project dir containing only the hooks
@@ -227,6 +232,53 @@ test.serial('a root-anchored matchPaths matches an absolute path', async t => {
 	t.is(outsideRoot.output, '');
 });
 
+test.serial('matchPaths matches a ./-prefixed path', async t => {
+	withHooks({
+		'pre-tool-use': [{matchPaths: ['src/**'], command: node('process.exit(2)')}],
+	});
+
+	const outcome = await runLifecycleHooks('pre-tool-use', {
+		toolName: 'write_file',
+		toolArgs: {path: './src/a.ts'},
+	});
+
+	t.true(outcome.blocked, 'the same file as src/a.ts must hit the same veto');
+});
+
+test.serial(
+	'matchPaths resolves a relative path against the session cwd',
+	async t => {
+		const src = join(testDir, 'src');
+		mkdirSync(src, {recursive: true});
+		// The configured root keeps the tmpdir spelling while the session cwd is
+		// physical, as `pwd -P` reports it after `cd src` (on macOS /var is a
+		// symlink to /private/var, so the two spellings differ).
+		setProjectRoot(testDir);
+		setSessionCwd(join(realpathSync(testDir), 'src'));
+		try {
+			withHooks({
+				'pre-tool-use': [
+					{matchPaths: ['src/**'], command: node('process.exit(2)')},
+				],
+			});
+
+			const inSrc = await runLifecycleHooks('pre-tool-use', {
+				toolName: 'write_file',
+				toolArgs: {path: 'a.ts'},
+			});
+			const backAtRoot = await runLifecycleHooks('pre-tool-use', {
+				toolName: 'write_file',
+				toolArgs: {path: join(testDir, 'other', 'a.ts')},
+			});
+
+			t.true(inSrc.blocked, '`a.ts` after `cd src` is src/a.ts');
+			t.false(backAtRoot.blocked);
+		} finally {
+			setSessionCwd(testDir);
+		}
+	},
+);
+
 test.serial('matchPaths excludes a tool that acted on no file', async t => {
 	// A hook scoped to files is asking a question `execute_bash` cannot answer,
 	// so it must not fire — unlike a missing matchTools, which widens.
@@ -336,6 +388,26 @@ test.serial('a hook that times out does not block the action', async t => {
 	t.is(outcome.output, '');
 });
 
+test.serial('a hook that reads stdin sees EOF instead of hanging', async t => {
+	withHooks({
+		'post-tool-use': [
+			{
+				command: node(
+					"process.stdin.resume();process.stdin.on('end',()=>console.log('eof'))",
+				),
+				timeout: 5000,
+			},
+		],
+	});
+
+	const outcome = await runLifecycleHooks('post-tool-use', {
+		toolName: 'write_file',
+	});
+
+	t.deepEqual(outcome.failures, []);
+	t.is(outcome.output, 'eof');
+});
+
 test.serial('a hook naming a missing binary blocks like any non-zero exit', async t => {
 	withHooks({
 		'pre-tool-use': [{command: 'nanocoder-definitely-not-a-real-binary'}],
@@ -349,6 +421,301 @@ test.serial('a hook naming a missing binary blocks like any non-zero exit', asyn
 	// which is indistinguishable from a deliberate veto. Pinned so a change to
 	// it has to be a deliberate one.
 	t.true(outcome.blocked);
+});
+
+test.serial('truncated context still blocks when a veto hook cannot start', async t => {
+	setProjectRoot(testDir);
+	withHooks({
+		'pre-tool-use': [{command: node("console.log('should not run')")}],
+	});
+	setProjectRoot(join(testDir, 'missing-project-root'));
+
+	let outcome: Awaited<ReturnType<typeof runLifecycleHooks>>;
+	try {
+		outcome = await runLifecycleHooks('pre-tool-use', {
+			toolName: 'execute_bash',
+			toolArgs: {command: 'x'.repeat(20_000)},
+		});
+	} finally {
+		setProjectRoot(testDir);
+	}
+
+	t.true(outcome.blocked);
+	t.regex(outcome.reason ?? '', /could not start/);
+});
+
+test.serial('large tool args preserve keys and let the hook decide', async t => {
+	setProjectRoot(testDir);
+	withHooks({
+		'pre-tool-use': [
+			{
+				command: node(
+					"require('node:fs').writeFileSync(process.env.NANOCODER_CWD + '/hook-context.json', JSON.stringify({args:process.env.NANOCODER_TOOL_ARGS,commandLength:process.env.NANOCODER_COMMAND.length,commandBytes:Buffer.byteLength(process.env.NANOCODER_COMMAND),fileLength:process.env.NANOCODER_FILE.length,fileBytes:Buffer.byteLength(process.env.NANOCODER_FILE),truncated:process.env.NANOCODER_HOOK_CONTEXT_TRUNCATED}))",
+				),
+			},
+		],
+	});
+
+	const outcome = await runLifecycleHooks('pre-tool-use', {
+		toolName: 'execute_bash',
+		toolArgs: {path: '€'.repeat(20_000), command: '€'.repeat(20_000)},
+	});
+	const hookContext = JSON.parse(
+		readFileSync(join(testDir, 'hook-context.json'), 'utf8'),
+	);
+	const args = JSON.parse(hookContext.args);
+
+	t.false(outcome.blocked);
+	t.true(hookContext.commandBytes <= 64 * 1024);
+	t.true(hookContext.fileBytes <= 64 * 1024);
+	t.true(hookContext.args.length <= maxHookEnvValueChars);
+	t.deepEqual(Object.keys(args).sort(), ['command', 'path']);
+	t.true(args.command.startsWith('€'.repeat(100)));
+	t.true(args.path.startsWith('€'.repeat(100)));
+	t.true(args.command.length < 20_000);
+	t.true(args.path.length < 20_000);
+	t.deepEqual(
+		{
+			commandLength: hookContext.commandLength,
+			fileLength: hookContext.fileLength,
+			truncated: hookContext.truncated,
+		},
+		{
+			commandLength: maxHookEnvValueChars,
+			fileLength: maxHookEnvValueChars,
+			truncated: 'true',
+		},
+	);
+});
+
+test.serial('large write_file content lets the hook decide', async t => {
+	setProjectRoot(testDir);
+	withHooks({
+		'pre-tool-use': [
+			{
+				command: node(
+					"require('node:fs').writeFileSync(process.env.NANOCODER_CWD + '/hook-write-file-context.json', JSON.stringify({args:process.env.NANOCODER_TOOL_ARGS,truncated:process.env.NANOCODER_HOOK_CONTEXT_TRUNCATED}))",
+				),
+			},
+		],
+	});
+
+	const content = 'x'.repeat(20_000);
+	const outcome = await runLifecycleHooks('pre-tool-use', {
+		toolName: 'write_file',
+		toolArgs: {path: 'docs/large.md', content},
+	});
+	const hookContext = JSON.parse(
+		readFileSync(join(testDir, 'hook-write-file-context.json'), 'utf8'),
+	);
+	const args = JSON.parse(hookContext.args);
+
+	t.false(outcome.blocked);
+	t.is(hookContext.truncated, 'true');
+	t.true(hookContext.args.length <= maxHookEnvValueChars);
+	t.is(args.path, 'docs/large.md');
+	t.true(typeof args.content === 'string');
+	t.true(args.content.length > 0);
+	t.true(args.content.length < content.length);
+});
+
+test.serial(
+	'oversized numeric argument arrays preserve the bounded JSON shape',
+	async t => {
+		setProjectRoot(testDir);
+		withHooks({
+			'pre-tool-use': [
+				{
+					command: node(
+						"require('node:fs').writeFileSync(process.env.NANOCODER_CWD + '/hook-context.json', JSON.stringify({args:process.env.NANOCODER_TOOL_ARGS,truncated:process.env.NANOCODER_HOOK_CONTEXT_TRUNCATED}))",
+					),
+				},
+			],
+		});
+
+		const outcome = await runLifecycleHooks('pre-tool-use', {
+			toolName: 'custom_tool',
+			toolArgs: {
+				path: 'src/data.json',
+				samples: Array.from({length: 20_000}, (_, index) => index),
+			},
+		});
+		const hookContext = JSON.parse(
+			readFileSync(join(testDir, 'hook-context.json'), 'utf8'),
+		);
+
+		t.false(outcome.blocked);
+		t.truthy(hookContext.args);
+		t.is(hookContext.truncated, 'true');
+		if (typeof hookContext.args !== 'string') return;
+
+		const args = JSON.parse(hookContext.args);
+		t.true(hookContext.args.length <= maxHookEnvValueChars);
+		t.deepEqual(Object.keys(args).sort(), ['path', 'samples']);
+		t.is(args.path, 'src/data.json');
+		t.true(Array.isArray(args.samples));
+		t.true(args.samples.length > 0 && args.samples.length < 20_000);
+		t.is(args.samples[0], 0);
+	},
+);
+
+test.serial('unshrinkable tool argument structure is omitted and flagged', async t => {
+	const originalArgs = process.env.NANOCODER_TOOL_ARGS;
+	process.env.NANOCODER_TOOL_ARGS = '{"stale":true}';
+	withHooks({
+		'pre-tool-use': [
+			{
+				command: node(
+					"require('node:fs').writeFileSync(process.env.NANOCODER_CWD + '/hook-context.json', JSON.stringify({hasArgs:process.env.NANOCODER_TOOL_ARGS !== undefined,truncated:process.env.NANOCODER_HOOK_CONTEXT_TRUNCATED}))",
+				),
+			},
+		],
+	});
+
+	try {
+		const outcome = await runLifecycleHooks('pre-tool-use', {
+			toolName: 'custom_tool',
+			toolArgs: {[`key-${'x'.repeat(maxHookEnvValueChars + 1)}`]: 1},
+		});
+		const hookContext = JSON.parse(
+			readFileSync(join(testDir, 'hook-context.json'), 'utf8'),
+		);
+
+		t.false(outcome.blocked);
+		t.false(hookContext.hasArgs);
+		t.is(hookContext.truncated, 'true');
+	} finally {
+		if (originalArgs === undefined) delete process.env.NANOCODER_TOOL_ARGS;
+		else process.env.NANOCODER_TOOL_ARGS = originalArgs;
+	}
+});
+
+test.serial('oversized tool results fit the platform environment limit', async t => {
+	withHooks({
+		'post-tool-use': [
+			{
+				command: node(
+					"require('node:fs').writeFileSync(process.env.NANOCODER_CWD + '/hook-result-context.json', JSON.stringify({length:process.env.NANOCODER_TOOL_RESULT.length,truncated:process.env.NANOCODER_HOOK_CONTEXT_TRUNCATED}))",
+				),
+			},
+		],
+	});
+
+	await runLifecycleHooks('post-tool-use', {
+		toolResult: 'x'.repeat(maxHookEnvValueChars + 1),
+	});
+	const hookContext = JSON.parse(
+		readFileSync(join(testDir, 'hook-result-context.json'), 'utf8'),
+	);
+
+	t.is(hookContext.length, maxHookEnvValueChars);
+	t.is(hookContext.truncated, 'true');
+});
+
+test.serial('oversized tool names fit the platform environment limit', async t => {
+	withHooks({
+		'pre-tool-use': [
+			{
+				command: node(
+					"require('node:fs').writeFileSync(process.env.NANOCODER_CWD + '/hook-name-context.json', JSON.stringify({length:process.env.NANOCODER_TOOL_NAME.length,truncated:process.env.NANOCODER_HOOK_CONTEXT_TRUNCATED}))",
+				),
+			},
+		],
+	});
+
+	await runLifecycleHooks('pre-tool-use', {
+		toolName: 'x'.repeat(maxHookEnvValueChars + 1),
+	});
+	const hookContext = JSON.parse(
+		readFileSync(join(testDir, 'hook-name-context.json'), 'utf8'),
+	);
+
+	t.is(hookContext.length, maxHookEnvValueChars);
+	t.is(hookContext.truncated, 'true');
+});
+
+test.serial('a hook run does not inherit stale context variables', async t => {
+	const staleContext = {
+		NANOCODER_TOOL_NAME: 'stale-tool',
+		NANOCODER_TOOL_ARGS: '{"stale":true}',
+		NANOCODER_FILE: 'stale-file',
+		NANOCODER_COMMAND: 'stale-command',
+		NANOCODER_TOOL_RESULT: 'stale-result',
+		NANOCODER_PROMPT: 'stale-prompt',
+		NANOCODER_MESSAGE_COUNT: '99',
+		NANOCODER_HOOK_CONTEXT_TRUNCATED: 'true',
+	};
+	const originalContext = Object.fromEntries(
+		Object.keys(staleContext).map(key => [key, process.env[key]]),
+	);
+	Object.assign(process.env, staleContext);
+	withHooks({
+		'session-start': [
+			{
+				command: node(
+					"const keys=['NANOCODER_TOOL_NAME','NANOCODER_TOOL_ARGS','NANOCODER_FILE','NANOCODER_COMMAND','NANOCODER_TOOL_RESULT','NANOCODER_PROMPT','NANOCODER_MESSAGE_COUNT','NANOCODER_HOOK_CONTEXT_TRUNCATED'];require('node:fs').writeFileSync(process.env.NANOCODER_CWD+'/hook-stale-context.json',JSON.stringify(Object.fromEntries(keys.map(key=>[key,process.env[key]||null]))))",
+				),
+			},
+		],
+	});
+
+	try {
+		await runLifecycleHooks('session-start', {});
+	} finally {
+		for (const [key, value] of Object.entries(originalContext)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	}
+
+	const hookContext = JSON.parse(
+		readFileSync(join(testDir, 'hook-stale-context.json'), 'utf8'),
+	);
+	t.deepEqual(hookContext, Object.fromEntries(
+		Object.keys(staleContext).map(key => [key, null]),
+	));
+});
+
+test.serial('truncated prompts let veto hooks decide', async t => {
+	setProjectRoot(testDir);
+	withHooks({
+		'user-prompt-submit': [
+			{
+				command: node(
+					"require('node:fs').writeFileSync(process.env.NANOCODER_CWD + '/hook-prompt-context.txt', process.env.NANOCODER_HOOK_CONTEXT_TRUNCATED + '|' + process.env.NANOCODER_PROMPT.length)",
+				),
+			},
+		],
+	});
+
+	const outcome = await runLifecycleHooks('user-prompt-submit', {
+		prompt: 'x'.repeat(20_000),
+	});
+
+	t.false(outcome.blocked);
+	t.is(
+		readFileSync(join(testDir, 'hook-prompt-context.txt'), 'utf8'),
+		`true|${maxHookEnvValueChars}`,
+	);
+});
+
+test.serial('a vetoing hook can reject an oversized submitted prompt', async t => {
+	withHooks({
+		'user-prompt-submit': [
+			{
+				command: node(
+					"process.exit(process.env.NANOCODER_HOOK_CONTEXT_TRUNCATED === 'true' ? 7 : 0)",
+				),
+			},
+		],
+	});
+
+	const outcome = await runLifecycleHooks('user-prompt-submit', {
+		prompt: 'x'.repeat(20_000),
+	});
+
+	t.true(outcome.blocked);
+	t.regex(outcome.reason ?? '', /exit 7/);
 });
 
 test.serial('hook context reaches the command as NANOCODER_* env vars', async t => {
@@ -387,6 +754,24 @@ test.serial('every hook gets the session id and working directory', async t => {
 	const outcome = await runLifecycleHooks('session-end');
 
 	t.is(outcome.output, 'present present');
+});
+
+test.serial('a hook run for a session gets that session id', async t => {
+	withHooks({
+		'session-end': [
+			{command: node('console.log(process.env.NANOCODER_SESSION_ID)')},
+		],
+	});
+	const run = (sessionId: string) => {
+		const context = createSessionContext(testDir);
+		context.sessionId = sessionId;
+		return runInSessionContext(context, () => runLifecycleHooks('session-end'));
+	};
+
+	const [a, b] = await Promise.all([run('session-a'), run('session-b')]);
+
+	t.is(a.output, 'session-a');
+	t.is(b.output, 'session-b');
 });
 
 test.serial('execute_bash exposes its command as NANOCODER_COMMAND', async t => {
@@ -994,9 +1379,9 @@ test.serial(
 // group was signalled once and never escalated, leaving the runaway process
 // tree the detached spawn exists to prevent. POSIX only - on Windows the
 // reap is `taskkill /F`, which is already unconditional.
-const posixTest = process.platform === 'win32' ? test.skip : test;
+const posixTest = process.platform === 'win32' ? test.serial.skip : test.serial;
 
-posixTest.serial(
+posixTest(
 	'a hook that ignores SIGTERM is escalated to SIGKILL',
 	async t => {
 		const pidFile = join(testDir, `sigterm-trap-${Date.now()}.pid`);

@@ -1,5 +1,11 @@
 import test from 'ava';
-import {parseWorktreeArgs, validateCliArgs} from './cli-args.js';
+import {
+	MCP_SERVER_CLI_USAGE,
+	parseMcpServeArgs,
+	parseWorktreeArgs,
+	validateCliArgs,
+	validateInitArgs,
+} from './cli-args.js';
 
 test('suggests the correct option for a transposed unknown flag', t => {
 	t.is(
@@ -51,6 +57,72 @@ test('does not validate free-form prompt tokens after run', t => {
 test('accepts review targets and resume session identifiers', t => {
 	t.is(validateCliArgs(['review', 'main']), undefined);
 	t.is(validateCliArgs(['--resume', 'last']), undefined);
+	t.is(validateCliArgs(['--save-session', 'run', 'first step']), undefined);
+	t.is(validateCliArgs(['--resume', 'last', 'run', 'next step']), undefined);
+});
+
+test('review rejects unknown options instead of calling them extra targets', t => {
+	t.is(
+		validateCliArgs(['review', '--bogus', 'main']),
+		'Unknown option "--bogus". Run "nanocoder --help" to see available options.',
+	);
+	t.is(
+		validateCliArgs(['review', 'main', '--mdoe', 'plan']),
+		'Unknown option "--mdoe". Did you mean "--mode"?',
+	);
+	// `--resume` is a top-level flag, not a `run`/`review` flag: the scan and
+	// review-cli's positional parser must agree, so it is reported here rather
+	// than becoming an "extra argument".
+	t.is(
+		validateCliArgs(['review', '--resume', 'last', 'main']),
+		'Unknown option "--resume". Run "nanocoder --help" to see available options.',
+	);
+	t.is(validateCliArgs(['review', 'main', '--json']), undefined);
+});
+
+test('init rejects unknown and unsupported options, accepting its own', t => {
+	t.is(
+		validateInitArgs(['init', '--bogus', '--preset', 'rust']),
+		'Unknown option "--bogus". Run "nanocoder --help" to see available options.',
+	);
+	// Global flags are not honoured by `init`, so accepting them would ignore
+	// them silently — the same symptom as an unknown option.
+	t.is(
+		validateInitArgs(['init', '--provider', 'ollama', '--preset', 'rust']),
+		'Unknown option "--provider". Run "nanocoder --help" to see available options.',
+	);
+	t.is(
+		validateInitArgs(['init', '--json']),
+		'Unknown option "--json". Run "nanocoder --help" to see available options.',
+	);
+	t.is(
+		validateInitArgs(['init', '--presett', 'rust']),
+		'Unknown option "--presett". Did you mean "--preset"?',
+	);
+	t.is(
+		validateInitArgs(['init', '--preset', 'rust', '--force', '--lean']),
+		undefined,
+	);
+	t.is(validateInitArgs(['init', '--help']), undefined);
+});
+
+test('a negative number is only an option value for the numeric flags', t => {
+	t.is(validateCliArgs(['--context-max', '-5', 'run', 'do a task']), undefined);
+	t.is(validateCliArgs(['--vscode-port', '-1', 'run', 'do a task']), undefined);
+	// Free-form values keep the stricter unknown-option detection.
+	t.is(
+		validateCliArgs(['--provider', '-5', 'run', 'do a task']),
+		'Unknown option "-5". Did you mean "-c"?',
+	);
+	t.is(
+		validateCliArgs(['--model', '-5', 'run', 'do a task']),
+		'Unknown option "-5". Did you mean "-c"?',
+	);
+});
+
+test('an explicitly empty option value is consumed, not read as a command', t => {
+	t.is(validateCliArgs(['--vscode-port', '', 'run', 'hello']), undefined);
+	t.is(validateCliArgs(['--mode', '', 'run', 'hello']), undefined);
 });
 
 test('suggests the login subcommand for codex and copilot', t => {
@@ -111,9 +183,79 @@ test('never suggests the command the user already typed', t => {
 	}
 });
 
+test('suggests the option when one is typed without its dashes', t => {
+	t.is(
+		validateCliArgs(['acp']),
+		'Unknown command "acp". Did you mean "--acp"?',
+	);
+	t.is(
+		validateCliArgs(['vscode', '--vscode-port', '5000']),
+		'Unknown command "vscode". Did you mean "--vscode"?',
+	);
+	t.is(
+		validateCliArgs(['provider']),
+		'Unknown command "provider". Did you mean "--provider"?',
+	);
+});
+
 test('suggests verify for a misspelled verify command', t => {
 	t.is(
 		validateCliArgs(['verfy', '--pr', '1']),
 		'Unknown command "verfy". Did you mean "verify"?',
+	);
+});
+
+test('mcp serve accepts provider, model, mode and trust options', t => {
+	t.deepEqual(
+		parseMcpServeArgs([
+			'--provider',
+			'GitHub Copilot',
+			'--model=qwen2.5:7b',
+			'--mode',
+			'plan',
+			'--trust-directory',
+		]),
+		{
+			options: {
+				provider: 'GitHub Copilot',
+				model: 'qwen2.5:7b',
+				mode: 'plan',
+				trustDirectory: true,
+			},
+		},
+	);
+	t.deepEqual(parseMcpServeArgs([]), {
+		options: {trustDirectory: false},
+	});
+	t.deepEqual(parseMcpServeArgs(['--provider', 'run']), {
+		options: {provider: 'run', trustDirectory: false},
+	});
+	t.is(validateCliArgs(['mcp', 'serve', '--mode', 'plan']), undefined);
+	t.is(
+		validateCliArgs(['mcp', 'serve', '--provider', 'ollama', '--model', 'qwen3']),
+		undefined,
+	);
+});
+
+test('mcp serve rejects unsupported arguments and invalid modes', t => {
+	t.is(
+		validateCliArgs(['mcp', 'serve', '--mod', 'plan']),
+		'Unknown option "--mod". Did you mean "--mode"?',
+	);
+	t.is(
+		validateCliArgs(['mcp', 'serve', '--mode', 'fast']),
+		'Invalid --mode value: "fast". Must be one of: normal, auto-accept, yolo, plan, architect',
+	);
+	t.is(
+		validateCliArgs(['mcp', 'serve', '--provider']),
+		'--provider requires a value.',
+	);
+	t.is(
+		validateCliArgs(['mcp', 'serve', 'extra']),
+		MCP_SERVER_CLI_USAGE,
+	);
+	t.is(
+		validateCliArgs(['mcp', 'serbe']),
+		'Unknown mcp subcommand "serbe". Did you mean "serve"?',
 	);
 });
