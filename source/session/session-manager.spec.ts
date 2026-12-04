@@ -440,6 +440,76 @@ test.serial('loadSession reports null for a corrupt file without rewriting it', 
 	t.is(await readFile(filePath, 'utf-8'), corruptContents);
 });
 
+test.serial('loadSession records the access in the index without rewriting the session file', async t => {
+	const session = await manager.createSession({
+		title: 'Index only access',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	const filePath = join(sessionsDir, `${session.id}.json`);
+	const before = await readFile(filePath, 'utf-8');
+	await new Promise(r => setTimeout(r, 10));
+
+	const loaded = await manager.loadSession(session.id);
+
+	t.not(loaded!.lastAccessedAt, session.lastAccessedAt);
+	t.is(await readFile(filePath, 'utf-8'), before);
+	const entry = await manager.getSessionMetadata(session.id);
+	t.is(entry?.lastAccessedAt, loaded!.lastAccessedAt);
+	t.is(entry?.title, 'Index only access');
+});
+
+test.serial('loadSession adds an index entry the index is missing', async t => {
+	const session = await manager.createSession({
+		title: 'Unindexed',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	await writeFile(join(sessionsDir, 'sessions.json'), '[]');
+
+	const loaded = await manager.loadSession(session.id);
+
+	const entry = await manager.getSessionMetadata(session.id);
+	t.is(entry?.title, 'Unindexed');
+	t.is(entry?.lastAccessedAt, loaded!.lastAccessedAt);
+});
+
+// --- getSessionMetadata ---
+
+test.serial('getSessionMetadata returns the index entry without the messages', async t => {
+	const session = await manager.createSession({
+		title: 'Metadata only',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+		pinned: true,
+	});
+
+	const entry = await manager.getSessionMetadata(session.id);
+
+	t.is(entry?.id, session.id);
+	t.is(entry?.title, 'Metadata only');
+	t.is(entry?.createdAt, session.createdAt);
+	t.true(entry?.pinned);
+	t.false(entry !== null && 'messages' in entry);
+});
+
+test.serial('getSessionMetadata returns null for an unknown or invalid id', async t => {
+	t.is(
+		await manager.getSessionMetadata('00000000-0000-4000-8000-000000000000'),
+		null,
+	);
+	t.is(await manager.getSessionMetadata('../../../etc/passwd'), null);
+});
+
 // --- saveSession (update existing) ---
 
 test.serial('saveSession updates an existing session', async t => {
