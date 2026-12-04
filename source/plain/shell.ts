@@ -63,7 +63,6 @@ import {
 	sessionManager,
 } from '@/session/session-manager';
 import {deriveTitleFromFirstMessage} from '@/session/title-generator';
-import {fileMutationPaths} from '@/tools/file-ops/file-mutating-tools';
 import type {JsonSchemaDocument} from '@/tools/runtime/schema-validate';
 import {
 	formatToolAccessSummary,

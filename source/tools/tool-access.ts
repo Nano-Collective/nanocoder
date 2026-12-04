@@ -8,8 +8,9 @@
  * executor both read it, so "this run may only use read tools" cannot be
  * bypassed by asking a subagent to do the work.
  *
- * Matching is exact names plus simple `*` globs (`search_*`, `mcp_*`). Deny
- * wins over allow.
+ * Matching is exact names plus simple `*` globs (`search_*`, `github_*`) over
+ * the names as registered. MCP tools use their bare server-registered names,
+ * not a server prefix. Deny wins over allow.
  */
 
 export interface RunToolAccess {

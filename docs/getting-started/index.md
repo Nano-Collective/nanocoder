@@ -123,12 +123,13 @@ nanocoder --allowed-tools read_file,search_file_contents,list_directory run "sum
 # Everything except shell access, including delegated subagents
 nanocoder --disallowed-tools execute_bash run "fix the failing test"
 
-# Globs match a family of tools; deny wins over allow
-nanocoder --allowed-tools "read_file,mcp_*" --disallowed-tools "mcp_admin_*" run "inspect the data"
+# Globs match a family of tools; deny wins over allow. MCP tools use their bare names.
+nanocoder --allowed-tools "read_file,github_*" --disallowed-tools "github_delete_repo" run "inspect the issues"
 ```
 
 - Filtered tools are removed from the tool list the model sees, not merely blocked when called.
-- Names are built-in tools, custom tools, skill tools and MCP tool names. `*` is a simple glob (`search_*`, `mcp_*`).
+- Names are built-in tools, custom tools, skill tools and MCP tool names. MCP tools are matched by the bare name their server registers (for example `github_list_issues`), not by a server prefix; `*` is a simple glob (`search_*`, `github_*`).
+- These flags only narrow which tools are offered; they never auto-approve a call. A named tool can still need approval under the active mode and permission rules.
 - An unknown name fails the run with an error listing the valid tools, so a typo cannot silently widen access.
 - The filter also applies to subagents, and to `tools` / `disallowedTools` in a subagent's frontmatter.
 - `/status`, the boot summary and the `--json` report show the active filter.
