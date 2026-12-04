@@ -28,8 +28,9 @@ export interface MCPOAuthCredential {
 const credentialStore = createJsonCredentialStore<MCPOAuthCredential>(FILENAME);
 
 /**
- * Normalizes a server URL into the store key: no hash, no trailing slash,
- * lowercase host. Two spellings of one endpoint map to one login.
+ * Normalizes a server URL into the store key: no hash, lowercase host, and
+ * no trailing slash on the root path unless a query string is present. Two
+ * spellings of one endpoint map to one login.
  */
 export function mcpOAuthCredentialKey(serverUrl: string): string {
 	try {
@@ -37,7 +38,11 @@ export function mcpOAuthCredentialKey(serverUrl: string): string {
 		url.hash = '';
 		url.hostname = url.hostname.toLowerCase();
 		const key = url.toString();
-		return key.endsWith('/') && url.pathname === '/' ? key.slice(0, -1) : key;
+		// Only drop the root-path slash when there is no query string; otherwise
+		// `key.endsWith('/')` would trim a trailing `/` from a query parameter.
+		return url.pathname === '/' && !url.search && key.endsWith('/')
+			? key.slice(0, -1)
+			: key;
 	} catch {
 		return serverUrl;
 	}

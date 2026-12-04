@@ -124,6 +124,9 @@ export async function loadFileContent(
 
 		// Split into lines
 		const allLines = content.split('\n');
+		if (content.endsWith('\n')) {
+			allLines.pop();
+		}
 		const totalLines = allLines.length;
 
 		// Extract line range if specified
@@ -149,7 +152,11 @@ export async function loadFileContent(
 		}
 
 		// Format with path header (no line numbers)
-		const formattedContent = formatFileContent(selectedLines, filePath);
+		const formattedContent = formatFileContent(
+			selectedLines,
+			filePath,
+			actualLineRange,
+		);
 
 		// Calculate metadata
 		const size = content.length;
@@ -188,8 +195,16 @@ export async function loadFileContent(
 /**
  * Format file content with path header (no line numbers for clean content-based editing)
  */
-function formatFileContent(lines: string[], filePath: string): string {
-	return `Path: ${filePath}\n\n${lines.join('\n')}`;
+function formatFileContent(
+	lines: string[],
+	filePath: string,
+	actualLineRange?: {start: number; end?: number},
+): string {
+	const rangeText = actualLineRange
+		? ` (lines ${actualLineRange.start}-${actualLineRange.end ?? actualLineRange.start})`
+		: '';
+
+	return `Path: ${filePath}${rangeText}\n\n${lines.join('\n')}`;
 }
 
 function formatBytes(bytes: number): string {
