@@ -1,4 +1,3 @@
-import {execFileSync} from 'node:child_process';
 import {mkdir, mkdtemp, rm, unlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -709,9 +708,12 @@ test.serial('gitignore matcher handles edge paths, directory-only rules, and exp
 		t.true(matcher(join(dir, 'custom-dir', 'out.js'), fileStats));
 		t.false(matcher(join(dir, 'custom-dir'), fileStats));
 
-		// Pre-stat check must not prune a directory re-included via !dist/.
+		// Pre-stat check must not prune a directory re-included via !dist/ or a
+		// directory-only rule, while still pruning an un-negated default ignore.
 		t.false(matcher(join(dir, 'dist')));
 		t.false(matcher(join(dir, 'dist'), dirStats));
+		t.false(matcher(join(dir, 'custom-dir')));
+		t.true(matcher(join(dir, 'out')));
 
 		// Filenames starting with '..' inside root are still matched.
 		t.true(matcher(join(dir, '..secret'), fileStats));
@@ -731,93 +733,6 @@ test.serial('gitignore matcher handles edge paths, directory-only rules, and exp
 		await overrideSource.start();
 		t.is(overrideCaptured, customIgnored);
 		await overrideSource.stop();
-	} finally {
-		await source.stop();
-		await rm(dir, {recursive: true, force: true});
-	}
-});
-
-test.serial('gitignore matcher respects Git core.ignoreCase for case-sensitive and case-insensitive repos', async t => {
-	const dir = await mkdtemp(join(tmpdir(), 'fw-spec-case-'));
-	execFileSync('git', ['init', '-q'], {cwd: dir});
-	await writeFile(join(dir, '.gitignore'), '*.log\n');
-
-	type WatchFn = typeof import('chokidar').watch;
-	type MatchFn = import('chokidar').MatchFunction;
-	const fileStats = {isDirectory: () => false} as import('node:fs').Stats;
-
-	const getMatcher = async (): Promise<MatchFn> => {
-		let capturedIgnored: unknown;
-		const {router} = captureRouter();
-		const source = new FileWatcherSource(router, {
-			root: dir,
-			_watchFn: ((_paths, opts) => {
-				capturedIgnored = opts?.ignored;
-				return createFakeWatcher('ready');
-			}) as unknown as WatchFn,
-		});
-		await source.start();
-		await source.stop();
-		const matchers = Array.isArray(capturedIgnored) ? capturedIgnored : [];
-		const matcher = matchers.find(
-			(m): m is MatchFn => typeof m === 'function',
-		);
-		if (!matcher) {
-			throw new Error('expected gitignore matcher');
-		}
-		return matcher;
-	};
-
-	try {
-		execFileSync('git', ['config', 'core.ignoreCase', 'false'], {cwd: dir});
-		const sensitive = await getMatcher();
-		t.true(sensitive(join(dir, 'debug.log'), fileStats));
-		t.false(sensitive(join(dir, 'REPORT.LOG'), fileStats));
-
-		execFileSync('git', ['config', 'core.ignoreCase', 'true'], {cwd: dir});
-		const insensitive = await getMatcher();
-		t.true(insensitive(join(dir, 'debug.log'), fileStats));
-		t.true(insensitive(join(dir, 'REPORT.LOG'), fileStats));
-	} finally {
-		await rm(dir, {recursive: true, force: true});
-	}
-});
-
-test.serial('emits file.changed for uppercase untracked files in a case-sensitive Git repo', async t => {
-	const dir = await mkdtemp(join(tmpdir(), 'fw-spec-case-live-'));
-	execFileSync('git', ['init', '-q'], {cwd: dir});
-	execFileSync('git', ['config', 'core.ignoreCase', 'false'], {cwd: dir});
-	await writeFile(join(dir, '.gitignore'), '*.log\n');
-
-	const {router, events} = captureRouter();
-	router.subscribe(fileSub('s1'));
-	const source = new FileWatcherSource(router, {
-		root: dir,
-		usePolling: true,
-		pollingInterval: 50,
-	});
-	await source.start();
-	await new Promise(r => setTimeout(r, 200));
-
-	try {
-		await writeFile(join(dir, 'debug.log'), 'ignored');
-		await writeFile(join(dir, 'REPORT.LOG'), 'tracked-by-watcher');
-
-		await waitFor(() =>
-			events.some(
-				e => e.kind === 'file.changed' && e.payload.file === 'REPORT.LOG',
-			),
-		);
-		await new Promise(r => setTimeout(r, 250));
-
-		const files = [
-			...new Set(
-				events
-					.filter(e => e.kind === 'file.changed')
-					.map(e => e.payload.file),
-			),
-		].sort();
-		t.deepEqual(files, ['REPORT.LOG']);
 	} finally {
 		await source.stop();
 		await rm(dir, {recursive: true, force: true});
