@@ -115,7 +115,7 @@ spawnArgTest('runScript passes shellArgs argv into spawn', async t => {
 	});
 	t.is(
 		result,
-		'EXIT_CODE: 0\n/d\n/v:on\n/s\n/c\n"chcp 65001 >nul 2>&1 & cmd /d /v:off /s /c !NC_CMD_SCRIPT!"',
+		'EXIT_CODE: 0\n/d\n/v:on\n/s\n/c\n""%SystemRoot%\\System32\\chcp.com" 65001 >nul 2>&1 & "%ComSpec%" /d /v:off /s /c !NC_CMD_SCRIPT!"',
 	);
 });
 
