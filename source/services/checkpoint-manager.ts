@@ -410,12 +410,22 @@ export class CheckpointManager {
 	}
 
 	/**
-	 * Delete the checkpoints saved for `provider` beyond the newest `keep`, and
-	 * return their names. Checkpoints saved for any other provider are kept.
+	 * Delete the checkpoints whose name starts with `namePrefix` and that were
+	 * saved for `provider`, beyond the newest `keep`, and return their names.
+	 * A checkpoint that matches only one of the two is kept: a user can name
+	 * their own provider anything, including the one the daemon uses.
 	 */
-	async pruneCheckpoints(provider: string, keep: number): Promise<string[]> {
+	async pruneCheckpoints(
+		provider: string,
+		namePrefix: string,
+		keep: number,
+	): Promise<string[]> {
 		const stale = (await this.listCheckpoints())
-			.filter(checkpoint => checkpoint.metadata.provider.name === provider)
+			.filter(
+				checkpoint =>
+					checkpoint.name.startsWith(namePrefix) &&
+					checkpoint.metadata.provider.name === provider,
+			)
 			// Newest first; names break timestamp ties, since generated names
 			// sort by time too.
 			.sort(

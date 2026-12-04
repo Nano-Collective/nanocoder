@@ -37,9 +37,11 @@ import {
 import {startDaemon} from './daemon';
 import {prepareDaemonSession} from './entry-setup';
 
-// The provider name the daemon saves its per-run checkpoints under, which is
-// how they are told apart from the ones a user saves.
+// The daemon saves its per-run checkpoints as `trigger-<timestamp>` under the
+// provider name `trigger`. Pruning matches both, since a user's own provider
+// can also be called `trigger`.
 const TRIGGER_CHECKPOINT_PROVIDER = 'trigger';
+const TRIGGER_CHECKPOINT_PREFIX = 'trigger-';
 
 // The daemon's own `verify-ci-investigator` subagent must be pinned to a
 // trust-level tool allowlist at execution time rather than trusting its
@@ -142,7 +144,7 @@ async function main(): Promise<void> {
 		async create(reason: string): Promise<string> {
 			try {
 				const meta = await checkpointManager.saveCheckpoint(
-					undefined,
+					`${TRIGGER_CHECKPOINT_PREFIX}${new Date().toISOString().replace(/[:.]/g, '-')}`,
 					[],
 					TRIGGER_CHECKPOINT_PROVIDER,
 					reason,
@@ -152,6 +154,7 @@ async function main(): Promise<void> {
 				try {
 					await checkpointManager.pruneCheckpoints(
 						TRIGGER_CHECKPOINT_PROVIDER,
+						TRIGGER_CHECKPOINT_PREFIX,
 						MAX_TRIGGER_CHECKPOINTS,
 					);
 				} catch (pruneError) {

@@ -1183,7 +1183,7 @@ test.serial(
 );
 
 test.serial(
-	'CheckpointManager prunes the oldest checkpoints of one provider',
+	'CheckpointManager prunes the oldest checkpoints of one provider and prefix',
 	async t => {
 		const tempDir = await createTempDir();
 		try {
@@ -1193,16 +1193,40 @@ test.serial(
 				await manager.saveCheckpoint(`trigger-${i}`, [], 'trigger', `run ${i}`);
 			}
 
-			const deleted = await manager.pruneCheckpoints('trigger', 2);
+			const deleted = await manager.pruneCheckpoints('trigger', 'trigger-', 2);
 
 			t.deepEqual(deleted.sort(), ['trigger-1', 'trigger-2', 'trigger-3']);
 			const left = (await manager.listCheckpoints()).map(c => c.name).sort();
 			t.deepEqual(left, ['my-checkpoint', 'trigger-4', 'trigger-5']);
 			// Pruning again keeps the same newest ones.
-			t.deepEqual(await manager.pruneCheckpoints('trigger', 2), []);
+			t.deepEqual(await manager.pruneCheckpoints('trigger', 'trigger-', 2), []);
 		} finally {
 			await cleanupTempDir(tempDir);
 		}
 	},
 );
 
+test.serial(
+	'CheckpointManager does not prune a checkpoint that matches only the provider or only the prefix',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			const manager = new CheckpointManager(tempDir);
+			// A user whose own provider is called `trigger` saves a checkpoint.
+			await manager.saveCheckpoint('my-important', [], 'trigger', 'm');
+			// A user names a checkpoint with the prefix under another provider.
+			await manager.saveCheckpoint('trigger-mine', [], 'ollama', 'm');
+			for (let i = 1; i <= 3; i++) {
+				await manager.saveCheckpoint(`trigger-${i}`, [], 'trigger', `run ${i}`);
+			}
+
+			const deleted = await manager.pruneCheckpoints('trigger', 'trigger-', 1);
+
+			t.deepEqual(deleted.sort(), ['trigger-1', 'trigger-2']);
+			const left = (await manager.listCheckpoints()).map(c => c.name).sort();
+			t.deepEqual(left, ['my-important', 'trigger-3', 'trigger-mine']);
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
