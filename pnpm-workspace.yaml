@@ -22,9 +22,6 @@ overrides:
   "form-data@^4": "^4.0.6"
   "source-map-js@^1": "^1.2.2"
   "cross-spawn@^7": "^7.1.2"
-  "ws@^8": "^8.23.0"
-  tar: "8.0.2"
-
 
 allowBuilds:
   # Native file-watcher pulled in by @tailwindcss/cli. Only needed for
@@ -63,8 +60,6 @@ minimumReleaseAgeExclude:
   - fast-uri@3.1.2
   - hono@4.12.18
   - cross-spawn@7.1.2
-  # Exact patched tar release required by the audit; all other versions remain gated.
-  - tar@8.0.2
 
 onlyBuiltDependencies:
   - '@biomejs/biome'
