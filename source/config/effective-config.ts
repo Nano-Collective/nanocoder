@@ -287,6 +287,7 @@ interface RawLayer {
 	layer: ConfigLayerId;
 	file: ConfigFileName;
 	path: string;
+	profileModeOrigin?: string;
 	exists: boolean;
 	data: Record<string, unknown> | null;
 	error?: string;
@@ -357,14 +358,19 @@ function readRawLayers(cwd: string, configDir: string): RawLayer[] {
 		const active = resolveActiveProfile(cwd);
 		if (active) {
 			const modeKey =
-				active.profile.mode !== undefined ? 'mode' : 'defaultMode';
+				active.profile.mode !== undefined && active.profile.mode !== null
+					? 'mode'
+					: 'defaultMode';
 			const profileOrigin = active.originFile
-				? `${active.originFile} (nanocoder.profiles.${active.name}.${modeKey})`
-				: `profile: ${active.name} (nanocoder.profiles.${active.name}.${modeKey})`;
+				? `${active.originFile} (profile ${active.name})`
+				: `profile: ${active.name}`;
 			layers.push({
 				layer: 'profile',
 				file: 'agents.config.json',
 				path: profileOrigin,
+				profileModeOrigin: active.originFile
+					? `${active.originFile} (nanocoder.profiles.${active.name}.${modeKey})`
+					: `profile: ${active.name} (nanocoder.profiles.${active.name}.${modeKey})`,
 				exists: true,
 				data: {nanocoder: active.profile},
 			});
@@ -650,6 +656,15 @@ function rawBlockValue(layer: RawLayer, path: string[]): unknown {
 	return getAt(layer.data, path);
 }
 
+function rawBlockOrigin(layer: RawLayer, path: string[]): string {
+	return layer.layer === 'profile' &&
+		path.length === 2 &&
+		path[0] === 'nanocoder' &&
+		path[1] === 'defaultMode'
+		? (layer.profileModeOrigin ?? layer.path)
+		: layer.path;
+}
+
 function resolveBlockEntries(
 	spec: BlockSpec,
 	layers: RawLayer[],
@@ -723,7 +738,7 @@ function resolveBlockEntries(
 			const {value, redacted} = redactValue(raw, keyHint);
 			shadowed.push({
 				layer: layer.layer,
-				origin: layer.path,
+				origin: rawBlockOrigin(layer, spec.path),
 				value,
 				redacted,
 			});
@@ -770,7 +785,9 @@ function resolveBlockEntries(
 			value,
 			redacted,
 			layer: winnerSuppliesLeaf ? winner.layer : ('default' as const),
-			origin: winnerSuppliesLeaf ? winner.path : 'built-in',
+			origin: winnerSuppliesLeaf
+				? rawBlockOrigin(winner, spec.path)
+				: 'built-in',
 			hasDefault,
 			defaultValue,
 			shadowed,
