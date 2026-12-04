@@ -72,7 +72,14 @@ export function runTrustCli(args: readonly string[]): TrustCliResult {
 	if (rest.length === 2 && rest[0] === '--grant' && jsonFlags === 0) {
 		return grant(cwd, rest[1]);
 	}
-	if (rest[0] === '--revoke' && rest.length <= 2 && jsonFlags === 0) {
+	// A path that starts with `-` is a mistyped flag, so it is refused instead of
+	// reporting that nothing was saved for it. `./-name` still names such a folder.
+	if (
+		rest[0] === '--revoke' &&
+		rest.length <= 2 &&
+		!rest[1]?.startsWith('-') &&
+		jsonFlags === 0
+	) {
 		return revoke(path.resolve(cwd, rest[1] ?? '.')); // nosemgrep
 	}
 	const help = args.length === 0 || args[0] === '--help' || args[0] === '-h';

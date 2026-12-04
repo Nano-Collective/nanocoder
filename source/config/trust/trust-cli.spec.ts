@@ -348,6 +348,8 @@ test('rejects unknown or incomplete arguments and prints usage for none', t => {
 		['--list', '--status'],
 		['--revoke', 'a', 'b'],
 		['--revoke', '--json'],
+		['--revoke', '--status'],
+		['--revoke', '-x'],
 	]) {
 		const result = runTrustCli(args);
 		t.is(result.exitCode, 1);
