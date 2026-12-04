@@ -384,6 +384,69 @@ test('getCommits keeps a subject that contains the field separator', async t => 
 	}
 });
 
+test('getCommits follows file history across renames when follow is true', async t => {
+	const dir = realpathSync(
+		mkdtempSync(join(tmpdir(), 'nanocoder-git-log-follow-')),
+	);
+	try {
+		execSync('git init -q', {cwd: dir});
+		writeFileSync(join(dir, 'before.txt'), 'hello\n');
+		execFileSync('git', ['add', 'before.txt'], {cwd: dir});
+		execFileSync(
+			'git',
+			[
+				'-c',
+				'user.name=Test',
+				'-c',
+				'user.email=test@example.com',
+				'-c',
+				'commit.gpgsign=false',
+				'commit',
+				'-q',
+				'-m',
+				'initial commit',
+			],
+			{cwd: dir},
+		);
+		execFileSync('git', ['mv', 'before.txt', 'after.txt'], {cwd: dir});
+		execFileSync(
+			'git',
+			[
+				'-c',
+				'user.name=Test',
+				'-c',
+				'user.email=test@example.com',
+				'-c',
+				'commit.gpgsign=false',
+				'commit',
+				'-q',
+				'-m',
+				'rename file',
+			],
+			{cwd: dir},
+		);
+
+		const withoutFollow = await runInSessionContext(
+			createSessionContext(dir),
+			() => getCommits({file: 'after.txt'}),
+		);
+		t.is(withoutFollow.length, 1);
+		t.is(withoutFollow[0]?.subject, 'rename file');
+
+		const withFollow = await runInSessionContext(
+			createSessionContext(dir),
+			() => getCommits({file: 'after.txt', follow: true}),
+		);
+		t.is(withFollow.length, 2);
+		t.deepEqual(
+			withFollow.map(c => c.subject),
+			['rename file', 'initial commit'],
+		);
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
 // Read-only git backs tools that run without approval, so a repo whose
 // config names a core.fsmonitor hook must not get it executed.
 test('execGitReadOnly does not run a core.fsmonitor hook from repo config', async t => {
