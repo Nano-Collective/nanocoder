@@ -111,9 +111,13 @@ export function resolveAutoCompactSettings(
  *
  * `nativeTools` are the tool definitions sent to the model out-of-band (native
  * tool calling). They occupy context but live outside the message list, so the
- * trigger would under-count without them and fire late — mirror the context
+ * trigger would under-count without them and fire late, mirror the context
  * indicator by adding their token cost to the gate. Pass `{}`/undefined under
  * XML/JSON fallback, where the definitions are already inside `systemMessage`.
+ *
+ * `countOnlyMessages` are ephemeral request messages (a turn-context block,
+ * for example). They count toward the trigger but are never compressed or
+ * written into history, so compaction cannot persist per-request context.
  */
 export async function performAutoCompact(
 	messages: Message[],
@@ -132,6 +136,7 @@ export async function performAutoCompact(
 	nativeTools?: Record<string, AISDKCoreTool>,
 	signal?: AbortSignal,
 	tuneAggressive?: boolean,
+	countOnlyMessages: readonly Message[] = [],
 ): Promise<Message[] | null> {
 	if (signal?.aborted) {
 		return null;
@@ -185,7 +190,10 @@ export async function performAutoCompact(
 		const allMessages = [systemMessage, ...messages];
 		let systemTokens = 0;
 		let conversationTokens = 0;
-		for (const msg of filterModelFacing(allMessages)) {
+		for (const msg of filterModelFacing([
+			...allMessages,
+			...countOnlyMessages,
+		])) {
 			const tokens = tokenizer.countTokens(msg);
 			if (msg.role === 'system') {
 				systemTokens += tokens;
@@ -193,7 +201,6 @@ export async function performAutoCompact(
 				conversationTokens += tokens;
 			}
 		}
-
 		// Native tool definitions occupy context but aren't in the message list
 		// (under XML/JSON fallback callers pass nothing because the definitions are
 		// already baked into systemMessage). Adding them keeps the trigger aligned
@@ -276,10 +283,12 @@ export async function performAutoCompact(
 					// both sides — otherwise the reduction % is inflated by tokens that
 					// never get removed.
 					const compressedTokenCount =
-						[systemMessage, ...filterModelFacing(llmCompressed)].reduce(
-							(sum, msg) => sum + tokenizer.countTokens(msg),
-							0,
-						) + toolDefTokens;
+						[
+							systemMessage,
+							...filterModelFacing(llmCompressed),
+							...filterModelFacing([...countOnlyMessages]),
+						].reduce((sum, msg) => sum + tokenizer.countTokens(msg), 0) +
+						toolDefTokens;
 					const reductionPercentage =
 						totalTokens > 0
 							? ((totalTokens - compressedTokenCount) / totalTokens) * 100
@@ -360,6 +369,8 @@ export async function maybeAutoCompact(
 		// A caller with its own tune (an ACP session) passes its aggressive-compact
 		// preset here instead of relying on the process-wide one.
 		aggressiveCompact?: boolean;
+		// Ephemeral request messages to include in the token count only.
+		countOnlyMessages?: readonly Message[];
 	},
 ): Promise<Message[]> {
 	if (options?.signal?.aborted) {
@@ -383,6 +394,7 @@ export async function maybeAutoCompact(
 			nativeTools,
 			options?.signal,
 			options?.aggressiveCompact,
+			options?.countOnlyMessages,
 		);
 		return compressed ?? messages;
 	} catch (error) {

@@ -10,6 +10,11 @@ import {
 	getRetryLimits,
 } from '@/config/index';
 import {TOOL_APPROVAL_REQUIRED_KIND} from '@/constants';
+import {
+	getNestedAgentsMdSection,
+	resetAgentsMdTracker,
+} from '@/conversation/agents-md';
+import {shouldIncludeAgentsMd} from '@/conversation/prompt-builder';
 import {partitionUnknownToolCalls} from '@/hooks/chat-handler/utils/tool-filters';
 import {processToolUse} from '@/message-handler';
 import {
@@ -207,6 +212,10 @@ async function runPlainConversationBody(
 	// still go to stderr, but streamed tokens and reasoning must not.
 	const streamToStdout = !isJson && jsonSchema === undefined;
 
+	// Each plain run is its own conversation; don't carry nested rules found by
+	// a previous run in the same process.
+	resetAgentsMdTracker();
+
 	let messages = initialMessages;
 	const walkthroughLifecycle = createWalkthroughLifecycle(initialMessages);
 	let accumulatedFinalText = '';
@@ -320,6 +329,14 @@ async function runPlainConversationBody(
 	let reasoningBeforeTurn = '';
 	let modelStep = 0;
 
+	// The system-prompt override can name a file on disk; resolve the gate once
+	// per run instead of on every request.
+	const includeAgentsMd = shouldIncludeAgentsMd(
+		tune,
+		model,
+		getAppConfig().systemPrompt,
+	);
+
 	const result = await runTurnEngine<ApprovalRequired>({
 		client,
 		signal: abortSignal,
@@ -333,6 +350,11 @@ async function runPlainConversationBody(
 				},
 			},
 			getSystemMessage: () => systemMessage,
+			getTurnContextSections: () => {
+				if (!includeAgentsMd) return [];
+				const section = getNestedAgentsMdSection();
+				return section ? [section] : [];
+			},
 			prepareTurn: () => {
 				const availableNames = toolManager.getAvailableToolNames(
 					tune,
