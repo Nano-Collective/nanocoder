@@ -16,7 +16,10 @@ import {mock} from 'node:test';
 import {ArtifactManager} from '@/artifacts/artifact-manager';
 import {reloadAppConfig} from '@/config/index';
 import {setRenameForTests} from '@/utils/fs/atomic-write';
-import {SessionManager} from './session-manager.js';
+import {
+	SessionManager,
+	SessionSaveConflictError,
+} from './session-manager.js';
 
 let testDir: string;
 let manager: SessionManager;
@@ -1297,6 +1300,52 @@ test.serial(
 		const sessions = await manager.listSessions();
 		t.is(sessions.length, 1);
 		t.is(sessions[0].id, session.id);
+	},
+);
+
+test.serial(
+	'saveSession rejects a stale read after another process writes and succeeds after reload',
+	async t => {
+		const created = await manager.createSession({
+			title: 'Two processes',
+			messageCount: 1,
+			provider: 'test',
+			model: 'test',
+			workingDirectory: '/tmp',
+			messages: [{role: 'user', content: 'start'}],
+		});
+		const other = new SessionManager(sessionsDir);
+		await other.initialize();
+
+		const first = await manager.readSession(created.id);
+		const second = await other.readSession(created.id);
+		t.truthy(first);
+		t.truthy(second);
+		if (!first || !second) return;
+
+		first.messages.push({role: 'assistant', content: 'first reply'});
+		first.messageCount = first.messages.length;
+		await manager.saveSession(first);
+
+		second.messages.push({role: 'assistant', content: 'second reply'});
+		second.messageCount = second.messages.length;
+		await t.throwsAsync(other.saveSession(second), {
+			instanceOf: SessionSaveConflictError,
+			message: /changed on disk since it was read/,
+		});
+
+		const reloaded = await other.readSession(created.id);
+		if (!reloaded) {
+			t.fail('session disappeared after conflict');
+			return;
+		}
+		t.is(reloaded.messages.at(-1)?.content, 'first reply');
+		reloaded.messages.push({role: 'assistant', content: 'merged after reload'});
+		reloaded.messageCount = reloaded.messages.length;
+		await other.saveSession(reloaded);
+
+		const final = await manager.readSession(created.id);
+		t.is(final?.messages.at(-1)?.content, 'merged after reload');
 	},
 );
 
