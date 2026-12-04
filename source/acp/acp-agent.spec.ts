@@ -3924,6 +3924,88 @@ test.serial('AcpAgent.extMethod - trust/revoke removes the entry, ends the sessi
 	}
 });
 
+const waitingAgent = (
+	launchDirectory: string,
+	start: () => Promise<ReturnType<typeof createMockInitContext>>,
+) => new AcpAgent({launchDirectory, start}, createMockConn());
+
+test.serial('AcpAgent - waiting for trust refuses every request that reads the folder until it is trusted, then loads it once', async t => {
+	const launch = freshDir('waiting');
+	mkdirSync(join(launch, '.nanocoder', 'plugins'), {recursive: true});
+	writeFileSync(join(launch, '.nanocoder', 'plugins', 'a.mjs'), 'export {};');
+	const before = loadPreferences();
+	let starts = 0;
+	const agent = waitingAgent(launch, async () => {
+		starts++;
+		const context = createMockInitContext();
+		context.launchDirectory = launch;
+		return context;
+	});
+	try {
+		// The retention settings come from the folder's config, so they wait too.
+		t.deepEqual((await agent.initialize({protocolVersion: 1}))._meta, {});
+
+		const refusals = [
+			agent.newSession({cwd: launch}),
+			agent.listSessions({}),
+			agent.extMethod('_nanocoder/pinSession', {sessionId: 'a', pinned: true}),
+		];
+		for (const refusal of refusals) {
+			const error = await t.throwsAsync(refusal);
+			t.is((error as {code?: number}).code, ACP_TRUST_REQUIRED_ERROR_CODE);
+			t.like((error as {data: Record<string, unknown>}).data, {
+				'nanocoder/trustRequired': {cwd: launch, status: 'not-trusted'},
+			});
+		}
+
+		// Trust is still asked and granted without loading anything.
+		const shown = (await agent.extMethod('_nanocoder/trust/status', {
+			cwd: launch,
+		})) as {fingerprint: string};
+		t.is(starts, 0);
+		await agent.extMethod('_nanocoder/trust/grant', {
+			cwd: launch,
+			fingerprint: shown.fingerprint,
+		});
+		t.is(starts, 0);
+
+		await t.notThrowsAsync(
+			Promise.all([agent.newSession({cwd: launch}), agent.listSessions({})]),
+		);
+		await t.notThrowsAsync(agent.newSession({cwd: launch}));
+		t.is(starts, 1);
+	} finally {
+		await agent.endAllSessions();
+		savePreferences(before);
+		rmSync(launch, {recursive: true, force: true});
+	}
+});
+
+test.serial('AcpAgent - waiting for trust tries the load again after it failed', async t => {
+	const launch = freshDir('waiting-retry');
+	const before = loadPreferences();
+	let starts = 0;
+	const agent = waitingAgent(launch, async () => {
+		starts++;
+		if (starts === 1) throw new Error('config is broken');
+		const context = createMockInitContext();
+		context.launchDirectory = launch;
+		return context;
+	});
+	try {
+		savePreferences(grantDirectoryTrust(loadPreferences(), launch));
+		await t.throwsAsync(agent.newSession({cwd: launch}), {
+			message: 'config is broken',
+		});
+		await t.notThrowsAsync(agent.newSession({cwd: launch}));
+		t.is(starts, 2);
+	} finally {
+		await agent.endAllSessions();
+		savePreferences(before);
+		rmSync(launch, {recursive: true, force: true});
+	}
+});
+
 test('AcpAgent.extMethod - the trust methods validate their params', async t => {
 	const {agent} = createAgent();
 	for (const [method, params] of [

@@ -22,3 +22,13 @@ export interface AcpInitContext {
 	/** Bypass trust checks for additional working directories for this run. */
 	trustDirectory?: boolean;
 }
+
+/**
+ * What a server started with `--wait-for-trust` has while its folder is not
+ * trusted: nothing from the project is loaded yet. `start` loads it, and runs
+ * the first time a session is opened after the folder became trusted.
+ */
+export interface AcpPendingStart {
+	launchDirectory: string;
+	start: () => Promise<AcpInitContext>;
+}

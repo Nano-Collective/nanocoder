@@ -249,6 +249,11 @@ export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
 		takesValue: false,
 		description: 'Run as an ACP (Agent Client Protocol) server',
 	},
+	{
+		name: 'wait-for-trust',
+		takesValue: false,
+		description: 'With --acp, wait for an untrusted folder to be trusted',
+	},
 
 	{
 		name: 'vscode',

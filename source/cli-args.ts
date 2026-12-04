@@ -29,6 +29,7 @@ const FLAGS_WITHOUT_VALUES = new Set([
 	'--resume',
 	'--save-session',
 	'--acp',
+	'--wait-for-trust',
 	'-c',
 	'-r',
 	'-v',
