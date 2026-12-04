@@ -149,11 +149,12 @@ function GitLogFormatter({
 	const {colors} = useTheme();
 
 	// Parse result for display
+	const isError = result?.startsWith('Error:') ?? false;
 	let commitCount = 0;
 	let branch = '';
 	let dateRange = '';
 
-	if (result) {
+	if (result && !isError) {
 		const countMatch = result.match(/Showing (\d+) commit/);
 		if (countMatch) commitCount = parseInt(countMatch[1], 10);
 
@@ -214,7 +215,13 @@ function GitLogFormatter({
 				</Box>
 			)}
 
-			{commitCount === 0 && result && (
+			{isError && (
+				<Box>
+					<Text color={colors.error}>{result}</Text>
+				</Box>
+			)}
+
+			{!isError && commitCount === 0 && result && (
 				<Box>
 					<Text color={colors.warning}>No commits found</Text>
 				</Box>
