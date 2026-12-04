@@ -8,8 +8,9 @@ export function applyNoColor(
 	args: readonly string[],
 	env: NodeJS.ProcessEnv,
 ): void {
-	// An explicit flag wins over an inherited FORCE_COLOR.
-	if (args.includes('--no-color')) {
+	// An explicit flag wins over an inherited FORCE_COLOR. Stop at `--` so a
+	// later `--no-color` in an unquoted `run` prompt is not treated as a flag.
+	if (hasNoColorFlag(args)) {
 		env.FORCE_COLOR = '0';
 		return;
 	}
@@ -18,4 +19,16 @@ export function applyNoColor(
 	if (env.NO_COLOR && env.FORCE_COLOR === undefined) {
 		env.FORCE_COLOR = '0';
 	}
+}
+
+function hasNoColorFlag(args: readonly string[]): boolean {
+	for (const arg of args) {
+		if (arg === '--') {
+			return false;
+		}
+		if (arg === '--no-color') {
+			return true;
+		}
+	}
+	return false;
 }

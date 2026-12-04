@@ -36,6 +36,18 @@ test('--no-color overrides FORCE_COLOR', t => {
 	t.is(env.FORCE_COLOR, '0');
 });
 
+test('--no-color after -- is ignored', t => {
+	const env: NodeJS.ProcessEnv = {FORCE_COLOR: '3'};
+	applyNoColor(['run', '--', 'please use --no-color'], env);
+	t.is(env.FORCE_COLOR, '3');
+});
+
+test('--no-color before -- still applies', t => {
+	const env: NodeJS.ProcessEnv = {FORCE_COLOR: '3'};
+	applyNoColor(['--no-color', 'run', '--', 'hello'], env);
+	t.is(env.FORCE_COLOR, '0');
+});
+
 test('nothing set leaves colour alone', t => {
 	const env: NodeJS.ProcessEnv = {};
 	applyNoColor([], env);
