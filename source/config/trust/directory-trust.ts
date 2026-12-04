@@ -101,6 +101,31 @@ export function untrustedDirectoryMessage(
 	);
 }
 
+/** The folders with a trust entry, in the order they were saved. */
+export function trustedDirectoryPaths(preferences: UserPreferences): string[] {
+	return (preferences.trustedDirectories ?? []).flatMap(entry => {
+		const entryPath = trustPath(entry);
+		return entryPath === null ? [] : [entryPath];
+	});
+}
+
+/** Drop this folder's trust entry, so it is asked about again. */
+export function revokeDirectoryTrust(
+	preferences: UserPreferences,
+	directory: string,
+): UserPreferences {
+	const normalized = normalizeForCompare(directory);
+	const trustedDirectories = (preferences.trustedDirectories ?? []).filter(
+		entry => {
+			const entryPath = trustPath(entry);
+			return (
+				entryPath === null || normalizeForCompare(entryPath) !== normalized
+			); // nosemgrep
+		},
+	);
+	return {...preferences, trustedDirectories};
+}
+
 /**
  * Record this folder, including a fingerprint of what it will run. The
  * prompt passes the fingerprint it showed, so a file that lands while it
@@ -111,21 +136,14 @@ export function grantDirectoryTrust(
 	directory: string,
 	fingerprint = describeProjectTrust(directory).fingerprint,
 ): UserPreferences {
-	const resolved = path.resolve(directory); // nosemgrep
-	const normalized = normalizeForCompare(directory);
-	const trustedDirectories = (preferences.trustedDirectories ?? []).filter(
-		entry => {
-			const entryPath = trustPath(entry);
-			return (
-				entryPath === null || normalizeForCompare(entryPath) !== normalized
-			); // nosemgrep
+	const trustedDirectories = [
+		...(revokeDirectoryTrust(preferences, directory).trustedDirectories ?? []),
+		{
+			path: path.resolve(directory), // nosemgrep
+			fingerprint,
+			fingerprintVersion: TRUST_FINGERPRINT_VERSION,
 		},
-	);
-	trustedDirectories.push({
-		path: resolved,
-		fingerprint,
-		fingerprintVersion: TRUST_FINGERPRINT_VERSION,
-	});
+	];
 	return {...preferences, trustedDirectories};
 }
 

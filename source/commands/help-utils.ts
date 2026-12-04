@@ -27,6 +27,7 @@ type CommandHelpOverrides = Omit<CommandHelpDetails, 'category' | 'usage'> & {
 
 const CATEGORY_COMMANDS: Record<HelpCategory, readonly string[]> = {
 	'Session & Workflow': [
+		'btw',
 		'checkpoint',
 		'clear',
 		'compact',
@@ -55,6 +56,7 @@ const CATEGORY_COMMANDS: Record<HelpCategory, readonly string[]> = {
 		'voice',
 	],
 	'Coding & Agent Tools': [
+		'add-dir',
 		'agents',
 		'commit',
 		'explorer',
@@ -84,6 +86,11 @@ const CATEGORY_COMMANDS: Record<HelpCategory, readonly string[]> = {
 };
 
 const COMMAND_HELP_OVERRIDES: Record<string, CommandHelpOverrides> = {
+	'add-dir': {
+		usage: '/add-dir [--read-only] <path>',
+		options: ['--read-only'],
+		examples: ['/add-dir ../shared', '/add-dir --read-only ../docs'],
+	},
 	agents: {
 		usage: '/agents [show <name>|copy <name>|create <name>]',
 		options: ['show <name>', 'copy <name>', 'create <name>'],
@@ -127,6 +134,10 @@ const COMMAND_HELP_OVERRIDES: Record<string, CommandHelpOverrides> = {
 			'/checkpoint list',
 			'/checkpoint load before-refactor',
 		],
+	},
+	btw: {
+		usage: '/btw <question>',
+		examples: ['/btw what does this flag do?'],
 	},
 	clear: {
 		usage: '/clear',
@@ -268,8 +279,23 @@ const COMMAND_HELP_OVERRIDES: Record<string, CommandHelpOverrides> = {
 		examples: ['/repomap --tokens 8000'],
 	},
 	resume: {
-		usage: '/resume',
-		examples: ['/resume'],
+		usage: '/resume [last|<id>|<n>|delete <id|n>|pin <id|n>] [--all] [--force]',
+		options: [
+			'last',
+			'<id>',
+			'<n>',
+			'delete <id|n>',
+			'pin <id|n>',
+			'--all',
+			'--force (delete the current session without the selector confirmation)',
+		],
+		examples: [
+			'/resume',
+			'/resume last',
+			'/resume delete 2',
+			'/resume pin <id>',
+			'/resume delete last --force',
+		],
 	},
 	review: {
 		usage: '/review [quick] [<branch | PR number | GitHub PR URL>]',

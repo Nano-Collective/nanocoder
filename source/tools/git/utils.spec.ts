@@ -25,12 +25,14 @@ import {
 	execGit,
 	execGitBuffer,
 	execGitReadOnly,
+	getCommits,
 	isGitAvailable,
 	isGhAvailable,
 	resetBinaryAvailabilityCacheForTests,
 	getCurrentBranchSync,
 	getDefaultBranchSync,
 	getGitStatusSummarySync,
+	isRebaseInProgress,
 	pushBranch,
 	truncateDiff,
 } from './utils';
@@ -343,6 +345,78 @@ test('execGit runs in the session project inside a session scope', async t => {
 			execGit(['rev-parse', '--show-toplevel']),
 		);
 		t.is(realpathSync(topLevel.trim()), dir);
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
+// A commit subject may contain `|`; the subject must come back whole.
+test('getCommits keeps a subject that contains the field separator', async t => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'nanocoder-git-log-')));
+	const subject = 'fix: handle a || b and c | d';
+	try {
+		execSync('git init -q', {cwd: dir});
+		execFileSync(
+			'git',
+			[
+				'-c',
+				'user.name=Test',
+				'-c',
+				'user.email=test@example.com',
+				'-c',
+				'commit.gpgsign=false',
+				'commit',
+				'-q',
+				'--allow-empty',
+				'-m',
+				subject,
+			],
+			{cwd: dir},
+		);
+		const commits = await runInSessionContext(createSessionContext(dir), () =>
+			getCommits({count: 1}),
+		);
+		t.is(commits.length, 1);
+		t.is(commits[0]?.subject, subject);
+		t.is(commits[0]?.author, 'Test');
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
+// An author name may contain `|` too; it must not shift the fields after it.
+test('getCommits keeps every field when the author name contains the old separator', async t => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'nanocoder-git-log-')));
+	const author = 'Smith | Jones';
+	const subject = 'docs: a | b';
+	try {
+		execSync('git init -q', {cwd: dir});
+		execFileSync(
+			'git',
+			[
+				'-c',
+				`user.name=${author}`,
+				'-c',
+				'user.email=smith@example.com',
+				'-c',
+				'commit.gpgsign=false',
+				'commit',
+				'-q',
+				'--allow-empty',
+				'-m',
+				subject,
+			],
+			{cwd: dir},
+		);
+		const commits = await runInSessionContext(createSessionContext(dir), () =>
+			getCommits({count: 1}),
+		);
+		t.is(commits.length, 1);
+		t.is(commits[0]?.author, author);
+		t.is(commits[0]?.email, 'smith@example.com');
+		t.regex(commits[0]?.date ?? '', /^\d{4}-\d{2}-\d{2}$/);
+		t.regex(commits[0]?.hash ?? '', /^[0-9a-f]{40,64}$/);
+		t.is(commits[0]?.subject, subject);
 	} finally {
 		rmSync(dir, {recursive: true, force: true});
 	}
@@ -691,4 +765,91 @@ test('parseDiffNumstatZ handles NUL-delimited numstat with spaces, non-ASCII, an
 	t.deepEqual(stats.get('new name.txt'), {additions: 4, deletions: 2});
 	t.deepEqual(stats.get('binary file.png'), {additions: 0, deletions: 0});
 	t.is(stats.size, 4);
+});
+
+test.serial('isRebaseInProgress returns true while paused and false after rebase completes', async t => {
+	if (!isGitAvailable()) {
+		t.pass('git not available; skipping');
+		return;
+	}
+	const repoDir = mkdtempSync(join(tmpdir(), 'nanocoder-rebase-status-'));
+	const env = {
+		...process.env,
+		GIT_CONFIG_GLOBAL: '/dev/null',
+		GIT_CONFIG_NOSYSTEM: '1',
+		GIT_TERMINAL_PROMPT: '0',
+		GIT_EDITOR: 'true',
+	};
+	try {
+		execFileSync('git', ['init', '-q', '-b', 'main', repoDir], {env});
+		execFileSync('git', ['-C', repoDir, 'config', 'user.name', 'Test'], {env});
+		execFileSync('git', ['-C', repoDir, 'config', 'user.email', 'test@example.test'], {env});
+		writeFileSync(join(repoDir, 'f.txt'), 'base\n');
+		execFileSync('git', ['-C', repoDir, 'add', 'f.txt'], {env});
+		execFileSync('git', ['-C', repoDir, 'commit', '-qm', 'base'], {env});
+		execFileSync('git', ['-C', repoDir, 'checkout', '-qb', 'topic'], {env});
+		writeFileSync(join(repoDir, 'f.txt'), 'topic\n');
+		execFileSync('git', ['-C', repoDir, 'commit', '-qam', 'topic'], {env});
+		execFileSync('git', ['-C', repoDir, 'checkout', '-q', 'main'], {env});
+		writeFileSync(join(repoDir, 'f.txt'), 'main\n');
+		execFileSync('git', ['-C', repoDir, 'commit', '-qam', 'main'], {env});
+		execFileSync('git', ['-C', repoDir, 'checkout', '-q', 'topic'], {env});
+
+		// Rebase conflicts and pauses.
+		try {
+			execFileSync('git', ['-C', repoDir, 'rebase', 'main'], {env, stdio: 'ignore'});
+		} catch {
+			// expected conflict
+		}
+		await runInSessionContext(createSessionContext(repoDir), async () => {
+			t.true(await isRebaseInProgress());
+		});
+
+		// Resolve conflict and continue until rebase finishes.
+		writeFileSync(join(repoDir, 'f.txt'), 'resolved\n');
+		execFileSync('git', ['-C', repoDir, 'add', 'f.txt'], {env});
+		execFileSync('git', ['-C', repoDir, 'rebase', '--continue'], {env, stdio: 'ignore'});
+
+		await runInSessionContext(createSessionContext(repoDir), async () => {
+			t.false(await isRebaseInProgress());
+		});
+
+		// Rebase paused on `rebase -x false` is also detected.
+		try {
+			execFileSync('git', ['-C', repoDir, 'rebase', '-x', 'false', 'HEAD~1'], {
+				env,
+				stdio: 'ignore',
+			});
+		} catch {
+			// expected pause
+		}
+		await runInSessionContext(createSessionContext(repoDir), async () => {
+			t.true(await isRebaseInProgress());
+		});
+		execFileSync('git', ['-C', repoDir, 'rebase', '--abort'], {env, stdio: 'ignore'});
+
+		// Apply-backend rebase (`rebase-apply/rebasing`) is also detected.
+		execFileSync('git', ['-C', repoDir, 'checkout', '-q', 'main'], {env});
+		writeFileSync(join(repoDir, 'f.txt'), 'main-apply\n');
+		execFileSync('git', ['-C', repoDir, 'commit', '-qam', 'main-apply'], {env});
+		execFileSync('git', ['-C', repoDir, 'checkout', '-q', 'topic'], {env});
+		try {
+			execFileSync(
+				'git',
+				['-C', repoDir, '-c', 'rebase.backend=apply', 'rebase', 'main'],
+				{env, stdio: 'ignore'},
+			);
+		} catch {
+			// expected conflict
+		}
+		await runInSessionContext(createSessionContext(repoDir), async () => {
+			t.true(await isRebaseInProgress());
+		});
+		execFileSync('git', ['-C', repoDir, 'rebase', '--abort'], {env, stdio: 'ignore'});
+		await runInSessionContext(createSessionContext(repoDir), async () => {
+			t.false(await isRebaseInProgress());
+		});
+	} finally {
+		rmSync(repoDir, {recursive: true, force: true});
+	}
 });

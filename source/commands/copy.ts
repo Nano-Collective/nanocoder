@@ -61,6 +61,9 @@ function copiedMessage(
 	if (route === 'osc52') {
 		return `Sent ${subject} to the terminal clipboard via OSC 52 (${detail}; the terminal does not confirm receipt)`;
 	}
+	if (route === 'system-remote-too-large') {
+		return `Copied ${subject} to the clipboard of the remote machine (${detail}); text exceeds the OSC 52 size limit`;
+	}
 	if (route === 'system-remote') {
 		return `Copied ${subject} to the clipboard of the remote machine (${detail}); it was not sent to the terminal clipboard`;
 	}

@@ -69,6 +69,11 @@ export const COMPLETION_SUBCOMMANDS: readonly CompletionSubcommand[] = [
 		description: 'Inspect storage (read-only; --format json for scripts)',
 	},
 	{
+		name: 'mcp',
+		description: 'Run Nanocoder as an MCP server over stdio',
+		children: ['serve'],
+	},
+	{
 		name: 'daemon',
 		description: 'Manage the per-project skill daemon',
 		children: ['start', 'stop', 'status', 'logs', 'install', 'uninstall'],
@@ -80,7 +85,8 @@ export const COMPLETION_SUBCOMMANDS: readonly CompletionSubcommand[] = [
 	},
 	{
 		name: 'trust',
-		description: 'Check or grant trust for this folder (--status, --grant)',
+		description:
+			'Check, grant or remove trust (--status, --grant, --revoke, --list)',
 		flags: [
 			{
 				name: 'status',
@@ -94,9 +100,19 @@ export const COMPLETION_SUBCOMMANDS: readonly CompletionSubcommand[] = [
 				description: 'Trust this folder if its fingerprint still matches',
 			},
 			{
+				name: 'revoke',
+				takesValue: false,
+				description: 'Remove the saved trust for this folder or a path',
+			},
+			{
+				name: 'list',
+				takesValue: false,
+				description: 'List the folders that have saved trust',
+			},
+			{
 				name: 'json',
 				takesValue: false,
-				description: 'Print --status as JSON',
+				description: 'Print --status or --list as JSON',
 			},
 		],
 	},
@@ -118,6 +134,18 @@ export const COMPLETION_SUBCOMMANDS: readonly CompletionSubcommand[] = [
 ];
 
 export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
+	{
+		name: 'add-dir',
+		takesValue: true,
+		valueName: 'path',
+		description: 'Add a trusted working directory (repeatable)',
+	},
+	{
+		name: 'add-dir-ro',
+		takesValue: true,
+		valueName: 'path',
+		description: 'Add a trusted read-only directory (repeatable)',
+	},
 	{
 		name: 'profile',
 		takesValue: true,
@@ -238,6 +266,11 @@ export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
 		short: 'c',
 		takesValue: false,
 		description: 'Resume the most recent session for this directory',
+	},
+	{
+		name: 'save-session',
+		takesValue: false,
+		description: 'Save this run session for later continuation',
 	},
 	{
 		name: 'resume',

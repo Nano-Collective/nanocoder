@@ -6,18 +6,13 @@
  */
 
 import {execFileSync, spawn} from 'node:child_process';
-import {
-	accessSync,
-	constants,
-	existsSync,
-	readFileSync,
-	statSync,
-} from 'node:fs';
+import {existsSync, readFileSync} from 'node:fs';
 import {devNull} from 'node:os';
-import {delimiter, isAbsolute, join} from 'node:path';
+import {isAbsolute, join} from 'node:path';
 import {TIMEOUT_GH_METADATA_MS, TIMEOUT_GIT_PUSH_MS} from '@/constants';
 import {getProjectRoot} from '@/services/session-cwd';
 import {getLogger} from '@/utils/logging';
+import {resolveBinaryOnPath} from '@/utils/resolve-binary-on-path';
 
 const logger = getLogger();
 
@@ -73,50 +68,10 @@ export interface CommitInfo {
  */
 const binaryOnPathCache = new Map<string, boolean>();
 
-/**
- * Check whether an executable resolves on PATH without spawning a shell.
- * Mirrors shell resolution: every PATH entry is checked against the bare
- * name plus each PATHEXT extension on Windows (`.exe`, `.cmd`, ...).
- * cmd.exe accepts quoted PATH entries (`"C:\Program Files\Git\cmd"`), so
- * surrounding quotes are stripped before the directory is stat-ed — without
- * that, git could be installed and working while this scan misses it.
- */
 function isBinaryOnPath(name: string): boolean {
 	const cached = binaryOnPathCache.get(name);
 	if (cached !== undefined) return cached;
-
-	const pathEntries = (process.env.PATH ?? '')
-		.split(delimiter)
-		.map(entry => entry.replace(/^"(.*)"$/, '$1'))
-		.filter(Boolean);
-	const extensions =
-		process.platform === 'win32'
-			? (process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD')
-					.split(';')
-					.filter(Boolean)
-			: [''];
-
-	let found = false;
-	for (const dir of pathEntries) {
-		for (const ext of extensions) {
-			const candidate = join(dir, name + ext);
-			try {
-				// Regular file only: a directory named like the binary must not
-				// count as an installed executable.
-				if (!statSync(candidate).isFile()) continue;
-				// X_OK mirrors whether a shell could actually exec the file: it
-				// checks the executable bit on Unix and is a no-op on Windows
-				// (where PATHEXT above does the equivalent filtering).
-				accessSync(candidate, constants.X_OK);
-				found = true;
-				break;
-			} catch {
-				// Missing, not a file, or not executable — keep looking.
-			}
-		}
-		if (found) break;
-	}
-
+	const found = resolveBinaryOnPath(name) !== undefined;
 	binaryOnPathCache.set(name, found);
 	return found;
 }
@@ -540,14 +495,22 @@ export async function hasStagedChanges(): Promise<boolean> {
  */
 export async function isRebaseInProgress(): Promise<boolean> {
 	try {
-		await execGitReadOnly(['rev-parse', '--git-path', 'rebase-merge']);
-		const result = await execGitReadOnly([
-			'rev-parse',
-			'--verify',
-			'--quiet',
-			'REBASE_HEAD',
-		]);
-		return result !== '';
+		const cwd = getProjectRoot();
+		for (const gitSubdir of ['rebase-merge', 'rebase-apply'] as const) {
+			const rawPath = (
+				await execGitReadOnly(['rev-parse', '--git-path', gitSubdir])
+			).trim();
+			if (!rawPath) continue;
+			const resolved = isAbsolute(rawPath) ? rawPath : join(cwd, rawPath);
+			// `git am` also uses `rebase-apply` (with an `applying` marker),
+			// whereas `git rebase --apply` writes `rebasing`.
+			const markerPath =
+				gitSubdir === 'rebase-apply' ? join(resolved, 'rebasing') : resolved;
+			if (existsSync(markerPath)) {
+				return true;
+			}
+		}
+		return false;
 	} catch {
 		return false;
 	}
@@ -829,7 +792,14 @@ export async function getCommits(
 	},
 ): Promise<CommitInfo[]> {
 	try {
-		const args = ['log', '--format=%H|%h|%an|%ae|%ad|%ar|%s', '--date=short'];
+		// Fields are separated by NUL, which no field can contain: a `|` is
+		// valid in an author name or a subject. A record is one line because
+		// %s is the subject line only.
+		const args = [
+			'log',
+			'--format=%H%x00%h%x00%an%x00%ae%x00%ad%x00%ar%x00%s',
+			'--date=short',
+		];
 
 		if (options.count) args.push(`-n`, options.count.toString());
 		if (options.range) args.push(options.range);
@@ -848,7 +818,7 @@ export async function getCommits(
 
 		return output.split('\n').map(line => {
 			const [hash, shortHash, author, email, date, relativeDate, subject] =
-				line.split('|');
+				line.split('\0');
 			return {
 				hash: hash || '',
 				shortHash: shortHash || '',

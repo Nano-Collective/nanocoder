@@ -24,6 +24,7 @@ import {CustomCommandExecutor} from '@/custom-commands/executor';
 import {CustomCommandLoader} from '@/custom-commands/loader';
 import {setCliSessionId} from '@/session/cli-session-context';
 import {createTokenizer} from '@/tokenization/index.js';
+import {toolCallsText} from '@/tokenization/tool-calls-text';
 import type {PendingQuestion} from '@/tools/runtime/question-queue';
 import type {Task} from '@/tools/tasks/types';
 import {ToolManager} from '@/tools/tool-manager';
@@ -357,6 +358,8 @@ export function useAppState(
 	// Live component state - renders over top of the static chat queue
 	// Used for loading indicators, live task progress, etc.
 	const [liveComponent, setLiveComponent] = useState<React.ReactNode>(null);
+	// Pinned side panel (e.g. /btw) - survives liveComponent clears during turns.
+	const [btwPanel, setBtwPanel] = useState<React.ReactNode>(null);
 
 	// Prompt Scrubbing Session
 	const privacySessionMapRef = useRef<Record<string, string>>({});
@@ -401,7 +404,11 @@ export function useAppState(
 			// alone would hand back counts produced by the previous tokenizer.
 			// Keep this formula in sync with tokenCacheKey() in the spec.
 			const cacheKey =
-				(message.content || '') + message.role + currentProvider + currentModel;
+				(message.content || '') +
+				toolCallsText(message) +
+				message.role +
+				currentProvider +
+				currentModel;
 
 			const cachedTokens = messageTokenCache.get(cacheKey);
 			if (cachedTokens !== undefined) {
@@ -595,6 +602,8 @@ export function useAppState(
 			setChatComponents,
 			liveComponent,
 			setLiveComponent,
+			btwPanel,
+			setBtwPanel,
 			privacySessionMapRef,
 			setAttachedAgentId,
 
@@ -668,6 +677,7 @@ export function useAppState(
 			setCurrentSessionId,
 			setLiveTaskList,
 			liveComponent,
+			btwPanel,
 			addToChatQueue,
 			getMessageTokens,
 			updateMessages,

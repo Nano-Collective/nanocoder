@@ -6,6 +6,7 @@ import {MAX_CHECKPOINT_FILES} from '@/constants';
 import type {CaptureResult} from '@/types/checkpoint';
 import {formatError} from '@/utils/error-formatter';
 import {loadGitignore} from '@/utils/fs/gitignore-loader';
+import {isPathInside, realResolvedPrefix} from '@/utils/fs/path-validation';
 import {getLogger} from '@/utils/logging';
 import {notifyWarning} from '@/utils/message-queue-core';
 
@@ -88,6 +89,44 @@ export class FileSnapshotService {
 	}
 
 	/**
+	 * Resolve `filePath` against `baseDir` (defaulting to `this.workspaceRoot`)
+	 * and normalize it to the workspace-relative POSIX key used by snapshots
+	 * and checkpoint metadata.
+	 *
+	 * Also handles realpath vs symlink spellings of the workspace root (e.g.
+	 * `/private/tmp/...` from `pwd -P` vs `/tmp/...` as `workspaceRoot`) so
+	 * paths resolved after a `cd` map to the same key.
+	 */
+	resolveWorkspaceKey(
+		filePath: string,
+		baseDir: string = this.workspaceRoot,
+	): string {
+		const absolutePath = path.resolve(baseDir, filePath); // nosemgrep
+		if (this.isInsideWorkspace(absolutePath)) {
+			return path
+				.relative(this.workspaceRoot, absolutePath)
+				.split(path.sep)
+				.join('/');
+		}
+
+		try {
+			const realRoot = realResolvedPrefix(this.workspaceRoot);
+			const realTarget = realResolvedPrefix(absolutePath);
+			if (isPathInside(realTarget, realRoot)) {
+				return path.relative(realRoot, realTarget).split(path.sep).join('/');
+			}
+		} catch {
+			// Symlink loop or unresolvable prefix — fall through to lexical key
+			// so captureFiles treats it as outside the workspace.
+		}
+
+		return path
+			.relative(this.workspaceRoot, absolutePath)
+			.split(path.sep)
+			.join('/');
+	}
+
+	/**
 	 * Capture the contents of specified files.
 	 *
 	 * Read as bytes, never as text. Snapshots cover whatever git reports as
@@ -101,16 +140,18 @@ export class FileSnapshotService {
 	 * did not put back. A file that is simply gone is not one of them - see
 	 * {@link isMissingFile} - so `skipped` means "existed but would not read".
 	 */
-	async captureFiles(filePaths: string[]): Promise<CaptureResult> {
+	async captureFiles(
+		filePaths: string[],
+		baseDir: string = this.workspaceRoot,
+	): Promise<CaptureResult> {
 		const snapshots = new Map<string, Buffer>();
 		const skipped: {path: string; reason: string}[] = [];
 
 		for (const filePath of filePaths) {
 			// Normalized up front so a skipped file is keyed the same way a
 			// captured one is; filesChanged and skippedFiles are read side by side.
-			const absolutePath = path.resolve(this.workspaceRoot, filePath); // nosemgrep
-			const relativePath = path.relative(this.workspaceRoot, absolutePath);
-			const normalizedPath = relativePath.split(path.sep).join('/');
+			const normalizedPath = this.resolveWorkspaceKey(filePath, baseDir);
+			const absolutePath = path.resolve(this.workspaceRoot, normalizedPath); // nosemgrep
 
 			if (!this.isInsideWorkspace(absolutePath)) {
 				skipped.push({
