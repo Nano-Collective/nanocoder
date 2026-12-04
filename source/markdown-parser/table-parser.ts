@@ -8,6 +8,37 @@ type TableConstructor = typeof import('cli-table3');
 
 let tableConstructor: TableConstructor | undefined;
 
+function isEscapedPipe(text: string, pipeIndex: number): boolean {
+	let backslashCount = 0;
+	for (let index = pipeIndex - 1; index >= 0 && text[index] === '\\'; index--) {
+		backslashCount++;
+	}
+	return backslashCount % 2 === 1;
+}
+
+function splitTableRow(line: string): string[] {
+	let row = line.trim();
+	if (row.startsWith('|')) row = row.slice(1);
+	const lastCharacter = row.length - 1;
+	if (row.endsWith('|') && !isEscapedPipe(row, lastCharacter)) {
+		row = row.slice(0, -1);
+	}
+
+	const cells: string[] = [];
+	let cell = '';
+	for (let index = 0; index < row.length; index++) {
+		const character = row[index];
+		if (character === '|' && !isEscapedPipe(row, index)) {
+			cells.push(cell.trim());
+			cell = '';
+		} else {
+			cell += character;
+		}
+	}
+	cells.push(cell.trim());
+	return cells;
+}
+
 function getTableConstructor(): TableConstructor {
 	if (!tableConstructor) {
 		tableConstructor = createRequire(import.meta.url)(
@@ -27,15 +58,8 @@ export function parseMarkdownTable(
 	const lines = tableText.trim().split('\n');
 	if (lines.length < 2) return tableText;
 
-	// Extract rows (strip only optional outer pipes so empty inner cells are preserved)
-	const rows = lines.map(line =>
-		line
-			.trim()
-			.replace(/^\|/, '')
-			.replace(/\|$/, '')
-			.split('|')
-			.map(cell => cell.trim()),
-	);
+	// Split only on unescaped pipes; optional outer pipes are removed by the row parser.
+	const rows = lines.map(splitTableRow);
 
 	// Check if second row is separator (e.g., |---|---|)
 	const separatorRow = rows[1];
@@ -45,6 +69,8 @@ export function parseMarkdownTable(
 	// Helper to clean cell content - remove all markdown and HTML
 	const cleanCell = (text: string): string => {
 		let result = text;
+		// Treat escaped table pipes as literal pipes in the rendered cell.
+		result = result.replace(/\\\|/g, '|');
 		// Remove inline code backticks (extract the content)
 		result = result.replace(/`([^`]+)`/g, '$1');
 		// Remove HTML tags
