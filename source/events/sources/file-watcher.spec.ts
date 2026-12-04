@@ -1,3 +1,4 @@
+import {execFileSync} from 'node:child_process';
 import {mkdir, mkdtemp, rm, unlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -200,21 +201,40 @@ test.serial('stop releases the watcher and stops emitting', async t => {
 	}
 });
 
+function createFakeWatcher(
+	triggerEvent: 'ready' | 'error',
+	payload?: unknown,
+	onClose?: () => void,
+): import('chokidar').FSWatcher {
+	const watcher = {
+		on: (_e: string, _cb: unknown) => watcher,
+		once: (event: string, callback: (...args: unknown[]) => void) => {
+			if (event === triggerEvent) {
+				setImmediate(() =>
+					payload === undefined ? callback() : callback(payload),
+				);
+			}
+			return watcher;
+		},
+		close: async () => {
+			onClose?.();
+		},
+	};
+	return watcher as unknown as import('chokidar').FSWatcher;
+}
+
 test.serial('closes the underlying watcher if initialization fails', async t => {
-    let closeCalled = false;
+	let closeCalled = false;
 
-    type WatchFn = typeof import('chokidar').watch;  // ← avoids importing watch itself
+	type WatchFn = typeof import('chokidar').watch; // ← avoids importing watch itself
 
-    const fakeWatcher = {
-        on:   (_e: string, _cb: unknown) => fakeWatcher,
-        once: (event: string, callback: (...args: unknown[]) => void) => {
-            if (event === 'error') {
-                setImmediate(() => callback(new Error('Simulated startup failure')));
-            }
-            return fakeWatcher;
-        },
-        close: async () => { closeCalled = true; },
-    } as unknown as import('chokidar').FSWatcher;
+	const fakeWatcher = createFakeWatcher(
+		'error',
+		new Error('Simulated startup failure'),
+		() => {
+			closeCalled = true;
+		},
+	);
 
     const {router} = captureRouter();
     const source = new FileWatcherSource(router, {
@@ -577,5 +597,229 @@ test.serial('detectAiComments does not report markers that existed before startu
 		t.is(found[0]?.payload.comment, 'brand new');
 	} finally {
 		await cleanup();
+	}
+});
+
+test.serial('ignores .gitignore and .nanocoder paths and honors .nanocoderignore negation', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'fw-spec-gitignore-'));
+	await writeFile(join(dir, '.gitignore'), 'dist/\n.venv/\n*.log\ngenerated/\n');
+	await writeFile(join(dir, '.nanocoderignore'), '!build/\n');
+	await mkdir(join(dir, 'dist'), {recursive: true});
+	await mkdir(join(dir, 'build'), {recursive: true});
+	await mkdir(join(dir, '.venv'), {recursive: true});
+	await mkdir(join(dir, 'src'), {recursive: true});
+	const distFile = join(dir, 'dist', 'out.js');
+	const buildFile = join(dir, 'build', 'keep.js');
+	const venvFile = join(dir, '.venv', 'site.py');
+	const logFile = join(dir, 'debug.log');
+	const srcFile = join(dir, 'src', 'a.ts');
+	await writeFile(distFile, 'v1');
+	await writeFile(buildFile, 'v1');
+	await writeFile(venvFile, 'v1');
+	await writeFile(logFile, 'v1');
+	await writeFile(srcFile, 'v1');
+
+	const {router, events} = captureRouter();
+	router.subscribe(fileSub('s1'));
+	const source = new FileWatcherSource(router, {
+		root: dir,
+		usePolling: true,
+		pollingInterval: 50,
+	});
+	await source.start();
+	await new Promise(r => setTimeout(r, 200));
+
+	try {
+		await writeFile(distFile, 'v2');
+		await writeFile(buildFile, 'v2');
+		await writeFile(venvFile, 'v2');
+		await writeFile(logFile, 'v2');
+		await writeFile(srcFile, 'v2');
+		await mkdir(join(dir, 'generated'), {recursive: true});
+		await mkdir(join(dir, '.nanocoder'), {recursive: true});
+		await writeFile(join(dir, 'generated', 'bundle.js'), 'built');
+		await writeFile(join(dir, '.nanocoder', 'state.json'), '{}');
+		await writeFile(join(dir, 'src', 'b.ts'), 'export const ok = true;');
+
+		await waitFor(() => {
+			const seen = new Set(
+				events
+					.filter(e => e.kind === 'file.changed')
+					.map(e => e.payload.file),
+			);
+			return (
+				seen.has('src/a.ts') &&
+				seen.has('src/b.ts') &&
+				seen.has('build/keep.js')
+			);
+		});
+		await new Promise(r => setTimeout(r, 300));
+
+		const files = [
+			...new Set(
+				events
+					.filter(e => e.kind === 'file.changed')
+					.map(e => e.payload.file),
+			),
+		].sort();
+		t.deepEqual(files, ['build/keep.js', 'src/a.ts', 'src/b.ts']);
+	} finally {
+		await source.stop();
+		await rm(dir, {recursive: true, force: true});
+	}
+});
+
+test.serial('gitignore matcher handles edge paths, directory-only rules, and explicit ignored override', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'fw-spec-matcher-'));
+	await writeFile(join(dir, '.gitignore'), 'custom-dir/\n..secret\n');
+	await writeFile(join(dir, '.nanocoderignore'), '!dist/\n');
+
+	type WatchFn = typeof import('chokidar').watch;
+	type MatchFn = import('chokidar').MatchFunction;
+	let capturedIgnored: unknown;
+
+	const {router} = captureRouter();
+	const source = new FileWatcherSource(router, {
+		root: dir,
+		_watchFn: ((_paths, opts) => {
+			capturedIgnored = opts?.ignored;
+			return createFakeWatcher('ready');
+		}) as unknown as WatchFn,
+	});
+
+	try {
+		await source.start();
+		const matchers = Array.isArray(capturedIgnored) ? capturedIgnored : [];
+		const matcher = matchers.find(
+			(m): m is MatchFn => typeof m === 'function',
+		);
+		t.truthy(matcher, 'expected a gitignore match function in ignored');
+		if (!matcher) return;
+
+		const dirStats = {isDirectory: () => true} as import('node:fs').Stats;
+		const fileStats = {isDirectory: () => false} as import('node:fs').Stats;
+
+		// Root and paths outside root must never be ignored or throw.
+		t.false(matcher(dir, dirStats));
+		t.false(matcher(join(dir, '..'), dirStats));
+		t.false(matcher(join(dir, '..', 'outside.ts'), fileStats));
+
+		// Directory-only rule ignores dirs/descendants, not a regular file.
+		t.true(matcher(join(dir, 'custom-dir'), dirStats));
+		t.true(matcher(join(dir, 'custom-dir', 'out.js'), fileStats));
+		t.false(matcher(join(dir, 'custom-dir'), fileStats));
+
+		// Pre-stat check must not prune a directory re-included via !dist/.
+		t.false(matcher(join(dir, 'dist')));
+		t.false(matcher(join(dir, 'dist'), dirStats));
+
+		// Filenames starting with '..' inside root are still matched.
+		t.true(matcher(join(dir, '..secret'), fileStats));
+		t.false(matcher(join(dir, 'src', 'a.ts'), fileStats));
+
+		// Explicit options.ignored overrides the default list verbatim.
+		const customIgnored = [/only-this/];
+		let overrideCaptured: unknown;
+		const overrideSource = new FileWatcherSource(router, {
+			root: dir,
+			ignored: customIgnored,
+			_watchFn: ((_paths, opts) => {
+				overrideCaptured = opts?.ignored;
+				return createFakeWatcher('ready');
+			}) as unknown as WatchFn,
+		});
+		await overrideSource.start();
+		t.is(overrideCaptured, customIgnored);
+		await overrideSource.stop();
+	} finally {
+		await source.stop();
+		await rm(dir, {recursive: true, force: true});
+	}
+});
+
+test.serial('gitignore matcher respects Git core.ignoreCase for case-sensitive and case-insensitive repos', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'fw-spec-case-'));
+	execFileSync('git', ['init', '-q'], {cwd: dir});
+	await writeFile(join(dir, '.gitignore'), '*.log\n');
+
+	type WatchFn = typeof import('chokidar').watch;
+	type MatchFn = import('chokidar').MatchFunction;
+	const fileStats = {isDirectory: () => false} as import('node:fs').Stats;
+
+	const getMatcher = async (): Promise<MatchFn> => {
+		let capturedIgnored: unknown;
+		const {router} = captureRouter();
+		const source = new FileWatcherSource(router, {
+			root: dir,
+			_watchFn: ((_paths, opts) => {
+				capturedIgnored = opts?.ignored;
+				return createFakeWatcher('ready');
+			}) as unknown as WatchFn,
+		});
+		await source.start();
+		await source.stop();
+		const matchers = Array.isArray(capturedIgnored) ? capturedIgnored : [];
+		const matcher = matchers.find(
+			(m): m is MatchFn => typeof m === 'function',
+		);
+		if (!matcher) {
+			throw new Error('expected gitignore matcher');
+		}
+		return matcher;
+	};
+
+	try {
+		execFileSync('git', ['config', 'core.ignoreCase', 'false'], {cwd: dir});
+		const sensitive = await getMatcher();
+		t.true(sensitive(join(dir, 'debug.log'), fileStats));
+		t.false(sensitive(join(dir, 'REPORT.LOG'), fileStats));
+
+		execFileSync('git', ['config', 'core.ignoreCase', 'true'], {cwd: dir});
+		const insensitive = await getMatcher();
+		t.true(insensitive(join(dir, 'debug.log'), fileStats));
+		t.true(insensitive(join(dir, 'REPORT.LOG'), fileStats));
+	} finally {
+		await rm(dir, {recursive: true, force: true});
+	}
+});
+
+test.serial('emits file.changed for uppercase untracked files in a case-sensitive Git repo', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'fw-spec-case-live-'));
+	execFileSync('git', ['init', '-q'], {cwd: dir});
+	execFileSync('git', ['config', 'core.ignoreCase', 'false'], {cwd: dir});
+	await writeFile(join(dir, '.gitignore'), '*.log\n');
+
+	const {router, events} = captureRouter();
+	router.subscribe(fileSub('s1'));
+	const source = new FileWatcherSource(router, {
+		root: dir,
+		usePolling: true,
+		pollingInterval: 50,
+	});
+	await source.start();
+	await new Promise(r => setTimeout(r, 200));
+
+	try {
+		await writeFile(join(dir, 'debug.log'), 'ignored');
+		await writeFile(join(dir, 'REPORT.LOG'), 'tracked-by-watcher');
+
+		await waitFor(() =>
+			events.some(
+				e => e.kind === 'file.changed' && e.payload.file === 'REPORT.LOG',
+			),
+		);
+		await new Promise(r => setTimeout(r, 250));
+
+		const files = [
+			...new Set(
+				events
+					.filter(e => e.kind === 'file.changed')
+					.map(e => e.payload.file),
+			),
+		].sort();
+		t.deepEqual(files, ['REPORT.LOG']);
+	} finally {
+		await source.stop();
+		await rm(dir, {recursive: true, force: true});
 	}
 });

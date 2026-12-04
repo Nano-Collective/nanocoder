@@ -1,6 +1,7 @@
-import {existsSync, readFileSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
+import {existsSync, readFileSync, statSync} from 'node:fs';
 import {readFile} from 'node:fs/promises';
-import {join} from 'node:path';
+import {dirname, join, resolve} from 'node:path';
 import ignore from 'ignore';
 
 /**
@@ -55,6 +56,176 @@ export function findNanocoderIgnoreFile(
 	return existsSync(candidate) ? candidate : undefined;
 }
 
+const GIT_REPO_ENV_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR'];
+const MAX_GIT_IGNORE_CASE_CACHE_SIZE = 128;
+const gitIgnoreCaseCache = new Map<string, {stamp: string; value: boolean}>();
+
+function isCaseInsensitivePlatform(): boolean {
+	return process.platform === 'darwin' || process.platform === 'win32';
+}
+
+interface GitConfigFiles {
+	readonly cacheKey: string;
+	readonly configPath: string;
+	readonly worktreeConfigPath?: string;
+}
+
+function resolveGitConfigFiles(gitPath: string): GitConfigFiles | undefined {
+	try {
+		const st = statSync(gitPath);
+		if (st.isDirectory()) {
+			if (!existsSync(join(gitPath, 'HEAD'))) {
+				return undefined;
+			}
+			const configPath = join(gitPath, 'config');
+			return {cacheKey: configPath, configPath};
+		}
+		if (!st.isFile()) {
+			return undefined;
+		}
+		const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(gitPath, 'utf-8'));
+		if (!match) {
+			return undefined;
+		}
+		const gitDir = resolve(dirname(gitPath), match[1].trim());
+		const commonDirFile = join(gitDir, 'commondir');
+		const commonDir = existsSync(commonDirFile)
+			? resolve(gitDir, readFileSync(commonDirFile, 'utf-8').trim())
+			: gitDir;
+		const configPath = join(commonDir, 'config');
+		const worktreeConfigPath =
+			gitDir !== commonDir ? join(gitDir, 'config.worktree') : undefined;
+		return {
+			cacheKey: worktreeConfigPath
+				? `${configPath}\0${worktreeConfigPath}`
+				: configPath,
+			configPath,
+			worktreeConfigPath,
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+function findGitConfigFiles(startDir: string): GitConfigFiles | undefined {
+	if (!existsSync(startDir)) {
+		return undefined;
+	}
+	let current = resolve(startDir);
+	while (true) {
+		const files = resolveGitConfigFiles(join(current, '.git'));
+		if (files) {
+			return files;
+		}
+		const parent = dirname(current);
+		if (parent === current) {
+			return undefined;
+		}
+		current = parent;
+	}
+}
+
+function statStamp(filePath: string): string | undefined {
+	try {
+		const st = statSync(filePath);
+		return `${st.mtimeMs}:${st.size}:${st.ino}`;
+	} catch {
+		return undefined;
+	}
+}
+
+function getConfigStamp(files: GitConfigFiles): string | undefined {
+	const mainStamp = statStamp(files.configPath);
+	if (mainStamp === undefined) {
+		return undefined;
+	}
+	if (!files.worktreeConfigPath) {
+		return mainStamp;
+	}
+	const wtStamp = statStamp(files.worktreeConfigPath) ?? '';
+	return `${mainStamp}|${wtStamp}`;
+}
+
+function cacheGitIgnoreCase(
+	configPath: string,
+	stamp: string | undefined,
+	value: boolean,
+): boolean {
+	if (stamp !== undefined) {
+		if (
+			gitIgnoreCaseCache.size >= MAX_GIT_IGNORE_CASE_CACHE_SIZE &&
+			!gitIgnoreCaseCache.has(configPath)
+		) {
+			const oldest = gitIgnoreCaseCache.keys().next().value;
+			if (oldest !== undefined) {
+				gitIgnoreCaseCache.delete(oldest);
+			}
+		}
+		gitIgnoreCaseCache.set(configPath, {stamp, value});
+	}
+	return value;
+}
+
+function getGitConfigEnv(): NodeJS.ProcessEnv | undefined {
+	if (!GIT_REPO_ENV_VARS.some(key => key in process.env)) {
+		return undefined;
+	}
+	const env = {...process.env};
+	for (const key of GIT_REPO_ENV_VARS) {
+		delete env[key];
+	}
+	return env;
+}
+
+function resolveGitIgnoreCase(workspaceRoot: string): boolean {
+	const configFiles = findGitConfigFiles(workspaceRoot);
+	if (!configFiles) {
+		return isCaseInsensitivePlatform();
+	}
+
+	const stamp = getConfigStamp(configFiles);
+	if (stamp !== undefined) {
+		const cached = gitIgnoreCaseCache.get(configFiles.cacheKey);
+		if (cached && cached.stamp === stamp) {
+			return cached.value;
+		}
+	}
+
+	try {
+		const env = getGitConfigEnv();
+		const output = execFileSync(
+			'git',
+			['config', '--bool', '--get', 'core.ignoreCase'],
+			{
+				cwd: workspaceRoot,
+				encoding: 'utf-8',
+				stdio: ['ignore', 'pipe', 'ignore'],
+				timeout: 2000,
+				...(env ? {env} : {}),
+			},
+		).trim();
+		if (output === 'true') {
+			return cacheGitIgnoreCase(configFiles.cacheKey, stamp, true);
+		}
+		if (output === 'false') {
+			return cacheGitIgnoreCase(configFiles.cacheKey, stamp, false);
+		}
+	} catch (error) {
+		const status =
+			typeof error === 'object' && error !== null && 'status' in error
+				? (error as {status?: unknown}).status
+				: undefined;
+		// Exit code 1 means git ran cleanly and core.ignoreCase is unset.
+		// Git's default when unset is false (case-sensitive); git init/clone
+		// sets core.ignoreCase = true on case-insensitive filesystems.
+		if (status === 1) {
+			return cacheGitIgnoreCase(configFiles.cacheKey, stamp, false);
+		}
+	}
+
+	return isCaseInsensitivePlatform();
+}
+
 export interface LoadGitignoreOptions {
 	/**
 	 * Whether to layer .nanocoderignore on top of .gitignore. Defaults to true.
@@ -65,6 +236,13 @@ export interface LoadGitignoreOptions {
 	 * would silently leave that file's changes in place.
 	 */
 	nanocoderIgnore?: boolean;
+
+	/**
+	 * Whether ignore patterns match case-insensitively. When omitted, resolves
+	 * from the repository's Git `core.ignoreCase` setting (defaulting to false
+	 * when unset in a Git repo, or to platform semantics outside a Git repo).
+	 */
+	ignoreCase?: boolean;
 }
 
 /**
@@ -92,7 +270,8 @@ export function loadGitignore(
 	options: LoadGitignoreOptions = {},
 ): ReturnType<typeof ignore> {
 	const {nanocoderIgnore = true} = options;
-	const ig = ignore();
+	const ignorecase = options.ignoreCase ?? resolveGitIgnoreCase(workspaceRoot);
+	const ig = ignore({ignorecase});
 	const gitignorePath = join(workspaceRoot, '.gitignore');
 	const nanocoderignorePath = join(workspaceRoot, NANOCODER_IGNORE_FILENAME);
 
