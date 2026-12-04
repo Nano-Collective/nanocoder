@@ -136,6 +136,42 @@ test.serial('a rename before the first save names the new session', async t => {
 	view.unmount();
 });
 
+test.serial('cancelPending drops a debounced autosave', async t => {
+	const uniqueFirst: Message = {role: 'user', content: 'cancel a queued autosave'};
+	const view = renderHook([uniqueFirst]);
+	const initial = await sessionTitled('cancel a queued autosave');
+	if (!initial) {
+		t.fail('the first save did not complete');
+		return;
+	}
+
+	// The first save set lastSaveRef, so this change schedules a delayed save.
+	view.setMessages([uniqueFirst, reply]);
+	await view.hook.cancelPending();
+	await wait(1200);
+
+	const saved = await sessionManager.readSession(initial.id);
+	t.is(saved?.messageCount, 1, 'the debounced save never ran');
+	view.unmount();
+});
+
+test.serial('cancelPending waits for a save already running', async t => {
+	const uniqueFirst: Message = {role: 'user', content: 'drain autosave before delete'};
+	const view = renderHook([uniqueFirst]);
+	const initial = await sessionTitled('drain autosave before delete');
+	if (!initial) {
+		t.fail('the first save did not complete');
+		return;
+	}
+
+	view.hook.renameSession('Drained name');
+	await view.hook.cancelPending();
+
+	const saved = await sessionManager.readSession(initial.id);
+	t.is(saved?.title, 'Drained name');
+	view.unmount();
+});
+
 test.serial('a pending rename is dropped when another session is resumed', async t => {
 	const view = renderHook([]);
 	await wait(50);
