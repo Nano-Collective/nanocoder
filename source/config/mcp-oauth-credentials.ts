@@ -31,8 +31,9 @@ export interface MCPOAuthCredential {
 const credentialStore = createJsonCredentialStore<MCPOAuthCredential>(FILENAME);
 
 /**
- * Normalizes a server URL into the store key: no hash, no trailing slash,
- * lowercase host. Two spellings of one endpoint map to one login.
+ * Normalizes a server URL into the store key: no hash, lowercase host, and
+ * no trailing slash on the root path unless a query string is present. Two
+ * spellings of one endpoint map to one login.
  */
 export function mcpOAuthCredentialKey(serverUrl: string): string {
 	try {
@@ -40,7 +41,11 @@ export function mcpOAuthCredentialKey(serverUrl: string): string {
 		url.hash = '';
 		url.hostname = url.hostname.toLowerCase();
 		const key = url.toString();
-		return key.endsWith('/') && url.pathname === '/' ? key.slice(0, -1) : key;
+		// Only drop the root-path slash when there is no query string; otherwise
+		// `key.endsWith('/')` would trim a trailing `/` from a query parameter.
+		return url.pathname === '/' && !url.search && key.endsWith('/')
+			? key.slice(0, -1)
+			: key;
 	} catch {
 		return serverUrl;
 	}
@@ -58,15 +63,8 @@ export function loadMCPOAuthCredential(
 }
 
 /**
- * Run a read-modify-write of the store under a cross-process exclusive lock.
- *
- * Atomic replacement keeps the JSON intact, but nothing about it coordinates
- * two Nanocoder processes that each load the store, change their own entry
- * and write the whole file back: the second writer silently drops the first
- * one's entry (Nano-Collective/nanocoder#2476). The lock file lives next to
- * the store, so every process contending for the same config directory
- * serializes here; the operation re-reads the store inside the lock, so a
- * save always lands on top of whatever the previous writer persisted.
+ * Serialize a read-modify-write under a lock file next to the store so
+ * concurrent processes do not overwrite each other's entries.
  */
 async function mutateStore<T>(operation: () => T): Promise<T> {
 	const storePath = credentialStore.path();
