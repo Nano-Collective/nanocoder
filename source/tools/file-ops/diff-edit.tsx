@@ -55,6 +55,36 @@ export interface DiffEditBlock {
 const SEARCH_MARKER = '<<<<<<< SEARCH';
 const SEPARATOR_MARKER = '=======';
 const REPLACE_MARKER = '>>>>>>> REPLACE';
+
+// Markers are recognized as complete lines only. A Markdown/reStructuredText
+// underline such as `==========` contains the seven-character separator but is
+// file content, and an inline `>>>>>>> REPLACE` in a string is too. Horizontal
+// whitespace around a marker stays accepted for models that indent them.
+const SEARCH_MARKER_LINE = /^[ \t]*<<<<<<< SEARCH[ \t]*\r?$/gm;
+const SEPARATOR_MARKER_LINE = /^[ \t]*=======[ \t]*\r?$/gm;
+const REPLACE_MARKER_LINE = /^[ \t]*>>>>>>> REPLACE[ \t]*\r?$/gm;
+
+interface MarkerLine {
+	// First character of the line, including its leading whitespace.
+	start: number;
+	// Position immediately after the line, before its LF when present.
+	contentStart: number;
+}
+
+function findMarkerLine(
+	diff: string,
+	pattern: RegExp,
+	fromIndex: number,
+): MarkerLine | null {
+	pattern.lastIndex = fromIndex;
+	const match = pattern.exec(diff);
+	if (!match) return null;
+	return {
+		start: match.index,
+		contentStart: match.index + match[0].length,
+	};
+}
+
 const DIFF_EDIT_CONTEXT_LINES = 3;
 const MAX_DIFF_EDIT_RESULT_CHARS = 4000;
 
@@ -96,35 +126,41 @@ export function parseDiffEditBlocks(diff: string): DiffEditBlock[] {
 	let index = 0;
 
 	while (index < diff.length) {
-		const searchStart = diff.indexOf(SEARCH_MARKER, index);
-		if (searchStart === -1) {
+		const searchMarkerMatch = findMarkerLine(diff, SEARCH_MARKER_LINE, index);
+		if (!searchMarkerMatch) {
 			if (diff.slice(index).trim().length > 0 && blocks.length === 0) {
 				throw new Error(`Missing ${SEARCH_MARKER} marker.`);
 			}
 			break;
 		}
 
-		const searchContentStart = searchStart + SEARCH_MARKER.length;
-		const separatorStart = diff.indexOf(SEPARATOR_MARKER, searchContentStart);
-		if (separatorStart === -1) {
+		const separatorMatch = findMarkerLine(
+			diff,
+			SEPARATOR_MARKER_LINE,
+			searchMarkerMatch.contentStart,
+		);
+		if (!separatorMatch) {
 			throw new Error(
-				`Diff block ${blocks.length + 1} is missing ======= separator.`,
+				`Diff block ${blocks.length + 1} is missing ${SEPARATOR_MARKER} separator.`,
 			);
 		}
 
-		const replaceContentStart = separatorStart + SEPARATOR_MARKER.length;
-		const replaceEnd = diff.indexOf(REPLACE_MARKER, replaceContentStart);
-		if (replaceEnd === -1) {
+		const replaceEndMatch = findMarkerLine(
+			diff,
+			REPLACE_MARKER_LINE,
+			separatorMatch.contentStart,
+		);
+		if (!replaceEndMatch) {
 			throw new Error(
-				`Diff block ${blocks.length + 1} is missing >>>>>>> REPLACE marker.`,
+				`Diff block ${blocks.length + 1} is missing ${REPLACE_MARKER} marker.`,
 			);
 		}
 
 		const search = normalizeBlockContent(
-			diff.slice(searchContentStart, separatorStart),
+			diff.slice(searchMarkerMatch.contentStart, separatorMatch.start),
 		);
 		const replace = normalizeBlockContent(
-			diff.slice(replaceContentStart, replaceEnd),
+			diff.slice(separatorMatch.contentStart, replaceEndMatch.start),
 		);
 
 		if (search.length === 0) {
@@ -132,7 +168,7 @@ export function parseDiffEditBlocks(diff: string): DiffEditBlock[] {
 		}
 
 		blocks.push({search, replace});
-		index = replaceEnd + REPLACE_MARKER.length;
+		index = replaceEndMatch.contentStart;
 	}
 
 	if (blocks.length === 0) {
