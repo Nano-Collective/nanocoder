@@ -409,6 +409,67 @@ function rmArgumentLists(command: string, searchIn = command): string[][] {
 }
 
 /**
+ * `rm` argument lists with relative targets resolved against the directory an
+ * earlier `cd` or `pushd` in the same command moved to. `cd ~ && rm -rf ..`
+ * deletes the home directory's parent, but on its own `..` is relative to an
+ * unknown working directory and looks harmless (#2323).
+ *
+ * Only a directory the command itself names is tracked. A relative `cd` from
+ * an unknown directory, and `cd -`, leave it unknown, and those targets are
+ * left to `rmArgumentLists` as before.
+ *
+ * Like `rmArgumentLists`, commands and separators are looked for in
+ * `searchIn`, the command with its quoted text masked out (see
+ * `maskQuotedText`), so `echo "cd ~ && rm -rf .."` is not read as a `cd`
+ * followed by an `rm`. Words are still read from `command`, at the same
+ * offsets.
+ */
+function rmArgumentListsAfterCd(
+	command: string,
+	searchIn = command,
+): string[][] {
+	const lists: string[][] = [];
+	const separator = /&&|\|\||[;&|\n]/g;
+	let cwd: string | null = null;
+	let start = 0;
+	for (;;) {
+		const match = separator.exec(searchIn);
+		const end = match ? match.index : searchIn.length;
+		const segment = command.slice(start, end);
+		const searchSegment = searchIn.slice(start, end);
+		if (match) start = match.index + match[0].length;
+		const words = segment
+			.trim()
+			.split(/\s+/)
+			.filter(Boolean)
+			.map(word => word.replace(/['"]/g, ''));
+		const commandWord = searchSegment.trim().split(/\s+/)[0];
+		if (commandWord === 'cd' || commandWord === 'pushd') {
+			// `cd -P dir`, `cd -- dir`: options come before the directory.
+			const dir = words
+				.slice(1)
+				.find(word => word === '-' || !word.startsWith('-'));
+			if (dir === undefined) cwd = HOME_DIR;
+			else if (dir === '-') cwd = null;
+			else if (/^(?:[/~$]|[A-Za-z]:\/)/.test(dir)) cwd = resolveRmTarget(dir);
+			else cwd = cwd === null ? null : resolveRmTarget(`${cwd}/${dir}`);
+		} else if (cwd !== null) {
+			const base = cwd;
+			for (const rmWords of rmArgumentLists(segment, searchSegment)) {
+				lists.push(
+					rmWords.map(word =>
+						word.startsWith('-') || /^(?:[/~$]|[A-Za-z]:\/)/.test(word)
+							? word
+							: resolveRmTarget(`${base}/${word}`),
+					),
+				);
+			}
+		}
+		if (!match) return lists;
+	}
+}
+
+/**
  * Whether an `rm` target names the filesystem root, the user's home, another
  * account's home, or the directory that holds every user's home. `/*`, `/.`,
  * `/..`, `//`, `~/..`, `~user/..` and `$HOME/..` all name one of those after
@@ -605,10 +666,11 @@ const executeBashValidator = (args: {
 	// text (`git commit -m "..."`, `echo '...'`) is not looked at.
 	const parseable = command.replace(/\\\r?\n/g, ' ');
 	const unquoted = withoutQuotedArguments(command);
+	const masked = maskQuotedText(parseable);
 	const isDestructive =
-		rmArgumentLists(parseable, maskQuotedText(parseable)).some(
-			isDestructiveRm,
-		) || dangerousPatterns.some(pattern => pattern.test(unquoted));
+		rmArgumentLists(parseable, masked).some(isDestructiveRm) ||
+		rmArgumentListsAfterCd(parseable, masked).some(isDestructiveRm) ||
+		dangerousPatterns.some(pattern => pattern.test(unquoted));
 
 	if (isDestructive) {
 		return Promise.resolve({

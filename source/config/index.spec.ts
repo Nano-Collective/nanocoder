@@ -2270,12 +2270,12 @@ test.serial(
 
 		const originalCwd = process.cwd();
 		const originalConfigDir = process.env.NANOCODER_CONFIG_DIR;
-		const originalNodeEnv = process.env.NODE_ENV;
+		const originalSkipGlobal = process.env.NANOCODER_SKIP_GLOBAL_CONFIG;
 
 		try {
 			process.chdir(projectDir);
 			process.env.NANOCODER_CONFIG_DIR = globalDir;
-			process.env.NODE_ENV = 'development';
+			delete process.env.NANOCODER_SKIP_GLOBAL_CONFIG;
 
 			clearAppConfig();
 			setMessageQueueSink(null);
@@ -2326,10 +2326,10 @@ test.serial(
 				process.env.NANOCODER_CONFIG_DIR = originalConfigDir;
 			}
 
-			if (originalNodeEnv === undefined) {
-				delete process.env.NODE_ENV;
+			if (originalSkipGlobal === undefined) {
+				delete process.env.NANOCODER_SKIP_GLOBAL_CONFIG;
 			} else {
-				process.env.NODE_ENV = originalNodeEnv;
+				process.env.NANOCODER_SKIP_GLOBAL_CONFIG = originalSkipGlobal;
 			}
 
 			clearAppConfig();
@@ -2363,12 +2363,12 @@ test.serial(
 
 		const originalCwd = process.cwd();
 		const originalConfigDir = process.env.NANOCODER_CONFIG_DIR;
-		const originalNodeEnv = process.env.NODE_ENV;
+		const originalSkipGlobal = process.env.NANOCODER_SKIP_GLOBAL_CONFIG;
 
 		try {
 			process.chdir(projectDir);
 			process.env.NANOCODER_CONFIG_DIR = globalDir;
-			process.env.NODE_ENV = 'development';
+			delete process.env.NANOCODER_SKIP_GLOBAL_CONFIG;
 
 			clearAppConfig();
 			reloadAppConfig();
@@ -2404,10 +2404,10 @@ test.serial(
 				process.env.NANOCODER_CONFIG_DIR = originalConfigDir;
 			}
 
-			if (originalNodeEnv === undefined) {
-				delete process.env.NODE_ENV;
+			if (originalSkipGlobal === undefined) {
+				delete process.env.NANOCODER_SKIP_GLOBAL_CONFIG;
 			} else {
-				process.env.NODE_ENV = originalNodeEnv;
+				process.env.NANOCODER_SKIP_GLOBAL_CONFIG = originalSkipGlobal;
 			}
 
 			clearAppConfig();
