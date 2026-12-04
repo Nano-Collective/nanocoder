@@ -513,11 +513,16 @@ export async function createProvider(
 			input: string | URL | Request,
 			init?: RequestInit,
 		): Promise<Response> => {
-			// Get valid token (refreshing if needed)
+			// Get valid token (refreshing if needed; re-reads from disk if
+			// another process rotated the refresh token).
 			const {accessToken, accountId} = await getValidCodexToken(
 				credential,
 				tokens => {
 					updateCodexCredential(providerConfig.name, tokens);
+				},
+				undefined,
+				{
+					reloadCredential: () => loadCodexCredential(providerConfig.name),
 				},
 			);
 

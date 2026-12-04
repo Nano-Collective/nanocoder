@@ -35,6 +35,7 @@ import {
 	type Session,
 	sessionManager,
 } from '@/session/session-manager';
+import {bashExecutor} from '@/services/bash-executor';
 import {readFileTool} from '@/tools/read-file';
 import {clearReadTracker} from '@/tools/runtime/read-tracker';
 import {writeFileSync} from 'fs';
@@ -72,6 +73,7 @@ interface ProbeOverrides {
 		filesMissing: string[];
 	} | null;
 	handleModelSelect?: () => Promise<boolean>;
+	cancelSessionAutosave?: () => Promise<void>;
 }
 
 let captured: AppHandlers | null = null;
@@ -101,6 +103,7 @@ function makeProps(overrides: ProbeOverrides) {
 	const setPlanReviewState = spy<
 	    [{show: boolean; originalMessage: string} | null]
 	>();
+	const setPendingPlanProceed = spy<[string | null]>();
 	const setArchitectReviewState = spy<
 		[
 			{
@@ -125,6 +128,7 @@ function makeProps(overrides: ProbeOverrides) {
 	const handleChatMessage = spy<[string, (string | undefined)?]>();
 	const dismissActiveEditor = spy<[]>();
 	const handleModelSelect = spy<[string, string, boolean?, Message[]?]>();
+	const cancelSessionAutosave = spy<[]>();
 
 	const baseProps = {
 		messages: overrides.messages ?? [],
@@ -144,6 +148,11 @@ function makeProps(overrides: ProbeOverrides) {
 		currentSessionId: '11111111-1111-4111-8111-111111111111',
 		ensureCurrentSessionId: () =>
 			'11111111-1111-4111-8111-111111111111',
+		cancelSessionAutosave:
+			overrides.cancelSessionAutosave ??
+			(async () => {
+				cancelSessionAutosave();
+			}),
 		updateMessages,
 		setIsCancelling,
 		setDevelopmentMode,
@@ -156,6 +165,7 @@ function makeProps(overrides: ProbeOverrides) {
 		setSessionName,
 		setLiveTaskList,
 		setPlanReviewState,
+		setPendingPlanProceed,
 		setArchitectReviewState,
 		addToChatQueue,
 		setChatComponents,
@@ -204,10 +214,12 @@ function makeProps(overrides: ProbeOverrides) {
 			setChatComponents,
 			addToChatQueue,
 			setPlanReviewState,
+			setPendingPlanProceed,
 			dismissActiveEditor,
 			handleModelSelect,
 			handleChatMessage,
 			setArchitectReviewState,
+			cancelSessionAutosave,
 		},
 	};
 }
@@ -593,6 +605,77 @@ test.serial('handleToggleDevelopmentMode suppresses identical repeated model toa
 	});
 });
 
+test.serial('handlePlanProceed calls handleModelSelect using modeProviders.normal', async t => {
+	const config = {
+		nanocoder: {
+			providers: [{name: 'test-provider', models: ['model-1']}],
+			modeProviders: {
+				normal: {provider: 'test-provider', model: 'model-1'}
+			}
+		}
+	};
+
+	await withMockConfig(config, {}, async () => {
+		// Approving a plan lands on normal mode, so the modeProviders entry for
+		// normal has to apply — the same as pressing Shift+Tab to get there.
+		let spiesRef: ReturnType<typeof setup>['spies'] | null = null;
+		// The mode flip is what releases the implement turn (the effect in
+		// InteractiveApp dispatches once developmentMode is 'normal'), so the
+		// switch has to have run first or the turn would start on the
+		// plan-mode client.
+		let modeFlippedBeforeSwitch = false;
+		const {handlers, spies} = setup({
+			developmentMode: 'plan',
+			handleModelSelect: async () => {
+				modeFlippedBeforeSwitch =
+					(spiesRef?.setDevelopmentMode.calls.length ?? 0) > 0;
+				return true;
+			},
+		});
+		spiesRef = spies;
+		await handlers.handlePlanProceed();
+
+		t.is(spies.handleModelSelect.calls.length, 1);
+		t.is(spies.handleModelSelect.calls[0]![0], 'test-provider');
+		t.is(spies.handleModelSelect.calls[0]![1], 'model-1');
+		t.is(spies.handleModelSelect.calls[0]![2], true);
+		t.false(
+			modeFlippedBeforeSwitch,
+			'the model switch must settle before the mode flips',
+		);
+		t.deepEqual(spies.setDevelopmentMode.calls, [['normal']]);
+		t.is(spies.setPendingPlanProceed.calls.length, 1);
+	});
+});
+
+test.serial('handlePlanProceed uses the fallback if modeProviders.normal is not configured', async t => {
+	const config = {
+		nanocoder: {
+			providers: [{name: 'fallback-provider', models: ['fallback-model']}]
+		}
+	};
+
+	const prefs = {
+		lastProvider: 'fallback-provider',
+		lastModel: 'fallback-model',
+	};
+
+	await withMockConfig(config, prefs, async () => {
+		// No override for normal: the user's own default model is the correct
+		// one to implement with, and landing back on it is not news, so no toast.
+		const {handlers, spies} = setup({developmentMode: 'plan'});
+		await handlers.handlePlanProceed();
+
+		t.is(spies.handleModelSelect.calls.length, 1);
+		t.is(spies.handleModelSelect.calls[0]![0], 'fallback-provider');
+		t.is(spies.handleModelSelect.calls[0]![1], 'fallback-model');
+		t.is(spies.handleModelSelect.calls[0]![2], true);
+		t.is(spies.addToChatQueue.calls.length, 0);
+		t.deepEqual(spies.setDevelopmentMode.calls, [['normal']]);
+		t.is(spies.setPendingPlanProceed.calls.length, 1);
+	});
+});
+
 test('handleToggleDevelopmentMode preserves headless mode', t => {
 	// Headless is entered by the daemon for triggered runs, not by the user.
 	// Shift+Tab cycles only through user-facing modes; if `developmentMode`
@@ -618,6 +701,61 @@ test('handleSessionCancel clears active mode', t => {
 	handlers.handleSessionCancel();
 
 	t.deepEqual(spies.setActiveMode.calls, [[null]]);
+});
+
+test.serial('deleteSession on the current session cancels autosave before deleting', async t => {
+	const {initialize, deleteSession} = sessionManager;
+	const {stopSessionJobs} = bashExecutor;
+	const events: string[] = [];
+	sessionManager.initialize = async () => {};
+	sessionManager.deleteSession = async id => {
+		events.push(`delete:${id}`);
+	};
+	bashExecutor.stopSessionJobs = async () => {
+		events.push('stop-jobs');
+	};
+	try {
+		const {handlers, spies} = setup({
+			cancelSessionAutosave: async () => {
+				events.push('cancel-autosave');
+			},
+		});
+		const id = '11111111-1111-4111-8111-111111111111';
+
+		await handlers.deleteSession(id);
+
+		// Autosave is drained before the unlink, and jobs are stopped only
+		// once, by clearMessages (not again by deleteSession).
+		t.deepEqual(events, ['cancel-autosave', `delete:${id}`, 'stop-jobs']);
+		t.deepEqual(spies.setCurrentSessionId.calls, [[null]]);
+		t.deepEqual(spies.setActiveMode.calls, [[null]]);
+	} finally {
+		Object.assign(sessionManager, {initialize, deleteSession});
+		Object.assign(bashExecutor, {stopSessionJobs});
+	}
+});
+
+test.serial('setSessionPinned delegates to the session manager', async t => {
+	const {initialize, setPinned} = sessionManager;
+	const calls: Array<[string, boolean]> = [];
+	sessionManager.initialize = async () => {};
+	sessionManager.setPinned = async (id, pinned) => {
+		calls.push([id, pinned]);
+		return null;
+	};
+	try {
+		const {handlers} = setup();
+
+		await handlers.setSessionPinned('session-a', true);
+		await handlers.setSessionPinned('session-a', false);
+
+		t.deepEqual(calls, [
+			['session-a', true],
+			['session-a', false],
+		]);
+	} finally {
+		Object.assign(sessionManager, {initialize, setPinned});
+	}
 });
 
 test('enterCheckpointLoadMode sets data then activates the mode', t => {

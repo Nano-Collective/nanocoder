@@ -225,10 +225,17 @@ export class SessionManager {
 			mode: 0o600,
 		});
 
-		// Update index
-		const existingSessionIndex = sessions.findIndex(s => s.id === session.id);
+		await this.writeIndexEntryLocked(toSessionMetadata(session), sessions);
+	}
 
-		const sessionMetadata = toSessionMetadata(session);
+	/** Replace or add one session's index entry. Caller holds the index lock. */
+	private async writeIndexEntryLocked(
+		sessionMetadata: SessionMetadata,
+		sessions: SessionMetadata[],
+	): Promise<void> {
+		const existingSessionIndex = sessions.findIndex(
+			s => s.id === sessionMetadata.id,
+		);
 
 		if (existingSessionIndex >= 0) {
 			sessions[existingSessionIndex] = sessionMetadata;
@@ -472,17 +479,37 @@ export class SessionManager {
 		}
 	}
 
+	/**
+	 * One session's index entry, read without touching its session file. Null
+	 * when the index has no entry for it. The entry holds every Session field
+	 * except the messages, so a caller that already has the messages in memory
+	 * can save without parsing what may be a very large file.
+	 */
+	async getSessionMetadata(sessionId: string): Promise<SessionMetadata | null> {
+		if (!isValidSessionId(sessionId)) return null;
+		const sessions = await this.readIndex();
+		return sessions.find(s => s.id === sessionId) ?? null;
+	}
+
 	async loadSession(sessionId: string): Promise<Session | null> {
 		const result = await this.readSessionResult(sessionId);
 		if (!result.ok) return null;
 
-		// Update last accessed time
 		const updatedSession = {
 			...result.session,
 			lastAccessedAt: new Date().toISOString(),
 		};
 
-		await this.saveSession(updatedSession);
+		// Record the access in the index only. Rewriting the whole session file
+		// for one timestamp made resuming a large session slow; the file picks up
+		// the new time on its next save. Until then, an index rebuilt from the
+		// session files (rebuildIndex) falls back to the file's older time.
+		await this.withIndexLock(async () =>
+			this.writeIndexEntryLocked(
+				toSessionMetadata(updatedSession),
+				await this.readIndex(),
+			),
+		);
 		return updatedSession;
 	}
 

@@ -349,8 +349,7 @@ test('execGit runs in the session project inside a session scope', async t => {
 	}
 });
 
-// The log format separates fields with `|`, which a commit subject may
-// contain too; the subject must come back whole.
+// A commit subject may contain `|`; the subject must come back whole.
 test('getCommits keeps a subject that contains the field separator', async t => {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'nanocoder-git-log-')));
 	const subject = 'fix: handle a || b and c | d';
@@ -379,6 +378,44 @@ test('getCommits keeps a subject that contains the field separator', async t => 
 		t.is(commits.length, 1);
 		t.is(commits[0]?.subject, subject);
 		t.is(commits[0]?.author, 'Test');
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
+// An author name may contain `|` too; it must not shift the fields after it.
+test('getCommits keeps every field when the author name contains the old separator', async t => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'nanocoder-git-log-')));
+	const author = 'Smith | Jones';
+	const subject = 'docs: a | b';
+	try {
+		execSync('git init -q', {cwd: dir});
+		execFileSync(
+			'git',
+			[
+				'-c',
+				`user.name=${author}`,
+				'-c',
+				'user.email=smith@example.com',
+				'-c',
+				'commit.gpgsign=false',
+				'commit',
+				'-q',
+				'--allow-empty',
+				'-m',
+				subject,
+			],
+			{cwd: dir},
+		);
+		const commits = await runInSessionContext(createSessionContext(dir), () =>
+			getCommits({count: 1}),
+		);
+		t.is(commits.length, 1);
+		t.is(commits[0]?.author, author);
+		t.is(commits[0]?.email, 'smith@example.com');
+		t.regex(commits[0]?.date ?? '', /^\d{4}-\d{2}-\d{2}$/);
+		t.regex(commits[0]?.hash ?? '', /^[0-9a-f]{40,64}$/);
+		t.is(commits[0]?.subject, subject);
 	} finally {
 		rmSync(dir, {recursive: true, force: true});
 	}
