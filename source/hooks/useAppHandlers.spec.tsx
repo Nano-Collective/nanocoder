@@ -101,6 +101,7 @@ function makeProps(overrides: ProbeOverrides) {
 	const setPlanReviewState = spy<
 	    [{show: boolean; originalMessage: string} | null]
 	>();
+	const setPendingPlanProceed = spy<[string | null]>();
 	const setArchitectReviewState = spy<
 		[
 			{
@@ -156,6 +157,7 @@ function makeProps(overrides: ProbeOverrides) {
 		setSessionName,
 		setLiveTaskList,
 		setPlanReviewState,
+		setPendingPlanProceed,
 		setArchitectReviewState,
 		addToChatQueue,
 		setChatComponents,
@@ -204,6 +206,7 @@ function makeProps(overrides: ProbeOverrides) {
 			setChatComponents,
 			addToChatQueue,
 			setPlanReviewState,
+			setPendingPlanProceed,
 			dismissActiveEditor,
 			handleModelSelect,
 			handleChatMessage,
@@ -590,6 +593,77 @@ test.serial('handleToggleDevelopmentMode suppresses identical repeated model toa
 		}
 
 		t.is(spies.addToChatQueue.calls.length, 1);
+	});
+});
+
+test.serial('handlePlanProceed calls handleModelSelect using modeProviders.normal', async t => {
+	const config = {
+		nanocoder: {
+			providers: [{name: 'test-provider', models: ['model-1']}],
+			modeProviders: {
+				normal: {provider: 'test-provider', model: 'model-1'}
+			}
+		}
+	};
+
+	await withMockConfig(config, {}, async () => {
+		// Approving a plan lands on normal mode, so the modeProviders entry for
+		// normal has to apply — the same as pressing Shift+Tab to get there.
+		let spiesRef: ReturnType<typeof setup>['spies'] | null = null;
+		// The mode flip is what releases the implement turn (the effect in
+		// InteractiveApp dispatches once developmentMode is 'normal'), so the
+		// switch has to have run first or the turn would start on the
+		// plan-mode client.
+		let modeFlippedBeforeSwitch = false;
+		const {handlers, spies} = setup({
+			developmentMode: 'plan',
+			handleModelSelect: async () => {
+				modeFlippedBeforeSwitch =
+					(spiesRef?.setDevelopmentMode.calls.length ?? 0) > 0;
+				return true;
+			},
+		});
+		spiesRef = spies;
+		await handlers.handlePlanProceed();
+
+		t.is(spies.handleModelSelect.calls.length, 1);
+		t.is(spies.handleModelSelect.calls[0]![0], 'test-provider');
+		t.is(spies.handleModelSelect.calls[0]![1], 'model-1');
+		t.is(spies.handleModelSelect.calls[0]![2], true);
+		t.false(
+			modeFlippedBeforeSwitch,
+			'the model switch must settle before the mode flips',
+		);
+		t.deepEqual(spies.setDevelopmentMode.calls, [['normal']]);
+		t.is(spies.setPendingPlanProceed.calls.length, 1);
+	});
+});
+
+test.serial('handlePlanProceed uses the fallback if modeProviders.normal is not configured', async t => {
+	const config = {
+		nanocoder: {
+			providers: [{name: 'fallback-provider', models: ['fallback-model']}]
+		}
+	};
+
+	const prefs = {
+		lastProvider: 'fallback-provider',
+		lastModel: 'fallback-model',
+	};
+
+	await withMockConfig(config, prefs, async () => {
+		// No override for normal: the user's own default model is the correct
+		// one to implement with, and landing back on it is not news, so no toast.
+		const {handlers, spies} = setup({developmentMode: 'plan'});
+		await handlers.handlePlanProceed();
+
+		t.is(spies.handleModelSelect.calls.length, 1);
+		t.is(spies.handleModelSelect.calls[0]![0], 'fallback-provider');
+		t.is(spies.handleModelSelect.calls[0]![1], 'fallback-model');
+		t.is(spies.handleModelSelect.calls[0]![2], true);
+		t.is(spies.addToChatQueue.calls.length, 0);
+		t.deepEqual(spies.setDevelopmentMode.calls, [['normal']]);
+		t.is(spies.setPendingPlanProceed.calls.length, 1);
 	});
 });
 
