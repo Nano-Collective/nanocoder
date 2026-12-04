@@ -1,4 +1,10 @@
-import type {ApiCallRecord, ApiUsageSnapshot, Message} from '@/types/core';
+import type {
+	ApiCallRecord,
+	ApiUsageSnapshot,
+	DevelopmentMode,
+	ImageAttachment,
+	Message,
+} from '@/types/core';
 
 /** What every command declares, whichever way it runs. */
 interface CommandMetadata {
@@ -71,6 +77,11 @@ export interface CommandContext {
 	messages: Message[];
 	/** Replace the conversation (compaction, restore). */
 	setMessages: (messages: Message[]) => void;
+	/**
+	 * Add messages to the end of the conversation as it is now, for commands
+	 * that finish after other turns may have landed.
+	 */
+	appendMessages: (messages: Message[]) => void;
 	provider: string;
 	model: string;
 	client: import('@/types/core').LLMClient | null;
@@ -83,6 +94,8 @@ export interface CommandContext {
 	addToChatQueue: (component: React.ReactNode) => void;
 	/** The single live slot under the transcript (`null` clears it). */
 	setLiveComponent: (component: React.ReactNode) => void;
+	/** Pinned side panel that survives liveComponent clears during turns (e.g. /btw). */
+	setBtwPanel?: (component: React.ReactNode) => void;
 	/** Give the live component the keyboard instead of the chat composer. */
 	setLiveComponentCapturesInput: (value: boolean) => void;
 	setIsToolExecuting: (value: boolean) => void;
@@ -114,8 +127,16 @@ export interface CommandContext {
 	) => void | Promise<void>;
 	/** Missing where model switching is unavailable. */
 	switchModel?: (provider: string, model: string) => Promise<boolean>;
+	/** Switch development mode (normal, auto-accept, yolo, plan, architect). */
+	switchMode?: (mode: DevelopmentMode) => void;
+	/** Record an out-of-band API call so /usage and stats stay honest. */
+	onApiCallComplete?: (record: ApiCallRecord) => void;
 	/** Send a prompt to the model as a new chat turn. */
-	submitChatMessage: (message: string, displayValue?: string) => Promise<void>;
+	submitChatMessage: (
+		message: string,
+		displayValue?: string,
+		options?: {images?: ImageAttachment[]; replaceFrom?: number},
+	) => Promise<void>;
 }
 
 /**

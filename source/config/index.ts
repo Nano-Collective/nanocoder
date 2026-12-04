@@ -1,6 +1,10 @@
-import {existsSync, readFileSync, realpathSync, statSync} from 'fs';
+import {existsSync, realpathSync} from 'fs';
 import {join, resolve} from 'path';
 import {type CliMode, VALID_MODES} from '@/app/types';
+import {
+	clearConfigFileCache,
+	readCachedConfigFile,
+} from '@/config/cached-reader';
 import {substituteEnvVars} from '@/config/env-substitution';
 import {
 	loadAllMCPConfigs,
@@ -12,6 +16,17 @@ import {
 	getNotificationsPreference,
 	loadPreferences,
 } from '@/config/preferences';
+import {
+	clearProfileCache,
+	getActiveProfile,
+	getActiveProfileName,
+	getCliProfile,
+	loadAvailableProfiles,
+	loadDefaultProfileName,
+	resolveActiveProfile,
+	setActiveProfile,
+	setCliProfile,
+} from '@/config/profile';
 import {
 	DEFAULT_SESSION_CONFIG,
 	normalizeSessionConfig,
@@ -29,6 +44,7 @@ import {
 	getActiveSessionContext,
 	getConfigRoot,
 } from '@/services/session-context';
+import type {DiskProfileConfig} from '@/types/config';
 import {HOOK_EVENTS} from '@/types/config';
 import type {FirewallConfig} from '@/types/firewall';
 import type {
@@ -57,37 +73,17 @@ import {isTrustLevel} from '@/verify/trust-level';
 
 export {confDirMap, getClosestConfigFile} from '@/config/paths';
 export {DEFAULT_SESSION_CONFIG} from '@/config/session-config';
-
-type ConfigFileCacheEntry = {
-	mtimeMs: number;
-	size: number;
-	data: unknown;
+export {
+	clearProfileCache,
+	getActiveProfile,
+	getActiveProfileName,
+	getCliProfile,
+	loadAvailableProfiles,
+	loadDefaultProfileName,
+	resolveActiveProfile,
+	setActiveProfile,
+	setCliProfile,
 };
-
-const configFileCache = new Map<string, ConfigFileCacheEntry>();
-
-function readCachedConfigFile(configPath: string): unknown {
-	const stats = statSync(configPath);
-	const cached = configFileCache.get(configPath);
-
-	if (
-		cached &&
-		cached.mtimeMs === stats.mtimeMs &&
-		cached.size === stats.size
-	) {
-		return structuredClone(cached.data);
-	}
-
-	const data: unknown = JSON.parse(readFileSync(configPath, 'utf-8'));
-
-	configFileCache.set(configPath, {
-		mtimeMs: stats.mtimeMs,
-		size: stats.size,
-		data: structuredClone(data),
-	});
-
-	return data;
-}
 
 /**
  * Read a JSON config file and hand the parsed contents to `extract`. Returns
@@ -106,6 +102,9 @@ function tryLoadConfig<T>(
 
 	try {
 		const config = readCachedConfigFile(configPath);
+		if (config === null) {
+			return null;
+		}
 		return extract(config);
 	} catch (error) {
 		notifyError(
@@ -128,6 +127,30 @@ function loadHierarchicalConfig<T>(
 	// biome-ignore lint/suspicious/noExplicitAny: parsed JSON is dynamically shaped
 	extract: (config: any) => T | null,
 ): T | null {
+	if (fileName === 'agents.config.json') {
+		// The active profile may have been removed (or renamed) after the
+		// session started: fall back to the files instead of throwing, the
+		// same way loadAllProviderConfigs already guards this call.
+		let activeProfile: DiskProfileConfig | undefined;
+		try {
+			activeProfile = getActiveProfile(cwd);
+		} catch {
+			activeProfile = undefined;
+		}
+		if (activeProfile) {
+			const synthetic = {
+				nanocoder: {
+					...activeProfile,
+					defaultMode: activeProfile.mode ?? activeProfile.defaultMode,
+				},
+			};
+			const profileResult = extract(synthetic);
+			if (profileResult !== null && profileResult !== undefined) {
+				return profileResult;
+			}
+		}
+	}
+
 	const projectResult = tryLoadConfig(
 		join(cwd, fileName), // nosemgrep
 		label,
@@ -455,6 +478,23 @@ function loadAutoCommitConfig(cwd: string): boolean {
 	);
 }
 
+function loadGitContextConfig(cwd: string): boolean {
+	return (
+		loadHierarchicalConfig(cwd, 'agents.config.json', 'gitContext', config => {
+			const value = config.nanocoder?.gitContext;
+			if (value === true) return true;
+			if (value === false) return false;
+			if (value !== undefined) {
+				notifyWarning(
+					`nanocoder.gitContext must be true or false (got ${JSON.stringify(value)}); treating as on`,
+				);
+				return true;
+			}
+			return null;
+		}) ?? true
+	);
+}
+
 function loadFirewallConfig(cwd: string): Partial<FirewallConfig> | undefined {
 	return (
 		loadHierarchicalConfig(cwd, 'agents.config.json', 'firewall', config => {
@@ -478,6 +518,41 @@ function loadAlwaysAllowConfig(cwd: string): string[] | undefined {
 			}
 			return null;
 		}) ?? undefined
+	);
+}
+
+export function loadAdditionalDirectoriesConfig(
+	cwd = getConfigRoot(),
+): NonNullable<AppConfig['additionalDirectories']> {
+	return (
+		loadHierarchicalConfig(
+			cwd,
+			'agents.config.json',
+			'additionalDirectories',
+			config => {
+				const directories = config.nanocoder?.additionalDirectories;
+				if (directories === undefined) return null;
+				if (!Array.isArray(directories))
+					throw new Error('additionalDirectories must be a list');
+				return directories.map((entry: unknown) => {
+					if (typeof entry === 'string' && entry.trim()) return {path: entry};
+					if (
+						entry &&
+						typeof entry === 'object' &&
+						'path' in entry &&
+						typeof entry.path === 'string' &&
+						entry.path.trim()
+					) {
+						const mode = 'mode' in entry ? entry.mode : 'read-write';
+						if (mode === 'read-only' || mode === 'read-write')
+							return {path: entry.path, mode};
+					}
+					throw new Error(
+						'Invalid additionalDirectories entry: expected a path or {path, mode: "read-only" | "read-write"}',
+					);
+				});
+			},
+		) ?? []
 	);
 }
 
@@ -907,20 +982,22 @@ function loadCiWatchConfig(cwd: string): CiWatchConfig | undefined {
 	};
 }
 
+export function parseDefaultMode(value: unknown): CliMode | undefined {
+	if (typeof value !== 'string') return undefined;
+	const mode = value.toLowerCase().trim() as CliMode;
+	return VALID_MODES.includes(mode) ? mode : undefined;
+}
+
 export function loadDefaultMode(
 	cwd: string = getConfigRoot(),
 ): CliMode | undefined {
 	return (
-		loadHierarchicalConfig(cwd, 'agents.config.json', 'defaultMode', config => {
-			const defaultMode = config.nanocoder?.defaultMode;
-			if (typeof defaultMode === 'string') {
-				const normalized = defaultMode.toLowerCase().trim();
-				if ((VALID_MODES as readonly string[]).includes(normalized)) {
-					return normalized as CliMode;
-				}
-			}
-			return null;
-		}) ?? undefined
+		loadHierarchicalConfig(
+			cwd,
+			'agents.config.json',
+			'defaultMode',
+			config => parseDefaultMode(config.nanocoder?.defaultMode) ?? null,
+		) ?? undefined
 	);
 }
 
@@ -988,6 +1065,8 @@ function loadAppConfig(cwd: string): AppConfig {
 
 	const autoCommit = loadAutoCommitConfig(cwd);
 
+	const gitContext = loadGitContextConfig(cwd);
+
 	const firewall = loadFirewallConfig(cwd);
 
 	// Load user-defined LSP servers (auto-discovery still runs alongside)
@@ -1007,6 +1086,7 @@ function loadAppConfig(cwd: string): AppConfig {
 		nanocoderTools,
 		alwaysAllow,
 		disabledTools,
+		additionalDirectories: loadAdditionalDirectoriesConfig(cwd),
 		systemPrompt,
 		hooks,
 		formatters,
@@ -1017,6 +1097,7 @@ function loadAppConfig(cwd: string): AppConfig {
 		tune,
 		sandbox,
 		autoCommit,
+		gitContext,
 		firewall,
 	};
 }
@@ -1131,7 +1212,7 @@ export function getRetryLimits(): RetryLimitsConfig {
 
 // Function to reload the app configuration (useful after config file changes)
 export function reloadAppConfig(): void {
-	configFileCache.clear();
+	clearConfigFileCache();
 	sessionRootConfigs.clear();
 	_appConfig = null;
 	getAppConfig();
@@ -1139,7 +1220,7 @@ export function reloadAppConfig(): void {
 }
 
 export function clearAppConfig(): void {
-	configFileCache.clear();
+	clearConfigFileCache();
 	sessionRootConfigs.clear();
 	_appConfig = null;
 	_configGeneration++;

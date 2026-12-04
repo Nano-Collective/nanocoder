@@ -1,5 +1,5 @@
 import {constants} from 'node:fs';
-import {access, readFile, writeFile} from 'node:fs/promises';
+import {access, readFile} from 'node:fs/promises';
 import {basename, dirname, join, resolve} from 'node:path';
 import {Box, Text} from 'ink';
 import React from 'react';
@@ -10,6 +10,7 @@ import type {FormattingOptions, TextEdit} from '@/lsp/protocol';
 import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
 import {
 	validateEditableEncoding,
+	validateEditableFormat,
 	validatePath,
 } from '@/tools/file-ops/path-validators';
 import {markFileSeen} from '@/tools/runtime/read-tracker';
@@ -17,6 +18,7 @@ import {createFileToolApproval} from '@/tools/runtime/tool-approval';
 import type {NanocoderToolExport} from '@/types/core';
 import {jsonSchema, tool} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
+import {atomicWriteUserFile} from '@/utils/fs/atomic-write';
 import {getCachedFileContent, invalidateCache} from '@/utils/fs/file-cache';
 
 interface FormatDocumentArgs {
@@ -269,6 +271,8 @@ export async function formatFileWithLsp(
 	manager: FormatLspManager,
 	options?: Partial<FormatOptions>,
 ): Promise<string> {
+	const formatResult = validateEditableFormat(absPath);
+	if (!formatResult.valid) throw new Error(formatResult.error);
 	if (!manager.isInitialized()) {
 		return 'No language server available. Install a language server for this file type, or run with --vscode.';
 	}
@@ -311,7 +315,7 @@ export async function formatFileWithLsp(
 		return `No formatting changes needed for ${displayPath}.`;
 	}
 
-	await writeFile(absPath, formatted, 'utf-8');
+	await atomicWriteUserFile(absPath, formatted);
 	invalidateCache(absPath);
 	markFileSeen(absPath);
 	manager.updateDocument(absPath, formatted);
@@ -440,6 +444,8 @@ const formatDocumentValidator = async (
 
 	const pathResult = validatePath(args.path);
 	if (!pathResult.valid) return pathResult;
+	const formatResult = validateEditableFormat(args.path);
+	if (!formatResult.valid) return formatResult;
 
 	const absPath = resolve(getSafeSessionCwd(), args.path);
 

@@ -5,19 +5,14 @@
  * status parsing, and availability checks.
  */
 
-import {spawn} from 'node:child_process';
-import {
-	accessSync,
-	constants,
-	existsSync,
-	readFileSync,
-	statSync,
-} from 'node:fs';
+import {execFileSync, spawn} from 'node:child_process';
+import {existsSync, readFileSync} from 'node:fs';
 import {devNull} from 'node:os';
-import {delimiter, isAbsolute, join} from 'node:path';
+import {isAbsolute, join} from 'node:path';
 import {TIMEOUT_GH_METADATA_MS, TIMEOUT_GIT_PUSH_MS} from '@/constants';
 import {getProjectRoot} from '@/services/session-cwd';
 import {getLogger} from '@/utils/logging';
+import {resolveBinaryOnPath} from '@/utils/resolve-binary-on-path';
 
 const logger = getLogger();
 
@@ -73,50 +68,10 @@ export interface CommitInfo {
  */
 const binaryOnPathCache = new Map<string, boolean>();
 
-/**
- * Check whether an executable resolves on PATH without spawning a shell.
- * Mirrors shell resolution: every PATH entry is checked against the bare
- * name plus each PATHEXT extension on Windows (`.exe`, `.cmd`, ...).
- * cmd.exe accepts quoted PATH entries (`"C:\Program Files\Git\cmd"`), so
- * surrounding quotes are stripped before the directory is stat-ed — without
- * that, git could be installed and working while this scan misses it.
- */
 function isBinaryOnPath(name: string): boolean {
 	const cached = binaryOnPathCache.get(name);
 	if (cached !== undefined) return cached;
-
-	const pathEntries = (process.env.PATH ?? '')
-		.split(delimiter)
-		.map(entry => entry.replace(/^"(.*)"$/, '$1'))
-		.filter(Boolean);
-	const extensions =
-		process.platform === 'win32'
-			? (process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD')
-					.split(';')
-					.filter(Boolean)
-			: [''];
-
-	let found = false;
-	for (const dir of pathEntries) {
-		for (const ext of extensions) {
-			const candidate = join(dir, name + ext);
-			try {
-				// Regular file only: a directory named like the binary must not
-				// count as an installed executable.
-				if (!statSync(candidate).isFile()) continue;
-				// X_OK mirrors whether a shell could actually exec the file: it
-				// checks the executable bit on Unix and is a no-op on Windows
-				// (where PATHEXT above does the equivalent filtering).
-				accessSync(candidate, constants.X_OK);
-				found = true;
-				break;
-			} catch {
-				// Missing, not a file, or not executable — keep looking.
-			}
-		}
-		if (found) break;
-	}
-
+	const found = resolveBinaryOnPath(name) !== undefined;
 	binaryOnPathCache.set(name, found);
 	return found;
 }
@@ -475,6 +430,28 @@ export async function execGitReadOnly(
 	return execGit([...READ_ONLY_GIT_CONFIG, ...args], timeoutMs, options);
 }
 
+/**
+ * Synchronous execGitReadOnly for the few callers that cannot await, such as
+ * the session-start git snapshot in the system prompt. Bounded by a short
+ * timeout and an output cap so a huge repository degrades to an error the
+ * caller can drop instead of a slow start. GIT_OPTIONAL_LOCKS=0 keeps
+ * `git status` from taking the index lock to refresh it.
+ */
+export function execGitReadOnlySync(
+	args: string[],
+	{cwd = getProjectRoot(), timeoutMs = 2_000, maxBuffer = 1024 * 1024} = {},
+): string {
+	return execFileSync('git', [...READ_ONLY_GIT_CONFIG, ...args], {
+		cwd,
+		encoding: 'utf8',
+		stdio: ['ignore', 'pipe', 'ignore'],
+		env: {...GIT_ENV, GIT_OPTIONAL_LOCKS: '0'},
+		timeout: timeoutMs,
+		maxBuffer,
+		windowsHide: true,
+	}).trimEnd();
+}
+
 /** Execute git and preserve stdout bytes exactly for target file snapshots. */
 export async function execGitBuffer(
 	args: string[],
@@ -518,14 +495,22 @@ export async function hasStagedChanges(): Promise<boolean> {
  */
 export async function isRebaseInProgress(): Promise<boolean> {
 	try {
-		await execGitReadOnly(['rev-parse', '--git-path', 'rebase-merge']);
-		const result = await execGitReadOnly([
-			'rev-parse',
-			'--verify',
-			'--quiet',
-			'REBASE_HEAD',
-		]);
-		return result !== '';
+		const cwd = getProjectRoot();
+		for (const gitSubdir of ['rebase-merge', 'rebase-apply'] as const) {
+			const rawPath = (
+				await execGitReadOnly(['rev-parse', '--git-path', gitSubdir])
+			).trim();
+			if (!rawPath) continue;
+			const resolved = isAbsolute(rawPath) ? rawPath : join(cwd, rawPath);
+			// `git am` also uses `rebase-apply` (with an `applying` marker),
+			// whereas `git rebase --apply` writes `rebasing`.
+			const markerPath =
+				gitSubdir === 'rebase-apply' ? join(resolved, 'rebasing') : resolved;
+			if (existsSync(markerPath)) {
+				return true;
+			}
+		}
+		return false;
 	} catch {
 		return false;
 	}
@@ -825,8 +810,12 @@ export async function getCommits(
 		if (!output.trim()) return [];
 
 		return output.split('\n').map(line => {
-			const [hash, shortHash, author, email, date, relativeDate, subject] =
+			// The subject is the last field and may itself contain `|`
+			// (`fix: handle a || b`), so everything after the sixth separator
+			// belongs to it.
+			const [hash, shortHash, author, email, date, relativeDate, ...rest] =
 				line.split('|');
+			const subject = rest.join('|');
 			return {
 				hash: hash || '',
 				shortHash: shortHash || '',
@@ -834,7 +823,7 @@ export async function getCommits(
 				email: email || '',
 				date: date || '',
 				relativeDate: relativeDate || '',
-				subject: subject || '',
+				subject,
 				body: '',
 			};
 		});

@@ -25,6 +25,7 @@ import {
 	reloadAppConfig,
 } from './index';
 import {resetPreferencesCache} from './preferences';
+import {clearProfileCache} from './profile';
 
 console.log(`\neffective-config.spec.ts`);
 
@@ -126,6 +127,131 @@ test('unset keys resolve to the built-in default layer', t => {
 		t.true(threshold?.hasDefault);
 		t.deepEqual(threshold?.shadowed, []);
 	});
+});
+
+test("a profile's mode is reported as nanocoder.defaultMode from the profile layer", t => {
+	withFixture(
+		{
+			projectAgents: {
+				nanocoder: {
+					profiles: {fast: {mode: 'yolo'}},
+					defaultProfile: 'fast',
+				},
+			},
+		},
+		() => {
+			const config = resolveEffectiveConfig();
+			const mode = entry(config, 'nanocoder.defaultMode');
+			t.is(mode?.value, 'yolo');
+			t.is(mode?.layer, 'profile');
+			t.true(typeof mode?.origin === 'string' && mode.origin.includes('agents.config.json'));
+		},
+	);
+});
+
+test("a profile's mode outranks a project-level defaultMode", t => {
+	withFixture(
+		{
+			projectAgents: {
+				nanocoder: {
+					defaultMode: 'plan',
+					profiles: {fast: {mode: 'yolo'}},
+					defaultProfile: 'fast',
+				},
+			},
+		},
+		() => {
+			const config = resolveEffectiveConfig();
+			const mode = entry(config, 'nanocoder.defaultMode');
+			t.is(mode?.value, 'yolo');
+			t.is(mode?.layer, 'profile');
+			t.deepEqual(
+				mode?.shadowed.map(({layer, value}) => ({layer, value})),
+				[{layer: 'project', value: 'plan'}],
+			);
+		},
+	);
+});
+
+test('an invalid profile mode falls back to the project defaultMode', t => {
+	withFixture(
+		{
+			projectAgents: {
+				nanocoder: {
+					defaultMode: 'plan',
+					profiles: {fast: {mode: 'bogus', defaultMode: 'yolo'}},
+					defaultProfile: 'fast',
+				},
+			},
+		},
+		() => {
+			const config = resolveEffectiveConfig();
+			const mode = entry(config, 'nanocoder.defaultMode');
+			t.is(mode?.value, 'plan');
+			t.is(mode?.layer, 'project');
+			t.deepEqual(
+				mode?.shadowed.map(({layer, value}) => ({layer, value})),
+				[{layer: 'profile', value: 'bogus'}],
+			);
+		},
+	);
+});
+
+test('an invalid project defaultMode falls back to the global defaultMode', t => {
+	withFixture(
+		{
+			projectAgents: {nanocoder: {defaultMode: 'bogus'}},
+			globalAgents: {nanocoder: {defaultMode: 'architect'}},
+		},
+		() => {
+			const show = runConfigCli('show', ['nanocoder.defaultMode']);
+			t.is(show.exitCode, 0);
+			t.regex(show.output, /value\s+architect/);
+			t.regex(show.output, /layer\s+global/);
+			t.regex(show.output, /the first valid mode wins/);
+		},
+	);
+});
+
+test('profile mcpServers are shown as the profile layer', t => {
+	withFixture(
+		{
+			projectAgents: {
+				nanocoder: {
+					defaultProfile: 'fast',
+					profiles: {
+						fast: {
+							mcpServers: {
+								'profile-server': {
+									transport: 'stdio',
+									command: 'npx',
+									args: ['-y', '@example/cli'],
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		() => {
+			const config = resolveEffectiveConfig();
+			const server = config.entries.find(
+				candidate => candidate.key === 'mcpServers.profile-server',
+			);
+			t.truthy(server, 'mcpServers.profile-server should be resolved');
+			t.is(server?.layer, 'profile');
+			t.is((server?.value as {command?: unknown})?.command, 'npx');
+			t.true(typeof server?.origin === 'string' && server.origin.includes('agents.config.json'));
+
+			const show = runConfigCli('show', ['mcpServers.profile-server']);
+			t.is(show.exitCode, 0);
+			t.regex(show.output, /layer\s+profile/);
+			t.regex(
+				show.output,
+				/environment variable wins, then the active profile/,
+			);
+		},
+	);
 });
 
 test('a project value wins and records the global value it shadows', t => {
@@ -684,6 +810,57 @@ test('runConfigCli renders list, show, and diff', t => {
 	});
 });
 
+test('runConfigCli applies the spaced --profile form like --profile=<name>', t => {
+	withFixture(
+		{
+			projectAgents: {
+				nanocoder: {
+					defaultProfile: 'pp',
+					retries: {maxEmptyTurns: 5},
+					profiles: {
+						pp: {retries: {maxEmptyTurns: 11}},
+						gp: {retries: {maxEmptyTurns: 22}},
+					},
+				},
+			},
+		},
+		() => {
+			try {
+				const spaced = runConfigCli('show', ['--profile', 'gp']);
+				t.is(spaced.exitCode, 0);
+				t.regex(spaced.output, /active profile\s+gp/);
+				t.regex(spaced.output, /nanocoder\.retries\.maxEmptyTurns \*\s+22\s+profile/);
+
+				const equals = runConfigCli('show', ['--profile=gp']);
+				t.is(equals.exitCode, 0);
+				t.regex(equals.output, /active profile\s+gp/);
+
+				for (const command of ['list', 'diff'] as const) {
+					const res = runConfigCli(command, ['--profile', 'gp']);
+					t.is(res.exitCode, 0);
+					t.regex(res.output, /active profile\s+gp/);
+				}
+
+				// A key filter before the flag must not see the profile value as
+				// another positional.
+				const scoped = runConfigCli('show', [
+					'nanocoder.retries.maxEmptyTurns',
+					'--profile',
+					'gp',
+				]);
+				t.is(scoped.exitCode, 0);
+				t.regex(scoped.output, /value\s+22/);
+
+				const missing = runConfigCli('show', ['--profile']);
+				t.is(missing.exitCode, 1);
+				t.regex(missing.output, /--profile requires a profile name/);
+			} finally {
+				clearProfileCache();
+			}
+		},
+	);
+});
+
 test('runConfigCli reports an unknown key and a bad subcommand', t => {
 	withFixture({}, () => {
 		const unknownKey = runConfigCli('show', ['nope.nope']);
@@ -786,6 +963,7 @@ test('every key the loader reads is shown by config show (schema drift)', t => {
 					autoCommit: true,
 					autoCompact: {threshold: 80},
 					defaultMode: 'plan',
+					defaultProfile: 'fast',
 					disabledTools: ['web_search'],
 					firewall: {mode: 'strict'},
 					formatters: [{match: ['**/*.js'], command: 'echo formatted'}],
@@ -794,6 +972,7 @@ test('every key the loader reads is shown by config show (schema drift)', t => {
 					lspServers: [{name: 'ts', command: 'tsserver', languages: ['ts']}],
 					modeProviders: {plan: {provider: 'p', model: 'm'}},
 					nanocoderTools: {webSearch: {apiKey: 'test-key'}},
+					profiles: {fast: {provider: 'p', model: 'm'}},
 					providers: [{name: 'p', models: ['m']}],
 					retries: {maxEmptyTurns: 5},
 					sandbox: true,

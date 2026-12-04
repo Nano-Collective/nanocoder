@@ -34,6 +34,7 @@ import type {
 	Message,
 	ToolExecutionContext,
 } from '@/types/core';
+import type {ModelPricingConfig} from '@/types/config';
 import {MAX_TOOL_RESULT_CHARS} from '@/constants';
 import {
 	resetAutoCompactSession,
@@ -116,6 +117,7 @@ function createMockClient(
 		usage?: LLMChatResponse['usage'];
 	}>,
 	onChat?: (messages: Message[]) => void,
+	pricing?: Record<string, ModelPricingConfig>,
 ): LLMClient {
 	let callIndex = 0;
 	let currentModel = 'test-model-sonnet-v1';
@@ -141,6 +143,7 @@ function createMockClient(
 			name: 'TestProvider',
 			type: 'openai',
 			models: ['test-model-sonnet-v1'],
+			pricing,
 			config: {},
 		}),
 		clearContext: async () => {},
@@ -189,6 +192,12 @@ test.serial('executes a simple task without tool calls', async t => {
 });
 
 test.serial('reports provider usage for every subagent model call', async t => {
+	const pricingOverride = {
+		input: 1.25,
+		output: 5,
+		cacheRead: 0.2,
+		cacheWrite: 1.5,
+	} satisfies ModelPricingConfig;
 	const toolManager = createMockToolManager({
 		read_file: {handler: async () => 'file contents', readOnly: true},
 	});
@@ -216,7 +225,7 @@ test.serial('reports provider usage for every subagent model call', async t => {
 			content: 'Done',
 			usage: {inputTokens: 150, outputTokens: 30, totalTokens: 180},
 		},
-	]);
+	], undefined, {'test-model-sonnet-v1': pricingOverride});
 	const records: ApiCallRecord[] = [];
 	let callbackFinished = false;
 	const executor = new SubagentExecutor(
@@ -250,6 +259,7 @@ test.serial('reports provider usage for every subagent model call', async t => {
 				totalTokens: 120,
 				cacheReadTokens: 10,
 				cacheWriteTokens: 5,
+				pricingOverride,
 			},
 			{
 				provider: 'TestProvider',
@@ -257,6 +267,7 @@ test.serial('reports provider usage for every subagent model call', async t => {
 				inputTokens: 150,
 				outputTokens: 30,
 				totalTokens: 180,
+				pricingOverride,
 			},
 		],
 	);
@@ -1783,13 +1794,15 @@ test.serial('a subagent cannot execute a tool outside its allow-list', async t =
 	t.regex(toolResult, /not available to this subagent/);
 });
 
-test.serial('injects relevant project memories into the subagent system prompt', async t => {
+test.serial('injects relevant project memories into the subagent task message', async t => {
 	const toolManager = createMockToolManager();
 	const client = createMockClient([{content: 'Here are the results'}]);
 	let systemPrompt = '';
+	let taskMessage = '';
 	const originalChat = client.chat.bind(client);
 	client.chat = async (messages: Message[], tools, callbacks, signal, modeOverrides) => {
 		systemPrompt = String(messages[0]?.content ?? '');
+		taskMessage = String(messages[1]?.content ?? '');
 		return originalChat(messages, tools, callbacks, signal, modeOverrides);
 	};
 
@@ -1815,8 +1828,12 @@ test.serial('injects relevant project memories into the subagent system prompt',
 	});
 
 	t.true(result.success);
-	t.true(systemPrompt.includes('## Project Context'));
-	t.true(systemPrompt.includes('Auth flow uses Clerk and avoids middleware.'));
+	// The recall rides on the task message so the subagent's system block stays
+	// byte-stable across its steps (#1574).
+	t.false(systemPrompt.includes('## Project Context'));
+	t.true(taskMessage.startsWith('Task: Refactor Clerk auth'));
+	t.true(taskMessage.includes('## Project Context'));
+	t.true(taskMessage.includes('Auth flow uses Clerk and avoids middleware.'));
 });
 
 test.serial('skips subagent memory recall when semantic memory is disabled', async t => {
@@ -1930,12 +1947,12 @@ test.serial(
 
 test.serial('compacts subagent history after a tool turn', async t => {
 	resetSessionContextLimit();
-	setSessionContextLimit(80);
+	setSessionContextLimit(1500);
 	setAutoCompactEnabled(true);
 	setAutoCompactStrategy('mechanical');
 	setAutoCompactThreshold(50);
 
-	const blob = 'old context sentence. '.repeat(80);
+	const blob = 'old context sentence. '.repeat(120);
 	const payloads: Message[][] = [];
 	let reads = 0;
 	const toolManager = createMockToolManager({
@@ -3514,5 +3531,6 @@ test.serial('a subagent nudges an empty reply instead of returning it', async t 
 	t.deepEqual(sent[1].at(-1), {
 		role: 'user',
 		content: 'Please continue with the task.',
+		synthetic: true,
 	});
 });

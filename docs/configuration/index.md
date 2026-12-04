@@ -20,7 +20,7 @@ To enable autocompletion and inline validation, add the `$schema` key at the top
 }
 ```
 
-The schema only describes keys the loader actually reads from `agents.config.json`. Settings read from `nanocoder-preferences.json` (`notifications`, `sessions`, `paste`, `ui` such as `maxFps`, `ciWatch` and `voice`) are deliberately not advertised on this schema, and neither are MCP servers, which live in `.mcp.json` (see [MCP Configuration](mcp-configuration.md)).
+The schema only describes keys the loader actually reads from `agents.config.json`. Settings read from `nanocoder-preferences.json` (`notifications`, `sessions`, `paste`, `ui` such as `maxFps`, `ciWatch` and `voice`) are deliberately not advertised on this schema. MCP servers are described by this schema only inside named profiles; standalone MCP servers live in `.mcp.json` (see [MCP Configuration](mcp-configuration.md)).
 
 You can also wire it up without the `$schema` key:
 
@@ -47,7 +47,7 @@ How the layers combine depends on the setting:
 - **Providers** are merged by name. Providers from the global file, the project file and the `NANOCODER_PROVIDERS` environment variable are all loaded; when two layers define a provider with the same name (case-insensitive), the higher-priority layer's entry replaces it (environment variable, then project, then global).
 - **Every `nanocoder.*` block** (`autoCompact`, `hooks`, `retries`, `modeProviders` and so on) is resolved block by block: the project file's block wins as a whole if it exists, otherwise the global file's block is used. See the note under [Inspecting the Effective Configuration](#inspecting-the-effective-configuration).
   A top-level `providers` array outside the `nanocoder` key is still accepted as a legacy form. It is used only when the file has no `nanocoder.providers` array.
-- **MCP servers** are not read from `agents.config.json` at all. They come from `.mcp.json` files and `NANOCODER_MCPSERVERS`; see [MCP Configuration](mcp-configuration.md).
+- **MCP servers** are merged by name from `.mcp.json` files, the active named profile, and environment overrides. Within `agents.config.json`, declare them only under `nanocoder.profiles.<name>.mcpServers`; see [MCP Configuration](mcp-configuration.md).
 
 > **Note:** `NANOCODER_CONFIG_DIR` replaces the platform-specific user-level directory above. It does not turn off the project layer for `agents.config.json` or `.mcp.json`: a project file in the working directory still applies. It does skip the project-level `nanocoder-preferences.json` for top-level preferences (see [Preferences](preferences.md) for the exceptions).
 
@@ -110,13 +110,14 @@ Names are matched case-insensitively. A key that is skipped is reported in a war
 | Variable | Description |
 |----------|-------------|
 | `NANOCODER_CONFIG_DIR` | Override the user-level configuration directory. Project-level `agents.config.json` and `.mcp.json` still apply; the project-level `nanocoder-preferences.json` is skipped for top-level preferences |
-| `NANOCODER_CONTEXT_LIMIT` | Default context limit (tokens) used when no session override or provider `contextWindow`/`contextWindows` applies. It is checked before models.dev metadata (see [Context Limit Resolution Order](#context-limit-resolution-order)). Enables auto-compact and `/usage` to work correctly. The `--context-max` CLI flag takes priority |
+| `NANOCODER_CONTEXT_LIMIT` | Default context limit (tokens) used when no session override or provider `contextWindow`/`contextWindows` applies. Accepts positive integer or decimal strings, plus k/K or m/M suffixes. It is checked before models.dev metadata (see [Context Limit Resolution Order](#context-limit-resolution-order)). Enables auto-compact and `/usage` to work correctly. The `--context-max` CLI flag takes priority |
 | `NANOCODER_DATA_DIR` | Override the application data directory for internal data like usage statistics |
 | `NANOCODER_INSTALL_METHOD` | Override installation detection (`npm`, `homebrew`, `nix`, `unknown`) |
 | `NANOCODER_NO_UPDATE_CHECK` | Set to `1` to disable automatic update checks at startup. Running `/update` still performs an explicit check |
+| `NANOCODER_PROFILE` | Default profile name to activate (overridden by `--profile`; overrides `nanocoder.defaultProfile`). See [Named Configuration Profiles](#named-configuration-profiles) |
 | `NANOCODER_DEFAULT_SHUTDOWN_TIMEOUT` | Graceful shutdown timeout in milliseconds (default: 5000) |
 | `NANOCODER_MAX_TURNS` | Maximum LLM turns for headless runs (`--plain`, ACP, and subagents unless `subagentMaxTurns` is set). Overrides `nanocoder.headless.maxTurns`; default 200. See [Headless](#headless) |
-| `NANOCODER_TRUST_DIRECTORY` | Set to `1` to trust the working directory and save it to `trustedDirectories` for later runs. Honoured by the interactive TUI, `run` (Ink and `--plain`), `nanocoder daemon start`, `nanocoder verify` and `--acp`. Must come from your shell: a project `.env` cannot set it. See [Directory trust](../getting-started/index.md#directory-trust) |
+| `NANOCODER_TRUST_DIRECTORY` | Set to `1` to trust the working directory and save it to `trustedDirectories` for later runs. Honoured by the interactive TUI, `run` (Ink and `--plain`), headless `nanocoder review`, `nanocoder daemon start`, `nanocoder verify` and `--acp`. Must come from your shell: a project `.env` cannot set it. See [Directory trust](../getting-started/index.md#directory-trust) |
 | `NANOCODER_SKILLS_INDEX` | URL or local path of the skills index used by `nanocoder skills add` (same as `--index`). See [Skills](../features/skills.md) |
 | `NANOCODER_DOCTOR_PROBE` | Set to `0` to stop `/doctor` from probing local provider ports |
 
@@ -149,6 +150,8 @@ You can reference environment variables in your configuration files using substi
 
 **Syntax:** `$VAR_NAME`, `${VAR_NAME}`, or `${VAR_NAME:-default}` (use `$$` to escape a literal `$`, e.g. `pa$$WORD`)
 
+As in the shell, `${VAR_NAME:-default}` uses the default when the variable is unset or set to an empty value. `$VAR_NAME` and `${VAR_NAME}` substitute an empty value as is.
+
 Substitution is applied recursively to all string fields in provider and MCP server configurations — any string value can reference environment variables, not just specific fields.
 
 Variable names must be uppercase (letters, digits and underscores, not starting with a digit). A lowercase reference such as `$myVar` or `${api_key}` is not substituted and is left in the value as literal text.
@@ -167,6 +170,8 @@ Nanocoder resolves a model's context limit in this order:
 6. Built-in Ollama fallback map
 
 This lets you persist context limits for unknown or local models without reapplying `/context-max` every session.
+
+String-valued context-limit overrides (`/context-max`, `--context-max`, `?context-max=`, and `NANOCODER_CONTEXT_LIMIT`) accept positive integers or decimal values with a `k`/`K` (1,000) or `m`/`M` (1,000,000) suffix. Bare positive decimal strings remain supported and are rounded to whole tokens for compatibility. Values must remain within JavaScript's safe integer range so token counts are not silently changed. The `contextWindows` and `contextWindow` fields in `agents.config.json` remain numeric JSON values and do not accept suffix strings.
 
 ## Application Settings
 
@@ -197,6 +202,95 @@ Nanocoder discovers installed language servers by scanning `PATH` when the LSP m
 Project-level configuration takes precedence over the user-level setting. With auto-discovery disabled, `/lsp` reports that state; any entries in `lspServers` are still started.
 
 The `NANOCODER_LSP=off` environment variable also disables automatic discovery for that process, overriding the config value.
+
+### Named Configuration Profiles
+
+Named configuration profiles bundle complete setups — including provider, model, mode, tool configuration, hooks, formatters, and security settings — under a name in `agents.config.json`. This allows switching easily between tasks such as fast local edits, heavy refactoring, or read-only code review.
+
+#### Defining Profiles
+
+Profiles are defined in the `nanocoder.profiles` object within `agents.config.json` (at user or project level):
+
+```json
+{
+  "nanocoder": {
+    "defaultProfile": "fast",
+    "profiles": {
+      "fast": {
+        "provider": "ollama",
+        "model": "qwen2.5-coder:7b",
+        "mode": "auto-accept"
+      },
+      "deep": {
+        "provider": "anthropic",
+        "model": "claude-3-7-sonnet-20250219",
+        "mode": "normal",
+        "retries": {"maxEmptyTurns": 3}
+      },
+      "review": {
+        "provider": "openrouter",
+        "model": "deepseek/deepseek-r1",
+        "mode": "plan",
+        "disabledTools": ["write_file", "string_replace", "diff_edit", "execute_bash"]
+      }
+    }
+  }
+}
+```
+
+Each profile can specify:
+- `provider` (string): AI provider name (from configured providers)
+- `model` (string): Model ID for the provider
+- `mode` (string): Starting development mode (`normal`, `auto-accept`, `yolo`, `plan`, `architect`)
+- Any `nanocoder.*` settings: `autoCompact`, `hooks`, `formatters`, `alwaysAllow`, `disabledTools`, `sandbox`, `firewall`, `retries`, `tune`, `systemPrompt`, etc.
+- Profile-specific `providers` array, merged into the available providers when the profile is active
+- Profile-specific `mcpServers` object keyed by server name, with the same server fields as [`.mcp.json`](mcp-configuration.md#named-profiles). Only servers in the active profile are loaded from `agents.config.json`.
+
+To set a context window in a profile, use `contextWindow` or `contextWindows` on an entry in the profile's `providers` array. See [Context Limit Resolution Order](#context-limit-resolution-order).
+
+#### Profile Selection Precedence
+
+Nanocoder resolves the active profile in this order:
+
+1. `--profile <name>` CLI flag (or `--profile=<name>`)
+2. `NANOCODER_PROFILE` environment variable
+3. `nanocoder.defaultProfile` in `agents.config.json` (project layer wins over global)
+4. No profile active (base configuration)
+
+Specifying an unknown profile name at startup fails fast with an error listing available profiles. If the selected profile disappears while a session is running, reloading the configuration falls back to the base settings.
+
+#### Using Profiles
+
+Run with a profile from the command line:
+
+```bash
+# Interactive session with the "fast" profile
+nanocoder --profile fast
+
+# Non-interactive run with the "review" profile
+nanocoder run --profile review "review src/auth.ts for edge cases"
+
+# Using the fused syntax
+nanocoder --profile=deep
+```
+
+Within the interactive TUI, use the `/profile` slash command:
+
+```bash
+/profile           # List configured profiles and see which one is active
+/profile fast      # Switch to the "fast" profile (applies mode, model, and reloads config)
+/profile --clear   # Clear active profile and revert to base configuration
+```
+
+#### Inspecting Effective Configuration
+
+Profile overrides layer on top of project and global configurations. You can inspect how profile settings merge using the `config` CLI command:
+
+```bash
+nanocoder config show           # Displays active profile and its origin in header
+nanocoder config diff           # Shows profile overrides in effect
+nanocoder config list           # Lists all configuration keys across layers
+```
 
 ### Auto-Compact
 
@@ -329,6 +423,22 @@ Set `nanocoder.autoCommit` to `true` (boolean; any other value is treated as off
 
 This produces one commit per edit. Squash them before opening a PR if you prefer a tidier history (`git rebase -i`, or `git reset --soft <base>` and commit again).
 
+### Git Snapshot
+
+When the project folder is a git repository, the system prompt includes a short snapshot of it taken when the session starts: the current branch (or detached HEAD) and default branch, the upstream with ahead/behind counts, a `git status` summary with up to 10 changed paths, and the last 5 commit subjects. The model then knows about uncommitted work without spending a turn on `git status` and `git log`. The block is labelled as a session-start snapshot, so the model re-checks before acting on it.
+
+Only local, read-only git commands run (no fetch), each with a short timeout; a slow or failing `git status` on a very large repository is left out of the block rather than delaying the session. Outside a repository, or without git installed, nothing is added. The snapshot is taken once per session, so the prompt stays the same across turns. It is never added under the `nano` tool profile.
+
+Set `nanocoder.gitContext` to `false` to turn it off (default `true`):
+
+```json
+{
+  "nanocoder": {
+    "gitContext": false
+  }
+}
+```
+
 ### Completion Evidence
 
 Models sometimes edit code and say "fixed" without ever running the tests. Set `nanocoder.verify.required` and a turn that edited files is not accepted as finished until each required command has run through `execute_bash` and exited `0` **after the last edit**. Off by default.
@@ -432,6 +542,8 @@ Set the initial development mode for all new interactive sessions. Without this 
 | `"architect"` | Plan-then-build mode. See [Development Modes](../features/development-modes.md) |
 
 The `--mode` CLI flag always takes precedence over this config value. Non-interactive runs (`nanocoder run ...`) always default to `auto-accept` regardless of this setting.
+
+Editor sessions over [ACP](../features/acp.md), including the VS Code sidebar chat, also start in `defaultMode`, falling back to `auto-accept` when it is not set. In VS Code, a `nanocoder.mode` value set in your VS Code settings takes precedence.
 
 ### Mode Providers
 

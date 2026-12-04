@@ -1,4 +1,4 @@
-import {mkdtemp, rm} from 'node:fs/promises';
+import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
@@ -101,6 +101,35 @@ test.serial('returns not-found for an id that does not exist', async t => {
 	if (!result.ok) t.is(result.reason, 'not-found');
 });
 
+test.serial('reports an unreadable session file when the index still has the id', async t => {
+	const session = await createSession(CWD_A, 'corrupt');
+	const filePath = join(manager.getSessionDirectory(), `${session.id}.json`);
+	await writeFile(filePath, '{"truncated":');
+
+	const result = await resolveSession(session.id, CWD_A, {manager});
+
+	t.false(result.ok);
+	if (!result.ok) {
+		t.is(result.reason, 'corrupt');
+		t.regex(result.message, /Session file is unreadable/);
+		t.true(result.message.includes(filePath));
+	}
+});
+
+test.serial('reports a corrupt newest session when resolving "last"', async t => {
+	const session = await createSession(CWD_A, 'corrupt-last');
+	const filePath = join(manager.getSessionDirectory(), `${session.id}.json`);
+	await writeFile(filePath, '{"truncated":');
+
+	const result = await resolveSession('last', CWD_A, {manager});
+
+	t.false(result.ok);
+	if (!result.ok) {
+		t.is(result.reason, 'corrupt');
+		t.true(result.message.includes(filePath));
+	}
+});
+
 test.serial('returns not-found for an out-of-range index', async t => {
 	await createSession(CWD_A, 'only');
 
@@ -151,4 +180,40 @@ test.serial('a digit-prefixed uuid is treated as a raw id, not an index', async 
 
 	t.false(result.ok);
 	if (!result.ok) t.is(result.reason, 'not-found');
+});
+
+test.serial('with a source, "last" skips newer sessions from elsewhere', async t => {
+	const run = await manager.createSession({
+		title: 'run',
+		messageCount: 1,
+		provider: 'openai',
+		model: 'gpt-4',
+		workingDirectory: CWD_A,
+		messages: [{role: 'user', content: 'run'}],
+		source: 'run',
+	});
+	await createSession(CWD_A, 'tui chat', 10_000);
+
+	const result = await resolveSession('last', CWD_A, {manager, source: 'run'});
+
+	t.true(result.ok);
+	if (result.ok) t.is(result.session.id, run.id);
+});
+
+test.serial('with a source and no matching session, "last" is empty', async t => {
+	await createSession(CWD_A, 'tui chat');
+
+	const result = await resolveSession('last', CWD_A, {manager, source: 'run'});
+
+	t.false(result.ok);
+	if (!result.ok) t.is(result.reason, 'empty');
+});
+
+test.serial('with a source, a raw session id still loads any session', async t => {
+	const tui = await createSession(CWD_A, 'tui chat');
+
+	const result = await resolveSession(tui.id, CWD_A, {manager, source: 'run'});
+
+	t.true(result.ok);
+	if (result.ok) t.is(result.session.id, tui.id);
 });
