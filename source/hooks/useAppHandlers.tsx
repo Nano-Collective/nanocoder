@@ -511,6 +511,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 				provider={currentProvider}
 				model={currentModel}
 				theme={currentTheme}
+				tune={tune}
 				updateInfo={updateInfo}
 				mcpServersStatus={mcpServersStatus}
 				lspServersStatus={lspServersStatus}
@@ -526,6 +527,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 		currentProvider,
 		currentModel,
 		currentTheme,
+		tune,
 		updateInfo,
 		mcpServersStatus,
 		lspServersStatus,

@@ -111,11 +111,13 @@ function snapOutsideToken(
 export function truncateToolResult(
 	content: string,
 	maxLength = MAX_TOOL_RESULT_CHARS,
+	// Callers that aren't truncating tool output (e.g. instruction files) can
+	// supply a marker that describes the omitted content accurately.
+	marker = createElisionMarker(content.length),
 ): string {
 	if (content.length <= maxLength) return content;
 	if (maxLength <= 0) return '';
 
-	const marker = createElisionMarker(content.length);
 	const contentBudget = maxLength - marker.length;
 	if (contentBudget <= 0) return marker.slice(0, maxLength);
 

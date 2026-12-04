@@ -242,7 +242,7 @@ Each profile can specify:
 - `provider` (string): AI provider name (from configured providers)
 - `model` (string): Model ID for the provider
 - `mode` (string): Starting development mode (`normal`, `auto-accept`, `yolo`, `plan`, `architect`)
-- Any `nanocoder.*` settings: `autoCompact`, `hooks`, `formatters`, `alwaysAllow`, `disabledTools`, `sandbox`, `firewall`, `retries`, `tune`, `systemPrompt`, etc.
+- Any `nanocoder.*` settings: `autoCompact`, `hooks`, `formatters`, `alwaysAllow`, `disabledTools`, `sandbox`, `firewall`, `retries`, `tune`, `systemPrompt`, etc. (`instructionFiles` is user-level only.)
 - Profile-specific `providers` array, merged into the available providers when the profile is active
 - Profile-specific `mcpServers` object keyed by server name, with the same server fields as [`.mcp.json`](mcp-configuration.md#named-profiles). Only servers in the active profile are loaded from `agents.config.json`.
 
@@ -718,6 +718,32 @@ Use `"mode": "append"` to keep the built-in prompt and add your text at the end:
 - Tool definitions are still injected into the prompt for providers that don't support native tool calling. Tool availability is controlled separately via `disabledTools` and `/tune`.
 - If the file can't be read, Nanocoder logs a warning and falls back to the built-in prompt.
 - Project-level `agents.config.json` wins over the global config.
+
+### Project Instruction Files
+
+Nanocoder appends a project instruction file to the system prompt as `Additional Context...`. It uses the first file it finds, in this order:
+
+1. `AGENTS.md`
+2. `CLAUDE.md`
+3. `GEMINI.md`
+4. `.github/copilot-instructions.md`
+5. `.cursorrules`
+
+This lets a repo that already maintains guidance for another tool work with Nanocoder without creating a duplicate `AGENTS.md`. Candidates must be regular files inside the project root and must not live under `.git`. A regular file is loaded even when your `.gitignore` or `.nanocoderignore` lists it — gitignoring a personal `AGENTS.md` is a normal setup. Symlinks are held to stricter rules: a target that escapes the project, lands under `.git`, or matches the project's ignore rules is refused with a warning naming the file and the reason. That includes a symlinked `AGENTS.md` pointing outside the project, which older versions loaded; it is now refused with a warning. `@path` imports in the selected file are expanded first, then the result is capped at 32,000 characters by keeping the head, with an instruction-file marker and a warning, so keep critical rules near the start of the file.
+
+Change the fallback list (or its order) with `nanocoder.instructionFiles` in your **user-level** config:
+
+```json
+{
+  "nanocoder": {
+    "instructionFiles": ["CLAUDE.md", ".cursorrules"]
+  }
+}
+```
+
+`AGENTS.md` is always checked first. An explicit empty list (`"instructionFiles": []`) disables all fallbacks. Project-level `agents.config.json` files cannot set this option: a cloned repository must not decide which of its files are read into the system prompt. The value shown by `/status` and `/doctor` is the file that was actually selected.
+
+The existing `tune.includeAgentsMd` switch (and the `nano` profile) still controls whether any project instruction file is sent to the model, regardless of which filename was found.
 
 ### Web Search
 
