@@ -1,3 +1,4 @@
+import type {WorkingDirectory} from '@/services/working-directories';
 import type {DevelopmentMode} from '@/types/core';
 import type {FirewallConfig} from '@/types/firewall';
 import type {NanocoderShape, ThemePreset, TitleShape} from '@/types/ui';
@@ -11,11 +12,21 @@ export type SdkProvider =
 	| 'chatgpt-codex'
 	| 'github-copilot';
 
+/** Prices per million tokens, in USD. */
+export interface ModelPricingConfig {
+	input: number;
+	output: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+	currency?: 'USD';
+}
+
 // AI provider configurations (OpenAI-compatible)
 export interface AIProviderConfig {
 	name: string;
 	type: string;
 	models: string[];
+	pricing?: Record<string, ModelPricingConfig>;
 	contextWindow?: number;
 	contextWindows?: Record<string, number>;
 	// Cap on tokens the model may generate in one response. Applies to every
@@ -65,6 +76,8 @@ export interface ProviderConfig {
 	apiKey?: string;
 	caCertPath?: string;
 	models: string[];
+	/** Optional per-model USD price overrides, in USD per million tokens. */
+	pricing?: Record<string, ModelPricingConfig>;
 	contextWindow?: number;
 	contextWindows?: Record<string, number>;
 	// Cap on tokens the model may generate in one response, applied to every
@@ -343,7 +356,12 @@ export interface ModeProviderConfig {
 // ---------------------------------------------------------------------------
 
 /** Valid default mode values for agents.config.json. */
-export type DiskDefaultMode = 'normal' | 'auto-accept' | 'yolo' | 'plan';
+export type DiskDefaultMode =
+	| 'normal'
+	| 'auto-accept'
+	| 'yolo'
+	| 'plan'
+	| 'architect';
 
 /**
  * Per-mode provider/model overrides keyed by mode name (e.g. use a fast
@@ -365,6 +383,8 @@ export type DiskModeProviders = Partial<
  * @internal
  */
 export interface DiskNanocoderConfig {
+	/** Additional file-access roots. Relative paths resolve against the primary project. */
+	additionalDirectories?: (string | WorkingDirectory)[];
 	/** AI provider configurations (all OpenAI-compatible). */
 	providers?: ProviderConfig[];
 	/** Default conversation mode when none is specified. */
@@ -462,8 +482,23 @@ export interface DiskProfileConfig
 	provider?: string;
 	/** Model name to use for this profile. */
 	model?: string;
-	/** Mode to start in (normal, auto-accept, yolo, plan). */
+	/** Starting development mode. Takes precedence over the profile's defaultMode. */
 	mode?: DiskDefaultMode;
+	/** MCP servers to merge when this profile is active, keyed by server name. */
+	mcpServers?: DiskMCPServersConfig;
+}
+
+interface DiskMCPServersConfig {
+	[serverName: string]: DiskMCPServerConfig;
+}
+
+interface DiskMCPServerConfig
+	extends Omit<
+		MCPServerConfig,
+		'name' | 'transport' | 'source' | 'rawEnv' | 'rawHeaders'
+	> {
+	/** Defaults to stdio when omitted. */
+	transport?: MCPServerConfig['transport'];
 }
 
 /**
@@ -486,6 +521,7 @@ export interface DiskConfig {
 }
 
 export interface AppConfig {
+	additionalDirectories?: WorkingDirectory[];
 	// Providers array structure - all OpenAI compatible
 	providers?: ProviderConfig[];
 
@@ -816,6 +852,7 @@ export interface UiPreferences {
 }
 
 export interface UserPreferences {
+	clipboardMode?: 'auto' | 'system' | 'osc52';
 	lastProvider?: string;
 	lastModel?: string;
 	providerModels?: {

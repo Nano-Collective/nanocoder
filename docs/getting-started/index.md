@@ -24,6 +24,12 @@ Welcome to Nanocoder! This section covers everything you need to install, config
 
 3. **Configure** a provider when prompted, or run `/settings providers` for the interactive wizard.
 
+### First-run provider detection
+
+On the first interactive setup, Nanocoder checks for local model servers on loopback ports 11434, 1234, and 8080. It also checks whether `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or `GROQ_API_KEY` is set in the launch environment.
+
+Apply the detected providers to your user config or the current project, or choose **Configure manually**. First-run setup filters out known embedding and reranking models and skips local servers with no models left. Hosted providers use the template's default models. Setup detects API keys by their environment variables and saves references to those variables. The keys are unverified, so keep valid values in the environment when you launch Nanocoder.
+
 ## CLI Options
 
 Nanocoder supports standard CLI arguments for quick information and help:
@@ -63,8 +69,9 @@ nanocoder -h
 | `--mouse` | | In fullscreen mode, the mouse wheel scrolls the chat viewport; select text with Shift+drag (Option+drag in iTerm2). Enabled by default. |
 | `--no-mouse` | | Disable mouse reporting in fullscreen mode: native text selection works directly, but the wheel no longer scrolls chat history. |
 | `--prompt-file <path>` | | Read the `run` prompt from a file instead of the command line. Takes precedence over a positional prompt. Pass `-` to read it from stdin (`git diff \| nanocoder run --prompt-file -`). Use it for large prompts: Linux caps a single argument at 128 KiB, and anything bigger fails to launch with `E2BIG`. Only valid with `run`. |
-| `--continue` | `-c` | Resume the most recent [saved session](../features/session-management.md) for the current directory; starts a fresh session if none exists. Interactive only — errors with `run`. Mutually exclusive with `--resume`. |
-| `--resume [id]` | `-r` | Resume a [saved session](../features/session-management.md) by session ID, 1-based list index, or `last`. With no ID, opens the session picker at startup. Errors if the session is not found. Interactive only — errors with `run`. |
+| `--continue` | `-c` | Resume the most recent [saved session](../features/session-management.md) for the current directory; starts a fresh session if none exists. Works with `run`. Mutually exclusive with `--resume`. |
+| `--resume [id]` | `-r` | Resume a [saved session](../features/session-management.md) by session ID, 1-based list index, or `last`. With no ID, opens the picker in interactive mode; `run` requires an ID. Errors if the session is not found. |
+| `--save-session` | | Save a new `run` session so a later run can resume it. Plain runs are ephemeral without this or a resume flag. |
 | `init [--preset <type>] [-f\|--force] [--lean]` | | Initialize the current project. Bundled presets: `react`, `nextjs`, and `rust`. `--force` regenerates an existing `AGENTS.md`; `--lean` skips `CLAUDE.md` when merging existing project guidance |
 | `run` | | Run in non-interactive mode |
 | `review` | | Grounded review of a branch or PR: findings must cite lines on or near the change (within three lines, or at a deletion boundary) and pass an independent verifier. See [code review](../features/review.md) |

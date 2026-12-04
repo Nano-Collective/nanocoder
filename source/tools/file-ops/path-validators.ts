@@ -1,9 +1,14 @@
 import path, {extname} from 'node:path';
-import {getProjectRoot, getSessionCwd} from '@/services/session-cwd';
+import {getSessionCwd} from '@/services/session-cwd';
+import {
+	assertWritablePath,
+	getWorkingRoots,
+} from '@/services/working-directories';
 import {formatError} from '@/utils/error-formatter';
 import {isDerivedContentPath} from '@/utils/fs/derived-content';
 import type {CachedFile} from '@/utils/fs/file-cache';
 import {isValidFilePath, resolveFilePath} from '@/utils/fs/path-validation';
+import {isNotebookPath} from './notebook';
 
 type ValidationResult = {valid: true} | {valid: false; error: string};
 
@@ -42,7 +47,7 @@ function isInSystemDirectory(absPath: string): boolean {
  */
 export function validatePath(path: string): ValidationResult {
 	const cwd = getSessionCwd();
-	const root = getProjectRoot();
+	const root = getWorkingRoots();
 	if (!isValidFilePath(path, root)) {
 		return {
 			valid: false,
@@ -53,6 +58,7 @@ export function validatePath(path: string): ValidationResult {
 	let resolved: string;
 	try {
 		resolved = resolveFilePath(path, cwd, root);
+		assertWritablePath(path);
 	} catch (error) {
 		const errorMessage = formatError(error);
 		return {
@@ -79,6 +85,12 @@ export function validatePath(path: string): ValidationResult {
  * path that has never been read.
  */
 export function validateEditableFormat(path: string): ValidationResult {
+	if (isNotebookPath(path)) {
+		return {
+			valid: false,
+			error: `Cannot edit "${path}" as plain text. Use read_file and edit_notebook to make cell edits in an existing .ipynb notebook.`,
+		};
+	}
 	if (!isDerivedContentPath(path)) return {valid: true};
 
 	return {
@@ -123,7 +135,7 @@ export function validatePathPair(
 	isMove: boolean = false,
 ): ValidationResult {
 	const cwd = getSessionCwd();
-	const root = getProjectRoot();
+	const root = getWorkingRoots();
 	if (!isValidFilePath(source, root)) {
 		return {
 			valid: false,
@@ -142,6 +154,8 @@ export function validatePathPair(
 	try {
 		resolveFilePath(source, cwd, root);
 		resolvedDestination = resolveFilePath(destination, cwd, root);
+		assertWritablePath(destination);
+		if (isMove) assertWritablePath(source);
 	} catch (error) {
 		const errorMessage = formatError(error);
 		return {

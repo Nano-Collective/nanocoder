@@ -92,10 +92,15 @@ function stubManager(stored: SessionMetadata | null, calls: Calls) {
 	const original = {
 		initialize: sessionManager.initialize,
 		listSessions: sessionManager.listSessions,
+		readSessionResult: sessionManager.readSessionResult,
 		loadSession: sessionManager.loadSession,
 	};
 	sessionManager.initialize = async () => {};
 	sessionManager.listSessions = async () => (stored ? [stored] : []);
+	sessionManager.readSessionResult = async id =>
+		stored?.id === id
+			? {ok: true, session: {...session, pinned: stored.pinned}}
+			: {ok: false, reason: 'missing'};
 	sessionManager.loadSession = async id =>
 		stored?.id === id ? {...session, pinned: stored.pinned} : null;
 	return () => Object.assign(sessionManager, original);

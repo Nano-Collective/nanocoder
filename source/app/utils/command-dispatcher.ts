@@ -110,6 +110,7 @@ function createCommandContext(
 		onceThreshold,
 		addToChatQueue: options.onAddToChatQueue,
 		setLiveComponent: options.setLiveComponent,
+		setBtwPanel: options.setBtwPanel,
 		setLiveComponentCapturesInput: options.setLiveComponentCapturesInput,
 		setIsToolExecuting: options.setIsToolExecuting,
 		clearMessages: options.onClearMessages,
@@ -130,8 +131,15 @@ function createCommandContext(
 		setSessionPinned: options.onSetSessionPinned,
 		switchModel: options.onSwitchModel,
 		switchMode: options.onSwitchMode,
-		submitChatMessage: (message, displayValue) =>
-			options.onHandleChatMessage(message, displayValue),
+		onApiCallComplete: options.onApiCallComplete,
+		submitChatMessage: (message, displayValue, submission) =>
+			options.onHandleChatMessage(
+				message,
+				displayValue,
+				submission?.images,
+				undefined,
+				submission?.replaceFrom,
+			),
 	};
 }
 
