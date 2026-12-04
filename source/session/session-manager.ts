@@ -16,6 +16,7 @@ import {
 import type {Message} from '@/types/core';
 import {atomicWriteFile, renameWithRetry} from '@/utils/fs/atomic-write';
 import {withExclusiveLock} from '@/utils/fs/exclusive-file-lock';
+import {normalizeForCompare} from '@/utils/fs/path-validation';
 
 export interface Session {
 	id: string;
@@ -429,9 +430,11 @@ export class SessionManager {
 	}): Promise<SessionMetadata[]> {
 		const sessions = await this.readIndex();
 		if (options?.workingDirectory) {
-			const normalized = path.normalize(options.workingDirectory);
+			const normalized = normalizeForCompare(options.workingDirectory);
 			return sessions.filter(
-				s => path.normalize(s.workingDirectory) === normalized,
+				s =>
+					s.workingDirectory !== '' &&
+					normalizeForCompare(s.workingDirectory) === normalized,
 			);
 		}
 		return sessions;
