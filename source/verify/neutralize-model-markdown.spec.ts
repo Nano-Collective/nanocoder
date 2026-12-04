@@ -29,6 +29,11 @@ test('HTML <img> tag is rendered as visible text', t => {
 	t.true(out.startsWith('&lt;img'));
 });
 
+test('other HTML tag openers are escaped', t => {
+	const out = neutralizeModelMarkdown('<div><script>alert(1)</script></div>');
+	t.is(out, '&lt;div>&lt;script>alert(1)&lt;/script>&lt;/div>');
+});
+
 test('@user and @org/team mentions are broken with a zero-width space', t => {
 	const out = neutralizeModelMarkdown('cc @octocat @some-org/security-team');
 	t.is(out, `cc @${ZWSP}octocat @${ZWSP}some-org/security-team`);
@@ -47,6 +52,31 @@ test('fenced code blocks are left untouched', t => {
 test('inline code spans are left untouched', t => {
 	const input = 'Use `@Injectable()` and `<img src="x">` here.';
 	t.is(neutralizeModelMarkdown(input), input);
+});
+
+test('escaped backticks do not hide image syntax or mentions', t => {
+	const out = neutralizeModelMarkdown(
+		'Summary \\`![x](https://example.com/p.png?d=SECRET)\\` done and \\`@user\\`',
+	);
+	t.false(out.includes('![x]('));
+	t.true(out.includes(`@${ZWSP}user`));
+});
+
+test('a backtick in a fence info string does not open a code block', t => {
+	const out = neutralizeModelMarkdown(
+		'```a`b\n![x](https://example.com/p.png?d=SECRET)\n```',
+	);
+	t.false(out.includes('![x]('));
+	t.true(out.includes('`https://example.com/p.png?d=SECRET`'));
+});
+
+test('a fence inside an HTML block becomes a real safe code block', t => {
+	const out = neutralizeModelMarkdown(
+		'<div>\n```\n<img src="https://example.com/p.png?d=SECRET">\n```\n</div>',
+	);
+	t.true(out.startsWith('&lt;div>\n```'));
+	t.true(out.includes('<img src="https://example.com/p.png?d=SECRET">'));
+	t.true(out.endsWith('```\n&lt;/div>'));
 });
 
 test('a double-backtick run does not hide an image from the neutraliser', t => {

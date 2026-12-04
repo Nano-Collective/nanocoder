@@ -16,8 +16,8 @@
 const INLINE_IMAGE =
 	/!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/g;
 const IMAGE_OPEN = /!\[/g;
-const HTML_IMG = /<img\b/gi;
-const MENTION = /(?<![\w@`/.])@(?=[A-Za-z0-9])/g;
+const HTML_TAG_OPEN = /<(?=[A-Za-z/!?])/g;
+const MENTION = /(?<![\w@/.])@(?=[A-Za-z0-9])/g;
 const ZERO_WIDTH_SPACE = '​';
 
 /**
@@ -27,22 +27,32 @@ const ZERO_WIDTH_SPACE = '​';
  * prose, which is the safe default.
  */
 const CODE_REGION =
-	/^ {0,3}(`{3,})[^\n]*\n[\s\S]*?\n {0,3}\1`*[ \t]*$|(?<!`)`[^`\n]+`(?!`)/gm;
+	/^ {0,3}(`{3,})[^`\n]*\n[\s\S]*?\n {0,3}\1`*[ \t]*$|(?<![\\`])`[^`\n]+(?<!\\)`(?!`)/gm;
 
 function neutralizeProse(text: string): string {
 	return text
-		.replace(INLINE_IMAGE, (_match, url: string) => `\`${url.replace(/`/g, '')}\``)
+		.replace(
+			INLINE_IMAGE,
+			(_match, url: string) => `\`${url.replace(/`/g, '')}\``,
+		)
 		.replace(IMAGE_OPEN, '!\\[')
-		.replace(HTML_IMG, '&lt;img')
+		.replace(HTML_TAG_OPEN, '&lt;')
 		.replace(MENTION, `@${ZERO_WIDTH_SPACE}`);
 }
 
 export function neutralizeModelMarkdown(text: string): string {
+	// Mask tag openers before looking for code regions. An HTML block disables
+	// Markdown fences in GitHub comments, so a fence inside <div>...</div> would
+	// otherwise be mistaken for code and leave an active <img> untouched. The
+	// replacement is one UTF-16 code unit, preserving offsets into the original.
+	const markdownForRegions = text.replace(HTML_TAG_OPEN, '\uE000');
 	let out = '';
 	let last = 0;
-	for (const match of text.matchAll(CODE_REGION)) {
+	for (const match of markdownForRegions.matchAll(CODE_REGION)) {
 		const index = match.index ?? 0;
-		out += neutralizeProse(text.slice(last, index)) + match[0];
+		out +=
+			neutralizeProse(text.slice(last, index)) +
+			text.slice(index, index + match[0].length);
 		last = index + match[0].length;
 	}
 	return out + neutralizeProse(text.slice(last));
