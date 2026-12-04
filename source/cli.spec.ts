@@ -594,6 +594,7 @@ test('KNOWN_RUN_FLAGS covers every long flag the CLI documents', t => {
 				'--version',
 				'--help',
 				'--acp',
+				'--wait-for-trust',
 				'--continue',
 				'--resume',
 				// `nanocoder init` flags.

@@ -380,7 +380,10 @@ Options:
   --output-format     Specify stdout format ('text' or 'json'). Synonym for --json.
   --acp               Run as an ACP (Agent Client Protocol) server for editor integration.
                       Communicates via JSON-RPC over stdin/stdout. Refuses an untrusted
-                      directory unless --trust-directory is passed.
+                      directory (exit code 3) unless --trust-directory is passed.
+  --wait-for-trust    With --acp, keep running in an untrusted directory instead of exiting.
+                      Loads nothing from it until it is trusted; sessions are refused
+                      with a trust-required error (-32003) until then.
   -c, --continue      Resume the most recent session for the current directory, silently.
                       Starts a fresh session if none exists.
   -r, --resume [id]   Resume a session by id or 1-based list index (e.g. "last", "2",
@@ -1095,6 +1098,12 @@ async function main(): Promise<void> {
 		process.exit(1);
 	}
 
+	const waitForTrust = args.includes('--wait-for-trust');
+	if (waitForTrust && !acpMode) {
+		console.error('Error: --wait-for-trust only applies with --acp.');
+		process.exit(1);
+	}
+
 	// Handle codex/copilot login from CLI (no App)
 	if (args[0] === 'codex' && args[1] === 'login') {
 		const providerName = args[2]?.trim() || 'ChatGPT';
@@ -1147,7 +1156,8 @@ async function main(): Promise<void> {
 			process.exit(1);
 		}
 	} else if (acpMode) {
-		await loadProjectEnv();
+		// Waiting for trust, the server loads the `.env` itself once it is trusted.
+		if (!waitForTrust) await loadProjectEnv();
 		const {runAcpServer} = await import('@/acp/acp-server');
 		await runAcpServer({
 			cliProvider,
@@ -1155,6 +1165,7 @@ async function main(): Promise<void> {
 			appVersion: version,
 			trustDirectory: trustDirectoryRequested,
 			mode: cliMode ?? profileMode,
+			waitForTrust,
 		});
 	} else if (reviewHeadless && reviewPrompt) {
 		await loadProjectEnv();
