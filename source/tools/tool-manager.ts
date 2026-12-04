@@ -760,10 +760,13 @@ export class ToolManager {
 		disabledTools?: readonly string[],
 		model?: string,
 	): string[] {
-		return this.applyDisabledTools(
-			this.profileToolNames(tuneConfig, model),
-			disabledTools,
-		);
+		let names = this.profileToolNames(tuneConfig, model);
+		// Plan mode permits write_plan even under a slim profile, so it has to be
+		// offered too, or plan mode could never save a plan.
+		if (this.registry.hasTool('write_plan') && !names.includes('write_plan')) {
+			names = [...names, 'write_plan'];
+		}
+		return this.applyDisabledTools(names, disabledTools);
 	}
 
 	/** Visible tool names narrowed to the active tune profile. */

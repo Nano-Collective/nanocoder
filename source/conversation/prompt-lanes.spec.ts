@@ -265,6 +265,15 @@ test('getOfferedToolNames still honours the profile and the disable list', t => 
 
 	const offered = manager.getOfferedToolNames(minimal, [], undefined);
 	t.true(offered.includes('read_file'));
+	const offeredSet = new Set(offered);
+	for (const mode of MODES) {
+		const permitted = manager.getAvailableToolNames(minimal, mode, []);
+		t.deepEqual(
+			permitted.filter(name => !offeredSet.has(name)),
+			[],
+			`${mode} permits tools the minimal profile never offers`,
+		);
+	}
 	t.false(offered.includes('fetch_url'), 'the minimal profile still applies');
 
 	t.false(
