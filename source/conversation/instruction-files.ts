@@ -15,15 +15,14 @@
  * targets — a link into a gitignored `.env` must not enter the prompt — while a
  * regular file at the candidate path is accepted even when the project
  * gitignores it: ignoring a personal AGENTS.md is a normal setup. Contents are
- * capped at the tool-output limit with an instruction-specific marker. A
- * rejected candidate or a capped file produces one warning naming the file
- * and why, so a change in behaviour is never silent.
+ * expanded (`@path` imports), then capped at {@link MAX_INSTRUCTION_FILE_CHARS}
+ * by keeping the head with an instruction-specific marker. A rejected
+ * candidate, a capped file, or a broken import produces a warning naming the
+ * file and why, so a change in behaviour is never silent.
  */
 import {lstatSync, readFileSync, realpathSync, statSync} from 'node:fs';
 import {isAbsolute, relative, resolve, sep} from 'node:path';
 import {getAppConfig} from '@/config/index';
-import {MAX_TOOL_RESULT_CHARS} from '@/constants';
-import {truncateToolResult} from '@/tools/runtime/truncate-tool-result';
 import {isNanoProfile} from '@/tools/tool-profiles';
 import {
 	DEFAULT_INSTRUCTION_FILES,
@@ -33,8 +32,12 @@ import {
 import {loadGitignore} from '@/utils/fs/gitignore-loader';
 import {isPathInside} from '@/utils/fs/path-validation';
 import {notifyWarning} from '@/utils/message-queue-core';
+import {expandAgentsMdImports} from './agents-md-imports.js';
 
 export {DEFAULT_INSTRUCTION_FILES};
+
+/** Head-only cap for project instruction files, aligned with #2024. */
+export const MAX_INSTRUCTION_FILE_CHARS = 32_000;
 
 export interface ProjectInstructionFile {
 	/** Filename from the configured list, e.g. `CLAUDE.md`. */
@@ -45,6 +48,14 @@ export interface ProjectInstructionFile {
 
 export interface ProjectInstructionFileContent extends ProjectInstructionFile {
 	content: string;
+}
+
+function truncateInstructionFile(content: string, maxChars: number): string {
+	if (content.length <= maxChars) return content;
+	const marker = `\n\n[Instruction file truncated: ${content.length.toLocaleString()} characters total; content after this point was omitted to fit the ${maxChars.toLocaleString()} character limit.]\n`;
+	const budget = maxChars - marker.length;
+	if (budget <= 0) return marker.slice(0, maxChars);
+	return content.slice(0, budget) + marker;
 }
 
 /**
@@ -144,12 +155,19 @@ export function loadProjectInstructionFile(
 
 		try {
 			const raw = readFileSync(candidate.path, 'utf-8');
-			const marker = `\n... [Instruction file truncated: ${raw.length.toLocaleString()} characters total; the middle was omitted] ...\n`;
-			const content = truncateToolResult(raw, MAX_TOOL_RESULT_CHARS, marker);
-			if (content !== raw) {
+			const {content: expanded, warnings} = expandAgentsMdImports(raw, {
+				filePath: candidate.path,
+				projectRoot: root,
+			});
+			reportImportWarnings(root, warnings);
+			const content = truncateInstructionFile(
+				expanded,
+				MAX_INSTRUCTION_FILE_CHARS,
+			);
+			if (content !== expanded) {
 				reportWarning(
 					root,
-					`${name} was truncated at ${MAX_TOOL_RESULT_CHARS.toLocaleString()} characters (the middle was omitted)`,
+					`${name} was truncated at ${MAX_INSTRUCTION_FILE_CHARS.toLocaleString()} characters (content after this point was omitted)`,
 				);
 			}
 			return {name, path: candidate.path, content};
@@ -281,10 +299,20 @@ function toPosix(path: string): string {
 // file; warn once per root and message so the user sees a problem without the
 // terminal filling up with duplicates.
 const reportedInstructionWarnings = new Set<string>();
+const reportedImportWarnings = new Set<string>();
 
 function reportWarning(root: string, message: string): void {
 	const key = `${root}\0${message}`;
 	if (reportedInstructionWarnings.has(key)) return;
 	reportedInstructionWarnings.add(key);
 	notifyWarning(message, true, {source: 'project-instruction-files'});
+}
+
+function reportImportWarnings(root: string, warnings: string[]): void {
+	for (const warning of warnings) {
+		const key = `${root}\0${warning}`;
+		if (reportedImportWarnings.has(key)) continue;
+		reportedImportWarnings.add(key);
+		notifyWarning(warning, true, {source: 'agents-md-imports'});
+	}
 }

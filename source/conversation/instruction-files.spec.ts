@@ -8,7 +8,6 @@ import {
 } from 'fs';
 import {tmpdir} from 'os';
 import {dirname, join} from 'path';
-import {MAX_TOOL_RESULT_CHARS} from '@/constants';
 import {
 	createSessionContext,
 	runInSessionContext,
@@ -21,6 +20,7 @@ import {
 	findProjectInstructionFile,
 	getInstructionFileNames,
 	loadProjectInstructionFile,
+	MAX_INSTRUCTION_FILE_CHARS,
 	shouldIncludeProjectInstructions,
 } from './instruction-files';
 
@@ -54,9 +54,13 @@ function withWarnings<T>(run: (warnings: string[]) => T): T {
 }
 
 /** Windows needs Developer Mode or elevation to create symlinks. */
-function trySymlink(target: string, link: string): boolean {
+function trySymlink(
+	target: string,
+	link: string,
+	type: 'file' | 'dir' = 'file',
+): boolean {
 	try {
-		symlinkSync(target, link, 'file');
+		symlinkSync(target, link, type);
 		return true;
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === 'EPERM') return false;
@@ -286,23 +290,88 @@ test('loadProjectInstructionFile - refuses an in-project symlink to an outside f
 	}
 });
 
-test('loadProjectInstructionFile - caps oversized files with an instruction-specific marker and warning', t => {
+test('loadProjectInstructionFile - refuses a candidate under a symlinked parent directory', t => {
+	const root = mkdtempSync(join(tmpdir(), 'nc-instruction-link-parent-'));
+	const outside = mkdtempSync(join(tmpdir(), 'nc-instruction-link-parent-out-'));
+	try {
+		mkdirSync(join(outside, 'sub'), {recursive: true});
+		writeFileSync(join(outside, 'sub', 'CLAUDE.md'), 'OUTSIDE SECRET');
+		writeFileSync(join(root, 'GEMINI.md'), 'GEMINI RULES');
+		if (!trySymlink(join(outside, 'sub'), join(root, 'sub'), 'dir')) {
+			t.pass('symlink creation is not permitted on this host');
+			return;
+		}
+
+		withConfiguredFiles(['sub/CLAUDE.md', 'GEMINI.md'], () => {
+			withWarnings(warnings => {
+				t.is(findProjectInstructionFile(root)?.name, 'GEMINI.md');
+				t.is(loadProjectInstructionFile(root)?.content, 'GEMINI RULES');
+				t.true(
+					warnings.some(
+						warning =>
+							warning.includes('sub/CLAUDE.md') ||
+							warning.includes('CLAUDE.md'),
+					),
+				);
+			});
+		});
+	} finally {
+		rmSync(root, {recursive: true, force: true});
+		rmSync(outside, {recursive: true, force: true});
+	}
+});
+
+test('loadProjectInstructionFile - caps oversized files by keeping the head with an instruction-specific marker and warning', t => {
+	const head = 'HEAD-START\n' + '# Rules\n'.repeat(100);
+	const tail = '\nTAIL-END';
+	const content =
+		head + 'x'.repeat(MAX_INSTRUCTION_FILE_CHARS - head.length + 1_000) + tail;
+
+	withProject({'AGENTS.md': content}, root => {
+		withWarnings(warnings => {
+			const file = loadProjectInstructionFile(root);
+			t.truthy(file);
+			t.true((file?.content.length ?? 0) <= MAX_INSTRUCTION_FILE_CHARS);
+			t.true(file?.content.startsWith('HEAD-START\n') ?? false);
+			t.false(file?.content.includes('TAIL-END') ?? true);
+			t.regex(file?.content ?? '', /Instruction file truncated/);
+			t.notRegex(file?.content ?? '', /Output truncated/);
+			// Rebuilding the prompt must not add a second warning.
+			loadProjectInstructionFile(root);
+			t.is(
+				warnings.filter(warning => warning.includes('AGENTS.md')).length,
+				1,
+			);
+			t.regex(warnings[0] ?? '', /AGENTS\.md was truncated/);
+			t.regex(warnings[0] ?? '', /content after this point was omitted/);
+		});
+	});
+});
+
+test('loadProjectInstructionFile - expands imports before applying the head-only cap', t => {
+	const imported = 'IMPORTED-CONTENT\n' + 'y'.repeat(500);
+	const tail = '\nTAIL-AFTER-CAP';
+	const content =
+		'@extra.md\n' +
+		'x'.repeat(MAX_INSTRUCTION_FILE_CHARS) +
+		tail;
+
 	withProject(
-		{'AGENTS.md': 'x'.repeat(MAX_TOOL_RESULT_CHARS + 1_000)},
+		{
+			'AGENTS.md': content,
+			'extra.md': imported,
+		},
 		root => {
 			withWarnings(warnings => {
 				const file = loadProjectInstructionFile(root);
 				t.truthy(file);
-				t.true((file?.content.length ?? 0) <= MAX_TOOL_RESULT_CHARS);
-				t.regex(file?.content ?? '', /Instruction file truncated/);
-				t.notRegex(file?.content ?? '', /Output truncated/);
-				// Rebuilding the prompt must not add a second warning.
-				loadProjectInstructionFile(root);
-				t.is(
-					warnings.filter(warning => warning.includes('AGENTS.md')).length,
-					1,
+				t.true((file?.content.length ?? 0) <= MAX_INSTRUCTION_FILE_CHARS);
+				t.true(file?.content.includes('IMPORTED-CONTENT') ?? false);
+				t.false(file?.content.includes('@extra.md') ?? true);
+				t.false(file?.content.includes('TAIL-AFTER-CAP') ?? true);
+				t.true(
+					warnings.some(warning => warning.includes('AGENTS.md was truncated')),
 				);
-				t.regex(warnings[0] ?? '', /AGENTS\.md was truncated/);
 			});
 		},
 	);

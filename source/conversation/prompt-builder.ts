@@ -13,8 +13,6 @@ import type {SystemPromptConfig, TuneConfig} from '@/types/config';
 import {TUNE_DEFAULTS} from '@/types/config';
 import type {DevelopmentMode} from '@/types/core';
 import {getLogger} from '@/utils/logging';
-import {notifyWarning} from '@/utils/message-queue-core';
-import {expandAgentsMdImports} from './agents-md-imports.js';
 import {getGitContextSection} from './git-context';
 import {
 	loadProjectInstructionFile,
@@ -123,36 +121,13 @@ Current Working Directory: ${getProjectRoot()}
 Current Date: ${dateStr}`;
 }
 
-// Import warnings already shown, so a broken `@path` is reported once instead
-// of on every prompt rebuild.
-const reportedImportWarnings = new Set<string>();
-
 // The project root is the launch directory everywhere except inside an ACP
 // session's scope, where it is the `cwd` the client named for the session.
 function appendProjectInstructions(prompt: string): string {
 	const projectRoot = getProjectRoot();
 	const file = loadProjectInstructionFile(projectRoot);
 	if (!file) return prompt;
-
-	// `@path` lines are inlined for every instruction file, including the
-	// fallbacks: the model never receives a reference it cannot open by itself.
-	const {content, warnings} = expandAgentsMdImports(file.content, {
-		filePath: file.path,
-		projectRoot,
-	});
-	reportImportWarnings(warnings, projectRoot);
-	return `${prompt}\n\nAdditional Context...\n\n${content}`;
-}
-
-function reportImportWarnings(warnings: string[], projectRoot: string): void {
-	for (const warning of warnings) {
-		// Keyed by project too: another folder with a broken import of its own
-		// deserves its own warning.
-		const key = `${projectRoot}\0${warning}`;
-		if (reportedImportWarnings.has(key)) continue;
-		reportedImportWarnings.add(key);
-		notifyWarning(warning, true, {source: 'agents-md-imports'});
-	}
+	return `${prompt}\n\nAdditional Context...\n\n${file.content}`;
 }
 
 // Search/discovery tools that justify a "prefer native over bash" instruction
