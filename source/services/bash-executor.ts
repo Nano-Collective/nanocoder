@@ -466,7 +466,10 @@ export class BashExecutor extends EventEmitter {
 						.replace(/^\uFEFF/, '');
 					// A garbled or since-deleted path must never move the session
 					// cwd: file tools resolve relative paths against it as-is.
-					if (captured && isDirectory(captured)) {
+					// A background job finishes at an arbitrary later point, so
+					// applying its cwd then would move the session under whatever
+					// ran after the job started.
+					if (captured && isDirectory(captured) && !background) {
 						// Concurrent bash runs race here; last close wins, which is
 						// fine since the session cwd is one shared value either way.
 						setSessionCwd(captured);
