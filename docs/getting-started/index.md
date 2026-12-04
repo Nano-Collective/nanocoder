@@ -24,6 +24,12 @@ Welcome to Nanocoder! This section covers everything you need to install, config
 
 3. **Configure** a provider when prompted, or run `/settings providers` for the interactive wizard.
 
+### First-run provider detection
+
+On the first interactive setup, Nanocoder checks for local model servers on loopback ports 11434, 1234, and 8080. It also checks whether `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or `GROQ_API_KEY` is set in the launch environment.
+
+Apply the detected providers to your user config or the current project, or choose **Configure manually**. First-run setup filters out known embedding and reranking models and skips local servers with no models left. Hosted providers use the template's default models. Setup detects API keys by their environment variables and saves references to those variables. The keys are unverified, so keep valid values in the environment when you launch Nanocoder.
+
 ## CLI Options
 
 Nanocoder supports standard CLI arguments for quick information and help:
@@ -74,6 +80,8 @@ nanocoder -h
 | `skills add <target>` | | Install a skill bundle from an index name, `owner/repo`, a git URL or a local path. Flags: `--ref`, `--subdir`, `--global`, `--force`, `--yes`, `--index` |
 | `trust --status [--json]` | | Show whether this folder is trusted (`trusted`, `not-trusted`, `changed` or `needs-re-approval`), what it will run, and its fingerprint. Runs nothing from the folder |
 | `trust --grant <fingerprint>` | | Trust this folder only if its fingerprint still matches `<fingerprint>` |
+| `trust --revoke [<path>]` | | Remove the saved trust for this folder, or for `<path>` (which can be a folder that no longer exists), so it is asked about again |
+| `trust --list [--json]` | | List the folders that have saved trust |
 | `verify --pr <n> [--post-review]` | | Headless, read-only review of a GitHub PR: runs the `verify-pr-review` subagent plus a semgrep pass and prints the review, or posts it as a PR comment with `--post-review`. Also accepts `--provider`, `--model` and `--trust-directory`. Refuses an untrusted directory. See [Verify](../features/verify.md) |
 | `storage [--format json]` | | Read-only inspector for saved sessions, artifacts and checkpoint data. Interactive by default; `--format json` prints a report without a TTY. See [Storage Diagnostics](../features/storage-diagnostics.md) |
 | `config <list\|show [key]\|diff>` | | Inspect the resolved configuration and where each value came from. Add `--json` for machine output |
@@ -265,7 +273,7 @@ In CI/CD or scripted contexts there's no one to confirm, so non-interactive runs
   ```
 
 - **`NANOCODER_TRUST_DIRECTORY=1`** trusts the folder and saves it to `trustedDirectories`, so later runs no longer need it. It is honoured by the interactive TUI, `run` (including `--plain`), headless `nanocoder review`, `nanocoder daemon start`, `nanocoder verify` and `--acp`. Set it in your shell: a project `.env` cannot set it.
-- **`nanocoder trust`** checks or grants trust without starting anything from the folder. `nanocoder trust --status` (add `--json` for machine output) prints the status (`trusted`, `not-trusted`, `changed` or `needs-re-approval`), what the folder will run, and its fingerprint. After reviewing that, `nanocoder trust --grant <fingerprint>` saves trust, and fails if the folder changed since the fingerprint was taken.
+- **`nanocoder trust`** checks, grants or removes trust without starting anything from the folder. `nanocoder trust --status` (add `--json` for machine output) prints the status (`trusted`, `not-trusted`, `changed` or `needs-re-approval`), what the folder will run, and its fingerprint. After reviewing that, `nanocoder trust --grant <fingerprint>` saves trust, and fails if the folder changed since the fingerprint was taken. `nanocoder trust --list` (add `--json` for machine output) shows the folders with saved trust, and `nanocoder trust --revoke` removes this folder's entry so it is asked about again. Give `--revoke` a path to remove the entry for another folder, including one that no longer exists.
 
 ## Next Steps
 

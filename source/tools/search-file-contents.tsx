@@ -123,6 +123,7 @@ const executeSearchFileContents = async (
 				undefined,
 				undefined,
 				getNestedWorkingRoots(root),
+				getContainingWorkingRoot(root),
 			);
 			truncated ||= result.truncated;
 			for (const match of result.matches) {

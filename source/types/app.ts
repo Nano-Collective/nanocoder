@@ -35,12 +35,18 @@ export interface MessageSubmissionOptions {
 	) => void;
 	onEnterSessionSelectorMode?: (showAll?: boolean) => void;
 	onResumeSession?: (session: Session) => void | Promise<void>;
+	onDeleteSession?: (sessionId: string) => void | Promise<void>;
+	onSetSessionPinned?: (
+		sessionId: string,
+		pinned: boolean,
+	) => void | Promise<void>;
 	onShowStatus: () => void;
 	onHandleChatMessage: (
 		message: string,
 		displayValue?: string,
 		images?: ImageAttachment[],
 		historyMessages?: Message[],
+		replaceFrom?: number,
 	) => Promise<void>;
 	onSwitchModel?: (provider: string, model: string) => Promise<boolean>;
 	onSwitchMode?: (mode: DevelopmentMode) => void;
