@@ -7,7 +7,7 @@ import {
 } from 'ai';
 import React from 'react';
 import type {ToolManager} from '@/tools/tool-manager';
-import type {AIProviderConfig} from '@/types/config';
+import type {AIProviderConfig, ModelPricingConfig} from '@/types/config';
 import type {ResponseUsage} from '@/types/usage';
 
 export {asSchema, jsonSchema, tool};
@@ -40,6 +40,8 @@ export interface Message {
 	images?: ImageAttachment[];
 	durationMs?: number;
 	outcome?: 'completed' | 'cancelled' | 'failed';
+	/** A harness-authored user-role message that still goes to the model. */
+	synthetic?: boolean;
 	/**
 	 * Harness-authored chrome: rendered in chat and persisted with session
 	 * history, but filtered out of the provider payload (see
@@ -258,6 +260,8 @@ export interface ApiCallRecord {
 	cacheWriteTokens?: number;
 	/** Provider base URL at call time; a local one (Ollama, LM Studio) is never priced. */
 	baseURL?: string;
+	/** Configured per-model rates captured at call time for accurate session totals. */
+	pricingOverride?: ModelPricingConfig;
 	timestamp: number;
 }
 

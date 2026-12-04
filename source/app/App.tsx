@@ -3,6 +3,7 @@ import Spinner from 'ink-spinner';
 import React, {useMemo} from 'react';
 import {createStaticComponents} from '@/app/components/app-container';
 import {NonInteractiveShell} from '@/app/components/non-interactive-shell';
+import {shouldDetachSubagentForPrompt} from '@/app/helpers';
 import {useAppLogging} from '@/app/hooks/useAppLogging';
 import {useGlobalHandlerQueues} from '@/app/hooks/useGlobalHandlerQueues';
 import {
@@ -165,16 +166,21 @@ export default function App({
 	// through <Static> (append-only, permanent scrollback), so switching
 	// views needs the same treatment as /clear: wipe the real terminal, then
 	// let the remounted <Static> (keyed by agentId / conversationId) reprint.
-	const changeAttachedAgent = (nextAgentId: string | null) => {
-		if (attachedAgentIdRef.current === nextAgentId) {
-			return;
-		}
-		attachedAgentIdRef.current = nextAgentId;
-		if (!altScreenActive && process.stdout.isTTY) {
-			process.stdout.write('\x1B[2J\x1B[3J\x1B[H');
-		}
-		appState.setAttachedAgentId(nextAgentId);
-	};
+	const changeAttachedAgent = React.useCallback(
+		(nextAgentId: string | null) => {
+			if (attachedAgentIdRef.current === nextAgentId) {
+				return;
+			}
+			attachedAgentIdRef.current = nextAgentId;
+			if (!altScreenActive && process.stdout.isTTY) {
+				process.stdout.write('\x1B[2J\x1B[3J\x1B[H');
+			}
+			appState.setAttachedAgentId(nextAgentId);
+		},
+		[altScreenActive, appState.setAttachedAgentId],
+	);
+
+	const hasPendingPromptRef = React.useRef(false);
 
 	// Ink's built-in exitOnCtrlC is disabled (cli.tsx) so Ctrl+C can run
 	// the same graceful path as /exit instead of abandoning the last frame.
@@ -193,6 +199,9 @@ export default function App({
 			handleExit();
 		}
 		if (key.ctrl && input === 's') {
+			if (hasPendingPromptRef.current) {
+				return;
+			}
 			const progresses = Array.from(getAllSubagentProgress().entries());
 			const runningAgents = progresses
 				.filter(([_, p]) => p.status !== 'complete' && p.status !== 'error')
@@ -282,6 +291,22 @@ export default function App({
 		setPendingQuestion: appState.setPendingQuestion,
 		setIsQuestionMode: appState.setIsQuestionMode,
 	});
+
+	// Detach from SubagentView whenever an approval, confirmation, or question
+	// prompt becomes pending: those prompts render inside InteractiveApp, which
+	// is unmounted while attached.
+	const hasPendingPrompt = shouldDetachSubagentForPrompt({
+		pendingSubagentApproval,
+		pendingToolConfirmation,
+		isQuestionMode: appState.isQuestionMode,
+		pendingVoiceInstall,
+	});
+	hasPendingPromptRef.current = hasPendingPrompt;
+	React.useEffect(() => {
+		if (appState.attachedAgentId !== null && hasPendingPrompt) {
+			changeAttachedAgent(null);
+		}
+	}, [appState.attachedAgentId, hasPendingPrompt, changeAttachedAgent]);
 
 	// Auto-commit writes its commit messages with the session's current client.
 	// Synced here rather than at each setClient call so /model, /provider and

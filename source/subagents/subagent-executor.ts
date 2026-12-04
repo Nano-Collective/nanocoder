@@ -864,7 +864,8 @@ export class SubagentExecutor {
 				}),
 				onModelResponse: response => {
 					if (onApiCallComplete && hasReportedUsage(response.usage)) {
-						const {baseURL} = client.getProviderConfig().config;
+						const providerConfig = client.getProviderConfig();
+						const {baseURL} = providerConfig.config;
 						onApiCallComplete({
 							provider,
 							model,
@@ -878,6 +879,7 @@ export class SubagentExecutor {
 								cacheWriteTokens: response.usage.cacheWriteTokens,
 							}),
 							...(baseURL !== undefined && {baseURL}),
+							pricingOverride: providerConfig.pricing?.[model],
 							timestamp: Date.now(),
 						});
 					}

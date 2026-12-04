@@ -129,8 +129,14 @@ function createCommandContext(
 		switchModel: options.onSwitchModel,
 		switchMode: options.onSwitchMode,
 		onApiCallComplete: options.onApiCallComplete,
-		submitChatMessage: (message, displayValue) =>
-			options.onHandleChatMessage(message, displayValue),
+		submitChatMessage: (message, displayValue, submission) =>
+			options.onHandleChatMessage(
+				message,
+				displayValue,
+				submission?.images,
+				undefined,
+				submission?.replaceFrom,
+			),
 	};
 }
 

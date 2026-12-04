@@ -1,5 +1,5 @@
 import {spawn} from 'node:child_process';
-import type {Dirent} from 'node:fs';
+import {type Dirent, existsSync, realpathSync} from 'node:fs';
 import {lstat, readdir} from 'node:fs/promises';
 import path from 'node:path';
 import ignore from 'ignore';
@@ -141,6 +141,107 @@ function defaultIgnoreGlobs(
 function nanocoderIgnoreFileArgs(cwd: string): string[] {
 	const ignoreFile = findNanocoderIgnoreFile(cwd);
 	return ignoreFile ? ['--ignore-file', ignoreFile] : [];
+}
+
+interface SearchIgnore {
+	/** Directory the rules in `ig` are relative to: the project root. */
+	root: string;
+	ig: ReturnType<typeof loadGitignore>;
+}
+
+/**
+ * Ignore rules for a search run from `cwd`, loaded from the project root.
+ *
+ * After a bash `cd` into a subdirectory the session cwd is no longer the
+ * project root, but the root's .gitignore and .nanocoderignore still apply
+ * there, as they do for git and list_directory. The .gitignore of every
+ * directory from the root down to `cwd` is layered in, top down. Falls back
+ * to `cwd` itself when it is not inside `ignoreRoot`.
+ */
+async function loadSearchIgnore(
+	cwd: string,
+	ignoreRoot: string = cwd,
+): Promise<SearchIgnore> {
+	const root = ancestorRoot(cwd, ignoreRoot) ?? cwd;
+	const ig = loadGitignore(root);
+	if (root !== cwd) {
+		const segments = path.relative(root, cwd).split(/[/\\]/).filter(Boolean);
+		for (let depth = 1; depth <= segments.length; depth++) {
+			const ancestor = segments.slice(0, depth);
+			await addNestedGitignore(
+				ig,
+				path.join(root, ...ancestor),
+				ancestor.join('/'),
+			);
+		}
+	}
+	return {root, ig};
+}
+
+/**
+ * `ignoreRoot` as an ancestor of `cwd` in `cwd`'s own spelling, or undefined
+ * when `cwd` is not inside it. The two can name the same directory through
+ * different symlinks (`/var` and `/private/var` on macOS).
+ */
+function ancestorRoot(cwd: string, ignoreRoot: string): string | undefined {
+	const isInside = (relativePath: string) =>
+		!path.isAbsolute(relativePath) && relativePath.split(/[/\\]/)[0] !== '..';
+	if (isInside(path.relative(ignoreRoot, cwd))) {
+		return ignoreRoot;
+	}
+	try {
+		const realCwd = realpathSync(cwd);
+		const realRoot = realpathSync(ignoreRoot);
+		return isInside(path.relative(realRoot, realCwd))
+			? path.resolve(cwd, path.relative(realCwd, realRoot))
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Whether `absolutePath` is ignored. A path outside the rules' root is never
+ * ignored: `ignore` throws on a `../` path instead of answering.
+ */
+function isIgnoredPath(
+	ig: ReturnType<typeof loadGitignore>,
+	root: string,
+	absolutePath: string,
+	isDirectory = false,
+): boolean {
+	const relativePath = normalizePathForMatch(path.relative(root, absolutePath));
+	if (
+		!relativePath ||
+		path.isAbsolute(relativePath) ||
+		relativePath === '..' ||
+		relativePath.startsWith('../')
+	) {
+		return false;
+	}
+	return ig.ignores(isDirectory ? `${relativePath}/` : relativePath);
+}
+
+/**
+ * rg's --ignore-file arguments for a search rooted at `searchRoot`.
+ *
+ * With --no-ignore-parent rg never reads the project root's .gitignore once
+ * the search starts below the root, so it is passed explicitly to keep rg
+ * from walking (and spending the scan budget on) what it ignores. rg anchors
+ * --ignore-file patterns to its own working directory, so it must run from
+ * `root`: run from a subdirectory, `/artifacts` would also hide `sub/artifacts`.
+ */
+function rgIgnoreFileArgs(root: string, searchRoot: string): string[] {
+	const args: string[] = [];
+	const rootGitignore = path.join(root, '.gitignore');
+	if (
+		path.resolve(searchRoot) !== path.resolve(root) &&
+		existsSync(rootGitignore)
+	) {
+		args.push('--ignore-file', rootGitignore);
+	}
+	args.push(...nanocoderIgnoreFileArgs(root));
+	return args;
 }
 
 async function assertPathExists(candidatePath: string): Promise<void> {
@@ -333,13 +434,13 @@ async function walkEmptyDirectories(
 	rootPath: string,
 	seenDirs: Set<string>,
 	onEntry: (entry: ProjectEntry) => boolean | Promise<boolean>,
-	projectIgnore: ReturnType<typeof loadGitignore>,
+	searchIgnore: SearchIgnore,
 	signal?: AbortSignal,
 	maxDirsWalked: number = MAX_RAW_FILES_SCANNED,
 ): Promise<{truncated: boolean}> {
-	// Seeded from projectIgnore for correct rule order; nested .gitignore merges in with higher precedence, same as git.
+	// Seeded from the search's rules for correct rule order; nested .gitignore merges in with higher precedence, same as git.
 	const ig = ignore();
-	ig.add(projectIgnore);
+	ig.add(searchIgnore.ig);
 	let loggedDepthCap = false;
 	let dirsWalked = 0;
 	let hitDirCap = false;
@@ -370,10 +471,14 @@ async function walkEmptyDirectories(
 			return true;
 		}
 
-		const dirPrefix = normalizePathForMatch(path.relative(cwd, absolutePath));
-		// cwd's .gitignore is already in projectIgnore - re-reading it would duplicate and invert precedence
-		// (addNestedGitignore skips an empty prefix).
-		await addNestedGitignore(ig, absolutePath, dirPrefix);
+		// cwd's .gitignore (and every one above it) is already in searchIgnore -
+		// re-reading it would duplicate and invert precedence.
+		if (path.relative(cwd, absolutePath) !== '') {
+			const dirPrefix = normalizePathForMatch(
+				path.relative(searchIgnore.root, absolutePath),
+			);
+			await addNestedGitignore(ig, absolutePath, dirPrefix);
+		}
 
 		let children: Dirent[];
 		try {
@@ -393,7 +498,7 @@ async function walkEmptyDirectories(
 			);
 
 			// child is a directory; ignore needs a trailing slash to match directory-only patterns like "dist/".
-			if (ig.ignores(`${childRelativePath}/`)) {
+			if (isIgnoredPath(ig, searchIgnore.root, childAbsolutePath, true)) {
 				continue;
 			}
 
@@ -439,6 +544,11 @@ export interface WalkProjectEntriesOptions {
 	 * {@link emitEntrySync} throws if a JS caller slips one through anyway.
 	 */
 	sorted?: boolean;
+	/**
+	 * Project root whose ignore files apply when `cwd` is one of its
+	 * subdirectories. Defaults to `cwd`.
+	 */
+	ignoreRoot?: string;
 }
 
 /** `onEntry` shape accepted when entries stream in unsorted - no promises. */
@@ -468,7 +578,7 @@ async function walkUnsortedFileStream(
 	args: string[],
 	onEntry: ProjectEntryVisitor,
 	includeDirectories: boolean,
-	projectIgnore: ReturnType<typeof loadGitignore>,
+	searchIgnore: SearchIgnore,
 	signal: AbortSignal | undefined,
 	maxRawFilesScanned: number,
 ): Promise<{truncated: boolean}> {
@@ -484,7 +594,9 @@ async function walkUnsortedFileStream(
 		const relativeFile = normalizePathForMatch(path.relative(cwd, file));
 		// rg already pruned these via --ignore-file; kept as a backstop because
 		// its matcher and the `ignore` package are separate implementations.
-		if (projectIgnore.ignores(relativeFile)) {
+		if (
+			isIgnoredPath(searchIgnore.ig, searchIgnore.root, path.resolve(cwd, file))
+		) {
 			return false;
 		}
 
@@ -526,7 +638,7 @@ async function walkUnsortedFileStream(
 
 	const {hitMaxLines} = await runRipgrep(
 		args,
-		cwd,
+		searchIgnore.root,
 		DEFAULT_SEARCH_TIMEOUT_MS,
 		signal,
 		undefined,
@@ -545,7 +657,7 @@ async function walkUnsortedFileStream(
 			rootPath,
 			seenDirs,
 			onEntry,
-			projectIgnore,
+			searchIgnore,
 			signal,
 			maxRawFilesScanned,
 		));
@@ -585,12 +697,15 @@ export async function walkProjectEntries(
 		maxRawFilesScanned = MAX_RAW_FILES_SCANNED,
 		sorted = true,
 		excludedDirectories = [],
+		ignoreRoot,
 	} = options;
-	const rootPath = startPath ?? cwd;
+	// Absolute, because rg runs from the ignore root rather than `cwd`.
+	const rootPath = path.resolve(cwd, startPath ?? cwd);
 	await assertPathExists(rootPath);
-	const projectIgnore = loadGitignore(cwd);
+	const searchIgnore = await loadSearchIgnore(cwd, ignoreRoot);
+	const projectIgnore = searchIgnore.ig;
 	const exclusions = excludeDirectories(
-		cwd,
+		searchIgnore.root,
 		excludedDirectories,
 		projectIgnore,
 	);
@@ -602,7 +717,7 @@ export async function walkProjectEntries(
 		'--no-require-git',
 		'--no-config',
 		...(sorted ? ['--sort', 'path'] : []),
-		...nanocoderIgnoreFileArgs(cwd),
+		...rgIgnoreFileArgs(searchIgnore.root, rootPath),
 		...defaultIgnoreGlobs(projectIgnore),
 		...exclusions,
 		'--',
@@ -616,7 +731,7 @@ export async function walkProjectEntries(
 			args,
 			onEntry,
 			includeDirectories,
-			projectIgnore,
+			searchIgnore,
 			signal,
 			maxRawFilesScanned,
 		);
@@ -624,7 +739,7 @@ export async function walkProjectEntries(
 
 	const {stdout, hitMaxLines} = await runRipgrep(
 		args,
-		cwd,
+		searchIgnore.root,
 		DEFAULT_SEARCH_TIMEOUT_MS,
 		signal,
 		undefined,
@@ -642,7 +757,9 @@ export async function walkProjectEntries(
 		}
 
 		const relativeFile = normalizePathForMatch(path.relative(cwd, file));
-		if (projectIgnore.ignores(relativeFile)) {
+		if (
+			isIgnoredPath(projectIgnore, searchIgnore.root, path.resolve(cwd, file))
+		) {
 			continue;
 		}
 
@@ -684,7 +801,7 @@ export async function walkProjectEntries(
 			rootPath,
 			seenDirs,
 			onEntry,
-			projectIgnore,
+			searchIgnore,
 			signal,
 			maxRawFilesScanned,
 		));
@@ -698,6 +815,7 @@ export async function findMatchingPaths(
 	cwd: string,
 	maxResults: number,
 	excludedDirectories: readonly string[] = [],
+	ignoreRoot?: string,
 ): Promise<{files: string[]; truncated: boolean}> {
 	if (maxResults <= 0) {
 		// The push-then-check loop below always lets one entry through first.
@@ -726,7 +844,7 @@ export async function findMatchingPaths(
 
 			return false;
 		},
-		{sorted: false, excludedDirectories},
+		{sorted: false, excludedDirectories, ignoreRoot},
 	);
 	truncated = truncated || walkResult.truncated;
 
@@ -911,6 +1029,7 @@ export async function searchProjectContents(
 	timeoutMs: number = DEFAULT_SEARCH_TIMEOUT_MS,
 	signal?: AbortSignal,
 	excludedDirectories: readonly string[] = [],
+	ignoreRoot?: string,
 ): Promise<{matches: SearchMatch[]; truncated: boolean}> {
 	if (maxResults <= 0) {
 		return {matches: [], truncated: false};
@@ -918,11 +1037,14 @@ export async function searchProjectContents(
 	if (!query.trim()) {
 		throw new Error('Search query cannot be empty');
 	}
-	await assertPathExists(searchPath ?? cwd);
+	// Absolute, because rg runs from the ignore root rather than `cwd`.
+	const target = path.resolve(cwd, searchPath ?? cwd);
+	await assertPathExists(target);
 
-	const projectIgnore = loadGitignore(cwd);
+	const searchIgnore = await loadSearchIgnore(cwd, ignoreRoot);
+	const projectIgnore = searchIgnore.ig;
 	const exclusions = excludeDirectories(
-		cwd,
+		searchIgnore.root,
 		excludedDirectories,
 		projectIgnore,
 	);
@@ -949,7 +1071,7 @@ export async function searchProjectContents(
 		args.push('-g', include);
 	}
 	args.push(
-		...nanocoderIgnoreFileArgs(cwd),
+		...rgIgnoreFileArgs(searchIgnore.root, target),
 		...defaultIgnoreGlobs(projectIgnore),
 		...binaryExcludeGlobs(),
 		...exclusions,
@@ -958,14 +1080,25 @@ export async function searchProjectContents(
 	if (normalizedContextLines > 0) {
 		args.push('--context', String(normalizedContextLines));
 	}
-	args.push('--regexp', query, '--', searchPath ?? cwd);
+	args.push('--regexp', query, '--', target);
 
 	// No --max-count (overshoots with --context) - headroom of contextLines covers each match's own trailing context.
 	const rgMaxCount = Math.max(0, maxResults) + normalizedContextLines;
 
-	const {stdout} = await runRipgrep(args, cwd, timeoutMs, signal, rgMaxCount);
+	const {stdout} = await runRipgrep(
+		args,
+		searchIgnore.root,
+		timeoutMs,
+		signal,
+		rgMaxCount,
+	);
 	const rgLines = parseRgJsonLines(stdout).filter(
-		line => !projectIgnore.ignores(toRelativeFile(cwd, line.file)),
+		line =>
+			!isIgnoredPath(
+				projectIgnore,
+				searchIgnore.root,
+				path.resolve(cwd, line.file),
+			),
 	);
 
 	return normalizedContextLines > 0
