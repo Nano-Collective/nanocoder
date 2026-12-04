@@ -17,7 +17,7 @@ import {consultPluginPermission} from '@/plugins/host';
 import {CheckpointManager} from '@/services/checkpoint-manager';
 import {recordToolOutcome} from '@/services/completion-ledger';
 import {runPreToolUseGate} from '@/services/lifecycle-hooks';
-import {getProjectRoot} from '@/services/session-cwd';
+import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
 import {
 	type ExternalContentApproval,
 	escalationExplainsApproval,
@@ -384,6 +384,7 @@ export async function runToolTurn(
 		// than abort - the review gate reads `created` and simply will not offer
 		// revert.
 		try {
+			const sessionCwd = getSafeSessionCwd();
 			const checkpointManager = new CheckpointManager(getProjectRoot());
 
 			if (!architectCheckpointState.created) {
@@ -393,6 +394,7 @@ export async function runToolTurn(
 					currentProvider,
 					currentModel,
 					paths,
+					sessionCwd,
 				);
 
 				architectCheckpointState.created = true;
@@ -401,6 +403,7 @@ export async function runToolTurn(
 				await checkpointManager.extendCheckpoint(
 					architectCheckpointState.name,
 					paths,
+					sessionCwd,
 				);
 			}
 		} catch (error) {

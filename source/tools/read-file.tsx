@@ -145,7 +145,7 @@ const executeReadFile = async (
 		}
 
 		if (validateNotebookReadArgs(args)) {
-			resolveFilePath(args.path, getSafeSessionCwd(), getProjectRoot());
+			resolveFilePath(args.path, getSafeSessionCwd(), getWorkingRoots());
 			const content = await readNotebookText(absPath);
 			const output = formatNotebookRead(
 				await parseNotebook(content),
