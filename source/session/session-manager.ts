@@ -16,6 +16,7 @@ import {
 import type {Message} from '@/types/core';
 import {atomicWriteFile, renameWithRetry} from '@/utils/fs/atomic-write';
 import {withExclusiveLock} from '@/utils/fs/exclusive-file-lock';
+import {normalizeForCompare} from '@/utils/fs/path-validation';
 
 export interface Session {
 	id: string;
@@ -429,9 +430,12 @@ export class SessionManager {
 	}): Promise<SessionMetadata[]> {
 		const sessions = await this.readIndex();
 		if (options?.workingDirectory) {
-			const normalized = path.normalize(options.workingDirectory);
+			// Windows drive/path casing and a trailing separator must not hide a
+			// session from /resume or --continue. Relative paths are resolved too,
+			// matching the comparison used by directory-trust and working-dir code.
+			const normalized = normalizeForCompare(options.workingDirectory);
 			return sessions.filter(
-				s => path.normalize(s.workingDirectory) === normalized,
+				s => normalizeForCompare(s.workingDirectory) === normalized,
 			);
 		}
 		return sessions;

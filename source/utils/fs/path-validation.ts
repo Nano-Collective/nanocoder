@@ -227,7 +227,8 @@ export function normalizeForCompare(
 	p: string,
 	platform: NodeJS.Platform = process.platform,
 ): string {
-	const resolved = path.resolve(p); // nosemgrep
+	const resolved =
+		platform === 'win32' ? path.win32.resolve(p) : path.resolve(p); // nosemgrep
 	return platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 

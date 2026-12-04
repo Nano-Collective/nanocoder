@@ -526,6 +526,10 @@ test('normalizeForCompare: normalizes case on win32 and preserves case on posix'
 		normalizeForCompare('C:\\Proj\\App', 'win32'),
 		normalizeForCompare('c:\\proj\\app', 'win32'),
 	);
+	t.is(
+		normalizeForCompare('C:\\Proj\\App\\', 'win32'),
+		normalizeForCompare('c:\\proj\\app', 'win32'),
+	);
 });
 
 test('isPathInside: treats paths case-insensitively when platform is win32', t => {

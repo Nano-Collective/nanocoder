@@ -742,6 +742,48 @@ test.serial(
 );
 
 test.serial(
+	'listSessions with workingDirectory filter matches Windows paths ignoring case and trailing separators',
+	async t => {
+		const originalPlatform = process.platform;
+		Object.defineProperty(process, 'platform', {
+			value: 'win32',
+			configurable: true,
+		});
+		t.teardown(() => {
+			Object.defineProperty(process, 'platform', {
+				value: originalPlatform,
+				configurable: true,
+			});
+		});
+
+		await manager.createSession({
+			title: 'Project',
+			messageCount: 0,
+			provider: 'test',
+			model: 'test',
+			workingDirectory: 'C:\\Users\\Me\\Project',
+			messages: [],
+		});
+		await manager.createSession({
+			title: 'Other',
+			messageCount: 0,
+			provider: 'test',
+			model: 'test',
+			workingDirectory: 'C:\\Users\\Me\\Other',
+			messages: [],
+		});
+
+		const filtered = await manager.listSessions({
+			workingDirectory: 'c:\\users\\me\\project\\',
+		});
+		t.deepEqual(
+			filtered.map(session => session.title),
+			['Project'],
+		);
+	},
+);
+
+test.serial(
 	'listSessions with workingDirectory filter returns empty for no matches',
 	async t => {
 		await manager.createSession({
