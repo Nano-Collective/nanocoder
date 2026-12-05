@@ -1,7 +1,9 @@
 /**
  * /copy command
  * Copies the last assistant response to the system clipboard.
- * `/copy code` copies just the last fenced code block from that response.
+ * `/copy code` copies just the last fenced code block from that response,
+ * `/copy code <n>` block n (from 1; negative counts from the end), and
+ * `/copy code all` every block, separated by a blank line.
  */
 import {errorMsg, successMsg, warningMsg} from '@/components/message-factory';
 import type {Command} from '@/types/commands';
@@ -26,8 +28,8 @@ function findLastAssistantContent(messages: Message[]): string | undefined {
  * so fences nested inside a blockquote (`> ``` `) are not treated as
  * copyable code. Leading indentation on the opening fence is stripped from
  * each content line so indented fences (e.g. inside a list item) copy
- * cleanly. Matches the VS Code webview behaviour of copying the most
- * recent (last) block — callers pick `blocks[blocks.length - 1]`.
+ * cleanly. Blocks are returned in reading order; plain `/copy code` takes
+ * the last one, matching the VS Code webview.
  */
 function extractCodeBlocks(markdown: string): string[] {
 	const blocks: string[] = [];
@@ -53,6 +55,22 @@ function extractCodeBlocks(markdown: string): string[] {
 	return blocks;
 }
 
+const USAGE = 'Usage: /copy [code [n|all]]';
+const CODE_USAGE = 'Usage: /copy code [n|all]';
+
+/**
+ * Read the argument after `code`: `all`, or a block number counting from 1
+ * (negative counts from the end). No argument means the last block. Returns
+ * null for anything else.
+ */
+function parseBlockSelector(
+	argument: string | undefined,
+): number | 'all' | null {
+	if (argument === undefined) return -1;
+	if (argument.toLowerCase() === 'all') return 'all';
+	return /^-?\d+$/.test(argument) ? Number(argument) : null;
+}
+
 function copiedMessage(
 	route: ClipboardRoute,
 	subject: string,
@@ -73,21 +91,23 @@ function copiedMessage(
 export const copyCommand: Command = {
 	name: 'copy',
 	description:
-		'Copy the last assistant response to the clipboard (/copy [code] for the last code block)',
+		'Copy the last assistant response to the clipboard (/copy code [n|all] for one code block, or all of them)',
 	handler: async (args, messages) => {
 		const argument = args[0]?.toLowerCase();
 
-		if (args.length > 1) {
-			return warningMsg('Too many arguments. Usage: /copy [code]', 'copy');
+		if (args.length > 2) {
+			return warningMsg(`Too many arguments. ${USAGE}`, 'copy');
 		}
 
-		if (args.length === 1 && argument !== 'code') {
-			return warningMsg(
-				`Unknown option "${args[0]}". Usage: /copy [code]`,
-				'copy',
-			);
+		if (args.length > 0 && argument !== 'code') {
+			return warningMsg(`Unknown option "${args[0]}". ${USAGE}`, 'copy');
 		}
 		if (argument === 'code') {
+			const selector = parseBlockSelector(args[1]);
+			if (selector === null) {
+				return warningMsg(`Unknown option "${args[1]}". ${CODE_USAGE}`, 'copy');
+			}
+
 			const content = findLastAssistantContent(messages);
 
 			if (!content) {
@@ -100,9 +120,31 @@ export const copyCommand: Command = {
 				return warningMsg('No code blocks found in the last response.', 'copy');
 			}
 
-			// Copy the most recent block, matching the VS Code webview's
-			// `/copy code` (last `pre code` of the last turn).
-			const code = blocks[blocks.length - 1] ?? '';
+			let code: string;
+			let subject: string;
+			if (selector === 'all') {
+				code = blocks.join('\n\n');
+				subject =
+					blocks.length === 1
+						? 'code block'
+						: `all ${blocks.length} code blocks`;
+			} else {
+				// 1 is the first block, -1 the last; 0 and anything past either
+				// end fall outside the list.
+				const index = selector > 0 ? selector - 1 : blocks.length + selector;
+				if (index < 0 || index >= blocks.length) {
+					const count = `${blocks.length} code ${blocks.length === 1 ? 'block' : 'blocks'}`;
+					return warningMsg(
+						`The last response has ${count}. ${CODE_USAGE}`,
+						'copy',
+					);
+				}
+				code = blocks[index] ?? '';
+				subject =
+					blocks.length === 1
+						? 'code block'
+						: `code block ${index + 1} of ${blocks.length}`;
+			}
 
 			let route: ClipboardRoute;
 			try {
@@ -116,7 +158,7 @@ export const copyCommand: Command = {
 			return successMsg(
 				copiedMessage(
 					route,
-					'code block',
+					subject,
 					`${lineCount} ${lineCount === 1 ? 'line' : 'lines'}`,
 				),
 				'copy',

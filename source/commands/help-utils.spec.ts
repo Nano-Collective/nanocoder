@@ -114,7 +114,7 @@ test('getCommandHelpDetails matches what the commands actually accept', t => {
 	t.deepEqual(settings.options, [...SETTINGS_TAB_IDS]);
 	t.false(settings.options?.includes('theme'));
 
-	t.is(getCommandHelpDetails(command('copy')).usage, '/copy [code]');
+	t.is(getCommandHelpDetails(command('copy')).usage, '/copy [code [n|all]]');
 
 	const checkpoint = getCommandHelpDetails(command('checkpoint'));
 	t.true(checkpoint.options?.includes('create|save [name]'));

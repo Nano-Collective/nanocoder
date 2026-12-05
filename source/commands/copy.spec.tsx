@@ -46,7 +46,7 @@ test('copyCommand has correct name and description', t => {
 	t.is(copyCommand.name, 'copy');
 	t.is(
 		copyCommand.description,
-		'Copy the last assistant response to the clipboard (/copy [code] for the last code block)',
+		'Copy the last assistant response to the clipboard (/copy code [n|all] for one code block, or all of them)',
 	);
 });
 
@@ -163,8 +163,7 @@ test('copyCommand code copies the last block when multiple exist', async t => {
 
 	const {lastFrame} = renderWithTheme(result as React.ReactElement);
 	const output = lastFrame() || '';
-	t.true(output.includes('Copied code block to clipboard'));
-	t.true(output.includes('2 lines'));
+	t.true(output.includes('Copied code block 2 of 2 to clipboard (2 lines)'));
 });
 
 test('copyCommand CODE works case-insensitively', async t => {
@@ -189,13 +188,13 @@ test('copyCommand warns on an unknown argument', async t => {
         const output = lastFrame() || '';
 
         t.true(output.includes('Unknown option "cod"'));
-        t.true(output.includes('Usage: /copy [code]'));
+        t.true(output.includes('Usage: /copy [code [n|all]]'));
         t.is(lastWritten, null);
 });
 
 test('copyCommand warns when multiple arguments are provided', async t => {
         const result = await copyCommand.handler(
-                ['code', 'extra'],
+                ['code', '1', 'extra'],
                 baseMessages,
                 testMetadata,
         );
@@ -205,8 +204,97 @@ test('copyCommand warns when multiple arguments are provided', async t => {
         const {lastFrame} = renderWithTheme(result as React.ReactElement);
         const output = lastFrame() || '';
 
-        t.true(output.includes('Too many arguments. Usage: /copy [code]'));
+        t.true(output.includes('Too many arguments. Usage: /copy [code [n|all]]'));
         t.is(lastWritten, null);
+});
+
+// A reply with an install command, a config file and the code.
+const threeBlocks: Message[] = [
+	{
+		role: 'assistant',
+		content:
+			'Install:\n```sh\nnpm i x\n```\nConfig:\n```json\n{\n  "a": 1\n}\n```\nCode:\n```ts\nrun();\n```\nDone.',
+	},
+];
+
+async function copyOutput(args: string[], messages = threeBlocks) {
+	const result = await copyCommand.handler(args, messages, testMetadata);
+	return renderWithTheme(result as React.ReactElement).lastFrame() || '';
+}
+
+test('copyCommand code <n> copies that block, counting from 1', async t => {
+	const output = await copyOutput(['code', '2']);
+	t.is(lastWritten, '{\n  "a": 1\n}');
+	t.true(output.includes('Copied code block 2 of 3 to clipboard (3 lines)'));
+	t.false(output.includes('"a"'));
+});
+
+test('copyCommand code with a negative number counts from the end', async t => {
+	for (const [n, block, expected] of [
+		['1', 1, 'npm i x'],
+		['-3', 1, 'npm i x'],
+		['3', 3, 'run();'],
+		['-1', 3, 'run();'],
+	] as const) {
+		lastWritten = null;
+		const output = await copyOutput(['code', n]);
+		t.is(lastWritten, expected, n);
+		t.true(output.includes(`Copied code block ${block} of 3 to clipboard`), n);
+	}
+});
+
+test('copyCommand code all copies every block, separated by a blank line', async t => {
+	const output = await copyOutput(['code', 'ALL']);
+	t.is(lastWritten, 'npm i x\n\n{\n  "a": 1\n}\n\nrun();');
+	t.true(output.includes('Copied all 3 code blocks to clipboard (7 lines)'));
+});
+
+test('copyCommand code names no number when the response has one block', async t => {
+	const oneBlock: Message[] = [
+		{role: 'assistant', content: '```js\nconst x = 1;\n```'},
+	];
+	for (const args of [['code', '1'], ['code', '-1'], ['code', 'all']]) {
+		lastWritten = null;
+		const output = await copyOutput(args, oneBlock);
+		t.is(lastWritten, 'const x = 1;', args.join(' '));
+		t.true(output.includes('Copied code block to clipboard (1 line)'), args.join(' '));
+	}
+});
+
+test('copyCommand code warns with the block count when the number is out of range', async t => {
+	for (const n of ['4', '0', '-4']) {
+		const output = await copyOutput(['code', n]);
+		t.true(
+			output.includes(
+				'The last response has 3 code blocks. Usage: /copy code [n|all]',
+			),
+			n,
+		);
+		t.is(lastWritten, null, n);
+	}
+
+	const single = await copyOutput(['code', '2'], [
+		{role: 'assistant', content: '```js\nconst x = 1;\n```'},
+	]);
+	t.true(single.includes('The last response has 1 code block. Usage'));
+	t.is(lastWritten, null);
+});
+
+test('copyCommand code warns on something that is neither a number nor all', async t => {
+	for (const selector of ['two', '1.5', '+2', '2x']) {
+		const output = await copyOutput(['code', selector]);
+		t.true(
+			output.includes(`Unknown option "${selector}". Usage: /copy code [n|all]`),
+			selector,
+		);
+		t.is(lastWritten, null, selector);
+	}
+});
+
+test('copyCommand warns about the first argument before a block number', async t => {
+	const output = await copyOutput(['cod', '2']);
+	t.true(output.includes('Unknown option "cod". Usage: /copy [code [n|all]]'));
+	t.is(lastWritten, null);
 });
 
 test('copyCommand code warns when no code blocks exist', async t => {
