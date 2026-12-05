@@ -460,13 +460,19 @@ Set `nanocoder.promptLanes` to `true` and both stop (default `false`):
 
 With it on:
 
-- `AGENTS.md`, a `systemPrompt` file and the date are read **once per session**. Editing `AGENTS.md` while a session runs no longer takes effect until you restart. (Without the flag it takes effect at whatever moment the prompt happens to rebuild, which is not predictable either.)
+- `AGENTS.md`, a `systemPrompt` file and the date are read **once per session**. Editing `AGENTS.md` while a session runs no longer takes effect until you restart, `/clear`, or `/init` — the last two drop the cached prefix anyway, so both re-read the files. (Without the flag the edit takes effect at whatever moment the prompt happens to rebuild, which is not predictable either.)
+- **The date is frozen too.** A session running past UTC midnight keeps reporting the day it started, rather than rewriting the system block for a fact that does not affect the work in progress.
 - The system prompt no longer mentions the mode. The active mode and its guidance travel at the end of each message instead, where they only add to the cached prefix.
 - **The tool list stops changing with the mode.** Every mode is offered the same tools, so plan mode now lists `write_file`, `execute_bash` and the rest.
 
 That last point is why the flag is off by default. The mode is still enforced — calling a tool the mode does not permit is refused before any approval prompt, exactly as before, so nothing new can run and plan mode still cannot write. But a small local model may spend a turn discovering that a listed tool is refused. The per-message block tells it the list is not the permission, which is usually enough.
 
 Switching model still rebuilds everything, which costs nothing: a different model has a different cache.
+
+Two things still rewrite the prefix with the flag on:
+
+- **An active plan.** While a plan is open, the plan block is appended to the system prompt and changes as tasks are checked off, so each turn re-prefills. Moving it out of the system prompt is a separate change.
+- **Compaction.** Auto-compaction rewrites the stretch of history it summarises, which breaks the prefix by design — that is what reclaims the context. The active mode is re-stated afterwards so the rest of the turn still knows which mode it is in.
 
 ### Completion Evidence
 

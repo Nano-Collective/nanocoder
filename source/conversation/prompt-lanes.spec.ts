@@ -12,8 +12,14 @@ import {
 } from '@/services/session-context';
 import {ToolManager} from '@/tools/tool-manager';
 import {TUNE_DEFAULTS, type TuneConfig} from '@/types/config';
-import type {DevelopmentMode} from '@/types/core';
-import {buildSystemPrompt, modeTurnContext} from './prompt-builder';
+import type {DevelopmentMode, Message} from '@/types/core';
+import {appendTurnContext, restateTurnContext} from '@/utils/turn-context';
+import {compressMessages} from './compaction/message-compression';
+import {
+	buildSystemPrompt,
+	modeTurnContext,
+	resetFrozenPromptInputs,
+} from './prompt-builder';
 
 console.log('\nprompt-lanes.spec.ts');
 
@@ -47,6 +53,31 @@ function project(t: {teardown: (fn: () => void) => void}, lanes: boolean) {
 		/** Run `fn` as one session would: its own cache scope, rooted here. */
 		session: <T>(fn: () => T): T =>
 			runInSessionContext(createSessionContext(root), fn),
+	};
+}
+
+
+/** Pin the wall clock, since the prompt reads `new Date()`. */
+function pinClock(t: {teardown: (fn: () => void) => void}) {
+	const RealDate = globalThis.Date;
+	t.teardown(() => {
+		globalThis.Date = RealDate;
+	});
+	return (iso: string) => {
+		const fixed = RealDate.parse(iso);
+		class Pinned extends RealDate {
+			constructor(...args: ConstructorParameters<typeof RealDate>) {
+				if (args.length === 0) {
+					super(fixed);
+				} else {
+					super(...args);
+				}
+			}
+			static now() {
+				return fixed;
+			}
+		}
+		globalThis.Date = Pinned as DateConstructor;
 	};
 }
 
@@ -350,5 +381,191 @@ test('without promptLanes switching mode reports system-changed', async t => {
 	// costs today: the whole prefill, and another one on the way back.
 	t.deepEqual(comparePromptFingerprints(normal, plan), {
 		kind: 'system-changed',
+	});
+});
+
+// ============================================================================
+// Compaction must not take the mode with it
+// ============================================================================
+
+/** A plan-mode turn followed by a tool loop long enough to compact. */
+function planTurnWithToolLoop(block: string): Message[] {
+	const messages: Message[] = [
+		{role: 'user', content: appendTurnContext('audit the repo', [block])},
+	];
+	for (let index = 0; index < 6; index++) {
+		messages.push({role: 'assistant', content: `reading file ${index}`});
+		messages.push({
+			role: 'tool',
+			content: `contents of file ${index}`,
+		} as Message);
+	}
+	return messages;
+}
+
+const testTokenizer = {
+	countTokens: (value: unknown) =>
+		Math.ceil(JSON.stringify(value).length / 4),
+} as never;
+
+test('compaction strips the mode block, which is why it has to be restated', t => {
+	const p = project(t, true);
+
+	p.session(() => {
+		const block = modeTurnContext('plan', TUNE_DEFAULTS, [
+			'read_file',
+			'write_plan',
+		]);
+		const messages = planTurnWithToolLoop(block);
+		t.true(
+			messages.map(m => m.content).join('\n').includes('CURRENT MODE: plan'),
+			'the turn starts out carrying the mode',
+		);
+
+		// `keepRecent` is 2 model-facing messages, so in a tool loop the tail is
+		// assistant/tool rows and the user message carrying the block falls into
+		// the compressible segment.
+		const {compressedMessages} = compressMessages(messages, testTokenizer, {
+			mode: 'default',
+		});
+		const compacted = compressedMessages.map(m => m.content).join('\n');
+		t.false(compacted.includes('CURRENT MODE: plan'), 'the mode is gone');
+		t.false(compacted.includes('TASK APPROACH'), 'the guidance is gone too');
+
+		// Which is what the engine's `postCompactionContext` hook is for: the
+		// write tools stay offered all turn, so the model has to keep being told
+		// they are refused.
+		const restated = restateTurnContext(compressedMessages, block)
+			.map(m => m.content)
+			.join('\n');
+		t.true(restated.includes('CURRENT MODE: plan'), 'mode restated');
+		t.true(restated.includes('TASK APPROACH — PLANNING MODE'), 'guidance back');
+	});
+});
+
+test('restateTurnContext puts the mode on the last user message, once', t => {
+	const p = project(t, true);
+
+	p.session(() => {
+		const block = modeTurnContext('plan', TUNE_DEFAULTS, ['read_file']);
+		const compacted: Message[] = [
+			{role: 'user', content: '<conversation-summary>earlier</conversation-summary>'},
+			{role: 'assistant', content: 'still working'},
+			{role: 'tool', content: 'a file'} as Message,
+		];
+
+		const restated = restateTurnContext(compacted, block);
+		// On the user message, not appended as a new row: a row between the
+		// assistant's tool_calls and its results would break that pairing.
+		t.is(restated.length, compacted.length);
+		t.true(restated[0].content.includes('CURRENT MODE: plan'));
+		t.is(restated[1].content, 'still working');
+		t.is(
+			restated[0].content.match(/CURRENT MODE/g)?.length,
+			1,
+			'stated once, not stacked',
+		);
+		// The user's own words survive in front of the block.
+		t.true(restated[0].content.startsWith('<conversation-summary>'));
+	});
+});
+
+test('restateTurnContext is a no-op without the flag, and with nothing to say', t => {
+	const off = project(t, false);
+
+	off.session(() => {
+		const messages: Message[] = [{role: 'user', content: 'hello'}];
+		// `modeTurnContext` returns '' with the flag off, so the hook feeds the
+		// helper nothing and history is left exactly as it was.
+		t.deepEqual(
+			restateTurnContext(messages, modeTurnContext('plan', TUNE_DEFAULTS, [])),
+			messages,
+		);
+		t.deepEqual(restateTurnContext(messages, undefined), messages);
+		t.deepEqual(restateTurnContext(messages, '   '), messages);
+	});
+
+	// Nothing to attach it to: an assistant-only tail is returned unchanged
+	// rather than growing a synthetic user row.
+	const on = project(t, true);
+	on.session(() => {
+		const block = modeTurnContext('plan', TUNE_DEFAULTS, ['read_file']);
+		const noUser: Message[] = [{role: 'assistant', content: 'thinking'}];
+		t.deepEqual(restateTurnContext(noUser, block), noUser);
+	});
+});
+
+// ============================================================================
+// The date, and the two points that are allowed to unfreeze
+// ============================================================================
+
+test('promptLanes freezes the date, which a session crossing UTC midnight needs', t => {
+	const p = project(t, true);
+	const setClock = pinClock(t);
+
+	setClock('2026-03-10T23:59:00.000Z');
+	p.session(() => {
+		const before = buildSystemPrompt('normal', TUNE_DEFAULTS, ['read_file']);
+		t.true(before.includes('2026-03-10'), 'the day the session started');
+
+		// A long session crossing UTC midnight would otherwise rewrite the
+		// system block for a fact the model has no use for mid-conversation.
+		setClock('2026-03-11T00:01:00.000Z');
+		const after = buildSystemPrompt('normal', TUNE_DEFAULTS, ['read_file']);
+		t.is(after, before);
+		t.false(after.includes('2026-03-11'));
+	});
+
+	// A new session reports the new day.
+	p.session(() => {
+		t.true(
+			buildSystemPrompt('normal', TUNE_DEFAULTS, ['read_file']).includes(
+				'2026-03-11',
+			),
+		);
+	});
+});
+
+test('without promptLanes the date rolls over mid-session', t => {
+	const p = project(t, false);
+	const setClock = pinClock(t);
+
+	p.session(() => {
+		setClock('2026-03-10T23:59:00.000Z');
+		t.true(
+			buildSystemPrompt('normal', TUNE_DEFAULTS, ['read_file']).includes(
+				'2026-03-10',
+			),
+		);
+		setClock('2026-03-11T00:01:00.000Z');
+		t.true(
+			buildSystemPrompt('normal', TUNE_DEFAULTS, ['read_file']).includes(
+				'2026-03-11',
+			),
+		);
+	});
+});
+
+test('resetFrozenPromptInputs picks up an edit the session had frozen', t => {
+	const p = project(t, true);
+	p.writeAgentsMd('first revision');
+
+	p.session(() => {
+		const first = buildSystemPrompt('normal', TUNE_DEFAULTS, ['read_file']);
+		t.true(first.includes('first revision'));
+
+		p.writeAgentsMd('second revision');
+		t.is(
+			buildSystemPrompt('normal', TUNE_DEFAULTS, ['read_file']),
+			first,
+			'still frozen',
+		);
+
+		// What `/init` calls after rewriting the file, and `/clear` after
+		// dropping the history the prefix was built over.
+		resetFrozenPromptInputs();
+		const after = buildSystemPrompt('normal', TUNE_DEFAULTS, ['read_file']);
+		t.not(after, first);
+		t.true(after.includes('second revision'));
 	});
 });

@@ -25,6 +25,7 @@ import {
 	getAppConfig,
 	getRetryLimits,
 } from '@/config/index';
+import {modeTurnContext} from '@/conversation/prompt-builder';
 import {partitionUnknownToolCalls} from '@/hooks/chat-handler/utils/tool-filters';
 import {processToolUse} from '@/message-handler';
 import {
@@ -458,6 +459,19 @@ async function runTurn(
 			partitionToolCalls: toolCalls =>
 				partitionUnknownToolCalls(toolCalls, toolManager),
 			compactOptions: () => ({aggressiveCompact: session.aggressiveCompact}),
+			// See the TUI adapter: compaction takes the mode block with it, and
+			// the turn has to keep being told which mode it is in (#1574).
+			postCompactionContext: () =>
+				modeTurnContext(
+					session.developmentMode,
+					undefined,
+					toolManager.getAvailableToolNames(
+						undefined,
+						session.developmentMode,
+						session.effectiveDisabledTools(),
+					),
+					session.model,
+				),
 			onFinalAnswer: async ({content, finalTurn, turn, prepared}) => {
 				if (
 					session.developmentMode === 'plan' &&

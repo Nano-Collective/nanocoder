@@ -17,6 +17,7 @@ import {compressionBackup} from '@/conversation/compaction/compression-backup';
 import {compressMessages} from '@/conversation/compaction/message-compression';
 import {buildCompletionNote} from '@/conversation/completion-note';
 import {MessageBuilder} from '@/conversation/message-builder';
+import {modeTurnContext} from '@/conversation/prompt-builder';
 import {markRunFailed} from '@/conversation/run-outcome';
 import {
 	formatVerificationSummary,
@@ -636,6 +637,18 @@ export const processAssistantResponse = async (
 				provider: currentProvider,
 				model: currentModel,
 			}),
+			// Compaction strips the turn-context blocks, the mode among them, so
+			// the rest of the turn would run with the write tools offered and
+			// nothing saying they are refused (#1574). Read live: Shift+Tab may
+			// have changed the mode since this turn started. Empty without the
+			// flag, which makes this a no-op.
+			postCompactionContext: () =>
+				modeTurnContext(
+					developmentModeRef?.current ?? developmentMode,
+					tune,
+					liveAvailableNames(),
+					currentModel,
+				),
 			onTurnRecorded: ({assistantMessage, compacted}) => {
 				turnRecorded = assistantMessage !== undefined;
 				if (assistantMessage) {

@@ -88,6 +88,7 @@ import type {
 	ToolCall,
 	ToolResult,
 } from '@/types/core';
+import {restateTurnContext} from '@/utils/turn-context';
 
 // On the last allowed turn we strip tools and inject this so the model
 // finalizes cleanly instead of the loop bailing out with a hard error and
@@ -193,6 +194,16 @@ export interface TurnEngineAdapter<S> {
 		NonNullable<Parameters<typeof maybeAutoCompact>[4]>,
 		'signal'
 	>;
+	/**
+	 * A turn-context section to re-state when a compaction rewrote history.
+	 *
+	 * Compaction strips the per-turn context blocks, which is right for
+	 * per-request context but wrong for live state. Under
+	 * `nanocoder.promptLanes` the active mode and its guidance travel in that
+	 * lane instead of the system prompt, so a frontend returns them here or the
+	 * model finishes the turn with no statement of the mode it is in.
+	 */
+	postCompactionContext?(): string | undefined;
 	executeTools(
 		toolCalls: ToolCall[],
 		context: TurnContext,
@@ -580,7 +591,12 @@ export async function runTurnEngine<S>(
 			// would discard history the cap only meant to hide from one request.
 			compactionRan = compacted !== compactGateInput;
 			if (compactionRan) {
-				history.set(compacted);
+				// Re-state the mode before the loop continues: compaction took the
+				// turn-context blocks with it, and the rest of this turn would run
+				// with the write tools offered and nothing saying they are refused.
+				history.set(
+					restateTurnContext(compacted, adapter.postCompactionContext?.()),
+				);
 			}
 		}
 		adapter.onTurnRecorded?.({assistantMessage, compacted: compactionRan});

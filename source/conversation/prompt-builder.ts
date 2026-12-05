@@ -105,6 +105,25 @@ const cachedOverrideFile = defineSessionValue<{
 }>();
 
 /**
+ * Re-read the session's frozen prompt inputs on the next build.
+ *
+ * Freezing AGENTS.md, a `systemPrompt` file and the date is what keeps the
+ * system block byte-identical for a session, so there is deliberately no
+ * periodic refresh: a mid-session edit waits for a restart. Two points are
+ * different, because at both of them there is no cached prefix left to
+ * protect and the old snapshot is simply wrong:
+ *
+ * - `/init` has just rewritten AGENTS.md, so the session's copy is stale by
+ *   its own action.
+ * - `/clear` drops the history the prefix was built over.
+ */
+export function resetFrozenPromptInputs(): void {
+	cachedPromptDate.reset();
+	cachedAgentsMd.reset();
+	cachedOverrideFile.reset();
+}
+
+/**
  * The date the prompt reports, frozen for the session under `promptLanes`.
  *
  * It is a UTC date, so a session still running after UTC midnight would
