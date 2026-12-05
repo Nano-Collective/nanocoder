@@ -1,6 +1,6 @@
 import {constants} from 'node:fs';
 import {access, readFile} from 'node:fs/promises';
-import {basename, dirname, join, resolve} from 'node:path';
+import {dirname, join, relative, resolve, sep} from 'node:path';
 import {Box, Text} from 'ink';
 import React from 'react';
 import ToolMessage from '@/components/tool-message';
@@ -20,6 +20,7 @@ import {jsonSchema, tool} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
 import {atomicWriteUserFile} from '@/utils/fs/atomic-write';
 import {getCachedFileContent, invalidateCache} from '@/utils/fs/file-cache';
+import {globMatches} from '@/utils/fs/glob-match';
 
 interface FormatDocumentArgs {
 	path: string;
@@ -114,44 +115,6 @@ export function applyTextEdits(content: string, edits: TextEdit[]): string {
 	return result;
 }
 
-function globMatches(pattern: string, fileName: string): boolean {
-	if (pattern === '*') return true;
-
-	// One-level brace expansion: *.{ts,tsx} → *.ts | *.tsx
-	const brace = pattern.match(/^(.*)\{([^}]+)\}(.*)$/);
-	if (brace) {
-		return brace[2]
-			.split(',')
-			.some(alt =>
-				globMatches(`${brace[1]}${alt.trim()}${brace[3]}`, fileName),
-			);
-	}
-
-	// Star-only matching — no RegExp built from config text (Semgrep-safe).
-	return starMatch(pattern, fileName);
-}
-
-/** Match `*` wildcards without constructing a RegExp from untrusted input. */
-function starMatch(pattern: string, text: string): boolean {
-	const parts = pattern.split('*');
-	if (parts.length === 1) return pattern === text;
-
-	if (!text.startsWith(parts[0])) return false;
-	let index = parts[0].length;
-
-	for (let i = 1; i < parts.length - 1; i++) {
-		const part = parts[i];
-		if (part.length === 0) continue;
-		const found = text.indexOf(part, index);
-		if (found === -1) return false;
-		index = found + part.length;
-	}
-
-	const last = parts[parts.length - 1];
-	if (last.length === 0) return true;
-	return text.endsWith(last) && text.length - last.length >= index;
-}
-
 /** Split EditorConfig section headers on commas that are not inside `{...}`. */
 function splitSectionPatterns(header: string): string[] {
 	const parts: string[] = [];
@@ -172,9 +135,108 @@ function splitSectionPatterns(header: string): string[] {
 }
 
 /**
- * Resolve indent options from the nearest `.editorconfig`, then apply any
- * explicit tool-arg overrides. Falls back to spaces/2 only when nothing else
- * is available (matching the previous LSP client default).
+ * Whether one section pattern covers `relativePath`, the file's path from the
+ * .editorconfig's directory. As the EditorConfig spec says, a pattern without
+ * a `/` matches the file name at any depth, and one with a `/` is relative to
+ * that directory (a leading `/` only anchors it). `*`, `**`, `?` and `{a,b}`
+ * mean what they mean everywhere else in nanocoder (`utils/fs/glob-match`);
+ * `[abc]` classes and `{1..3}` ranges are not supported.
+ */
+function sectionMatches(pattern: string, relativePath: string): boolean {
+	let glob = pattern;
+	if (!glob.includes('/')) glob = `**/${glob}`;
+	else if (glob.startsWith('/')) glob = glob.slice(1);
+	try {
+		return globMatches(relativePath, glob);
+	} catch {
+		// Too long, or too many brace combinations: treat as no match.
+		return false;
+	}
+}
+
+/**
+ * Read one .editorconfig body for the file at `relativePath`, its path from
+ * that .editorconfig's directory with `/` separators. Returns whether the
+ * preamble (before any section) says `root = true`, and the properties set by
+ * the sections that match, a later section overriding an earlier one key by
+ * key. Keys and values are lowercased.
+ */
+export function parseEditorConfig(
+	content: string,
+	relativePath: string,
+): {root: boolean; properties: Map<string, string>} {
+	const properties = new Map<string, string>();
+	let root = false;
+	let inPreamble = true;
+	let currentMatch = false;
+
+	for (const rawLine of content.split(/\r?\n/)) {
+		const line = rawLine.replace(/[#;].*$/, '').trim();
+		if (!line) continue;
+
+		const section = line.match(/^\[(.+)\]$/);
+		if (section) {
+			inPreamble = false;
+			currentMatch = splitSectionPatterns(section[1]).some(pattern =>
+				sectionMatches(pattern, relativePath),
+			);
+			continue;
+		}
+
+		const kv = line.match(/^([^=]+)=(.*)$/);
+		if (!kv) continue;
+		const key = kv[1].trim().toLowerCase();
+		const value = kv[2].trim().toLowerCase();
+
+		if (inPreamble) {
+			if (key === 'root') root = value === 'true';
+		} else if (currentMatch) {
+			properties.set(key, value);
+		}
+	}
+
+	return {root, properties};
+}
+
+function positiveInteger(value: string | undefined): number | undefined {
+	if (value === undefined) return undefined;
+	const parsed = Number.parseInt(value, 10);
+	return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+/**
+ * Indent options from EditorConfig properties, or null when they set none of
+ * indent_style, indent_size and tab_width. Indenting with tabs, the formatter
+ * needs the width of a tab (tab_width, which defaults to indent_size); with
+ * spaces, the indent size (indent_size, where `tab` means tab_width). A value
+ * the spec does not allow, `unset` included, counts as not set.
+ */
+export function indentFromEditorConfig(
+	properties: Map<string, string>,
+): FormatOptions | null {
+	const style = properties.get('indent_style');
+	const insertSpaces =
+		style === 'space' ? true : style === 'tab' ? false : undefined;
+	const indentSize = positiveInteger(properties.get('indent_size'));
+	const tabWidth = positiveInteger(properties.get('tab_width'));
+
+	if (
+		insertSpaces === undefined &&
+		indentSize === undefined &&
+		tabWidth === undefined
+	) {
+		return null;
+	}
+
+	return insertSpaces === false
+		? {insertSpaces: false, tabSize: tabWidth ?? indentSize ?? 4}
+		: {insertSpaces: true, tabSize: indentSize ?? tabWidth ?? 2};
+}
+
+/**
+ * Resolve indent options from `.editorconfig` files, then apply any explicit
+ * tool-arg overrides. Falls back to spaces/2 only when nothing else is
+ * available (matching the previous LSP client default).
  */
 export async function resolveFormatOptions(
 	filePath: string,
@@ -193,72 +255,43 @@ export async function resolveFormatOptions(
 	};
 }
 
+/**
+ * Collect the properties every `.editorconfig` from the file's directory up
+ * to the project root sets for it, stopping after one whose preamble says
+ * `root = true`. A closer file overrides only the keys it sets.
+ */
 async function readEditorConfigIndent(
 	filePath: string,
 ): Promise<FormatOptions | null> {
 	const projectRoot = getProjectRoot();
-	let dir = dirname(resolve(filePath));
-	const fileName = basename(filePath);
+	const absPath = resolve(filePath);
+	const closestFirst: Map<string, string>[] = [];
+	let dir = dirname(absPath);
 
 	while (true) {
-		const configPath = join(dir, '.editorconfig');
+		let content: string | undefined;
 		try {
-			const content = await readFile(configPath, 'utf-8');
-			const parsed = parseEditorConfigIndent(content, fileName);
-			if (parsed) return parsed;
-			if (/^\s*root\s*=\s*true\s*$/im.test(content)) return null;
+			content = await readFile(join(dir, '.editorconfig'), 'utf-8');
 		} catch {
 			// Missing / unreadable — keep walking up.
 		}
 
-		if (dir === projectRoot || dirname(dir) === dir) {
-			return null;
+		if (content !== undefined) {
+			const relativePath = relative(dir, absPath).split(sep).join('/');
+			const {root, properties} = parseEditorConfig(content, relativePath);
+			closestFirst.push(properties);
+			if (root) break;
 		}
+
+		if (dir === projectRoot || dirname(dir) === dir) break;
 		dir = dirname(dir);
 	}
-}
 
-/** Parse indent_style / indent_size for `fileName` from one .editorconfig body. */
-export function parseEditorConfigIndent(
-	content: string,
-	fileName: string,
-): FormatOptions | null {
-	let currentMatch = false;
-	let indentStyle: 'tab' | 'space' | undefined;
-	let indentSize: number | undefined;
-
-	for (const rawLine of content.split(/\r?\n/)) {
-		const line = rawLine.replace(/[#;].*$/, '').trim();
-		if (!line) continue;
-
-		const section = line.match(/^\[(.+)\]$/);
-		if (section) {
-			const patterns = splitSectionPatterns(section[1]);
-			currentMatch = patterns.some(pattern => globMatches(pattern, fileName));
-			continue;
-		}
-
-		if (!currentMatch) continue;
-
-		const kv = line.match(/^([^=]+)=(.*)$/);
-		if (!kv) continue;
-		const key = kv[1].trim().toLowerCase();
-		const value = kv[2].trim().toLowerCase();
-
-		if (key === 'indent_style') {
-			if (value === 'tab' || value === 'space') indentStyle = value;
-		} else if (key === 'indent_size' || key === 'tab_width') {
-			const size = Number.parseInt(value, 10);
-			if (Number.isFinite(size) && size > 0) indentSize = size;
-		}
+	const merged = new Map<string, string>();
+	for (const properties of closestFirst.reverse()) {
+		for (const [key, value] of properties) merged.set(key, value);
 	}
-
-	if (!indentStyle && indentSize === undefined) return null;
-
-	return {
-		insertSpaces: indentStyle ? indentStyle === 'space' : true,
-		tabSize: indentSize ?? (indentStyle === 'tab' ? 4 : 2),
-	};
+	return indentFromEditorConfig(merged);
 }
 
 /**
