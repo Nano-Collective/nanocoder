@@ -1,8 +1,12 @@
+import {basename} from 'node:path';
 import {parseCustomCommandArgs} from '@/custom-commands/args';
 import {
 	parseCommandParameterSpec,
 	substituteTemplateVariables,
 } from '@/custom-commands/parser';
+import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
+import {toLocalDateKey} from '@/stats/date-utils';
+import {getCurrentBranchSync} from '@/tools/git/utils';
 import type {CustomCommand} from '@/types/index';
 import {expandSections} from '@/utils/template-sections';
 
@@ -51,6 +55,19 @@ export class CustomCommandExecutor {
 		// Add some default context variables
 		variables['cwd'] = process.cwd();
 		variables['command'] = command.fullName;
+
+		// These came later, so a command that already declares a parameter of
+		// the same name keeps it. The branch is empty outside a repository and
+		// on a detached HEAD, so a {{# branch }} section drops.
+		const current = getCurrentBranchSync(getSafeSessionCwd());
+		const contextVariables: Record<string, string> = {
+			date: toLocalDateKey(),
+			branch: current && !current.detached ? current.branch : '',
+			project: basename(getProjectRoot()),
+		};
+		for (const [name, value] of Object.entries(contextVariables)) {
+			if (!Object.hasOwn(variables, name)) variables[name] = value;
+		}
 
 		// Expand optional sections first so the body can drop clauses tied to an
 		// omitted argument, then substitute the remaining {{ name }} variables.
