@@ -3,6 +3,7 @@ import React from 'react';
 import ToolMessage from '@/components/tool-message';
 import {getColors} from '@/config/index';
 import {ThemeContext} from '@/hooks/useTheme';
+import {filterToolNamesByAccess} from '@/tools/tool-access';
 import type {ToolManager} from '@/tools/tool-manager';
 import type {NanocoderToolExport} from '@/types/core';
 import {jsonSchema, tool} from '@/types/core';
@@ -27,13 +28,20 @@ export const executeLoadToolSchema = async (
 	}
 
 	const catalog = manager.getMcpCatalog();
+	const available = catalog
+		.getVisibleUnloaded()
+		.map(t => `\`${t.name}\` (${t.serverName})`)
+		.join(', ');
+
+	// Refuse before hydrating: a tool excluded by this run's filter would be
+	// active for one turn and then refused on the actual call.
+	if (filterToolNamesByAccess([toolName]).length === 0) {
+		return `Tool "${toolName}" is not available for this run. Available on-demand tools: ${available || 'none'}.`;
+	}
+
 	const entry = catalog.get(toolName);
 
 	if (!entry) {
-		const available = catalog
-			.getUnloaded()
-			.map(t => `\`${t.name}\` (${t.serverName})`)
-			.join(', ');
 		return `Tool "${toolName}" was not found in the MCP catalog. Available on-demand tools: ${available || 'none'}.`;
 	}
 
