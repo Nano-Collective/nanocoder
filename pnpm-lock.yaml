@@ -50,7 +50,7 @@ importers:
         version: 1.7.0(@ai-sdk/anthropic@3.0.85(zod@4.6.7))(@ai-sdk/google@3.0.91(zod@4.6.7))(@ai-sdk/openai-compatible@2.0.51(zod@4.6.7))(@napi-rs/canvas@0.1.80)(ai@6.0.193(zod@4.6.7))(pdfjs-dist@5.4.296)
       '@nanocollective/prompt-scrub':
         specifier: ^1.0.1
-        version: 1.0.2
+        version: 1.5.0
       '@vscode/ripgrep':
         specifier: ^1.18.0
         version: 1.18.0
@@ -1005,8 +1005,8 @@ packages:
       pdfjs-dist:
         optional: true
 
-  '@nanocollective/prompt-scrub@1.0.2':
-    resolution: {integrity: sha512-DtkkfBDpd8AWSYWiY3WHhA75/AqvZYlVYV9nRUMwS8SDF+LNgldi52I1t/tbhqerfko4Uc9nc0qG93UztJVQyQ==}
+  '@nanocollective/prompt-scrub@1.5.0':
+    resolution: {integrity: sha512-Y9viw0ABbWt/PbRLUBta1oUy/3uneXb4FBpt+wZ9cU+qp0pyE7efXLAn6O47jL3oW6n5hy5GgPBl1CJPfKr7lQ==}
     engines: {node: '>=22'}
     hasBin: true
 
@@ -2259,8 +2259,8 @@ packages:
     resolution: {integrity: sha512-H+y0Jo/T1RZ9qPP4Eh1pkcQcLRglraJaSLoyOtHxu6AapkjWVCy2Sit1QQ4x3Dng8qDlSsZEet7g5Pq06MvTgw==}
     engines: {node: '>=20'}
 
-  commander@15.0.0:
-    resolution: {integrity: sha512-z67u4ZhzCL/Tydu1lJARtEZYWbWaN7oYLHbsuzocr6y4N6WZAagG3RQ4FW61V1/0+jImpj293XfrcYnd1qxtPg==}
+  commander@15.1.0:
+    resolution: {integrity: sha512-cgnQ88TRrWcC7pVq46RzJVRMktu3W2RcbnoidnfBsl1bmDCBwJS/udcIZpKoCrbAYYaCqsz1yZCVIgbIaU3ddQ==}
     engines: {node: '>=22.12.0'}
 
   commander@9.5.0:
@@ -5215,9 +5215,9 @@ snapshots:
       ai: 6.0.193(zod@4.6.7)
       pdfjs-dist: 5.4.296
 
-  '@nanocollective/prompt-scrub@1.0.2':
+  '@nanocollective/prompt-scrub@1.5.0':
     dependencies:
-      commander: 15.0.0
+      commander: 15.1.0
 
   '@napi-rs/canvas-android-arm64@0.1.80':
     optional: true
@@ -6325,7 +6325,7 @@ snapshots:
 
   commander@14.0.3: {}
 
-  commander@15.0.0: {}
+  commander@15.1.0: {}
 
   commander@9.5.0: {}
 
