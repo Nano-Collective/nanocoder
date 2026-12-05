@@ -110,6 +110,68 @@ test('parseDiffEditBlocks parses multiple blocks', t => {
 	]);
 });
 
+test('parseDiffEditBlocks keeps long equals underlines in SEARCH and REPLACE', t => {
+	const diff = [
+		searchMarker,
+		'Title',
+		'==========',
+		separatorMarker,
+		'New Title',
+		'==========',
+		replaceMarker,
+	].join('\n');
+
+	t.deepEqual(parseDiffEditBlocks(diff), [
+		{search: 'Title\n==========', replace: 'New Title\n=========='},
+	]);
+});
+
+test('parseDiffEditBlocks ignores marker text inside content lines', t => {
+	const diff = [
+		searchMarker,
+		'const text = "before ======= after";',
+		separatorMarker,
+		'const text = "before >>>>>>> REPLACE after";',
+		replaceMarker,
+	].join('\n');
+
+	t.deepEqual(parseDiffEditBlocks(diff), [
+		{
+			search: 'const text = "before ======= after";',
+			replace: 'const text = "before >>>>>>> REPLACE after";',
+		},
+	]);
+});
+
+test('parseDiffEditBlocks accepts indented markers and trailing horizontal whitespace', t => {
+	const diff = [
+		`  ${searchMarker}  `,
+		'old line',
+		`\t${separatorMarker}\t`,
+		'new line',
+		`  ${replaceMarker}  `,
+	].join('\n');
+
+	t.deepEqual(parseDiffEditBlocks(diff), [
+		{search: 'old line', replace: 'new line'},
+	]);
+});
+
+test('parseDiffEditBlocks accepts CRLF marker lines and keeps content without marker indentation', t => {
+	const diff = [
+		`\t${searchMarker} `,
+		'old line',
+		`  ${separatorMarker}`,
+		'new line',
+		`${replaceMarker}\t`,
+		'',
+	].join('\r\n');
+
+	t.deepEqual(parseDiffEditBlocks(diff), [
+		{search: 'old line', replace: 'new line'},
+	]);
+});
+
 test('parseDiffEditBlocks rejects malformed input with missing separator', t => {
 	t.throws(
 		() =>
@@ -144,6 +206,26 @@ test('diff_edit applies a single block', async t => {
 		'const newValue = 2;\nconsole.log(oldValue);\n',
 	);
 	t.regex(result, /Successfully applied 1 diff block/);
+});
+
+test('diff_edit preserves a long equals underline in a Markdown heading', async t => {
+	const filePath = await createTestFile(
+		'heading.md',
+		'Title\n==========\n\nBody\n',
+	);
+	const diff = [
+		searchMarker,
+		'Title',
+		'==========',
+		separatorMarker,
+		'New Title',
+		'==========',
+		replaceMarker,
+	].join('\n');
+
+	await executeDiffEdit({path: filePath, diff});
+
+	t.is(await readFile(filePath, 'utf-8'), 'New Title\n==========\n\nBody\n');
 });
 
 test('diff_edit applies multiple blocks atomically', async t => {
