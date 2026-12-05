@@ -1,4 +1,5 @@
 import test from 'ava';
+import {resetRunToolAccess, setRunToolAccess} from '@/tools/tool-access';
 import {MCPToolCatalog, sanitizeCatalogText} from './tool-catalog';
 
 test('MCPToolCatalog registers tools and tracks loaded status', (t) => {
@@ -51,6 +52,52 @@ test('MCPToolCatalog formats compact prompt section for unloaded tools', (t) => 
 
 	catalog.markLoaded('query_db');
 	t.is(catalog.formatCatalogSection(), '');
+});
+
+test.serial('MCPToolCatalog hides run-filtered tools from the prompt catalog', (t) => {
+	const catalog = new MCPToolCatalog();
+	catalog.add('fs', {
+		name: 'fs_read',
+		description: 'Read a file',
+		serverName: 'fs',
+	});
+	catalog.add('echo', {
+		name: 'echo_tool',
+		description: 'Echo text',
+		serverName: 'echo',
+	});
+
+	setRunToolAccess({allowed: ['fs_*'], disallowed: []});
+	try {
+		const section = catalog.formatCatalogSection();
+		t.true(section.includes('`fs_read` (fs)'));
+		t.false(section.includes('echo_tool'));
+		t.deepEqual(
+			catalog.getVisibleUnloaded().map(entry => entry.name),
+			['fs_read'],
+		);
+		// The filter is a view, not a mutation: the tool is still in the
+		// catalog when the filter is cleared.
+		t.true(catalog.has('echo_tool'));
+	} finally {
+		resetRunToolAccess();
+	}
+});
+
+test.serial('MCPToolCatalog shows no catalog section when every tool is denied', (t) => {
+	const catalog = new MCPToolCatalog();
+	catalog.add('echo', {
+		name: 'echo_tool',
+		description: 'Echo text',
+		serverName: 'echo',
+	});
+
+	setRunToolAccess({allowed: [], disallowed: ['echo_tool']});
+	try {
+		t.is(catalog.formatCatalogSection(), '');
+	} finally {
+		resetRunToolAccess();
+	}
 });
 
 test('MCPToolCatalog truncates descriptions longer than 120 chars', (t) => {
