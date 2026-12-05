@@ -17,7 +17,7 @@ import {
 	mediaTypeForPath,
 	readImageFile,
 } from '@/input/clipboard-image';
-import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
+import {getSafeSessionCwd} from '@/services/session-cwd';
 import {getWorkingRoots} from '@/services/working-directories';
 import {
 	formatNotebookRead,
