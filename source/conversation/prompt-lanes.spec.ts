@@ -470,6 +470,34 @@ test('restateTurnContext puts the mode on the last user message, once', t => {
 	});
 });
 
+test('restateTurnContext leaves a message that still carries its own block', t => {
+	const p = project(t, true);
+
+	p.session(() => {
+		const block = modeTurnContext('plan', TUNE_DEFAULTS, ['read_file']);
+		// Compaction keeps the most recent messages untouched, so the turn's own
+		// user message can come back through with its block intact.
+		const kept: Message[] = [
+			{role: 'user', content: appendTurnContext('go', [block])},
+			{role: 'assistant', content: 'still working'},
+		];
+
+		const restated = restateTurnContext(kept, block);
+		t.deepEqual(restated, kept, 'untouched');
+		t.is(
+			restated[0].content.match(/CURRENT MODE/g)?.length,
+			1,
+			'the mode is stated once, not twice',
+		);
+		// And again on a second compaction in the same turn: still once.
+		t.is(
+			restateTurnContext(restated, block)[0].content.match(/CURRENT MODE/g)
+				?.length,
+			1,
+		);
+	});
+});
+
 test('restateTurnContext is a no-op without the flag, and with nothing to say', t => {
 	const off = project(t, false);
 

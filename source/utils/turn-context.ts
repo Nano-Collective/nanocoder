@@ -131,8 +131,9 @@ function stripTrailingBlock(content: string): string | null {
  * assistant/tool-result pairing intact, and costs nothing — compaction has
  * already broken the prefix over this range.
  *
- * Returns `messages` untouched when there is no section or no user message to
- * carry it.
+ * Returns `messages` untouched when there is no section, when no user message
+ * is there to carry it, or when the last one still has its own block — the
+ * mode is already stated in that case, and a second copy would only repeat it.
  */
 export function restateTurnContext(
 	messages: readonly Message[],
@@ -145,9 +146,17 @@ export function restateTurnContext(
 	for (let i = list.length - 1; i >= 0; i--) {
 		const msg = list[i];
 		if (msg.role !== 'user') continue;
+		const content = msg.content || '';
+		// Compaction leaves the most recent messages untouched, so this one may
+		// still carry the block the turn built. It already states the mode;
+		// appending would state it twice, and again on every later compaction in
+		// the same turn.
+		if (stripTurnContext(content) !== content) {
+			return list;
+		}
 		list[i] = {
 			...msg,
-			content: appendTurnContext(msg.content || '', [section]),
+			content: appendTurnContext(content, [section]),
 		};
 		return list;
 	}
