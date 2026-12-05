@@ -1,4 +1,5 @@
 import {errorMsg, successMsg, warningMsg} from '@/components/message-factory';
+import {stripThinkTags} from '@/tool-calling/index';
 import {COMMIT_SYSTEM_PROMPT} from '@/tools/git/commit-prompt';
 import {execGit, hasStagedChanges, truncateDiff} from '@/tools/git/utils';
 import type {Command} from '@/types/commands';
@@ -80,7 +81,9 @@ export function createCommitCommand(
 			try {
 				const response = await client.chat(commitMessages, {}, {});
 
-				const commitMessage = response?.choices?.[0]?.message?.content?.trim();
+				const commitMessage = stripThinkTags(
+					response?.choices?.[0]?.message?.content ?? '',
+				).trim();
 
 				if (!commitMessage) {
 					return warningMsg(
