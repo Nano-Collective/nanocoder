@@ -8,11 +8,14 @@
  * and Codex credentials, so tokens never land in a project directory.
  */
 
+import {existsSync, mkdirSync} from 'node:fs';
+import {dirname} from 'node:path';
 import type {
 	OAuthClientInformationMixed,
 	OAuthTokens,
 } from '@modelcontextprotocol/sdk/shared/auth.js';
 import {createJsonCredentialStore} from '@/config/json-credential-store';
+import {withExclusiveLock} from '@/utils/fs/exclusive-file-lock';
 
 const FILENAME = 'mcp-oauth-credentials.json';
 
@@ -59,15 +62,30 @@ export function loadMCPOAuthCredential(
 	return entry;
 }
 
+/**
+ * Serialize a read-modify-write under a lock file next to the store so
+ * concurrent processes do not overwrite each other's entries.
+ */
+async function mutateStore<T>(operation: () => T): Promise<T> {
+	const storePath = credentialStore.path();
+	const dir = dirname(storePath);
+	if (!existsSync(dir)) {
+		mkdirSync(dir, {recursive: true});
+	}
+	return withExclusiveLock(`${storePath}.lock`, async () => operation());
+}
+
 /** Merge `patch` into the stored credential for `serverUrl`. */
-export function saveMCPOAuthCredential(
+export async function saveMCPOAuthCredential(
 	serverUrl: string,
 	patch: Partial<MCPOAuthCredential>,
-): void {
-	const store = credentialStore.load();
-	const key = mcpOAuthCredentialKey(serverUrl);
-	store[key] = {...(store[key] ?? {}), ...patch};
-	credentialStore.write(store);
+): Promise<void> {
+	await mutateStore(() => {
+		const store = credentialStore.load();
+		const key = mcpOAuthCredentialKey(serverUrl);
+		store[key] = {...(store[key] ?? {}), ...patch};
+		credentialStore.write(store);
+	});
 }
 
 /**
@@ -75,24 +93,26 @@ export function saveMCPOAuthCredential(
  * the tokens (keeping the client registration) or the client registration.
  * Returns true when something was removed.
  */
-export function removeMCPOAuthCredential(
+export async function removeMCPOAuthCredential(
 	serverUrl: string,
 	scope: 'all' | 'tokens' | 'client' = 'all',
-): boolean {
-	const store = credentialStore.load();
-	const key = mcpOAuthCredentialKey(serverUrl);
-	const entry = store[key];
-	if (!entry) {
-		return false;
-	}
-	if (scope === 'all') {
-		delete store[key];
-	} else if (scope === 'tokens') {
-		delete entry.tokens;
-		delete entry.tokensSavedAt;
-	} else {
-		delete entry.clientInformation;
-	}
-	credentialStore.write(store);
-	return true;
+): Promise<boolean> {
+	return mutateStore(() => {
+		const store = credentialStore.load();
+		const key = mcpOAuthCredentialKey(serverUrl);
+		const entry = store[key];
+		if (!entry) {
+			return false;
+		}
+		if (scope === 'all') {
+			delete store[key];
+		} else if (scope === 'tokens') {
+			delete entry.tokens;
+			delete entry.tokensSavedAt;
+		} else {
+			delete entry.clientInformation;
+		}
+		credentialStore.write(store);
+		return true;
+	});
 }
