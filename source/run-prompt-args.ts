@@ -25,6 +25,8 @@ const VALUED_FLAGS = [
 	'--mode',
 	'--output-format',
 	'--prompt-file',
+	'--allowed-tools',
+	'--disallowed-tools',
 	'--json-schema',
 	'--profile',
 ] as const;
