@@ -2,7 +2,7 @@ import test from 'ava';
 import {mkdirSync, writeFileSync, rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {SubagentLoader} from './subagent-loader.js';
+import {getBuiltInAgentsDir, SubagentLoader} from './subagent-loader.js';
 
 console.log('\nsubagent-loader.spec.ts');
 
@@ -208,6 +208,22 @@ Body.`,
 	try {
 		const loader = new SubagentLoader(tempDir);
 		t.is(await loader.getBuiltInSubagent('only-here'), null);
+	} finally {
+		rmSync(tempDir, {recursive: true, force: true});
+	}
+});
+
+test('getBuiltInAgentsDir resolves source/subagents/built-in even when install path contains "source"', t => {
+	const tempDir = join(tmpdir(), `nanocoder-source-path-${Date.now()}`);
+	const distSubagentsDir = join(tempDir, 'source', 'repos', 'nc', 'dist', 'subagents');
+	const builtInDir = join(tempDir, 'source', 'repos', 'nc', 'source', 'subagents', 'built-in');
+	mkdirSync(distSubagentsDir, {recursive: true});
+	mkdirSync(builtInDir, {recursive: true});
+
+	try {
+		t.is(getBuiltInAgentsDir(distSubagentsDir), builtInDir);
+		const localSubagentsDir = join(tempDir, 'source', 'repos', 'nc', 'source', 'subagents');
+		t.is(getBuiltInAgentsDir(localSubagentsDir), builtInDir);
 	} finally {
 		rmSync(tempDir, {recursive: true, force: true});
 	}
