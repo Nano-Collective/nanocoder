@@ -10,6 +10,7 @@ import {
 	getRetryLimits,
 } from '@/config/index';
 import {TOOL_APPROVAL_REQUIRED_KIND} from '@/constants';
+import {modeTurnContext} from '@/conversation/prompt-builder';
 import {partitionUnknownToolCalls} from '@/hooks/chat-handler/utils/tool-filters';
 import {processToolUse} from '@/message-handler';
 import {
@@ -416,6 +417,20 @@ async function runPlainConversationBody(
 					? undefined
 					: message => writeStatus(message.split('\n')[0] ?? message),
 			}),
+			// A plain run cannot change mode, but compaction still strips the
+			// block the prompt put there, so it is restated here too (#1574).
+			postCompactionContext: () =>
+				modeTurnContext(
+					developmentMode,
+					tune,
+					toolManager.getAvailableToolNames(
+						tune,
+						developmentMode,
+						undefined,
+						model,
+					),
+					model,
+				),
 			onMalformedRetry: ({error, attempt}) => {
 				accumulatedFinalText = finalTextBeforeTurn;
 				accumulatedReasoning = reasoningBeforeTurn;

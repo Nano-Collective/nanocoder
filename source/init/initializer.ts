@@ -1,5 +1,6 @@
 import {existsSync, mkdirSync, writeFileSync} from 'node:fs';
 import {dirname, isAbsolute, join, relative, resolve} from 'node:path';
+import {resetFrozenPromptInputs} from '@/conversation/prompt-builder';
 import {AgentsTemplateGenerator} from '@/init/agents-template-generator';
 import {ExistingRulesExtractor} from '@/init/existing-rules-extractor';
 import {applyPresetToAnalysis, resolvePreset} from '@/init/preset-registry';
@@ -75,6 +76,8 @@ export function initializeProject(
 			existingRules,
 		);
 		writeFileSync(agentsPath, agentsContent);
+		// The session may be holding the file we just overwrote (#1574).
+		resetFrozenPromptInputs();
 		created.push(hasAgents ? 'AGENTS.md (regenerated)' : 'AGENTS.md');
 
 		if (existingRules.length > 0) {
