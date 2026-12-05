@@ -278,8 +278,13 @@ export class ToolManager {
 		const mcpClient = this.mcpClient ?? this.parent?.mcpClient;
 		if (!mcpClient) return false;
 
-		const mcpToolEntries = mcpClient.getToolEntries();
-		const entry = mcpToolEntries.find(e => e.name === toolName);
+		// Take the entry of the server the calls route to. With a name more
+		// than one server offers, another server's entry would carry that
+		// server's approval settings.
+		const serverName = mcpClient.getToolMapping().get(toolName)?.serverName;
+		const entry = mcpClient
+			.getToolEntries(serverName)
+			.find(e => e.name === toolName);
 		if (!entry) return false;
 
 		this.registry.register({...entry, source: 'mcp'});
