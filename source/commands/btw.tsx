@@ -19,7 +19,7 @@ import type {
 import type {StatefulCommand} from '@/types/index';
 import {generateKey} from '@/utils/key-generator';
 
-export const BTW_SYSTEM_PROMPT =
+const BTW_SYSTEM_PROMPT =
 	'You are answering a quick side question during an active coding conversation. ' +
 	'Use the conversation context to answer accurately and concisely. ' +
 	'Do not use tools. Do not suggest tool calls. ' +
