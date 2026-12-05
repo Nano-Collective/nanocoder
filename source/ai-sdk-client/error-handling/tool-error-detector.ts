@@ -29,7 +29,6 @@ const TOOL_VALIDATION_ERROR_PATTERNS = [
 	/invalid schema(?: for)?(?: a)? function\b/i,
 	/invalid function call arguments\b/i,
 	/\binvalid\b.*\bfunction\b.*\barguments\b/i,
-	/\btool_choice\b/i,
 ];
 
 function messageIndicatesToolSupport(message: string): boolean {
@@ -40,7 +39,6 @@ function messageIndicatesToolSupport(message: string): boolean {
 		return false;
 	}
 
-	// Pattern 2: Direct mentions of tool/function not supported
 	const directPatterns = [
 		/tool.*not.*support/i,
 		/function.*not.*support/i,
@@ -59,22 +57,22 @@ function messageIndicatesToolSupport(message: string): boolean {
 	// These identify a request parameter or tool definition being rejected,
 	// without treating every HTTP 400, invalid function, or invalid parameter
 	// message as evidence that the model lacks tool support.
-	const ambiguousToolParameterPatterns = [
-		/^invalid parameter:\s*(?:tools|tool definitions?|functions?|native tools)\s*$/i,
-		/^invalid request:\s*unknown (?:field|property)\s*["'`]?tools["'`]?\b/i,
-		/^invalid tool definition$/i,
-		/^unknown parameter:\s*tools\s*$/i,
-		/^unrecognized request argument supplied:\s*tools\s*$/i,
-		/^unexpected field:\s*tools\s*$/i,
+	const toolParameterRejectionPatterns = [
+		/^(?:400\s+bad request\s*:?\s*)?invalid parameter\s*:?\s*["'`]?tools["'`]?\s*\.?$/i,
+		/^invalid parameter:\s*(?:tool definitions?|functions?|native tools)\s*$/i,
+		/^(?:400\s+bad request\s*:?\s*)?unknown parameter\s*:?\s*["'`]?tools["'`]?\s*\.?$/i,
+		/^(?:400\s+bad request\s*:?\s*)?unexpected field\s*:?\s*["'`]?tools["'`]?\s*\.?$/i,
+		/^(?:400\s+bad request\s*:?\s*)?unrecognized request argument supplied\s*:?\s*["'`]?tools["'`]?\s*\.?$/i,
+		/^(?:400\s+bad request\s*:?\s*)?invalid request\s*:?\s*unknown (?:field|property)\s*["'`]?tools["'`]?\s*\.?$/i,
+		/^(?:400\s+bad request\s*:?\s*)?invalid tool definition\s*\.?$/i,
 	];
 
-	if (ambiguousToolParameterPatterns.some(pattern => pattern.test(message))) {
+	if (toolParameterRejectionPatterns.some(pattern => pattern.test(message))) {
 		return true;
 	}
 
-	// Pattern 3: Ollama-specific error messages
-	// Ollama may return errors like: "invalid character 't' looking for beginning of value"
-	// when it encounters the 'tools' field in JSON
+	// Ollama reports unsupported models as "registry.ollama.ai/library/<model> does not support tools".
+	// Malformed tool payloads can also surface this JSON parsing error.
 	if (
 		message.includes('invalid character') &&
 		message.includes('after top-level value')
