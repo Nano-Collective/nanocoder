@@ -375,6 +375,13 @@ export class XMLToolCallParser {
 			return false;
 		}
 
+		// `<think>` is reasoning, never a call, even when it wraps tags that
+		// look like parameters. Treating it as one would turn reasoning into a
+		// tool call named `think` and protect it from stripping.
+		if (toolName.toLowerCase() === 'think') {
+			return false;
+		}
+
 		// Check if the closing tag is properly formed
 		if (!fullMatch.endsWith(`</${toolName}>`)) {
 			return false;
@@ -397,8 +404,13 @@ export class XMLToolCallParser {
 		}
 
 		// Valid tool calls should contain parameter tags (other XML tags inside)
-		// This prevents matching on standalone parameter tags from malformed XML
-		const hasNestedTags = /<\w+>/.test(innerContent);
+		// This prevents matching on standalone parameter tags from malformed XML.
+		// A `<think>` block is reasoning, not a parameter tag: a wrapper such as
+		// `<answer><think>...</think>The answer</answer>` must stay prose, not
+		// become a call to a tool named `answer`.
+		const hasNestedTags = /<\w+>/.test(
+			innerContent.replace(/<think>[\s\S]*?<\/think>/gi, ''),
+		);
 
 		// Tool names should contain underscores (snake_case convention for tools)
 		// or be reasonably long compound words
