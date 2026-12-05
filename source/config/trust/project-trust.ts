@@ -53,11 +53,11 @@ export interface ProjectTrustSurface {
  * formatters, LSP servers, project MCP servers, custom tools, and the skills, agents,
  * and commands the daemon triggers on its own. Also the `.env` it loads, the
  * project settings that relax confirmations (`alwaysAllow`, `defaultMode`,
- * `sandbox`, `verify.trustLevel`), and project provider `baseUrl`s. The
- * fingerprint covers those files, so a later edit is visible even when the
- * counts stay the same. Each part adds a line only when present, so absent
- * settings leave the hash unchanged. Trust records still need re-approval
- * after a fingerprint version bump, even if the hash matches.
+ * `sandbox`, `verify.trustLevel`, `permissions`), and project provider
+ * `baseUrl`s. The fingerprint covers those files, so a later edit is visible
+ * even when the counts stay the same. Each part adds a line only when present,
+ * so absent settings leave the hash unchanged. Trust records still need
+ * re-approval after a fingerprint version bump, even if the hash matches.
  */
 export function describeProjectTrust(directory: string): ProjectTrustSurface {
 	const root = path.resolve(directory);
@@ -284,8 +284,9 @@ function listEnvFile(root: string, lines: string[]): boolean {
 }
 
 /**
- * Project settings that run tools without asking or loosen how they run.
- * Each is fingerprinted by value, so turning one on later is a change.
+ * Project settings that run tools without asking, loosen how they run, or
+ * change which commands are pre-approved or hard-denied. Each is fingerprinted
+ * by value, so turning one on later is a change.
  */
 function listPermissionSettings(
 	config: ProjectConfig | undefined,
@@ -313,6 +314,7 @@ function listPermissionSettings(
 					? (obj.verify as {trustLevel?: unknown}).trustLevel
 					: undefined,
 			],
+			['permissions', obj.permissions],
 		];
 		for (const [name, value] of settings) {
 			if (value === undefined) continue;
@@ -666,6 +668,7 @@ interface ProjectConfig {
 		firewall?: unknown;
 		verify?: unknown;
 		providers?: unknown;
+		permissions?: unknown;
 	};
 	providers?: unknown;
 }
