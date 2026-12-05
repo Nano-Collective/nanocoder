@@ -1457,3 +1457,42 @@ test('LSPClient - timeout ID is stored in pending request', async t => {
 	// Verify timeout was cleared
 	global.clearTimeout = originalClearTimeout;
 });
+
+test('LSPClient - stop uses a short shutdown timeout and kills hung process', async t => {
+	const client = new LSPClient(createMockConfig());
+
+	const mockStdin = new Writable({
+		write(_chunk: any, _encoding: any, callback: any) {
+			callback();
+		},
+	});
+
+	let killed = false;
+	(client as any).process = {
+		stdin: mockStdin,
+		killed: false,
+		exitCode: null,
+		signalCode: null,
+		kill: () => {
+			killed = true;
+			return true;
+		},
+	};
+
+	const originalSetTimeout = global.setTimeout;
+	let observedDelay: number | undefined;
+	global.setTimeout = ((callback: any, delay: any) => {
+		observedDelay = delay;
+		// Fire quickly in test so we don't wait 2000ms
+		return originalSetTimeout(callback, 20);
+	}) as any;
+
+	try {
+		await client.stop();
+	} finally {
+		global.setTimeout = originalSetTimeout;
+	}
+
+	t.is(observedDelay, 2000);
+	t.true(killed);
+});
