@@ -39,6 +39,9 @@ test('getAgentCapabilities - returns session capabilities with close', t => {
 					'_nanocoder/retryTurn',
 					'_nanocoder/timeline/read',
 					'_nanocoder/cancelSubagent',
+					'_nanocoder/trust/status',
+					'_nanocoder/trust/grant',
+					'_nanocoder/trust/revoke',
 				],
 				extNotifications: [
 					'_nanocoder/sessionTitleChanged',
