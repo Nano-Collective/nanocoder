@@ -421,6 +421,39 @@ test('getCommits keeps every field when the author name contains the old separat
 	}
 });
 
+test('getCommits rejects when git log fails for an unknown revision', async t => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'nanocoder-git-log-')));
+	try {
+		execSync('git init -q -b main', {cwd: dir});
+		execFileSync(
+			'git',
+			[
+				'-c',
+				'user.name=Test',
+				'-c',
+				'user.email=test@example.com',
+				'-c',
+				'commit.gpgsign=false',
+				'commit',
+				'-q',
+				'--allow-empty',
+				'-m',
+				'initial',
+			],
+			{cwd: dir},
+		);
+		await t.throwsAsync(
+			() =>
+				runInSessionContext(createSessionContext(dir), () =>
+					getCommits({branch: 'does-not-exist'}),
+				),
+			{message: /does-not-exist/},
+		);
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
 // Read-only git backs tools that run without approval, so a repo whose
 // config names a core.fsmonitor hook must not get it executed.
 test('execGitReadOnly does not run a core.fsmonitor hook from repo config', async t => {

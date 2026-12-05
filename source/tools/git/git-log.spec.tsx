@@ -157,11 +157,35 @@ test('git_log formatter shows file filter', t => {
 	t.regex(output!, /file.*src\/index\.ts/i);
 });
 
+test('git_log formatter displays errors instead of no commits found', t => {
+	const formatter = gitLogTool.formatter;
+	if (!formatter) {
+		t.fail('Formatter is not defined');
+		return;
+	}
+
+	const element = formatter(
+		{branch: 'mian'},
+		"Error: fatal: ambiguous argument 'mian': unknown revision",
+	);
+	const {lastFrame} = render(<TestThemeProvider>{element}</TestThemeProvider>);
+
+	const output = lastFrame();
+	t.truthy(output);
+	t.regex(output!, /Error:.*ambiguous argument/);
+	t.false(output!.includes('No commits found'));
+});
+
 // ============================================================================
 // Execution Tests
 // ============================================================================
 
-type GitLogArgs = {branch?: string; count?: number | string; file?: string};
+type GitLogArgs = {
+	branch?: string;
+	count?: number | string;
+	file?: string;
+	grep?: string;
+};
 
 // biome-ignore lint/suspicious/noExplicitAny: Test accesses the AI SDK execute function.
 const executeGitLog = (gitLogTool.tool as any).execute as (
@@ -239,13 +263,39 @@ test.serial(
 );
 
 test.serial(
-	'git_log reports the branch when it has no matching commits',
+	'git_log reports the git error when the branch does not exist',
 	async t => {
 		const result = await runInRepoWithFeatureBranch({
 			branch: 'does-not-exist',
 		});
 
-		t.is(result, 'No commits found matching filters: branch: does-not-exist');
+		t.regex(result, /^Error:.*does-not-exist/);
+	},
+);
+
+test.serial(
+	'git_log reports the git error for an invalid grep pattern',
+	async t => {
+		const result = await runInRepoWithFeatureBranch({
+			grep: '[unclosed',
+		});
+
+		t.regex(result, /^Error:/);
+	},
+);
+
+test.serial(
+	'git_log reports no matching commits when a valid filter matches nothing',
+	async t => {
+		const result = await runInRepoWithFeatureBranch({
+			branch: 'main',
+			grep: 'no-commit-matches-this-phrase',
+		});
+
+		t.is(
+			result,
+			'No commits found matching filters: branch: main, grep: no-commit-matches-this-phrase',
+		);
 	},
 );
 
