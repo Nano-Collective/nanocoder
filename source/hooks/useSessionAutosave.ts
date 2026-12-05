@@ -7,6 +7,7 @@ import {BASH_OUTPUT_PREFIX} from '@/constants';
 import {
 	formatCorruptSessionMessage,
 	type Session,
+	SessionSaveConflictError,
 	sessionManager,
 } from '@/session/session-manager';
 import {deriveTitleFromFirstMessage} from '@/session/title-generator';
@@ -110,6 +111,9 @@ export function useSessionAutosave({
 	// A transient read failure can repeat on every autosave tick. Warn once per
 	// session so the user knows saves are paused without flooding the chat.
 	const warnedUnreadableRef = useRef<Set<string>>(new Set());
+	// A concurrent writer can make every later save conflict. Warn once per
+	// session instead of repeating the same remediation on each debounce.
+	const warnedConflictRef = useRef<Set<string>>(new Set());
 
 	// Serialises saves: each new save is chained onto the tail of this promise.
 	const saveChainRef = useRef<Promise<void>>(Promise.resolve());
@@ -379,6 +383,15 @@ export function useSessionAutosave({
 				}
 				lastSaveRef.current = Date.now();
 			} catch (error) {
+				if (error instanceof SessionSaveConflictError) {
+					if (!warnedConflictRef.current.has(error.sessionId)) {
+						warnedConflictRef.current.add(error.sessionId);
+						notifyWarning(
+							'This session was updated by another Nanocoder process. Autosave is skipping writes to avoid overwriting those messages. Export this conversation with /export, then resume the newer session with /resume.',
+						);
+					}
+					return;
+				}
 				console.warn('Failed to auto-save session:', error);
 			} finally {
 				if (startTime !== null) {
