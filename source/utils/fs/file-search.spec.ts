@@ -17,6 +17,7 @@ import {
 	normalizeMaxResults,
 	searchProjectContents,
 	SearchTimeoutError,
+	splitFileRecords,
 	walkProjectEntries,
 } from './file-search';
 import {GLOB_TOKEN_CACHE_MAX_TOKENS, globTokenCache} from './glob-match';
@@ -202,6 +203,43 @@ test.serial('findMatchingPaths returns files and directories cross-platform', as
 		rmSync(testDir, {recursive: true, force: true});
 	}
 });
+
+// Windows rejects newlines in filenames, so the case can only be built there on
+// a POSIX filesystem. Skipping beats pretending it ran.
+const newlineNameTest = process.platform === 'win32' ? test.skip : test.serial;
+
+test('splitFileRecords keeps a filename containing a newline as one path', t => {
+	// The tail used to come back as its own path ("second.txt"), which the
+	// find_files tool then failed to resolve relative to the project root.
+	t.deepEqual(splitFileRecords('first\nsecond.txt\0plain.txt\0'), [
+		'first\nsecond.txt',
+		'plain.txt',
+	]);
+	t.deepEqual(splitFileRecords(''), []);
+	t.deepEqual(splitFileRecords('only.ts\0'), ['only.ts']);
+});
+
+newlineNameTest(
+	'findMatchingPaths keeps a filename containing a newline whole',
+	async t => {
+		const testDir = createTempDir('test-file-search-newline-name');
+		const newlineName = 'first\nsecond.txt';
+
+		try {
+			mkdirSync(testDir, {recursive: true});
+			writeFileSync(join(testDir, newlineName), 'content');
+			writeFileSync(join(testDir, 'plain.txt'), 'content');
+
+			const result = await findMatchingPaths('*.txt', testDir, 50);
+
+			// The old newline-splitting read this as two paths, "first" and
+			// "second.txt", so only the tail matched.
+			t.deepEqual(result.files.sort(), [newlineName, 'plain.txt']);
+		} finally {
+			rmSync(testDir, {recursive: true, force: true});
+		}
+	},
+);
 
 test.serial('findMatchingPaths finds an empty, nested directory', async t => {
 	const testDir = createTempDir('test-file-search-empty-dir-temp');
