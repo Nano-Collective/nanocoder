@@ -310,6 +310,8 @@ Commands:
                                   fingerprint. Runs nothing from the folder. Status is trusted,
                                   not-trusted, changed or needs-re-approval.
   trust --grant <fingerprint>     Trust this folder only if its fingerprint still matches.
+  trust --revoke [<path>]         Remove the saved trust for this folder, or for <path>.
+  trust --list [--json]           List the folders that have saved trust.
   storage [--format json]         Inspect session and artifact storage (read-only).
                                   Interactive by default; JSON works without a TTY.
   completion <shell>              Generate a shell completion script (bash, zsh, or fish).
