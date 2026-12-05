@@ -1,4 +1,13 @@
+import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import test from 'ava';
+import {
+	resetSessionCwd,
+	setProjectRoot,
+	setSessionCwd,
+} from '@/services/session-cwd';
+import {toLocalDateKey} from '@/stats/date-utils';
 import type {CustomCommand} from '@/types/index';
 import {CustomCommandExecutor, expandCustomCommandPrompt} from './executor';
 
@@ -240,4 +249,71 @@ test('args variable keeps the raw text: apostrophes, quotes and $ patterns', t =
 
 	const result = executor.execute(command, ['ignored'], raw);
 	t.true(result.includes(`All args: ${raw} END`));
+});
+
+// A project folder whose .git/HEAD says `head`, used as both the project root
+// and the session directory.
+function withProject(head: string | null, run: (root: string) => void): void {
+	const parent = mkdtempSync(join(tmpdir(), 'nanocoder-cmd-'));
+	const root = join(parent, 'my-project');
+	mkdirSync(root);
+	if (head !== null) {
+		mkdirSync(join(root, '.git'));
+		writeFileSync(join(root, '.git', 'HEAD'), `${head}\n`);
+	}
+	setProjectRoot(root);
+	setSessionCwd(root);
+	try {
+		run(root);
+	} finally {
+		resetSessionCwd();
+		rmSync(parent, {recursive: true, force: true});
+	}
+}
+
+test.serial('execute substitutes date, branch and project variables', t => {
+	withProject('ref: refs/heads/feature/login', () => {
+		const command = createTestCommand({
+			content: 'On {{date}}, {{project}} is on {{branch}}.',
+		});
+
+		const result = executor.execute(command, []);
+		t.true(
+			result.includes(
+				`On ${toLocalDateKey()}, my-project is on feature/login.`,
+			),
+		);
+	});
+});
+
+test.serial('execute leaves branch empty on a detached HEAD', t => {
+	withProject('3f2c1a9b7e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b', () => {
+		const command = createTestCommand({
+			content: 'Review{{# branch }} the changes on {{branch}}{{/ branch }}.',
+		});
+
+		const result = executor.execute(command, []);
+		t.true(result.includes('Review.'));
+	});
+});
+
+test.serial('execute leaves branch empty outside a git repository', t => {
+	withProject(null, () => {
+		const command = createTestCommand({content: 'Branch: [{{branch}}]'});
+
+		const result = executor.execute(command, []);
+		t.true(result.includes('Branch: []'));
+	});
+});
+
+test.serial('a declared parameter keeps priority over a built-in variable', t => {
+	withProject('ref: refs/heads/main', () => {
+		const command = createTestCommand({
+			content: 'Notes for {{date}} on {{branch}}',
+			metadata: {parameters: ['date', 'branch']},
+		});
+
+		const result = executor.execute(command, ['v2.1', 'release']);
+		t.true(result.includes('Notes for v2.1 on release'));
+	});
 });
