@@ -242,3 +242,21 @@ test('parseMarkdownTable keeps a many-column table within the terminal width', t
 test('parseMarkdownTable leaves a table that cannot fit as markdown', t => {
 	t.is(parseMarkdownTable(wideTable, mockColors, 20), wideTable);
 });
+test('parseMarkdownTable preserves generic types and angle-bracket comparisons in cells', t => {
+	const table = `| Function | Returns |
+|---|---|
+| \`load()\` | \`Promise<Config>\` |
+| \`keys()\` | \`Map<string, number>\` |
+| fn | Promise<Config> |
+| single | Foo<A> |
+| \`cmp(a, b)\` | a < b > c |`;
+	const result = parseMarkdownTable(table, mockColors, 100);
+	t.deepEqual(getRenderedCells(result), [
+		['Function', 'Returns'],
+		['load()', 'Promise<Config>'],
+		['keys()', 'Map<string, number>'],
+		['fn', 'Promise<Config>'],
+		['single', 'Foo<A>'],
+		['cmp(a, b)', 'a < b > c'],
+	]);
+});
