@@ -21,6 +21,7 @@ import {
 } from 'node:net';
 import type {Subscription} from '@/events/types';
 import {formatError} from '@/utils/error-formatter';
+import {isIpcEndpointGone} from './lockfile';
 
 export interface IpcRequest {
 	id: number;
@@ -57,9 +58,16 @@ export class DaemonIpcServer {
 
 	async start(): Promise<void> {
 		if (this.server) return;
-		// Stale socket from a prior crashed run blocks listen(). The lockfile
-		// has already been reaped at this point if the prior daemon is dead.
+		// Only unlink an existing socket file when nothing is actively listening
+		// on it; otherwise refuse so a second daemon cannot hijack a live socket.
 		if (existsSync(this.socketPath)) {
+			if (!(await isIpcEndpointGone(this.socketPath))) {
+				const err = new Error(
+					`IPC socket already in use: ${this.socketPath}`,
+				) as NodeJS.ErrnoException;
+				err.code = 'EADDRINUSE';
+				throw err;
+			}
 			try {
 				unlinkSync(this.socketPath);
 			} catch {
