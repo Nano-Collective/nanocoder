@@ -1,7 +1,7 @@
-import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
-import test from 'ava';
+import {dirname, join} from 'node:path';
+import test, {type ExecutionContext} from 'ava';
 import type {TextEdit} from '@/lsp/protocol';
 import {
 	resetSessionCwd,
@@ -13,7 +13,8 @@ import {
 	formatDocumentTool,
 	formatFileWithLsp,
 	type FormatLspManager,
-	parseEditorConfigIndent,
+	indentFromEditorConfig,
+	parseEditorConfig,
 	positionToOffset,
 	resolveFormatOptions,
 } from './lsp-format-document.js';
@@ -118,24 +119,29 @@ test('applyTextEdits: works with CRLF line endings', t => {
 // editorconfig / format options
 // ============================================================================
 
-test('parseEditorConfigIndent: [*] tab style', t => {
-	const parsed = parseEditorConfigIndent(
+/** Indent options from one .editorconfig body for `path`. */
+function indentFor(content: string, path: string) {
+	return indentFromEditorConfig(parseEditorConfig(content, path).properties);
+}
+
+test('parseEditorConfig: [*] tab style', t => {
+	const parsed = indentFor(
 		'root = true\n\n[*]\nindent_style = tab\n',
 		'foo.ts',
 	);
 	t.deepEqual(parsed, {insertSpaces: false, tabSize: 4});
 });
 
-test('parseEditorConfigIndent: later section overrides for matching file', t => {
-	const parsed = parseEditorConfigIndent(
+test('parseEditorConfig: later section overrides for matching file', t => {
+	const parsed = indentFor(
 		'[*]\nindent_style = tab\n\n[*.yml]\nindent_style = space\nindent_size = 2\n',
 		'ci.yml',
 	);
 	t.deepEqual(parsed, {insertSpaces: true, tabSize: 2});
 });
 
-test('parseEditorConfigIndent: brace glob matches', t => {
-	const parsed = parseEditorConfigIndent(
+test('parseEditorConfig: brace glob matches', t => {
+	const parsed = indentFor(
 		'[*.{ts,tsx}]\nindent_style = space\nindent_size = 4\n',
 		'App.tsx',
 	);
@@ -183,6 +189,112 @@ test('resolveFormatOptions: reads nearest editorconfig tabs', async t => {
 
 	const options = await resolveFormatOptions(filePath);
 	t.deepEqual(options, {tabSize: 4, insertSpaces: false});
+});
+
+/** Write `files` (path from the project root → content) into a new project. */
+async function editorConfigProject(
+	t: ExecutionContext,
+	files: Record<string, string>,
+): Promise<string> {
+	const dir = await mkdtemp(join(tmpdir(), 'nc-fmt-ec-'));
+	t.teardown(async () => {
+		resetSessionCwd();
+		await rm(dir, {recursive: true, force: true});
+	});
+	for (const [path, content] of Object.entries(files)) {
+		await mkdir(dirname(join(dir, path)), {recursive: true});
+		await writeFile(join(dir, path), content, 'utf-8');
+	}
+	setProjectRoot(dir);
+	setSessionCwd(dir);
+	return dir;
+}
+
+const TABS = {tabSize: 4, insertSpaces: false};
+const DEFAULTS = {tabSize: 2, insertSpaces: true};
+
+test('resolveFormatOptions: a section with a path is relative to its .editorconfig', async t => {
+	const dir = await editorConfigProject(t, {
+		'.editorconfig': 'root = true\n[src/*.ts]\nindent_style = tab\n',
+		'lib/.editorconfig': '[/a.ts]\nindent_size = 3\n',
+	});
+	t.deepEqual(await resolveFormatOptions(join(dir, 'src/a.ts')), TABS);
+	// `*` stays inside one directory, and `src/` means the project's own src.
+	t.deepEqual(await resolveFormatOptions(join(dir, 'src/x/a.ts')), DEFAULTS);
+	t.deepEqual(await resolveFormatOptions(join(dir, 'lib/src/a.ts')), DEFAULTS);
+	// A leading `/` anchors the pattern to the directory of its .editorconfig.
+	t.deepEqual(await resolveFormatOptions(join(dir, 'lib/a.ts')), {
+		tabSize: 3,
+		insertSpaces: true,
+	});
+	t.deepEqual(await resolveFormatOptions(join(dir, 'lib/x/a.ts')), DEFAULTS);
+});
+
+test('resolveFormatOptions: ** in a section matches across directories', async t => {
+	for (const section of ['src/**.ts', '**/*.ts']) {
+		const dir = await editorConfigProject(t, {
+			'.editorconfig': `root = true\n[${section}]\nindent_style = tab\n`,
+		});
+		t.deepEqual(await resolveFormatOptions(join(dir, 'src/a.ts')), TABS, section);
+		t.deepEqual(
+			await resolveFormatOptions(join(dir, 'src/x/y/a.ts')),
+			TABS,
+			section,
+		);
+	}
+});
+
+test('resolveFormatOptions: a section without a path matches at any depth', async t => {
+	const dir = await editorConfigProject(t, {
+		'.editorconfig': 'root = true\n[*.{ts,tsx}]\nindent_style = tab\n',
+	});
+	t.deepEqual(await resolveFormatOptions(join(dir, 'a.ts')), TABS);
+	t.deepEqual(await resolveFormatOptions(join(dir, 'src/x/A.tsx')), TABS);
+	t.deepEqual(await resolveFormatOptions(join(dir, 'src/a.js')), DEFAULTS);
+});
+
+test('resolveFormatOptions: a nested .editorconfig overrides only the keys it sets', async t => {
+	const dir = await editorConfigProject(t, {
+		'.editorconfig': 'root = true\n[*]\nindent_style = tab\nindent_size = 8\n',
+		'src/.editorconfig': '[*.ts]\nindent_size = 4\n',
+		'lib/.editorconfig': '[*]\nindent_style = space\n',
+		'old/.editorconfig': '[*]\nindent_style = unset\n',
+	});
+	t.deepEqual(await resolveFormatOptions(join(dir, 'src/a.ts')), TABS);
+	t.deepEqual(await resolveFormatOptions(join(dir, 'lib/a.ts')), {
+		tabSize: 8,
+		insertSpaces: true,
+	});
+	// `unset` drops the parent's value instead of being ignored.
+	t.deepEqual(await resolveFormatOptions(join(dir, 'old/a.ts')), {
+		tabSize: 8,
+		insertSpaces: true,
+	});
+});
+
+test('resolveFormatOptions: only root = true before any section stops the walk', async t => {
+	const dir = await editorConfigProject(t, {
+		'.editorconfig': '[*]\nindent_style = tab\n',
+		'src/.editorconfig': 'root = true\n[*.ts]\nindent_size = 4\n',
+		'lib/.editorconfig': '[*.ts]\nroot = true\nindent_size = 4\n',
+	});
+	t.deepEqual(await resolveFormatOptions(join(dir, 'src/a.ts')), {
+		tabSize: 4,
+		insertSpaces: true,
+	});
+	t.deepEqual(await resolveFormatOptions(join(dir, 'lib/a.ts')), TABS);
+});
+
+test('resolveFormatOptions: spaces use indent_size and tabs use tab_width', async t => {
+	const dir = await editorConfigProject(t, {
+		'.editorconfig':
+			'root = true\n[*]\nindent_size = 2\ntab_width = 8\n[*.go]\nindent_style = tab\n[*.ts]\nindent_style = space\n',
+	});
+	t.deepEqual(await resolveFormatOptions(join(dir, 'a.ts')), DEFAULTS);
+	t.deepEqual(await resolveFormatOptions(join(dir, 'a.go')), {
+		tabSize: 8,
+		insertSpaces: false,
+	});
 });
 
 // ============================================================================
