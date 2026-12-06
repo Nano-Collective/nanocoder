@@ -594,6 +594,12 @@ function blockSpecs(cwd?: string): BlockSpec[] {
 			leaf: true,
 		},
 		{
+			path: ['nanocoder', 'promptLanes'],
+			file: agents,
+			effective: config.promptLanes,
+			leaf: true,
+		},
+		{
 			path: ['nanocoder', 'defaultProfile'],
 			file: agents,
 			effective: loadDefaultProfileName(cwd),
