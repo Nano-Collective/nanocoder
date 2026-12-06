@@ -210,9 +210,16 @@ export function sessionExternalContentTouched(sessionId?: string): boolean {
 	return sessionId ? sessionTaints.get(sessionId) === true : false;
 }
 
-/** Forget a session's mark, for `/clear` and session teardown. */
+/**
+ * Forget a session's mark, for `/clear` and session teardown. With no id this
+ * clears the process-wide mark the single-session TUI and `--plain` use.
+ */
 export function clearSessionExternalContent(sessionId?: string): void {
-	if (sessionId) sessionTaints.delete(sessionId);
+	if (sessionId) {
+		sessionTaints.delete(sessionId);
+	} else {
+		sessionTaints.clear();
+	}
 }
 
 /**

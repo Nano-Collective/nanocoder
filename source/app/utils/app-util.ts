@@ -5,6 +5,8 @@ import {errorMsg} from '@/components/message-factory';
 import {clearExpandableToolResults} from '@/components/tool-result-display';
 import {BASH_OUTPUT_PREFIX} from '@/constants';
 import {clearPendingHookContext} from '@/services/lifecycle-hooks';
+import {getActiveSessionContext} from '@/services/session-context';
+import {clearSessionExternalContent} from '@/tools/runtime/external-content';
 import {
 	distillBashResultForLLM,
 	executeBashCommand,
@@ -125,6 +127,9 @@ export function createClearMessagesHandler(
 		// Undelivered session-start hook context belongs to the cleared
 		// conversation — don't graft it onto the next one.
 		clearPendingHookContext();
+		// The external-content mark belongs to the conversation being cleared;
+		// never let a new conversation inherit a page the user threw away.
+		clearSessionExternalContent(getActiveSessionContext()?.sessionId);
 		if (client) {
 			await client.clearContext();
 		}
