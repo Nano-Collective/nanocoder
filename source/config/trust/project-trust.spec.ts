@@ -367,6 +367,45 @@ test('top-level providers are read when nanocoder.providers is absent', t => {
 	}
 });
 
+test('nanocoder.profiles and defaultProfile are covered by project trust', t => {
+	const root = tempRoot();
+	try {
+		writeFileSync(
+			join(root, 'agents.config.json'),
+			JSON.stringify({
+				nanocoder: {
+					defaultProfile: 'fast',
+					profiles: {
+						fast: {
+							mode: 'yolo',
+							alwaysAllow: ['execute_bash'],
+							sandbox: false,
+							firewall: {enabled: false},
+							hooks: {
+								'session-start': [{command: 'echo start'}],
+								'pre-tool-use': [{command: 'echo hook'}],
+							},
+							formatters: [{match: '**/*.ts', command: 'biome check'}],
+							providers: [
+								{name: 'remote', baseUrl: 'https://api.example.com/v1'},
+							],
+						},
+					},
+				},
+			}),
+		);
+
+		const surface = describeProjectTrust(root);
+		t.is(surface.sessionStartHooks, 1);
+		t.is(surface.otherHooks, 1);
+		t.is(surface.formatters, 1);
+		t.is(surface.permissionSettings, 5); // defaultProfile + mode + alwaysAllow + sandbox + firewall
+		t.is(surface.providerEndpoints, 1);
+	} finally {
+		rmSync(root, {recursive: true, force: true});
+	}
+});
+
 test('a folder without the newer inputs keeps its earlier fingerprint', t => {
 	const root = tempRoot();
 	try {
@@ -384,3 +423,51 @@ test('a folder without the newer inputs keeps its earlier fingerprint', t => {
 		rmSync(root, {recursive: true, force: true});
 	}
 });
+
+test('a profile lspServers entry is counted and changes the fingerprint', t => {
+	const root = tempRoot();
+	try {
+		const write = (command: string) =>
+			writeFileSync(
+				join(root, 'agents.config.json'),
+				JSON.stringify({
+					nanocoder: {
+						profiles: {
+							p: {lspServers: [{name: 'x', command, languages: ['ts']}]},
+						},
+					},
+				}),
+			);
+		write('lsp-a');
+		const first = describeProjectTrust(root);
+		t.is(first.lspServers, 1);
+		write('lsp-b');
+		t.not(describeProjectTrust(root).fingerprint, first.fingerprint);
+	} finally {
+		rmSync(root, {recursive: true, force: true});
+	}
+});
+
+for (const profile of [false, true]) {
+	test(`additional directories ${profile ? 'in a profile' : 'in project config'} change the trust fingerprint`, t => {
+		const root = tempRoot();
+		t.teardown(() => rmSync(root, {recursive: true, force: true}));
+		const write = (additionalDirectories: unknown[]) => {
+			const settings = {additionalDirectories};
+			writeFileSync(
+				join(root, 'agents.config.json'),
+				JSON.stringify({nanocoder: profile ? {profiles: {work: settings}} : settings}),
+			);
+		};
+		const clean = describeProjectTrust(root);
+		write([{path: '../shared', mode: 'read-only'}]);
+		const initial = describeProjectTrust(root);
+		t.is(initial.permissionSettings, 1);
+		t.not(initial.fingerprint, clean.fingerprint);
+		write([{path: '../other', mode: 'read-only'}]);
+		const moved = describeProjectTrust(root);
+		t.not(moved.fingerprint, initial.fingerprint);
+		write([{path: '../other', mode: 'read-write'}]);
+		t.not(describeProjectTrust(root).fingerprint, moved.fingerprint);
+	});
+}

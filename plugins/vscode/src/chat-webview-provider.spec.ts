@@ -22,6 +22,8 @@ function makeStubs() {
 			showDiffCalls.push({id, options});
 		},
 		getPendingChanges: () => pendingChangesAdded,
+		getPendingChange: (id: string) =>
+			pendingChangesAdded.find(change => change.id === id),
 	} as any;
 
 	const acpClient = {
@@ -385,6 +387,84 @@ test('ChatWebviewProvider - handleDiffs keys pending changes uniquely when multi
 	t.is(added[1].filePath, 'src/bar.ts');
 });
 
+test('ChatWebviewProvider - handleDiffs posts line counts for the pending changes card', t => {
+	const {provider, getPostedMessages} = makeStubs();
+
+	(provider as any).handleDiffs({
+		update: {
+			toolCallId: 'tool-call-1',
+			content: [
+				{
+					type: 'diff',
+					path: 'src/foo.ts',
+					oldText: 'a\nb\nc\n',
+					newText: 'a\nB\nc\nd\n',
+				},
+			],
+		},
+	});
+
+	const posted = getPostedMessages().filter(m => m.type === 'pendingChangeAdded');
+	t.is(posted.length, 1);
+	t.is(posted[0].toolCallId, 'tool-call-1');
+	t.is(posted[0].filePath, 'src/foo.ts');
+	t.is(posted[0].additions, 2);
+	t.is(posted[0].deletions, 1);
+});
+
+test('ChatWebviewProvider - handleDiffs announces a repeated update for the same change once', t => {
+	const {provider, getPostedMessages} = makeStubs();
+	const update = {
+		update: {
+			toolCallId: 'tool-call-1',
+			content: [{type: 'diff', path: 'src/foo.ts', oldText: 'a', newText: 'b'}],
+		},
+	};
+
+	(provider as any).handleDiffs(update);
+	(provider as any).handleDiffs(update);
+
+	const posted = getPostedMessages().filter(m => m.type === 'pendingChangeAdded');
+	t.is(posted.length, 1);
+});
+
+test('ChatWebviewProvider - handleDiffs announces every file of one tool call', t => {
+	const {provider, getPostedMessages} = makeStubs();
+
+	(provider as any).handleDiffs({
+		update: {
+			toolCallId: 'tool-call-1',
+			content: [
+				{type: 'diff', path: 'src/foo.ts', oldText: 'a', newText: 'b'},
+				{type: 'diff', path: 'src/bar.ts', oldText: 'a', newText: 'b'},
+			],
+		},
+	});
+
+	const posted = getPostedMessages().filter(m => m.type === 'pendingChangeAdded');
+	t.deepEqual(posted.map(m => m.filePath), ['src/foo.ts', 'src/bar.ts']);
+});
+
+test('ChatWebviewProvider - a diff that arrived before the view existed is announced once the webview is ready', t => {
+	const {provider, getPostedMessages} = makeStubs();
+	const view = (provider as any)._view;
+
+	(provider as any)._view = undefined;
+	(provider as any).handleDiffs({
+		update: {
+			toolCallId: 'tool-call-1',
+			content: [{type: 'diff', path: 'src/foo.ts', oldText: 'a', newText: 'b'}],
+		},
+	});
+	(provider as any)._view = view;
+	(provider as any)._replayPendingChanges();
+
+	const posted = getPostedMessages().filter(m => m.type === 'pendingChangeAdded');
+	t.is(posted.length, 1);
+	t.is(posted[0].toolCallId, 'tool-call-1');
+	t.is(posted[0].filePath, 'src/foo.ts');
+});
+
 test('ChatWebviewProvider - resetSessionState clears pending diff changes', async (t) => {
 	const {provider, getClearPendingChangesCalls} = makeStubs();
 
@@ -553,6 +633,129 @@ test('ChatWebviewProvider - live updates from current session are streamed immed
 	// Replay chunk must NOT have been posted since resume failed
 	const replayUpdate = messages.find(m => m.type === 'acpUpdate' && m.update.content.text === 'replayed chunk');
 	t.falsy(replayUpdate, 'replayed chunk from target session must not be posted on failed resume');
+});
+
+test('ChatWebviewProvider - resumeSession cancels the running turn and waits for it before swapping the transcript', async (t) => {
+	const {provider, acpClient, getPostedMessages, resetPostedMessages} = makeStubs();
+	const events: string[] = [];
+	let settlePrompt: (response: unknown) => void = () => {};
+	(acpClient as any).prompt = () =>
+		new Promise(resolve => {
+			events.push('prompt');
+			settlePrompt = resolve;
+		});
+	(acpClient as any).cancel = async () => {
+		events.push('cancel');
+	};
+	(acpClient as any).resumeSession = async () => {
+		events.push('resume');
+		return true;
+	};
+
+	(provider as any)._handleSubmit('msg-running', 'long task');
+	await new Promise(resolve => setImmediate(resolve));
+	t.deepEqual(events, ['prompt']);
+
+	resetPostedMessages();
+	const resumed = provider.resumeSession('session-other');
+	await new Promise(resolve => setImmediate(resolve));
+	t.deepEqual(events, ['prompt', 'cancel'], 'must not resume while the cancelled prompt is still in flight');
+
+	settlePrompt({stopReason: 'cancelled'});
+	t.true(await resumed);
+	t.deepEqual(events, ['prompt', 'cancel', 'resume']);
+
+	const messages = getPostedMessages();
+	const responseIdx = messages.findIndex(
+		m => m.type === 'acpUpdate' && m.update?.sessionUpdate === 'prompt_response',
+	);
+	const clearIdx = messages.findIndex(m => m.type === 'clear');
+	t.is(messages[responseIdx]?.update.outcome, 'cancelled');
+	t.true(responseIdx < clearIdx, 'the old turn must finish before the resumed transcript is drawn');
+	t.false((provider as any)._queue.turnActive, 'the next prompt must not queue behind the abandoned turn');
+});
+
+test('ChatWebviewProvider - resumeSession goes ahead when the cancelled turn never ends', async (t) => {
+	const {provider, acpClient, getPostedMessages} = makeStubs();
+	(provider as any)._cancelTurnTimeoutMs = 20;
+	const events: string[] = [];
+	(acpClient as any).prompt = () => {
+		events.push('prompt');
+		return new Promise(() => {});
+	};
+	(acpClient as any).cancel = async () => {
+		events.push('cancel');
+	};
+	(acpClient as any).resumeSession = async () => {
+		events.push('resume');
+		return true;
+	};
+
+	(provider as any)._handleSubmit('msg-hung', 'hung task');
+	await new Promise(resolve => setImmediate(resolve));
+
+	t.true(await provider.resumeSession('session-other'));
+	t.deepEqual(events, ['prompt', 'cancel', 'resume']);
+	t.false((provider as any)._isResumingSession, 'sends must not stay blocked');
+	t.true(getPostedMessages().some(m => m.type === 'sessionLoaded'));
+
+	(acpClient as any).resumeSession = async () => {
+		events.push('resume-again');
+		return true;
+	};
+	t.true(await provider.resumeSession('session-third'), 'a later resume must not be ignored');
+	t.true(events.includes('resume-again'));
+});
+
+test('ChatWebviewProvider - a message sent while a resume waits for the old turn is not run', async (t) => {
+	const {provider, acpClient, getPostedMessages} = makeStubs();
+	const prompts: string[] = [];
+	let settlePrompt: (response: unknown) => void = () => {};
+	(acpClient as any).prompt = (text: string) =>
+		new Promise(resolve => {
+			prompts.push(text);
+			settlePrompt = resolve;
+		});
+	(acpClient as any).cancel = async () => {};
+	(acpClient as any).resumeSession = async () => true;
+
+	(provider as any)._handleSubmit('msg-running', 'long task');
+	await new Promise(resolve => setImmediate(resolve));
+	const resumed = provider.resumeSession('session-other');
+	await new Promise(resolve => setImmediate(resolve));
+
+	(provider as any)._handleSubmit('msg-late', 'typed during the switch');
+	settlePrompt({stopReason: 'cancelled'});
+	t.true(await resumed);
+	await new Promise(resolve => setImmediate(resolve));
+
+	t.deepEqual(prompts, ['long task'], 'the late message must not run in the old session');
+	t.false(getPostedMessages().some(m => m.type === 'promptQueued' && m.id === 'msg-late'));
+});
+
+test('ChatWebviewProvider - updates from the session switched away from are dropped', async (t) => {
+	const {provider, acpClient, getPostedMessages, resetPostedMessages} = makeStubs();
+	(acpClient as any).sessionId = 'session-old';
+	(acpClient as any).resumeSession = async (id: string) => {
+		(acpClient as any).sessionId = id;
+		return true;
+	};
+
+	t.true(await provider.resumeSession('session-new'));
+	resetPostedMessages();
+	acpClient.onSessionUpdate?.({
+		sessionId: 'session-old',
+		update: {sessionUpdate: 'agent_message_chunk', content: {text: 'stale chunk'}},
+	});
+	acpClient.onSessionUpdate?.({
+		sessionId: 'session-new',
+		update: {sessionUpdate: 'agent_message_chunk', content: {text: 'live chunk'}},
+	});
+
+	const texts = getPostedMessages()
+		.filter(m => m.type === 'acpUpdate')
+		.map(m => m.update.update.content.text);
+	t.deepEqual(texts, ['live chunk']);
 });
 
 test('ChatWebviewProvider - _initializeSessionIfReady exercises resumeSession end-to-end on reconnection', async (t) => {

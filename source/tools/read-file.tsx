@@ -1,24 +1,41 @@
 import {constants} from 'node:fs';
-import {access, lstat, readFile, stat} from 'node:fs/promises';
+import {access, lstat, stat} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {Box, Text} from 'ink';
 import React from 'react';
 import ToolMessage from '@/components/tool-message';
 import {
+	BINARY_DETECTION_CHUNK_CHARS,
 	EMPTY_CONTENT_MARKER,
 	FILE_READ_PREVIEW_LINES,
 	FILE_READ_PREVIEW_THRESHOLD_LINES,
 	MAX_LINE_LENGTH_CHARS,
 } from '@/constants';
 import {ThemeContext} from '@/hooks/useTheme';
-import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
+import {
+	MAX_IMAGE_BYTES,
+	mediaTypeForPath,
+	readImageFile,
+} from '@/input/clipboard-image';
+import {getSafeSessionCwd} from '@/services/session-cwd';
+import {getWorkingRoots} from '@/services/working-directories';
+import {
+	formatNotebookRead,
+	getNotebookRevision,
+	isNotebookPath,
+	type NotebookRange,
+	parseNotebook,
+	readNotebookText,
+	validateNotebookRange,
+} from '@/tools/file-ops/notebook';
 import {
 	markFileSeen,
 	matchReadContent,
 	READ_STUB_MARKER,
+	recordVisibilityReceipt,
 	rememberReadContent,
 } from '@/tools/runtime/read-tracker';
-import type {NanocoderToolExport} from '@/types/core';
+import type {NanocoderToolExport, VisualToolOutput} from '@/types/core';
 import {jsonSchema, tool} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
 import {getCachedFileContent} from '@/utils/fs/file-cache';
@@ -30,16 +47,35 @@ function formatReadStub(path: string, lineCount: number, size: number): string {
 	return `[file: ${path} — ${READ_STUB_MARKER} (${lineCount} lines, ${size} bytes). pass start_line/end_line to read the body again.]`;
 }
 
-function getEffectiveLineCount(totalLines: number, content: string): number {
-	return content.endsWith('\n') ? totalLines - 1 : totalLines;
-}
-
-const executeReadFile = async (args: {
+interface ReadFileArgs extends NotebookRange {
 	path: string;
 	start_line?: number;
 	end_line?: number;
 	metadata_only?: boolean;
-}): Promise<string> => {
+}
+
+function validateNotebookReadArgs(args: ReadFileArgs): boolean {
+	const notebook = isNotebookPath(args.path);
+	if (notebook) {
+		if (args.start_line !== undefined || args.end_line !== undefined) {
+			throw new Error('Use start_cell and end_cell to read a notebook range.');
+		}
+		validateNotebookRange(args);
+	} else if (
+		args.start_cell !== undefined ||
+		args.end_cell !== undefined ||
+		args.source_offset !== undefined
+	) {
+		throw new Error(
+			'Cell range arguments are only supported for .ipynb notebooks.',
+		);
+	}
+	return notebook;
+}
+
+const executeReadFile = async (
+	args: ReadFileArgs,
+): Promise<string | VisualToolOutput> => {
 	const absPath = resolve(getSafeSessionCwd(), args.path);
 
 	try {
@@ -73,7 +109,7 @@ const executeReadFile = async (args: {
 				try {
 					const cached = await getCachedFileContent(absPath);
 					const content = cached.content;
-					const totalLines = getEffectiveLineCount(cached.totalLines, content);
+					const totalLines = cached.totalLines;
 
 					output += `Lines: ${totalLines}\n`;
 					output += `Estimated Tokens: ~${estimateTokens(content)}\n`;
@@ -82,20 +118,15 @@ const executeReadFile = async (args: {
 					const fileType = getFileType(absPath);
 					output += `File Type: ${fileType}\n`;
 
-					// Detect likely encoding (simple heuristic)
-					let encoding = 'UTF-8';
-					try {
-						// `derived` records what the cache actually produced for this
-						// path, so the label cannot disagree with the content above.
-						if (cached.derived) {
-							encoding = 'Binary (Converted to Markdown)';
-						} else {
-							// Try to read as UTF-8
-							await readFile(absPath, 'utf-8');
-						}
-					} catch (_error: unknown) {
-						encoding = 'Binary/Unknown';
-					}
+					// `derived` and `notUtf8` record what the cache actually found for
+					// this path, so the label cannot disagree with the content above.
+					// Reading the file as UTF-8 never fails, since Node replaces bytes
+					// that don't decode with U+FFFD, so only the raw bytes can tell.
+					const encoding = cached.derived
+						? 'Binary (Converted to Markdown)'
+						: cached.notUtf8
+							? 'Not valid UTF-8 (a legacy encoding such as Latin-1, Windows-1252 or Shift-JIS, or binary data)'
+							: 'UTF-8';
 					output += `Encoding: ${encoding}\n`;
 				} catch (error: unknown) {
 					// If we can't read it, mark as not readable
@@ -114,9 +145,37 @@ const executeReadFile = async (args: {
 			return output;
 		}
 
+		if (validateNotebookReadArgs(args)) {
+			resolveFilePath(args.path, getSafeSessionCwd(), getWorkingRoots());
+			const content = await readNotebookText(absPath);
+			const output = formatNotebookRead(
+				await parseNotebook(content),
+				getNotebookRevision(content),
+				args,
+			);
+			markFileSeen(absPath);
+			return output;
+		}
+
 		// stat, not lstat: a symlink's own mtime/size never change when its
 		// target does, so the stub check must compare the target's.
 		const stats = await stat(absPath);
+
+		// Images are sent as image parts so a vision-capable model can see them.
+		// This runs before the text path below: decoding image bytes as UTF-8
+		// yields garbage, and the read-tracker/stub logic only applies to text.
+		const imageMediaType = mediaTypeForPath(absPath);
+		if (imageMediaType && stats.isFile()) {
+			const image = readImageFile(absPath);
+			if (!image) {
+				throw new Error(`Could not read image "${args.path}"`);
+			}
+			return {
+				llmContent: `[image: ${args.path} — ${imageMediaType}, ${stats.size} bytes]`,
+				images: [image],
+			};
+		}
+
 		if (stats.isFile()) {
 			const stub = matchReadContent(
 				absPath,
@@ -131,11 +190,14 @@ const executeReadFile = async (args: {
 
 		const cached = await getCachedFileContent(absPath);
 		const content = cached.content;
-		const totalLines = getEffectiveLineCount(cached.totalLines, content);
+		const totalLines = cached.totalLines;
+		const effectiveLineCount = content.endsWith('\n')
+			? totalLines - 1
+			: totalLines;
 
-		if (args.start_line !== undefined && args.start_line > totalLines) {
+		if (args.start_line !== undefined && args.start_line > effectiveLineCount) {
 			throw new Error(
-				`start_line ${args.start_line} exceeds file length (${totalLines} lines)`,
+				`start_line ${args.start_line} exceeds file length (${effectiveLineCount} lines)`,
 			);
 		}
 
@@ -143,6 +205,7 @@ const executeReadFile = async (args: {
 			// An empty file has been seen in full; allow edits/overwrites against it.
 			markFileSeen(absPath);
 			rememberReadContent(absPath, stats, 0, args.start_line, args.end_line);
+			recordVisibilityReceipt(absPath, stats, undefined, undefined);
 			return EMPTY_CONTENT_MARKER;
 		}
 
@@ -170,6 +233,8 @@ const executeReadFile = async (args: {
 				args.start_line,
 				args.end_line,
 			);
+			// Record visibility receipt for the preview lines shown
+			recordVisibilityReceipt(absPath, stats, 1, previewEndLine);
 
 			return `${preview}\n\n[Truncated at line ${previewEndLine} of ${totalLines}. Use read_file with start_line: ${previewEndLine + 1} and end_line to continue.]`;
 		}
@@ -182,7 +247,6 @@ const executeReadFile = async (args: {
 
 		// Extract the lines to return
 		const linesToReturn = lines.slice(startLine - 1, endLine);
-		const contentToReturn = linesToReturn.join('\n');
 
 		// Content (full file or an explicit range) has been returned to the model,
 		// so it has now "seen" this file for read-before-edit purposes.
@@ -194,11 +258,11 @@ const executeReadFile = async (args: {
 			args.start_line,
 			args.end_line,
 		);
+		// Record visibility receipt for the actual lines returned
+		recordVisibilityReceipt(absPath, stats, startLine, endLine);
 
 		// Return content without line numbers for clean content-based editing
-		return content.endsWith('\n') && endLine === totalLines
-			? `${contentToReturn}\n`
-			: contentToReturn;
+		return linesToReturn.join('\n');
 	} catch (error: unknown) {
 		// Handle file not found and other filesystem errors
 		if (
@@ -216,13 +280,8 @@ const executeReadFile = async (args: {
 
 const readFileCoreTool = tool({
 	description:
-		'Read file contents. Use this INSTEAD OF bash cat/head/tail/less commands. PROGRESSIVE DISCLOSURE: Files ≤1500 lines return content directly. Larger files return a 250-line preview with a continuation hint - use start_line/end_line to read additional sections. Use metadata_only=true for file info (size, lines, type) without reading content. Repeating the same path and line range while the file is unchanged returns a short stub; pass start_line/end_line to read the body again.',
-	inputSchema: jsonSchema<{
-		path: string;
-		start_line?: number;
-		end_line?: number;
-		metadata_only?: boolean;
-	}>({
+		'Read file contents. Use this INSTEAD OF bash cat/head/tail/less commands. PROGRESSIVE DISCLOSURE: Files ≤1500 lines return content directly. Larger files return a 250-line preview with a continuation hint - use start_line/end_line to read additional sections. Use metadata_only=true for file info (size, lines, type) without reading content. Repeating the same path and line range while the file is unchanged returns a short stub; pass start_line/end_line to read the body again. Image files (png, jpg, jpeg, gif, webp, up to 10 MB) are returned as images that a vision-capable model can see. Jupyter .ipynb files return a page of cells with source, saved output summaries and the revision for edit_notebook. Use start_cell/end_cell for notebook ranges.',
+	inputSchema: jsonSchema<ReadFileArgs>({
 		type: 'object',
 		properties: {
 			path: {
@@ -239,6 +298,20 @@ const readFileCoreTool = tool({
 				description:
 					'Optional: Line number to stop reading at (inclusive). Use with start_line to read a specific range or continue a large-file preview.',
 			},
+			start_cell: {
+				type: 'integer',
+				description: 'First notebook cell to read (zero-based).',
+			},
+			end_cell: {
+				type: 'integer',
+				description:
+					'Last notebook cell to read (zero-based, inclusive). Results may be paginated.',
+			},
+			source_offset: {
+				type: 'integer',
+				description:
+					'Continue long cell source at the provided UTF-16 offset. Set start_cell and end_cell to the same cell.',
+			},
 			metadata_only: {
 				type: 'boolean',
 				description:
@@ -248,12 +321,7 @@ const readFileCoreTool = tool({
 		required: ['path'],
 	}),
 	execute: async (
-		args: {
-			path: string;
-			start_line?: number;
-			end_line?: number;
-			metadata_only?: boolean;
-		},
+		args: ReadFileArgs,
 		_options: {toolCallId: string; messages: unknown[]},
 	) => {
 		return await executeReadFile(args);
@@ -280,6 +348,7 @@ const ReadFileFormatter = React.memo(
 			isPartialRead: boolean;
 			isMetadataOnly: boolean;
 			isTruncated: boolean;
+			isImage: boolean;
 		};
 	}) => {
 		const themeContext = React.useContext(ThemeContext);
@@ -308,7 +377,13 @@ const ReadFileFormatter = React.memo(
 					</Box>
 				)}
 
-				{fileInfo.isMetadataOnly ? (
+				{fileInfo.isImage && (
+					<Box>
+						<Text color={colors.info}>(image)</Text>
+					</Box>
+				)}
+
+				{fileInfo.isImage ? null : fileInfo.isMetadataOnly ? (
 					<>
 						<Box>
 							<Text color={colors.secondary}>Total lines: </Text>
@@ -329,7 +404,7 @@ const ReadFileFormatter = React.memo(
 					</>
 				)}
 
-				{!fileInfo.isMetadataOnly && (
+				{!fileInfo.isMetadataOnly && !fileInfo.isImage && (
 					<Box>
 						<Text color={colors.secondary}>Tokens: </Text>
 						<Text color={colors.text}>~{fileInfo.tokens.toLocaleString()}</Text>
@@ -363,6 +438,24 @@ const readFileFormatter = async (
 	// metadata layout.
 	const isMetadataOnly = Boolean(args.metadata_only);
 
+	const requestedPath = args.path || args.file_path;
+	if (!isMetadataOnly && requestedPath && isNotebookPath(requestedPath)) {
+		return (
+			<ToolMessage
+				title="read_file"
+				message={[requestedPath, result?.split('\n', 1)[0]]
+					.filter(Boolean)
+					.join('\n')}
+			/>
+		);
+	}
+	// An image read returns pixels, not lines, so there is no line range or
+	// token count to show (and decoding the bytes as text would be wrong).
+	const isImage =
+		!isMetadataOnly &&
+		typeof requestedPath === 'string' &&
+		mediaTypeForPath(requestedPath) !== undefined;
+
 	let fileInfo = {
 		totalLines: 0,
 		readLines: 0,
@@ -371,17 +464,15 @@ const readFileFormatter = async (
 		isPartialRead: false,
 		isMetadataOnly,
 		isTruncated: false,
+		isImage,
 	};
 
 	try {
 		const path = args.path || args.file_path;
-		if (path && typeof path === 'string') {
+		if (!isImage && path && typeof path === 'string') {
 			const absPath = resolve(getSafeSessionCwd(), path);
 			const cached = await getCachedFileContent(absPath);
-			const totalLines = getEffectiveLineCount(
-				cached.totalLines,
-				cached.content,
-			);
+			const totalLines = cached.totalLines;
 
 			const isTruncated = result?.includes('[Truncated at line ') ?? false;
 
@@ -403,6 +494,7 @@ const readFileFormatter = async (
 				isPartialRead,
 				isMetadataOnly,
 				isTruncated,
+				isImage,
 			};
 		}
 	} catch {
@@ -412,15 +504,12 @@ const readFileFormatter = async (
 	return <ReadFileFormatter args={args} fileInfo={fileInfo} />;
 };
 
-const readFileValidator = async (args: {
-	path: string;
-	start_line?: number;
-	end_line?: number;
-	metadata_only?: boolean;
-}): Promise<{valid: true} | {valid: false; error: string}> => {
+const readFileValidator = async (
+	args: ReadFileArgs,
+): Promise<{valid: true} | {valid: false; error: string}> => {
 	// Validate path boundary first to prevent directory traversal
 	const cwd = getSafeSessionCwd();
-	const root = getProjectRoot();
+	const root = getWorkingRoots();
 	if (!isValidFilePath(args.path, root)) {
 		return {
 			valid: false,
@@ -443,6 +532,24 @@ const readFileValidator = async (args: {
 
 	try {
 		await access(absPath, constants.F_OK);
+		if (!args.metadata_only && validateNotebookReadArgs(args)) {
+			return {valid: true};
+		}
+
+		// Images are read as bytes, not text, so the line and minified-content
+		// checks below do not apply. Only the size cap does.
+		if (mediaTypeForPath(absPath)) {
+			const imageStats = await stat(absPath);
+			if (imageStats.isFile() && imageStats.size > MAX_IMAGE_BYTES) {
+				return {
+					valid: false,
+					error: `Image "${args.path}" is ${imageStats.size} bytes, over the ${MAX_IMAGE_BYTES}-byte limit for images. Resize or compress it and try again.`,
+				};
+			}
+			if (imageStats.isFile()) {
+				return {valid: true};
+			}
+		}
 
 		// Validate line range parameters
 		if (args.start_line !== undefined && args.start_line < 1) {
@@ -466,10 +573,7 @@ const readFileValidator = async (args: {
 		// Auto-clamp end_line to file length instead of erroring
 		if (args.end_line !== undefined) {
 			const cached = await getCachedFileContent(absPath);
-			const totalLines = getEffectiveLineCount(
-				cached.totalLines,
-				cached.content,
-			);
+			const totalLines = cached.totalLines;
 
 			if (args.end_line > totalLines) {
 				args.end_line = totalLines;
@@ -480,11 +584,22 @@ const readFileValidator = async (args: {
 		// Skip this check for metadata_only requests
 		if (!args.metadata_only) {
 			const cached = await getCachedFileContent(absPath);
+
+			// Binary files (images, archives, compiled output) decode to U+FFFD and
+			// control characters. A NUL byte in the leading chunk is the usual tell.
+			// Derived content (PDF/DOCX) is a markdown transcript, not the raw bytes.
+			if (
+				!cached.derived &&
+				cached.content.slice(0, BINARY_DETECTION_CHUNK_CHARS).includes('\0')
+			) {
+				return {
+					valid: false,
+					error: `File "${args.path}" is a binary file and cannot be read as text. Use metadata_only to inspect its size and type.`,
+				};
+			}
+
 			const allLines = cached.lines;
-			const totalLines = getEffectiveLineCount(
-				cached.totalLines,
-				cached.content,
-			);
+			const totalLines = cached.totalLines;
 			const startLine = args.start_line ? Math.max(1, args.start_line) : 1;
 			const endLine = args.end_line
 				? Math.min(totalLines, args.end_line)

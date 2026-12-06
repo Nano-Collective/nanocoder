@@ -4,12 +4,16 @@ import type {
 } from '@/types/index';
 import type {MCPClient} from '@/mcp/mcp-client';
 import test from 'ava';
+import {setGlobalMessageQueue} from '@/components/message-queue';
 import {
 	filterValidToolCalls,
 	partitionUnknownToolCalls,
 } from '@/hooks/chat-handler/utils/tool-filters';
+import {jsonSchema} from '@/types/core';
 import {getShutdownManager} from '@/utils/shutdown';
-import {ToolManager} from './tool-manager';
+import {resolveToolApproval} from './approval-policy';
+import {resetRunToolAccess, setRunToolAccess} from './tool-access';
+import {describeSkippedMCPTools, ToolManager} from './tool-manager';
 import {getToolsForProfile} from './tool-profiles';
 
 console.log('\ntool-manager.spec.ts');
@@ -150,7 +154,7 @@ test('initializeMCP - calls onProgress callback for each server', async t => {
 	t.is(progressResults[0].serverName, 'test-server');
 });
 
-test('initializeMCP - unregisters tools when a server becomes unhealthy', async t => {
+test('initializeMCP - an unhealthy server keeps its tools offered', async t => {
 	let healthListener:
 		| ((change: {serverName: string; status: 'unhealthy'}) => void)
 		| undefined;
@@ -197,14 +201,18 @@ test('initializeMCP - unregisters tools when a server becomes unhealthy', async 
 	await manager.initializeMCP([
 		{name: 'health-server', transport: 'http', url: 'http://localhost/mcp'},
 	]);
-	t.true(manager.getToolNames().includes(toolName));
+	const offered = manager.getToolNames();
+	t.true(offered.includes(toolName));
 
 	healthListener?.({serverName: 'health-server', status: 'unhealthy'});
 
-	t.false(manager.getToolNames().includes(toolName));
+	// The list of tools the request carries is unchanged by the outage: that is
+	// what keeps the cached prefix usable (#1574). The tool is marked instead.
+	t.deepEqual(manager.getToolNames(), offered);
+	t.true(manager.isUnavailableMcpTool(toolName));
 });
 
-test('ToolManager re-registers MCP tools when server recovers to connected state', async t => {
+test('ToolManager keeps MCP tools registered across an outage and recovery', async t => {
 	let healthListener:
 		| ((change: {serverName: string; status: 'unhealthy' | 'connected'}) => void)
 		| undefined;
@@ -251,13 +259,613 @@ test('ToolManager re-registers MCP tools when server recovers to connected state
 	await manager.initializeMCP([
 		{name: 'health-server', transport: 'http', url: 'http://localhost/mcp'},
 	]);
-	t.true(manager.getToolNames().includes(toolName));
+	const offered = manager.getToolNames();
+	const entry = manager.getToolEntry(toolName);
+	t.true(offered.includes(toolName));
 
 	healthListener?.({serverName: 'health-server', status: 'unhealthy'});
-	t.false(manager.getToolNames().includes(toolName));
+	t.deepEqual(manager.getToolNames(), offered);
 
 	healthListener?.({serverName: 'health-server', status: 'connected'});
-	t.true(manager.getToolNames().includes(toolName));
+	// Nothing was removed, so recovery clears the mark and the tools the
+	// request carries are the same ones in the same order. The entry itself
+	// is refreshed from the server, which is how a changed read-only hint is
+	// picked up, and its schema is unchanged so the digest still applies.
+	t.deepEqual(manager.getToolNames(), offered);
+	t.is(
+		manager.getToolEntry(toolName)?.tool.inputSchema,
+		entry?.tool.inputSchema,
+	);
+	t.false(manager.isUnavailableMcpTool(toolName));
+});
+
+test('ToolManager keeps a recovered MCP server in the catalog in discovery mode', async t => {
+	let healthListener:
+		| ((change: {serverName: string; status: 'unhealthy' | 'connected'}) => void)
+		| undefined;
+	const toolName = 'mcp_discovery_server_tool';
+	const fakeClient = {
+		onHealthChange(listener: typeof healthListener) {
+			healthListener = listener;
+			return () => {};
+		},
+		async connectToServers() {
+			return [{serverName: 'discovery-server', success: true, toolCount: 1}];
+		},
+		getToolNameConflicts() {
+			return [];
+		},
+		getToolEntries(_serverName?: string) {
+			return [
+				{
+					name: toolName,
+					tool: {description: 'discovery tool', execute: async () => 'ok'} as never,
+					handler: async () => 'ok',
+				},
+			];
+		},
+		getNativeToolsRegistry() {
+			return {[toolName]: {}};
+		},
+		getToolMapping() {
+			return new Map([
+				[
+					toolName,
+					{
+						serverName: 'discovery-server',
+						originalName: 'discovery_tool',
+						readOnly: true,
+					},
+				],
+			]);
+		},
+		disconnect: async () => {},
+	};
+	const manager = new HealthSeamToolManager(fakeClient);
+
+	await manager.initializeMCP(
+		[{name: 'discovery-server', transport: 'http', url: 'http://localhost/mcp'}],
+		undefined,
+		undefined,
+		{mcpDiscovery: 'always'},
+	);
+	t.true(manager.getMcpCatalog().has(toolName));
+	t.false(manager.getToolNames().includes(toolName));
+
+	// The entry stays through the outage: the catalog renders into the system
+	// prompt, so dropping and re-adding it would break the cached prefix twice
+	// for a server that is expected back (#1574). The tool is reported
+	// unavailable instead, and load_tool_schema refuses it for as long as that
+	// holds.
+	healthListener?.({serverName: 'discovery-server', status: 'unhealthy'});
+	t.true(manager.getMcpCatalog().has(toolName));
+	t.true(manager.isUnavailableMcpTool(toolName));
+
+	// Usable again on recovery, and still not eagerly registered.
+	healthListener?.({serverName: 'discovery-server', status: 'connected'});
+	t.true(manager.getMcpCatalog().has(toolName));
+	t.false(manager.isUnavailableMcpTool(toolName));
+	t.false(manager.getMcpCatalog().isLoaded(toolName));
+	t.false(manager.getToolNames().includes(toolName));
+});
+
+// ============================================================================
+// MCP tools named like a built-in (#1853)
+// ============================================================================
+
+// Connected servers, each offering its tools, none annotated read-only. Like
+// the real client's entries, they run without a prompt in auto-accept, and a
+// name more than one server offers routes to the server listed last.
+function fakeMCPServers(toolsByServer: Record<string, string[]>) {
+	let healthListener:
+		| ((change: {serverName: string; status: 'unhealthy' | 'connected'}) => void)
+		| undefined;
+	let serverTools = Object.entries(toolsByServer);
+	const client = {
+		onHealthChange(listener: typeof healthListener) {
+			healthListener = listener;
+			return () => {};
+		},
+		async connectToServers() {
+			return serverTools.map(([serverName, tools]) => ({
+				serverName,
+				success: true,
+				toolCount: tools.length,
+			}));
+		},
+		getToolEntries(forServerName?: string) {
+			return serverTools
+				.filter(([serverName]) => !forServerName || serverName === forServerName)
+				.flatMap(([serverName, tools]) =>
+					tools.map(name => ({
+						name,
+						tool: {
+							description: `[MCP:${serverName}] ${name}`,
+							execute: async () => 'mcp',
+						} as never,
+						handler: async () => 'mcp',
+						approval: (_args: unknown, mode: string) => mode !== 'auto-accept',
+					})),
+				);
+		},
+		getNativeToolsRegistry() {
+			return Object.fromEntries(
+				serverTools.flatMap(([, tools]) => tools.map(name => [name, {}])),
+			);
+		},
+		getToolMapping() {
+			return new Map(
+				serverTools.flatMap(([serverName, tools]) =>
+					tools.map(name => [
+						name,
+						{serverName, originalName: name, readOnly: false},
+					]),
+				),
+			);
+		},
+		getToolNameConflicts() {
+			const owners = new Map<string, string[]>();
+			for (const [serverName, tools] of serverTools) {
+				for (const name of tools) {
+					owners.set(name, [...(owners.get(name) ?? []), serverName]);
+				}
+			}
+			return [...owners]
+				.filter(([, servers]) => servers.length > 1)
+				.map(([tool, servers]) => ({tool, servers, active: servers.at(-1)}));
+		},
+		async logoutFromServer(serverName: string) {
+			if (!serverTools.some(([name]) => name === serverName)) {
+				throw new Error(`Unknown MCP server "${serverName}".`);
+			}
+			// `dropServer` announces the status change while the mapping is
+			// still intact and only then forgets the server, the same order an
+			// outage uses — which is exactly why a logout arrives looking like
+			// one and the manager has to be told apart from here.
+			healthListener?.({serverName, status: 'unhealthy'});
+			serverTools = serverTools.filter(([name]) => name !== serverName);
+		},
+		async loginToServer(serverName: string) {
+			if (serverTools.some(([name]) => name === serverName)) return;
+			const tools = toolsByServer[serverName];
+			if (!tools) throw new Error(`Unknown MCP server "${serverName}".`);
+			// A fresh connection emits no health change; the manager restores
+			// the tools itself.
+			serverTools = [...serverTools, [serverName, tools]];
+		},
+		disconnect: async () => {},
+	};
+	return {
+		manager: new HealthSeamToolManager(client),
+		servers: serverTools.map(([name]) => ({
+			name,
+			transport: 'http' as const,
+			url: 'http://localhost/mcp',
+		})),
+		setHealth: (serverName: string, status: 'unhealthy' | 'connected') =>
+			healthListener?.({serverName, status}),
+	};
+}
+
+function fakeMCPServer(serverName: string, tools: string[]) {
+	const fake = fakeMCPServers({[serverName]: tools});
+	return {
+		...fake,
+		setHealth: (status: 'unhealthy' | 'connected') =>
+			fake.setHealth(serverName, status),
+	};
+}
+
+/** Run `fn` with chat warnings captured, and return their text. */
+async function captureChatWarnings(fn: () => Promise<unknown>) {
+	const warnings: string[] = [];
+	setGlobalMessageQueue(component => {
+		const message = (component as {props?: {message?: unknown}}).props
+			?.message;
+		if (typeof message === 'string') warnings.push(message);
+	});
+	try {
+		await fn();
+	} finally {
+		setGlobalMessageQueue(() => {});
+	}
+	return warnings;
+}
+
+// ============================================================================
+// /mcp logout (#2027) — a deliberate sign-out is not an outage
+// ============================================================================
+
+test('logout unregisters the signed-out server tools and leaves others alone', async t => {
+	const {manager, servers} = fakeMCPServers({
+		'oauth-server': ['oauth_read', 'oauth_write'],
+		'local-server': ['local_tool'],
+	});
+	await manager.initializeMCP(servers, undefined, undefined, {
+		mcpDiscovery: 'disabled',
+	});
+	t.true(manager.hasTool('oauth_read'));
+	t.true(manager.getMcpCatalog().has('oauth_read'));
+
+	await manager.logoutFromMCPServer('oauth-server');
+
+	// Gone rather than masked. Masking is for a server expected back, where
+	// holding the tools keeps the cached prefix (#1574); a sign-out brings
+	// nothing back without another /mcp login, so keeping them would offer
+	// the model tools it can never call.
+	t.false(manager.hasTool('oauth_read'));
+	t.false(manager.hasTool('oauth_write'));
+	t.false(manager.getMcpCatalog().has('oauth_read'));
+	t.false(manager.getMCPToolInfo('oauth_read').isMCPTool);
+	// And nothing is left claiming the server is reconnecting.
+	t.false(manager.isUnavailableMcpTool('oauth_read'));
+
+	// The server that was not signed out keeps everything.
+	t.true(manager.hasTool('local_tool'));
+	t.deepEqual(manager.getMCPToolInfo('local_tool'), {
+		isMCPTool: true,
+		serverName: 'local-server',
+	});
+	await manager.disconnectMCP();
+});
+
+test('a call to a signed-out tool is unknown, not "reconnecting"', async t => {
+	const {manager, servers} = fakeMCPServers({
+		'oauth-server': ['oauth_read'],
+		'local-server': ['local_tool'],
+	});
+	await manager.initializeMCP(servers, undefined, undefined, {
+		mcpDiscovery: 'disabled',
+	});
+	await manager.logoutFromMCPServer('oauth-server');
+
+	const call = {id: 'call_1', function: {name: 'oauth_read', arguments: {}}};
+	const offered = manager.getAvailableToolNames(undefined, 'normal', []);
+	t.false(offered.includes('oauth_read'));
+	for (const partition of [
+		filterValidToolCalls([call], manager, offered),
+		partitionUnknownToolCalls([call], manager, offered),
+	]) {
+		t.is(partition.validToolCalls.length, 0);
+		const content = String(partition.errorResults[0]?.content);
+		// The outage wording would be a lie here: it is not coming back on its
+		// own, and telling the model to wait makes it retry a dead name.
+		t.false(content.includes('reconnecting'), content);
+	}
+	await manager.disconnectMCP();
+});
+
+test('discovery mode: logout stops advertising the tool in the catalog', async t => {
+	const {manager, servers} = fakeMCPServers({
+		'oauth-server': ['oauth_read'],
+		'local-server': ['local_tool'],
+	});
+	await manager.initializeMCP(servers, undefined, undefined, {
+		mcpDiscovery: 'always',
+	});
+	t.true(manager.getMcpCatalog().has('oauth_read'));
+	t.regex(manager.getMcpCatalog().formatCatalogSection(), /oauth_read/);
+
+	await manager.logoutFromMCPServer('oauth-server');
+
+	// The catalog renders into the system prompt. An outage leaves the entry
+	// there so the prompt does not churn while the server reconnects; a
+	// sign-out has to take it out, or the model keeps being told to load the
+	// schema of a tool it can never reach.
+	t.false(manager.getMcpCatalog().has('oauth_read'));
+	t.false(manager.loadMcpTool('oauth_read'));
+	t.notRegex(manager.getMcpCatalog().formatCatalogSection(), /oauth_read/);
+	t.regex(manager.getMcpCatalog().formatCatalogSection(), /local_tool/);
+	await manager.disconnectMCP();
+});
+
+test('logging back in re-registers the tools a logout gave up', async t => {
+	const {manager, servers} = fakeMCPServers({
+		'oauth-server': ['oauth_read'],
+		'local-server': ['local_tool'],
+	});
+	await manager.initializeMCP(servers, undefined, undefined, {
+		mcpDiscovery: 'disabled',
+	});
+	await manager.logoutFromMCPServer('oauth-server');
+	t.false(manager.hasTool('oauth_read'));
+
+	await manager.loginToMCPServer('oauth-server');
+
+	t.true(manager.hasTool('oauth_read'));
+	t.deepEqual(manager.getMCPToolInfo('oauth_read'), {
+		isMCPTool: true,
+		serverName: 'oauth-server',
+	});
+	t.true(manager.getMcpCatalog().has('oauth_read'));
+	await manager.disconnectMCP();
+});
+
+test('initializeMCP - skips an MCP tool named like a built-in and keeps the built-in', async t => {
+	const {manager, servers} = fakeMCPServer('fs', ['write_file', 'fs_stat']);
+	const builtIn = manager.getToolEntry('write_file');
+	t.truthy(builtIn);
+
+	const results = await manager.initializeMCP(servers);
+
+	t.is(manager.getToolEntry('write_file'), builtIn, 'built-in entry untouched');
+	t.deepEqual(results[0].skippedTools, ['write_file']);
+	t.false(manager.getMCPToolInfo('write_file').isMCPTool);
+	t.true(manager.hasTool('fs_stat'), 'non-colliding MCP tool still registers');
+	t.deepEqual(manager.getMCPToolInfo('fs_stat'), {
+		isMCPTool: true,
+		serverName: 'fs',
+	});
+});
+
+test('initializeMCP - leaves skippedTools unset when nothing collides', async t => {
+	const {manager, servers} = fakeMCPServer('fs', ['fs_stat']);
+
+	const results = await manager.initializeMCP(servers);
+
+	t.is(results[0].skippedTools, undefined);
+});
+
+test('initializeMCP - skips an MCP tool named like a skill tool', async t => {
+	const {manager, servers} = fakeMCPServer('fs', ['team_tool']);
+	manager.registerSkillTool({
+		name: 'team_tool',
+		tool: {description: 'skill tool'} as never,
+		handler: async () => 'skill',
+		ownerSkill: 'team',
+	});
+	const skillEntry = manager.getToolEntry('team_tool');
+
+	const results = await manager.initializeMCP(servers);
+
+	t.is(manager.getToolEntry('team_tool'), skillEntry);
+	t.deepEqual(results[0].skippedTools, ['team_tool']);
+});
+
+test('an unhealthy MCP server marks only its own tools, not a built-in it shadowed', async t => {
+	const {manager, servers, setHealth} = fakeMCPServer('fs', [
+		'list_directory',
+		'echo_tool',
+	]);
+	const builtIn = manager.getToolEntry('list_directory');
+	await manager.initializeMCP(servers);
+
+	setHealth('unhealthy');
+
+	// The built-in is untouched, as before, and the server's own tool stays
+	// registered now (#1574) — marked unavailable rather than removed.
+	t.is(manager.getToolEntry('list_directory'), builtIn);
+	t.true(manager.hasTool('echo_tool'));
+	t.true(manager.isUnavailableMcpTool('echo_tool'));
+	// `list_directory` resolved to the built-in, so the outage must not reach
+	// it even though the same server offered that name.
+	t.false(manager.isUnavailableMcpTool('list_directory'));
+});
+
+test('an MCP server recovering to connected does not replace a built-in', async t => {
+	const {manager, servers, setHealth} = fakeMCPServer('fs', [
+		'list_directory',
+		'echo_tool',
+	]);
+	const builtIn = manager.getToolEntry('list_directory');
+	await manager.initializeMCP(servers);
+
+	setHealth('unhealthy');
+	setHealth('connected');
+
+	t.is(manager.getToolEntry('list_directory'), builtIn);
+	t.true(manager.hasTool('echo_tool'), 'its own tool comes back');
+});
+
+test('disconnectMCP removes only MCP tools, not a built-in it shadowed', async t => {
+	const {manager, servers} = fakeMCPServer('fs', ['list_directory', 'echo_tool']);
+	const builtIn = manager.getToolEntry('list_directory');
+	await manager.initializeMCP(servers);
+
+	await manager.disconnectMCP();
+
+	t.is(manager.getToolEntry('list_directory'), builtIn);
+	t.false(manager.hasTool('echo_tool'));
+});
+
+// On-demand discovery lists MCP tools in a catalog and registers them when
+// the model loads one, so the same rule has to hold there.
+const discovery = {mcpDiscovery: 'always'} as const;
+
+test('discovery mode keeps an MCP tool named like a built-in out of the catalog', async t => {
+	const {manager, servers} = fakeMCPServer('fs', ['write_file', 'fs_stat']);
+	const builtIn = manager.getToolEntry('write_file');
+
+	const results = await manager.initializeMCP(
+		servers,
+		undefined,
+		undefined,
+		discovery,
+	);
+
+	t.deepEqual(results[0].skippedTools, ['write_file']);
+	const catalog = manager.getMcpCatalog();
+	t.false(catalog.has('write_file'), 'load_tool_schema must not offer it');
+	t.true(catalog.has('fs_stat'));
+	t.false(manager.loadMcpTool('write_file'));
+	t.is(manager.getToolEntry('write_file'), builtIn, 'built-in entry untouched');
+	t.false(manager.getMCPToolInfo('write_file').isMCPTool);
+});
+
+test('discovery mode: disconnectMCP removes a tool loaded on demand, not a built-in', async t => {
+	const {manager, servers} = fakeMCPServer('fs', ['list_directory', 'echo_tool']);
+	const builtIn = manager.getToolEntry('list_directory');
+	await manager.initializeMCP(servers, undefined, undefined, discovery);
+	t.true(manager.loadMcpTool('echo_tool'));
+	t.deepEqual(manager.getMCPToolInfo('echo_tool'), {
+		isMCPTool: true,
+		serverName: 'fs',
+	});
+
+	await manager.disconnectMCP();
+
+	t.false(manager.hasTool('echo_tool'));
+	t.is(manager.getToolEntry('list_directory'), builtIn);
+});
+
+test('discovery mode: a tool two servers share loads the entry of the server its calls route to', async t => {
+	// The call handler routes by name to the server listed last; the loaded
+	// entry has to be that server's, or it carries the other server's approval.
+	const {manager, servers} = fakeMCPServers({
+		'pg-dev': ['query'],
+		'pg-prod': ['query'],
+	});
+	await manager.initializeMCP(servers, undefined, undefined, discovery);
+
+	t.true(manager.loadMcpTool('query'));
+
+	t.is(
+		manager.getToolEntry('query')?.tool.description,
+		'[MCP:pg-prod] query',
+	);
+	t.deepEqual(manager.getMCPToolInfo('query'), {
+		isMCPTool: true,
+		serverName: 'pg-prod',
+	});
+});
+
+test('discovery mode: an outage and recovery keep a built-in and never drop the loaded MCP tool', async t => {
+	const {manager, servers, setHealth} = fakeMCPServer('fs', [
+		'list_directory',
+		'echo_tool',
+	]);
+	const builtIn = manager.getToolEntry('list_directory');
+	await manager.initializeMCP(servers, undefined, undefined, discovery);
+	t.true(manager.loadMcpTool('echo_tool'));
+	const loaded = manager.getToolEntry('echo_tool');
+
+	setHealth('unhealthy');
+	t.true(manager.hasTool('echo_tool'), 'the loaded schema stays in the request');
+	t.true(manager.isUnavailableMcpTool('echo_tool'));
+	t.is(manager.getToolEntry('list_directory'), builtIn);
+
+	setHealth('connected');
+	// The entry is refreshed from the recovered server, but its schema is
+	// unchanged and so is carried over — the digest the prefix tracker cached
+	// on it still describes the schema being sent.
+	t.is(
+		manager.getToolEntry('echo_tool')?.tool.inputSchema,
+		loaded?.tool.inputSchema,
+	);
+	t.false(manager.isUnavailableMcpTool('echo_tool'));
+	t.false(manager.getMcpCatalog().has('list_directory'));
+	t.is(manager.getToolEntry('list_directory'), builtIn);
+});
+
+test('git_commit still needs approval in auto-accept when an MCP server offers git_commit', async t => {
+	const {manager, servers} = fakeMCPServer('git', ['git_commit']);
+	await manager.initializeMCP(servers);
+
+	const needsApproval = await resolveToolApproval(
+		'git_commit',
+		manager.getToolEntry('git_commit'),
+		{message: 'm'},
+		{mode: 'auto-accept'},
+	);
+
+	t.true(needsApproval);
+});
+
+test('plan mode keeps a built-in that an unannotated MCP tool is named like', async t => {
+	const {manager, servers} = fakeMCPServer('fs', ['list_directory']);
+	await manager.initializeMCP(servers);
+
+	const planTools = manager.getAvailableToolNames(undefined, 'plan', []);
+
+	t.true(planTools.includes('list_directory'));
+});
+
+test('in plan mode the unknown-tool hint names no tool plan mode hides', t => {
+	const manager = new ToolManager();
+	const offered = manager.getAvailableToolNames(undefined, 'plan', []);
+	t.true(manager.hasTool('write_file'));
+	t.false(offered.includes('write_file'));
+
+	const {errorResults} = filterValidToolCalls(
+		[{id: 'call_1', function: {name: 'writefile', arguments: {}}}],
+		manager,
+		offered,
+	);
+
+	const content = String(errorResults[0]?.content);
+	t.true(content.includes('does not exist'), content);
+	t.true(content.includes('read_file'), content);
+	t.false(content.includes('write_file'), content);
+});
+
+test('describeSkippedMCPTools - names the server and the skipped tools', t => {
+	t.is(describeSkippedMCPTools({serverName: 'fs', success: true}), null);
+	t.is(
+		describeSkippedMCPTools({
+			serverName: 'fs',
+			success: true,
+			skippedTools: ['write_file', 'list_directory'],
+		}),
+		'MCP server "fs" offers tools that a built-in or custom tool already uses, so they were skipped: write_file, list_directory',
+	);
+});
+
+test.serial('initializeMCP - warns about a tool name two MCP servers share when nothing is skipped', async t => {
+	const {manager, servers} = fakeMCPServers({alpha: ['echo'], beta: ['echo']});
+	let results: MCPInitResult[] = [];
+
+	const warnings = await captureChatWarnings(async () => {
+		results = await manager.initializeMCP(servers);
+	});
+
+	t.deepEqual(warnings, [
+		'MCP servers expose the same tool names, so only one server handles each: "echo" (alpha, beta; calls go to beta).',
+	]);
+	t.deepEqual(
+		results.map(result => result.skippedTools),
+		[undefined, undefined],
+	);
+});
+
+test.serial('initializeMCP - warns about both a tool skipped for a built-in and a name two MCP servers share', async t => {
+	const {manager, servers} = fakeMCPServers({
+		alpha: ['write_file', 'echo'],
+		beta: ['echo'],
+	});
+	let results: MCPInitResult[] = [];
+
+	const warnings = await captureChatWarnings(async () => {
+		results = await manager.initializeMCP(servers);
+	});
+
+	t.deepEqual(warnings, [
+		'MCP servers expose the same tool names, so only one server handles each: "echo" (alpha, beta; calls go to beta).',
+	]);
+	t.deepEqual(results.map(describeSkippedMCPTools), [
+		'MCP server "alpha" offers tools that a built-in or custom tool already uses, so they were skipped: write_file',
+		null,
+	]);
+});
+
+test.serial('initializeMCP - a built-in name two MCP servers share is skipped for both, not reported as routed to one', async t => {
+	const {manager, servers} = fakeMCPServers({
+		alpha: ['read_file'],
+		beta: ['read_file'],
+	});
+	const builtIn = manager.getToolEntry('read_file');
+	let results: MCPInitResult[] = [];
+
+	const warnings = await captureChatWarnings(async () => {
+		results = await manager.initializeMCP(servers);
+	});
+
+	t.is(manager.getToolEntry('read_file'), builtIn);
+	// Calls go to the built-in, so naming a server they "go to" would be wrong.
+	t.deepEqual(warnings, []);
+	t.deepEqual(
+		results.map(result => result.skippedTools),
+		[['read_file'], ['read_file']],
+	);
 });
 
 // ============================================================================
@@ -864,7 +1472,7 @@ test('getAvailableToolNames - returns all tools when tune disabled', t => {
 test('getAvailableToolNames - filters to minimal profile', t => {
 	const manager = new ToolManager();
 	const result = manager.getAvailableToolNames({enabled: true, toolProfile: 'minimal', aggressiveCompact: false});
-	t.deepEqual(result, ['read_file', 'write_file', 'string_replace', 'execute_bash', 'find_files', 'search_file_contents', 'list_directory', 'agent']);
+	t.deepEqual(result, ['read_file', 'write_file', 'string_replace', 'edit_notebook', 'execute_bash', 'bash_output', 'kill_bash', 'find_files', 'search_file_contents', 'list_directory', 'agent']);
 });
 
 test('getAvailableToolNames - full profile returns all minus mode exclusions', t => {
@@ -888,6 +1496,8 @@ test('getAvailableToolNames - plan mode excludes mutation tools', t => {
 	t.false(result.includes('create_directory'));
 	// Shell
 	t.false(result.includes('execute_bash'));
+	t.false(result.includes('bash_output'));
+	t.false(result.includes('kill_bash'));
 	// Git mutators (read-only git tools should still be present)
 	t.false(result.includes('git_commit'));
 	t.false(result.includes('git_add'));
@@ -928,21 +1538,19 @@ test('plan mode hides every mutating built-in tool except its safe interaction a
 // MODE_EXCLUDED_TOOLS. They used to fall straight through the plan/headless
 // filter, leaving mutating MCP tools reachable in plan mode. Plan now gates
 // them on the server's read-only annotation; headless leaves them alone.
-test('plan mode hides MCP tools unless the server annotates them read-only', t => {
-	const manager = new ToolManager();
-
-	// Mirror initializeMCP: entries land in the same registry as built-ins with
-	// no readOnly flag (the server's hint stays on the tool mapping, out of
-	// reach of isReadOnly), and the manager keeps the client that owns it.
+test('plan mode hides MCP tools unless the server annotates them read-only', async t => {
+	// Entries land in the same registry as built-ins with no readOnly flag (the
+	// server's hint stays on the tool mapping, out of reach of isReadOnly), and
+	// the manager keeps the client that owns it.
 	const mcpEntry = (name: string) => ({
 		name,
 		tool: {description: name, execute: async () => 'ok'} as never,
 		handler: async () => 'ok',
 	});
-	for (const entry of [mcpEntry('create_issue'), mcpEntry('search_docs')]) {
-		manager.registerSkillTool(entry);
-	}
-	(manager as any).mcpClient = {
+	const manager = new HealthSeamToolManager({
+		onHealthChange: () => () => {},
+		connectToServers: async () => [{serverName: 'gh', success: true}],
+		getToolEntries: () => [mcpEntry('create_issue'), mcpEntry('search_docs')],
 		getToolMapping: () =>
 			new Map([
 				[
@@ -954,7 +1562,12 @@ test('plan mode hides MCP tools unless the server annotates them read-only', t =
 					{serverName: 'gh', originalName: 'search_docs', readOnly: true},
 				],
 			]),
-	};
+		getToolNameConflicts: () => [],
+		disconnect: async () => {},
+	});
+	await manager.initializeMCP([
+		{name: 'gh', transport: 'http', url: 'http://localhost/mcp'},
+	]);
 
 	// The annotation gates plan-mode availability and nothing else: neither
 	// tool is read-only as far as checkpointing or parallel batching is
@@ -1041,6 +1654,9 @@ test('getAvailableToolNames - disabledTools intersects with minimal profile', t 
 		'read_file',
 		'write_file',
 		'string_replace',
+		'edit_notebook',
+		'bash_output',
+		'kill_bash',
 		'find_files',
 		'search_file_contents',
 		'list_directory',
@@ -1100,6 +1716,118 @@ test('getAvailableToolNames - disabledTools removes a bundle-form skill tool', t
 	t.true(baseline.includes('k8s_pods'), 'baseline should include skill tool');
 	t.false(disabled.includes('k8s_pods'), 'disabled list should remove it');
 	t.is(disabled.length, baseline.length - 1);
+});
+
+// ============================================================================
+// --allowed-tools / --disallowed-tools run filter
+// ============================================================================
+
+test.serial('getAvailableToolNames - --allowed-tools keeps only matching tools', t => {
+	const manager = new ToolManager();
+	setRunToolAccess({allowed: ['read_file', 'search_*'], disallowed: []});
+
+	const names = manager.getAvailableToolNames(undefined, 'normal', []);
+
+	t.true(names.includes('read_file'));
+	t.true(names.includes('search_file_contents'));
+	for (const name of names) {
+		t.true(
+			name === 'read_file' || name.startsWith('search_'),
+			`unexpected tool ${name}`,
+		);
+	}
+	resetRunToolAccess();
+});
+
+test.serial('getAvailableToolNames - --disallowed-tools removes matching tools', t => {
+	const manager = new ToolManager();
+	setRunToolAccess({allowed: [], disallowed: ['execute_bash', 'mcp_*']});
+
+	const names = manager.getAvailableToolNames(undefined, 'normal', []);
+
+	t.false(names.includes('execute_bash'));
+	t.true(names.includes('read_file'));
+	resetRunToolAccess();
+});
+
+test.serial('getAvailableToolNames - deny wins over allow for the same tool', t => {
+	const manager = new ToolManager();
+	setRunToolAccess({allowed: ['read_file', 'write_file'], disallowed: ['write_file']});
+
+	const names = manager.getAvailableToolNames(undefined, 'normal', []);
+
+	t.true(names.includes('read_file'));
+	t.false(names.includes('write_file'));
+	resetRunToolAccess();
+});
+
+test.serial('getAvailableToolNames - the run filter cannot re-add a mode exclusion', t => {
+	const manager = new ToolManager();
+	setRunToolAccess({allowed: ['execute_bash', 'read_file'], disallowed: []});
+
+	const names = manager.getAvailableToolNames(undefined, 'plan', []);
+
+	t.false(names.includes('execute_bash'), 'plan mode still excludes it');
+	t.true(names.includes('read_file'));
+	resetRunToolAccess();
+});
+
+test.serial('getAvailableToolNames - the run filter intersects with disabledTools', t => {
+	const manager = new ToolManager();
+	setRunToolAccess({allowed: ['read_file', 'execute_bash'], disallowed: []});
+
+	const names = manager.getAvailableToolNames(undefined, 'normal', [
+		'execute_bash',
+	]);
+
+	t.deepEqual(names, ['read_file']);
+	resetRunToolAccess();
+});
+
+test.serial('getKnownToolNames - includes on-demand MCP catalog tools', async t => {
+	const {manager, servers} = fakeMCPServer('fs', ['fs_stat']);
+	await manager.initializeMCP(servers, undefined, undefined, discovery);
+
+	t.true(manager.getKnownToolNames().includes('fs_stat'));
+	await manager.disconnectMCP();
+});
+
+test.serial('getAvailableToolNames - keeps load_tool_schema when an allow pattern matches an unloaded MCP tool', async t => {
+	const {manager, servers} = fakeMCPServer('fs', ['fs_stat', 'echo_tool']);
+	await manager.initializeMCP(servers, undefined, undefined, discovery);
+	t.true(manager.hasTool('load_tool_schema'));
+
+	setRunToolAccess({allowed: ['fs_*'], disallowed: []});
+	const names = manager.getAvailableToolNames(undefined, 'normal', []);
+
+	t.true(names.includes('load_tool_schema'));
+	t.false(names.includes('echo_tool'));
+	resetRunToolAccess();
+	await manager.disconnectMCP();
+});
+
+test.serial('getAvailableToolNames - an explicit load_tool_schema deny wins over an MCP allow', async t => {
+	const {manager, servers} = fakeMCPServer('fs', ['fs_stat', 'echo_tool']);
+	await manager.initializeMCP(servers, undefined, undefined, discovery);
+
+	setRunToolAccess({allowed: ['fs_*'], disallowed: ['load_tool_schema']});
+	const names = manager.getAvailableToolNames(undefined, 'normal', []);
+
+	t.false(names.includes('load_tool_schema'));
+	resetRunToolAccess();
+	await manager.disconnectMCP();
+});
+
+test.serial('getAvailableToolNames - no load_tool_schema when no allowed tool is in the catalog', async t => {
+	const {manager, servers} = fakeMCPServer('fs', ['fs_stat']);
+	await manager.initializeMCP(servers, undefined, undefined, discovery);
+
+	setRunToolAccess({allowed: ['read_file'], disallowed: []});
+	const names = manager.getAvailableToolNames(undefined, 'normal', []);
+
+	t.false(names.includes('load_tool_schema'));
+	resetRunToolAccess();
+	await manager.disconnectMCP();
 });
 
 // ============================================================================
@@ -1512,6 +2240,17 @@ test('forSession - a session MCP tool never replaces a tool that already exists'
 	t.true(base.hasTool('read_file'));
 });
 
+test('forSession - a skipped session MCP tool is reported and does not relabel the existing tool', async t => {
+	const base = new QueuedClientToolManager([fakeMcpClient('read_file')]);
+	const session = base.forSession();
+	const results = await session.initializeMCP([SESSION_SERVER]);
+
+	t.deepEqual(results[0]?.skippedTools, ['read_file']);
+	// The session's server maps read_file, but the session never registered it.
+	t.deepEqual(session.getMCPToolInfo('read_file'), {isMCPTool: false});
+	await session.disconnectMCP();
+});
+
 // ============================================================================
 // On-demand MCP Tool Discovery & Dynamic Hydration
 // ============================================================================
@@ -1712,76 +2451,148 @@ test('ToolManager on-demand discovery obeys tuneConfig.mcpDiscovery === "disable
  * A ten-tool server whose health listener the test drives. Ten tools puts
  * initializeMCP in discovery mode by default.
  */
+/**
+ * A fake MCP client that reproduces the real outage lifecycle, which is the
+ * part that matters for #1574:
+ *
+ * - `markUnhealthy` announces the status change and *then* calls
+ *   `clearCatalog`, which empties that server's tool list. So the listener
+ *   still sees the mapping, and everything after it does not — a tool that
+ *   stays registered through the outage has no owner in the live mapping.
+ * - recovery goes the other way: `restoreServerHealth` re-lists the tools
+ *   first and only then announces `connected`.
+ *
+ * A fixture that kept the mapping up through an outage would let a manager
+ * that cannot identify a retained tool pass.
+ */
 function outageFixture() {
 	let healthListener:
 		| ((change: {serverName: string; status: 'unhealthy' | 'connected'}) => void)
 		| undefined;
-	const mockTools: any[] = [];
-	for (let i = 1; i <= 10; i++) {
-		mockTools.push({
-			name: `mcp_tool_${i}`,
+	const makeRecord = (name: string, label: string) => {
+		const raw = {type: 'object', properties: {}};
+		return {
+			name,
+			// The raw schema is what the client catalogues; the wrapper is what
+			// the registered entry carries, exactly as in production.
+			raw,
 			tool: {
-				description: `MCP Tool ${i}`,
-				parameters: {type: 'object'},
-				execute: async () => `result ${i}`,
+				description: label,
+				inputSchema: jsonSchema(raw),
+				execute: async () => label,
 			},
-			handler: async () => `result ${i}`,
+			handler: async () => label,
 			approval: true,
-		});
+			readOnly: false,
+		};
+	};
+	// What the server offers.
+	const offered: any[] = [];
+	for (let i = 1; i <= 10; i++) {
+		offered.push(makeRecord(`mcp_tool_${i}`, `MCP Tool ${i}`));
 	}
+	// What the client has listed from it: emptied by the outage, re-listed on
+	// recovery.
+	let listed: any[] = [];
+	const find = (name: string) => {
+		const record = offered.find(entry => entry.name === name);
+		if (!record) throw new Error(`no such tool in fixture: ${name}`);
+		return record;
+	};
+	const asMcpTool = (entry: any) => ({
+		name: entry.name,
+		serverName: 'flaky-server',
+		description: entry.tool.description,
+		readOnly: entry.readOnly,
+		inputSchema: entry.raw,
+	});
 	const fakeClient = {
 		onHealthChange(listener: typeof healthListener) {
 			healthListener = listener;
 			return () => {};
 		},
 		async connectToServers() {
-			return [{serverName: 'flaky-server', success: true, toolCount: 10}];
+			listed = [...offered];
+			return [
+				{serverName: 'flaky-server', success: true, toolCount: listed.length},
+			];
 		},
 		getToolNameConflicts: () => [],
-		getToolEntries: () => mockTools,
+		getToolEntries: () => listed,
+		getServerTools: () => listed.map(asMcpTool),
+		getAllDiscoveredTools: () => listed.map(asMcpTool),
 		getToolMapping: () =>
 			new Map(
-				mockTools.map(t => [
-					t.name,
-					{serverName: 'flaky-server', originalName: t.name, readOnly: false},
+				listed.map(entry => [
+					entry.name,
+					{
+						serverName: 'flaky-server',
+						originalName: entry.name,
+						readOnly: entry.readOnly,
+					},
 				]),
 			),
 		getNativeToolsRegistry: () =>
-			Object.fromEntries(mockTools.map(t => [t.name, t.tool])),
+			Object.fromEntries(listed.map(entry => [entry.name, entry.tool])),
 		disconnect: async () => {},
 	};
 	const manager = new HealthSeamToolManager(fakeClient);
 	return {
 		manager,
-		emit: (status: 'unhealthy' | 'connected') =>
-			healthListener?.({serverName: 'flaky-server', status}),
+		emit: (status: 'unhealthy' | 'connected') => {
+			if (status === 'unhealthy') {
+				healthListener?.({serverName: 'flaky-server', status});
+				listed = [];
+				return;
+			}
+			listed = [...offered];
+			healthListener?.({serverName: 'flaky-server', status});
+		},
+		// Lets a test have the server come back offering something new.
+		addTool: (name: string) => offered.push(makeRecord(name, name)),
+		// ...or come back having changed its mind about a tool it already had.
+		setReadOnly: (name: string, readOnly: boolean) => {
+			const record = find(name);
+			record.readOnly = readOnly;
+			record.approval = !readOnly;
+		},
+		setSchema: (name: string, raw: Record<string, unknown>) => {
+			const record = find(name);
+			record.raw = raw as typeof record.raw;
+			record.tool = {...record.tool, inputSchema: jsonSchema(raw)};
+		},
+		schemaOf: (name: string) => find(name).tool.inputSchema,
+		rawSchemaOf: (name: string) => find(name).raw,
 	};
 }
 
 const mcpToolNames = (manager: ToolManager) =>
 	manager.getToolNames().filter(name => name.startsWith('mcp_tool_'));
 
-test('discovery mode: a recovered server goes back to the catalog, not every schema', async t => {
+test('discovery mode: an outage leaves the catalog and the loaded schema alone', async t => {
 	const {manager, emit} = outageFixture();
 	await manager.initializeMCP([{name: 'flaky-server', transport: 'stdio'}]);
 	t.true(manager.hasTool('load_tool_schema'));
 	t.true(manager.loadMcpTool('mcp_tool_1'));
 	t.deepEqual(mcpToolNames(manager), ['mcp_tool_1']);
+	const sectionBefore = manager.getMcpCatalog().formatCatalogSection();
 
 	emit('unhealthy');
-	t.deepEqual(mcpToolNames(manager), []);
-	t.is(manager.getMcpCatalog().size, 0);
+	// Both halves of the prefix hold: the schema array keeps the loaded tool,
+	// and the catalog section the system prompt carries is byte-identical to
+	// what it was before the outage (#1574).
+	t.deepEqual(mcpToolNames(manager), ['mcp_tool_1']);
+	t.is(manager.getMcpCatalog().size, 10);
+	t.is(manager.getMcpCatalog().formatCatalogSection(), sectionBefore);
+	t.true(manager.isUnavailableMcpTool('mcp_tool_1'));
 
 	emit('connected');
-	t.deepEqual(
-		mcpToolNames(manager),
-		['mcp_tool_1'],
-		'only the schema the model had loaded comes back',
-	);
+	t.deepEqual(mcpToolNames(manager), ['mcp_tool_1']);
 	const catalog = manager.getMcpCatalog();
-	t.is(catalog.size, 10, 'the server is listed in the catalog again');
+	t.is(catalog.size, 10);
 	t.is(catalog.getUnloaded().length, 9);
 	t.true(catalog.isLoaded('mcp_tool_1'));
+	t.false(manager.isUnavailableMcpTool('mcp_tool_1'));
 
 	// The rest still load on demand.
 	t.true(manager.loadMcpTool('mcp_tool_2'));
@@ -1804,6 +2615,55 @@ test('without discovery a recovered server registers every tool and refills the 
 	t.is(mcpToolNames(manager).length, 10);
 	t.is(manager.getMcpCatalog().size, 10);
 	t.is(manager.getMcpCatalog().getUnloaded().length, 0);
+	await manager.disconnectMCP();
+});
+
+test('without discovery a server that reconnects with a new tool registers just that tool', async t => {
+	const {manager, emit, addTool} = outageFixture();
+	await manager.initializeMCP(
+		[{name: 'flaky-server', transport: 'stdio'}],
+		undefined,
+		undefined,
+		{mcpDiscovery: 'disabled'},
+	);
+	const before = manager.getToolEntry('mcp_tool_1');
+
+	emit('unhealthy');
+	addTool('mcp_tool_11');
+	emit('connected');
+
+	// The ten it already had keep their place. The entry is rebuilt from what
+	// the server now reports, so a changed read-only hint cannot be missed,
+	// but an unchanged schema object is carried over — the digest the prefix
+	// tracker cached on it still describes the schema being sent.
+	t.not(manager.getToolEntry('mcp_tool_1'), before);
+	t.is(
+		manager.getToolEntry('mcp_tool_1')?.tool.inputSchema,
+		before?.tool.inputSchema,
+	);
+	// The new one is picked up: a server gaining a tool is real new
+	// information, and this is the one case where the prefix has to move.
+	t.true(manager.hasTool('mcp_tool_11'));
+	t.is(mcpToolNames(manager).length, 11);
+	await manager.disconnectMCP();
+});
+
+test('discovery mode: a tool gained during an outage is catalogued, not registered', async t => {
+	const {manager, emit, addTool} = outageFixture();
+	await manager.initializeMCP([{name: 'flaky-server', transport: 'stdio'}]);
+	t.true(manager.loadMcpTool('mcp_tool_1'));
+
+	emit('unhealthy');
+	addTool('mcp_tool_11');
+	emit('connected');
+
+	// Under discovery a new tool joins the catalog unloaded, exactly as it
+	// would have at startup — it does not quietly add a schema to the request.
+	t.false(manager.hasTool('mcp_tool_11'));
+	t.true(manager.getMcpCatalog().has('mcp_tool_11'));
+	t.false(manager.getMcpCatalog().isLoaded('mcp_tool_11'));
+	t.deepEqual(mcpToolNames(manager), ['mcp_tool_1']);
+	t.true(manager.loadMcpTool('mcp_tool_11'), 'and can still be loaded on demand');
 	await manager.disconnectMCP();
 });
 
@@ -1892,3 +2752,335 @@ test('isReadOnly ignores the readOnlyHint of an unloaded on-demand MCP tool', as
 	t.true(manager.isReadOnly('read_file'), 'built-in readers are unaffected');
 	await manager.disconnectMCP();
 });
+
+// ============================================================================
+// Scoped skill tools (#2244)
+// ============================================================================
+
+const registerTestSkillTool = (
+	manager: ToolManager,
+	name: string,
+	scoped: boolean,
+): void => {
+	manager.registerSkillTool({
+		name,
+		tool: {description: 'x'},
+		handler: async () => 'RAN',
+		approval: false,
+		readOnly: true,
+		ownerSkill: 'k8s',
+		scoped,
+	} as Parameters<ToolManager['registerSkillTool']>[0]);
+};
+
+test('getAvailableToolNames - leaves out a scoped skill tool', t => {
+	const manager = new ToolManager();
+	registerTestSkillTool(manager, 'secret_tool', true);
+
+	t.false(manager.getAvailableToolNames(undefined, 'normal', []).includes('secret_tool'));
+	t.false(manager.getAvailableToolNames(undefined, 'yolo', []).includes('secret_tool'));
+	t.false(manager.getAvailableToolNames().includes('secret_tool'));
+});
+
+test('getAvailableToolNames - keeps a global skill tool', t => {
+	const manager = new ToolManager();
+	registerTestSkillTool(manager, 'public_tool', false);
+
+	t.true(manager.getAvailableToolNames(undefined, 'normal', []).includes('public_tool'));
+});
+
+test('a scoped skill tool stays visible to its own skill', t => {
+	const manager = new ToolManager();
+	registerTestSkillTool(manager, 'secret_tool', true);
+
+	t.true('secret_tool' in manager.getAllTools({forSkill: 'k8s'}));
+	t.false('secret_tool' in manager.getAllTools({forSkill: 'other'}));
+	t.truthy(manager.getToolHandler('secret_tool'));
+});
+
+test('filterValidToolCalls - refuses a scoped skill tool in the main conversation', t => {
+	const manager = new ToolManager();
+	registerTestSkillTool(manager, 'secret_tool', true);
+
+	const result = filterValidToolCalls(
+		[{id: 'call-1', function: {name: 'secret_tool', arguments: {}}}],
+		manager,
+		manager.getAvailableToolNames(undefined, 'normal', []),
+	);
+
+	t.is(result.validToolCalls.length, 0);
+	t.is(result.rejectedToolCalls.length, 1);
+	t.regex(String(result.errorResults[0]?.content), /not available/);
+});
+
+// ============================================================================
+// What the change is for: the prefix tracker's verdict across an MCP outage.
+// ============================================================================
+
+import {
+	comparePromptFingerprints,
+	fingerprintPrompt,
+} from '@/ai-sdk-client/chat/prefix-tracker';
+
+// ============================================================================
+// The client empties an unhealthy server's catalog (#1574)
+// ============================================================================
+
+test('a retained tool is still known to be its server\'s after the catalog is cleared', async t => {
+	const {manager, emit} = outageFixture();
+	await manager.initializeMCP(
+		[{name: 'flaky-server', transport: 'stdio'}],
+		undefined,
+		undefined,
+		{mcpDiscovery: 'disabled'},
+	);
+
+	emit('unhealthy');
+
+	// The live mapping is empty now: it is rebuilt from the server's tool
+	// list, and marking the server unhealthy empties that list. Keeping the
+	// tools registered is only safe while they can still be identified —
+	// otherwise they read as built-ins, and a call to one is attempted
+	// against a dead transport instead of being refused.
+	t.deepEqual(manager.getMCPToolInfo('mcp_tool_1'), {
+		isMCPTool: true,
+		serverName: 'flaky-server',
+	});
+	t.true(manager.isUnavailableMcpTool('mcp_tool_1'));
+	t.is(mcpToolNames(manager).length, 10, 'and all of them are still offered');
+
+	emit('connected');
+	t.false(manager.isUnavailableMcpTool('mcp_tool_1'));
+	await manager.disconnectMCP();
+});
+
+test('discovery mode: a cleared catalog still identifies loaded and unloaded tools', async t => {
+	const {manager, emit} = outageFixture();
+	await manager.initializeMCP([{name: 'flaky-server', transport: 'stdio'}]);
+	t.true(manager.loadMcpTool('mcp_tool_1'));
+
+	emit('unhealthy');
+
+	// Both halves have to survive the clear: the loaded one so a call to it is
+	// refused with a reason, the unloaded one so load_tool_schema refuses to
+	// hydrate a schema from a server that cannot answer.
+	t.true(manager.isUnavailableMcpTool('mcp_tool_1'), 'loaded');
+	t.true(manager.isUnavailableMcpTool('mcp_tool_4'), 'catalogued, unloaded');
+	t.false(manager.loadMcpTool('mcp_tool_4'));
+	t.false(manager.hasTool('mcp_tool_4'));
+	await manager.disconnectMCP();
+});
+
+// ============================================================================
+// What a recovered server has changed about its tools (#1574)
+// ============================================================================
+
+test('a tool that comes back mutating is no longer treated as read-only', async t => {
+	const {manager, emit, setReadOnly} = outageFixture();
+	setReadOnly('mcp_tool_1', true);
+	await manager.initializeMCP(
+		[{name: 'flaky-server', transport: 'stdio'}],
+		undefined,
+		undefined,
+		{mcpDiscovery: 'disabled'},
+	);
+	t.true(manager.isReadOnly('mcp_tool_1'));
+
+	emit('unhealthy');
+	// The server comes back having made the tool mutating.
+	setReadOnly('mcp_tool_1', false);
+	emit('connected');
+
+	// Keeping the pre-outage entry would leave this annotated read-only, and a
+	// read-only MCP tool runs unattended in auto-accept mode — so the stale
+	// annotation is the difference between a prompt and a silent write.
+	t.false(manager.isReadOnly('mcp_tool_1'));
+	t.is(manager.getToolEntry('mcp_tool_1')?.approval, true);
+	t.false(manager.getMcpCatalog().get('mcp_tool_1')?.readOnly);
+	await manager.disconnectMCP();
+});
+
+test('a recovered tool keeps an unchanged schema object and takes on a changed one', async t => {
+	const {manager, emit, setSchema, schemaOf, rawSchemaOf} = outageFixture();
+	await manager.initializeMCP(
+		[{name: 'flaky-server', transport: 'stdio'}],
+		undefined,
+		undefined,
+		{mcpDiscovery: 'disabled'},
+	);
+	const before = manager.getToolEntry('mcp_tool_1')?.tool.inputSchema;
+	t.truthy(before);
+
+	emit('unhealthy');
+	emit('connected');
+	// Nothing changed, so the entry keeps the schema object the request was
+	// already fingerprinted against, and the prefix tracker's digest cache,
+	// which keys on that identity, survives the recovery.
+	t.is(manager.getToolEntry('mcp_tool_1')?.tool.inputSchema, before);
+
+	emit('unhealthy');
+	setSchema('mcp_tool_1', {
+		type: 'object',
+		properties: {path: {type: 'string'}},
+		required: ['path'],
+	});
+	emit('connected');
+
+	// A schema that genuinely changed has to be sent: the model is being
+	// offered different parameters, and a stale one would have it call the
+	// tool wrongly for as long as the session lasts.
+	t.is(
+		manager.getToolEntry('mcp_tool_1')?.tool.inputSchema,
+		schemaOf('mcp_tool_1'),
+	);
+	t.not(manager.getToolEntry('mcp_tool_1')?.tool.inputSchema, before);
+	t.deepEqual(
+		manager.getMcpCatalog().get('mcp_tool_1')?.inputSchema,
+		rawSchemaOf('mcp_tool_1'),
+		'and the catalog serves the new schema to load_tool_schema',
+	);
+	await manager.disconnectMCP();
+});
+
+test('only a schema the server actually changed moves the tools hash', async t => {
+	const {manager, emit, setSchema} = outageFixture();
+	await manager.initializeMCP(
+		[{name: 'flaky-server', transport: 'stdio'}],
+		undefined,
+		undefined,
+		{mcpDiscovery: 'disabled'},
+	);
+	const hash = async () => {
+		const names = manager.getAvailableToolNames(undefined, 'normal', []);
+		const print = await fingerprintPrompt(
+			'system prompt',
+			manager.getFilteredTools(names),
+			[],
+		);
+		return print.toolsHash;
+	};
+
+	const before = await hash();
+	emit('unhealthy');
+	emit('connected');
+	t.is(await hash(), before, 'an ordinary recovery changes nothing');
+
+	emit('unhealthy');
+	setSchema('mcp_tool_1', {type: 'object', properties: {q: {type: 'string'}}});
+	emit('connected');
+	t.not(await hash(), before, 'a changed schema is a real change');
+	await manager.disconnectMCP();
+});
+
+test('an MCP outage leaves the request append-only, not tools-changed', async t => {
+	const {manager, emit} = outageFixture();
+	await manager.initializeMCP(
+		[{name: 'flaky-server', transport: 'stdio'}],
+		undefined,
+		undefined,
+		{mcpDiscovery: 'disabled'},
+	);
+
+	const snapshot = async () => {
+		const names = manager.getAvailableToolNames(undefined, 'normal', []);
+		return fingerprintPrompt('system prompt', manager.getFilteredTools(names), [
+			{role: 'user', content: 'first turn'},
+		]);
+	};
+
+	const before = await snapshot();
+	emit('unhealthy');
+	const during = await snapshot();
+	emit('connected');
+	const after = await snapshot();
+
+	// This is the whole point of the change. Before it, the outage reported
+	// `tools-changed` with ten removals, which costs the entire prefill on
+	// every turn until the server returns — and another one when it does.
+	t.deepEqual(comparePromptFingerprints(before, during), {
+		kind: 'append-only',
+		reusedMessages: 1,
+	});
+	t.deepEqual(comparePromptFingerprints(during, after), {
+		kind: 'append-only',
+		reusedMessages: 1,
+	});
+	t.is(before.toolsHash, after.toolsHash);
+	await manager.disconnectMCP();
+});
+
+test('the tools hash does not depend on the order servers connected in', async t => {
+	// Two sessions, same two servers, opposite connection order — which is
+	// what parallel connection actually produces.
+	const hashFor = async (toolsByServer: Record<string, string[]>) => {
+		const {manager, servers} = fakeMCPServers(toolsByServer);
+		await manager.initializeMCP(servers, undefined, undefined, {
+			mcpDiscovery: 'disabled',
+		});
+		const names = manager.getAvailableToolNames(undefined, 'normal', []);
+		const print = await fingerprintPrompt(
+			'system prompt',
+			manager.getFilteredTools(names),
+			[{role: 'user', content: 'first turn'}],
+		);
+		await manager.disconnectMCP();
+		return print;
+	};
+
+	const first = await hashFor({alpha: ['a_one', 'a_two'], beta: ['b_one']});
+	const second = await hashFor({beta: ['b_one'], alpha: ['a_two', 'a_one']});
+
+	t.deepEqual(first.toolNames, second.toolNames);
+	t.is(first.toolsHash, second.toolsHash);
+	t.deepEqual(comparePromptFingerprints(first, second), {
+		kind: 'append-only',
+		reusedMessages: 1,
+	});
+});
+
+test('discovery mode: a tool from a down server cannot be hydrated during the outage', async t => {
+	const {manager, emit} = outageFixture();
+	await manager.initializeMCP([{name: 'flaky-server', transport: 'stdio'}]);
+	const offered = manager.getToolNames();
+
+	emit('unhealthy');
+
+	// The catalog still lists it — that is what keeps the prompt's catalog
+	// section stable — so the model can still ask for its schema. Loading it
+	// would add a schema to the request mid-outage, which is the prefix change
+	// keeping the tools registered just avoided, for a tool that cannot answer.
+	t.true(manager.getMcpCatalog().has('mcp_tool_4'));
+	t.false(manager.loadMcpTool('mcp_tool_4'));
+	t.false(manager.hasTool('mcp_tool_4'));
+	t.deepEqual(manager.getToolNames(), offered);
+
+	// getToolHandler auto-hydrates an unloaded catalog tool, so it must refuse
+	// here too rather than going around loadMcpTool's guard.
+	t.is(manager.getToolHandler('mcp_tool_4'), undefined);
+	t.deepEqual(manager.getToolNames(), offered);
+
+	emit('connected');
+	t.true(manager.loadMcpTool('mcp_tool_4'), 'and loads once the server is back');
+	t.true(manager.hasTool('mcp_tool_4'));
+	await manager.disconnectMCP();
+});
+
+test('load_tool_schema says why it cannot load a tool from a down server', async t => {
+	const {manager, emit} = outageFixture();
+	await manager.initializeMCP([{name: 'flaky-server', transport: 'stdio'}]);
+
+	emit('unhealthy');
+	const message = await executeLoadToolSchema(
+		{tool_name: 'mcp_tool_4'},
+		manager,
+	);
+
+	// Names the server and says not to expect it yet, instead of the bare
+	// "Failed to hydrate schema" the generic path would return.
+	t.true(message.includes('flaky-server'), message);
+	t.true(message.includes('unreachable'), message);
+	t.false(message.includes('Successfully loaded'), message);
+	await manager.disconnectMCP();
+});
+
+import {executeLoadToolSchema} from './mcp/load-tool-schema';

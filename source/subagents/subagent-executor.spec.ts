@@ -1,7 +1,9 @@
 import {execSync} from 'node:child_process';
 import {
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	realpathSync,
 	rmSync,
 	writeFileSync,
@@ -34,6 +36,7 @@ import type {
 	Message,
 	ToolExecutionContext,
 } from '@/types/core';
+import type {ModelPricingConfig} from '@/types/config';
 import {MAX_TOOL_RESULT_CHARS} from '@/constants';
 import {
 	resetAutoCompactSession,
@@ -116,6 +119,7 @@ function createMockClient(
 		usage?: LLMChatResponse['usage'];
 	}>,
 	onChat?: (messages: Message[]) => void,
+	pricing?: Record<string, ModelPricingConfig>,
 ): LLMClient {
 	let callIndex = 0;
 	let currentModel = 'test-model-sonnet-v1';
@@ -141,6 +145,7 @@ function createMockClient(
 			name: 'TestProvider',
 			type: 'openai',
 			models: ['test-model-sonnet-v1'],
+			pricing,
 			config: {},
 		}),
 		clearContext: async () => {},
@@ -189,6 +194,12 @@ test.serial('executes a simple task without tool calls', async t => {
 });
 
 test.serial('reports provider usage for every subagent model call', async t => {
+	const pricingOverride = {
+		input: 1.25,
+		output: 5,
+		cacheRead: 0.2,
+		cacheWrite: 1.5,
+	} satisfies ModelPricingConfig;
 	const toolManager = createMockToolManager({
 		read_file: {handler: async () => 'file contents', readOnly: true},
 	});
@@ -216,7 +227,7 @@ test.serial('reports provider usage for every subagent model call', async t => {
 			content: 'Done',
 			usage: {inputTokens: 150, outputTokens: 30, totalTokens: 180},
 		},
-	]);
+	], undefined, {'test-model-sonnet-v1': pricingOverride});
 	const records: ApiCallRecord[] = [];
 	let callbackFinished = false;
 	const executor = new SubagentExecutor(
@@ -250,6 +261,7 @@ test.serial('reports provider usage for every subagent model call', async t => {
 				totalTokens: 120,
 				cacheReadTokens: 10,
 				cacheWriteTokens: 5,
+				pricingOverride,
 			},
 			{
 				provider: 'TestProvider',
@@ -257,6 +269,7 @@ test.serial('reports provider usage for every subagent model call', async t => {
 				inputTokens: 150,
 				outputTokens: 30,
 				totalTokens: 180,
+				pricingOverride,
 			},
 		],
 	);
@@ -1783,13 +1796,15 @@ test.serial('a subagent cannot execute a tool outside its allow-list', async t =
 	t.regex(toolResult, /not available to this subagent/);
 });
 
-test.serial('injects relevant project memories into the subagent system prompt', async t => {
+test.serial('injects relevant project memories into the subagent task message', async t => {
 	const toolManager = createMockToolManager();
 	const client = createMockClient([{content: 'Here are the results'}]);
 	let systemPrompt = '';
+	let taskMessage = '';
 	const originalChat = client.chat.bind(client);
 	client.chat = async (messages: Message[], tools, callbacks, signal, modeOverrides) => {
 		systemPrompt = String(messages[0]?.content ?? '');
+		taskMessage = String(messages[1]?.content ?? '');
 		return originalChat(messages, tools, callbacks, signal, modeOverrides);
 	};
 
@@ -1815,8 +1830,12 @@ test.serial('injects relevant project memories into the subagent system prompt',
 	});
 
 	t.true(result.success);
-	t.true(systemPrompt.includes('## Project Context'));
-	t.true(systemPrompt.includes('Auth flow uses Clerk and avoids middleware.'));
+	// The recall rides on the task message so the subagent's system block stays
+	// byte-stable across its steps (#1574).
+	t.false(systemPrompt.includes('## Project Context'));
+	t.true(taskMessage.startsWith('Task: Refactor Clerk auth'));
+	t.true(taskMessage.includes('## Project Context'));
+	t.true(taskMessage.includes('Auth flow uses Clerk and avoids middleware.'));
 });
 
 test.serial('skips subagent memory recall when semantic memory is disabled', async t => {
@@ -1930,12 +1949,12 @@ test.serial(
 
 test.serial('compacts subagent history after a tool turn', async t => {
 	resetSessionContextLimit();
-	setSessionContextLimit(80);
+	setSessionContextLimit(1500);
 	setAutoCompactEnabled(true);
 	setAutoCompactStrategy('mechanical');
 	setAutoCompactThreshold(50);
 
-	const blob = 'old context sentence. '.repeat(80);
+	const blob = 'old context sentence. '.repeat(120);
 	const payloads: Message[][] = [];
 	let reads = 0;
 	const toolManager = createMockToolManager({
@@ -2309,6 +2328,111 @@ test.serial('post-tool-use fires when a subagent tool throws', async t => {
 		content.includes('audited'),
 		'an audit-log hook must see the failed delegated call too',
 	);
+});
+
+test.serial('subagent-end sees the delegated run and its success', async t => {
+	const outputFile = join(SUBAGENT_HOOK_DIR, 'subagent-end-ok.txt');
+	const leave = enterSubagentHookFixture({
+		'subagent-end': [
+			{
+				command: subagentHookNode(
+					"require('node:fs').writeFileSync(process.env.NANOCODER_SUBAGENT_TEST_OUT,[process.env.NANOCODER_HOOK_EVENT,process.env.NANOCODER_SUBAGENT_NAME,process.env.NANOCODER_SUBAGENT_SUCCESS].join('|'))",
+				),
+			},
+		],
+	});
+	let result: Awaited<ReturnType<SubagentExecutor['execute']>>;
+	try {
+		process.env.NANOCODER_SUBAGENT_TEST_OUT = outputFile;
+		result = await new SubagentExecutor(
+			createMockToolManager({}),
+			createMockClient([{content: 'Done.'}]),
+		).execute({subagent_type: 'explore', description: 'Say done'});
+	} finally {
+		delete process.env.NANOCODER_SUBAGENT_TEST_OUT;
+		leave();
+	}
+
+	t.true(result.success, result.error);
+	t.is(readFileSync(outputFile, 'utf-8'), 'subagent-end|explore|true');
+});
+
+test.serial('subagent-end reports a failed delegated run', async t => {
+	const outputFile = join(SUBAGENT_HOOK_DIR, 'subagent-end-fail.txt');
+	const client = createMockClient([{content: 'Done.'}]);
+	client.chat = async () => {
+		throw new Error('provider exploded');
+	};
+
+	const leave = enterSubagentHookFixture({
+		'subagent-end': [
+			{
+				command: subagentHookNode(
+					"require('node:fs').writeFileSync(process.env.NANOCODER_SUBAGENT_TEST_OUT,[process.env.NANOCODER_SUBAGENT_NAME,process.env.NANOCODER_SUBAGENT_SUCCESS].join('|'))",
+				),
+			},
+		],
+	});
+	let result: Awaited<ReturnType<SubagentExecutor['execute']>>;
+	try {
+		process.env.NANOCODER_SUBAGENT_TEST_OUT = outputFile;
+		result = await new SubagentExecutor(
+			createMockToolManager({}),
+			client,
+		).execute({subagent_type: 'explore', description: 'Explode'});
+	} finally {
+		delete process.env.NANOCODER_SUBAGENT_TEST_OUT;
+		leave();
+	}
+
+	t.false(result.success);
+	t.regex(result.error || '', /provider exploded/);
+	t.is(readFileSync(outputFile, 'utf-8'), 'explore|false');
+});
+
+test.serial('aborting a run also cancels a slow subagent-end hook', async t => {
+	const startedFile = join(SUBAGENT_HOOK_DIR, 'subagent-end-started.txt');
+	const finishedFile = join(SUBAGENT_HOOK_DIR, 'subagent-end-finished.txt');
+	const leave = enterSubagentHookFixture({
+		'subagent-end': [
+			{
+				command: subagentHookNode(
+					"require('node:fs').writeFileSync(process.env.NANOCODER_SUBAGENT_TEST_STARTED,'started');setTimeout(()=>{require('node:fs').writeFileSync(process.env.NANOCODER_SUBAGENT_TEST_FINISHED,'finished')},10000)",
+				),
+			},
+		],
+	});
+	const controller = new AbortController();
+	let result: Awaited<ReturnType<SubagentExecutor['execute']>>;
+	try {
+		process.env.NANOCODER_SUBAGENT_TEST_STARTED = startedFile;
+		process.env.NANOCODER_SUBAGENT_TEST_FINISHED = finishedFile;
+		const run = new SubagentExecutor(
+			createMockToolManager({}),
+			createMockClient([{content: 'Done.'}]),
+		).execute({subagent_type: 'explore', description: 'Say done'}, controller.signal);
+
+		const deadline = Date.now() + 5_000;
+		while (!existsSync(startedFile) && Date.now() < deadline) {
+			await new Promise(resolve => setTimeout(resolve, 10));
+		}
+		t.true(existsSync(startedFile), 'the hook must have started before the abort');
+
+		const abortedAt = Date.now();
+		controller.abort();
+		result = await run;
+		t.true(
+			Date.now() - abortedAt < 3_000,
+			'aborting must not wait out the hook',
+		);
+	} finally {
+		delete process.env.NANOCODER_SUBAGENT_TEST_STARTED;
+		delete process.env.NANOCODER_SUBAGENT_TEST_FINISHED;
+		leave();
+	}
+
+	t.true(result.success);
+	t.false(existsSync(finishedFile), 'the hook was killed before it finished');
 });
 
 test.serial(
@@ -3514,5 +3638,6 @@ test.serial('a subagent nudges an empty reply instead of returning it', async t 
 	t.deepEqual(sent[1].at(-1), {
 		role: 'user',
 		content: 'Please continue with the task.',
+		synthetic: true,
 	});
 });

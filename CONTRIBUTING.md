@@ -200,6 +200,8 @@ All new features and bug fixes should include appropriate tests:
 
    This command runs: Biome formatting checks, type checks, lint checks, AVA tests, Knip, security scans.
 
+   The Semgrep scan runs only when `semgrep` is installed; otherwise the script warns and skips it while still succeeding. Install Semgrep (`pip install semgrep` or `brew install semgrep`) to include it. Once installed, `pnpm test:security` also runs the scan on its own.
+
    MCP live HTTP integration tests are skipped by default. Run them explicitly with:
 
    ```bash

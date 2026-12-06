@@ -11,7 +11,7 @@ import {
 	InfoMessage,
 	WarningMessage,
 } from '@/components/message-box';
-import {getAppConfig, reloadAppConfig} from '@/config/index';
+import {getActiveProfile, getAppConfig, reloadAppConfig} from '@/config/index';
 import {formatConfigLintIssue, lintProviderConfigs} from '@/config/lint';
 import {loadAllProviderConfigs} from '@/config/mcp-config-loader';
 import {
@@ -31,6 +31,7 @@ import {
 	setToolManagerGetter,
 	setToolRegistryGetter,
 } from '@/message-handler';
+import {bindSessionContextLimit} from '@/models/index';
 import {loadPlugins} from '@/plugins/host';
 import {
 	beginSessionStartHooks,
@@ -45,7 +46,8 @@ import {
 } from '@/subagents/subagent-executor';
 import {getSubagentLoader} from '@/subagents/subagent-loader';
 import {setAgentToolExecutor, setAvailableAgentNames} from '@/tools/agent-tool';
-import {ToolManager} from '@/tools/tool-manager';
+import {hasRunToolAccess, validateRunToolAccess} from '@/tools/tool-access';
+import {describeSkippedMCPTools, ToolManager} from '@/tools/tool-manager';
 import type {CustomCommand} from '@/types/commands';
 import {
 	LLMClient,
@@ -184,6 +186,10 @@ export function useAppInitialization({
 		setCurrentModel(finalModel);
 		setCurrentProviderConfig(client.getProviderConfig());
 
+		// `--context-max` is applied before any client exists, so it carries no
+		// provider or model. Tie it to the ones the session starts on.
+		bindSessionContextLimit({provider: actualProvider, model: finalModel});
+
 		if (!isProgrammatic) {
 			// Save the preference - use actualProvider and the model that was actually set
 			updateLastUsed(actualProvider, finalModel);
@@ -271,12 +277,24 @@ export function useAppInitialization({
 			};
 
 			try {
-				await toolManager.initializeMCP(
+				const results = await toolManager.initializeMCP(
 					config.mcpServers,
 					onProgress,
 					onHealthChange,
 					config.tune,
 				);
+				for (const result of results) {
+					const warning = describeSkippedMCPTools(result);
+					if (warning) {
+						addToChatQueue(
+							<WarningMessage
+								key={generateKey(`mcp-skipped-tools-${result.serverName}`)}
+								message={warning}
+								hideBox={true}
+							/>,
+						);
+					}
+				}
 			} catch (error) {
 				// Mark all pending servers as failed
 				mcpStatus.forEach((status, index) => {
@@ -302,9 +320,10 @@ export function useAppInitialization({
 	// Initialize LSP servers with auto-discovery
 	const initializeLSPServers = async () => {
 		const lspConfig = getAppConfig();
+		const autoDiscover = lspConfig.lsp?.autoDiscover !== false;
 		const lspManager = await getLSPManager({
 			rootUri: pathToFileURL(process.cwd()).href,
-			autoDiscover: true,
+			autoDiscover,
 			// Use custom servers from config if provided
 			servers: lspConfig.lspServers?.map(server => ({
 				name: server.name,
@@ -362,7 +381,7 @@ export function useAppInitialization({
 
 		try {
 			await lspManager.initialize({
-				autoDiscover: true,
+				autoDiscover,
 				servers: lspConfig.lspServers?.map(server => ({
 					name: server.name,
 					command: server.command,
@@ -409,8 +428,14 @@ export function useAppInitialization({
 			const currentMode = developmentModeRef?.current || 'normal';
 			const modeConfig = config.modeProviders?.[currentMode];
 
-			// Use CLI provider/model if provided, otherwise mode-specific, otherwise preferences
-			const isProgrammatic = !(cliProvider || cliModel) && !!modeConfig;
+			const activeProfile = getActiveProfile();
+			const profileProvider = activeProfile?.provider;
+			const profileModel = activeProfile?.model;
+
+			// Use CLI provider/model if provided, otherwise profile, otherwise mode-specific, otherwise preferences
+			const isProgrammatic =
+				!(cliProvider || cliModel) &&
+				!!(profileProvider || profileModel || modeConfig);
 			// A saved/mode provider can go stale (renamed or removed from
 			// agents.config.json). Passing it through would make createLLMClient
 			// throw and strand the app on an error screen with no client. Fall
@@ -423,6 +448,7 @@ export function useAppInitialization({
 				modeConfig?.provider,
 				preferences.lastProvider,
 				configuredNames,
+				profileProvider,
 			);
 			if (staleName) {
 				addToChatQueue(
@@ -433,7 +459,7 @@ export function useAppInitialization({
 					/>,
 				);
 			}
-			const model = cliModel || modeConfig?.model || undefined;
+			const model = cliModel || profileModel || modeConfig?.model || undefined;
 			const client = await initializeClient(
 				provider,
 				model,
@@ -702,19 +728,48 @@ export function useAppInitialization({
 			// during a session; if it ever is, this load has to be undone
 			// or the plugins stay active after the revoke.
 			await loadPlugins(true);
+
+			// A run-level --allowed-tools/--disallowed-tools filter needs the
+			// full tool set before it can be checked: custom and skill tools are
+			// registered above, MCP tools only when their servers connect. Await
+			// MCP in that case so a typo fails the run before chat starts;
+			// otherwise keep it in the background as before.
+			const mcpReady = initializeMCPServers(newToolManager);
+			if (hasRunToolAccess()) {
+				await mcpReady;
+				const toolAccessError = validateRunToolAccess(
+					newToolManager.getKnownToolNames(),
+				);
+				if (toolAccessError) {
+					addToChatQueue(
+						<ErrorMessage
+							key={generateKey('tool-access-error')}
+							message={toolAccessError}
+							hideBox={true}
+						/>,
+					);
+					// Render the transcript so the error is visible, but leave
+					// mcpInitialized false: the non-interactive runner submits
+					// the prompt once that flips, and it must not run past a
+					// filter that failed to validate.
+					setStartChat(true);
+					setTimeout(() => {
+						void getShutdownManager().gracefulShutdown(1);
+					}, TIMEOUT_OUTPUT_FLUSH_MS);
+					return;
+				}
+			} else {
+				void mcpReady;
+			}
 			setMcpInitialized(true);
 			setStartChat(true);
 
 			// === BACKGROUND WORK ===
-			// All three run concurrently after the chat is interactive.
-			// MCP tools register dynamically as servers connect; LSP
-			// diagnostics appear when ready; update banner shows when the
-			// npm check resolves.
+			// LSP and the update banner run concurrently after the chat is
+			// interactive. MCP tools register dynamically as servers connect.
 			void checkForUpdates()
 				.then(info => setUpdateInfo(info))
 				.catch(() => setUpdateInfo(null));
-
-			void initializeMCPServers(newToolManager);
 
 			void initializeLSPServers();
 		};

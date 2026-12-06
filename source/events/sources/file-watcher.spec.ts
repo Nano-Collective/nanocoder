@@ -200,21 +200,40 @@ test.serial('stop releases the watcher and stops emitting', async t => {
 	}
 });
 
+function createFakeWatcher(
+	triggerEvent: 'ready' | 'error',
+	payload?: unknown,
+	onClose?: () => void,
+): import('chokidar').FSWatcher {
+	const watcher = {
+		on: (_e: string, _cb: unknown) => watcher,
+		once: (event: string, callback: (...args: unknown[]) => void) => {
+			if (event === triggerEvent) {
+				setImmediate(() =>
+					payload === undefined ? callback() : callback(payload),
+				);
+			}
+			return watcher;
+		},
+		close: async () => {
+			onClose?.();
+		},
+	};
+	return watcher as unknown as import('chokidar').FSWatcher;
+}
+
 test.serial('closes the underlying watcher if initialization fails', async t => {
-    let closeCalled = false;
+	let closeCalled = false;
 
-    type WatchFn = typeof import('chokidar').watch;  // ← avoids importing watch itself
+	type WatchFn = typeof import('chokidar').watch; // ← avoids importing watch itself
 
-    const fakeWatcher = {
-        on:   (_e: string, _cb: unknown) => fakeWatcher,
-        once: (event: string, callback: (...args: unknown[]) => void) => {
-            if (event === 'error') {
-                setImmediate(() => callback(new Error('Simulated startup failure')));
-            }
-            return fakeWatcher;
-        },
-        close: async () => { closeCalled = true; },
-    } as unknown as import('chokidar').FSWatcher;
+	const fakeWatcher = createFakeWatcher(
+		'error',
+		new Error('Simulated startup failure'),
+		() => {
+			closeCalled = true;
+		},
+	);
 
     const {router} = captureRouter();
     const source = new FileWatcherSource(router, {
@@ -225,4 +244,497 @@ test.serial('closes the underlying watcher if initialization fails', async t => 
     const err = await t.throwsAsync(() => source.start());
     t.is(err?.message, 'Simulated startup failure');
     t.true(closeCalled, 'watcher.close() must be called on startup error');
+});
+
+test.serial('detectAiComments emits file.ai-comment for new AI! markers', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'fw-ai-spec-'));
+	const {router, events} = captureRouter();
+	router.subscribe({
+		id: 'ai-sub',
+		kind: 'file.ai-comment',
+		target: {kind: 'agent', name: 'fixer'},
+		source: 'frontmatter',
+		ownerSkill: 'auto-fix',
+	});
+	const source = new FileWatcherSource(router, {
+		root: dir,
+		usePolling: true,
+		pollingInterval: 50,
+		detectAiComments: true,
+	});
+	await source.start();
+	await new Promise(r => setTimeout(r, 200));
+
+	try {
+		const file = join(dir, 'code.ts');
+		await writeFile(
+			file,
+			'function foo() {\n  // TODO: fix null check missing AI!\n  return null;\n}',
+		);
+
+		await waitFor(() =>
+			events.some(
+				e =>
+					e.kind === 'file.ai-comment' &&
+					e.payload.marker === 'AI!' &&
+					e.payload.comment.includes('fix null check missing'),
+			),
+		);
+
+		const aiEvents = events.filter(e => e.kind === 'file.ai-comment');
+		t.is(aiEvents.length, 1);
+		const evt = aiEvents[0];
+		if (evt?.kind === 'file.ai-comment') {
+			t.is(evt.payload.marker, 'AI!');
+			t.is(evt.payload.line, 2);
+			t.is(evt.payload.file, 'code.ts');
+			t.true(evt.payload.comment.includes('fix null check missing'));
+			t.true(evt.payload.context.includes('TODO'));
+		}
+	} finally {
+		await source.stop();
+		await rm(dir, {recursive: true, force: true});
+	}
+});
+
+test.serial('detectAiComments supports AI? and ignores a bare AI', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'fw-ai-markers-'));
+	const {router, events} = captureRouter();
+	router.subscribe({
+		id: 'ai-sub',
+		kind: 'file.ai-comment',
+		target: {kind: 'agent', name: 'fixer'},
+		source: 'frontmatter',
+		ownerSkill: 'auto-fix',
+	});
+	const source = new FileWatcherSource(router, {
+		root: dir,
+		usePolling: true,
+		pollingInterval: 50,
+		detectAiComments: true,
+	});
+	await source.start();
+	await new Promise(r => setTimeout(r, 200));
+
+	try {
+		const file = join(dir, 'test.py');
+		await writeFile(
+			file,
+			'# Should this be async? AI?\ndef sync_func():\n  pass\n# Refactor this AI\nold_code()',
+		);
+
+		await waitFor(() =>
+			events.some(e => e.kind === 'file.ai-comment'),
+		);
+		// Give a second, wrong event time to show up before counting.
+		await new Promise(r => setTimeout(r, 300));
+
+		const aiEvents = events.filter(e => e.kind === 'file.ai-comment');
+		t.is(aiEvents.length, 1, 'only the AI? line is a marker');
+
+		const markers = aiEvents
+			.filter((e): e is typeof e & {kind: 'file.ai-comment'} => e.kind === 'file.ai-comment')
+			.map(e => e.payload.marker);
+		t.deepEqual(markers, ['AI?']);
+	} finally {
+		await source.stop();
+		await rm(dir, {recursive: true, force: true});
+	}
+});
+
+test.serial('detectAiComments only emits for new markers, not existing ones', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'fw-ai-dedupe-'));
+	const {router, events} = captureRouter();
+	router.subscribe({
+		id: 'ai-sub',
+		kind: 'file.ai-comment',
+		target: {kind: 'agent', name: 'fixer'},
+		source: 'frontmatter',
+		ownerSkill: 'auto-fix',
+	});
+	const source = new FileWatcherSource(router, {
+		root: dir,
+		usePolling: true,
+		pollingInterval: 50,
+		detectAiComments: true,
+	});
+	await source.start();
+	await new Promise(r => setTimeout(r, 200));
+
+	try {
+		const file = join(dir, 'stable.js');
+		// Initial write with marker
+		await writeFile(file, '// existing issue AI!\nlet x = 1;');
+
+		await waitFor(() =>
+			events.some(e => e.kind === 'file.ai-comment'),
+		);
+
+		const initialCount = events.filter(e => e.kind === 'file.ai-comment').length;
+
+		// Modify file without changing the marker
+		await writeFile(file, '// existing issue AI!\nlet x = 2;');
+		await new Promise(r => setTimeout(r, 300));
+
+		// Should not emit duplicate event for same marker
+		const finalCount = events.filter(e => e.kind === 'file.ai-comment').length;
+		t.is(finalCount, initialCount, 'Should not re-emit for unchanged markers');
+	} finally {
+		await source.stop();
+		await rm(dir, {recursive: true, force: true});
+	}
+});
+
+test.serial('detectAiComments disabled by default', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'fw-no-ai-'));
+	const {router, events} = captureRouter();
+	router.subscribe({
+		id: 'ai-sub',
+		kind: 'file.ai-comment',
+		target: {kind: 'agent', name: 'fixer'},
+		source: 'frontmatter',
+		ownerSkill: 'auto-fix',
+	});
+	const source = new FileWatcherSource(router, {
+		root: dir,
+		usePolling: true,
+		pollingInterval: 50,
+		// detectAiComments NOT set (defaults to false)
+	});
+	await source.start();
+	await new Promise(r => setTimeout(r, 200));
+
+	try {
+		const file = join(dir, 'ignored.ts');
+		await writeFile(file, '// TODO: fix this AI!\ncode();');
+
+		await new Promise(r => setTimeout(r, 300));
+
+		const aiEvents = events.filter(e => e.kind === 'file.ai-comment');
+		t.is(aiEvents.length, 0, 'Should not emit AI comment events when disabled');
+	} finally {
+		await source.stop();
+		await rm(dir, {recursive: true, force: true});
+	}
+});
+
+// ---------------------------------------------------------------------------
+// AI marker detection: what counts, and what counts as new
+// ---------------------------------------------------------------------------
+
+type AiCommentEvent = Extract<Event, {kind: 'file.ai-comment'}>;
+
+function aiCommentEvents(events: Event[]): AiCommentEvent[] {
+	return events.filter((e): e is AiCommentEvent => e.kind === 'file.ai-comment');
+}
+
+async function watchForMarkers(
+	prepare?: (dir: string) => Promise<void>,
+): Promise<{
+	dir: string;
+	events: Event[];
+	source: FileWatcherSource;
+	cleanup: () => Promise<void>;
+}> {
+	const dir = await mkdtemp(join(tmpdir(), 'fw-ai-markers-spec-'));
+	await prepare?.(dir);
+	const {router, events} = captureRouter();
+	router.subscribe({
+		id: 'ai-sub',
+		kind: 'file.ai-comment',
+		target: {kind: 'agent', name: 'fixer'},
+		source: 'frontmatter',
+		ownerSkill: 'auto-fix',
+	});
+	const source = new FileWatcherSource(router, {
+		root: dir,
+		usePolling: true,
+		pollingInterval: 50,
+		detectAiComments: true,
+	});
+	await source.start();
+	await new Promise(r => setTimeout(r, 200));
+	return {
+		dir,
+		events,
+		source,
+		cleanup: async () => {
+			await source.stop();
+			await rm(dir, {recursive: true, force: true});
+		},
+	};
+}
+
+test.serial('detectAiComments ignores prose, bare AI and non-comment lines', async t => {
+	const {dir, events, cleanup} = await watchForMarkers();
+	try {
+		// Ordinary text that merely ends in "AI", plus one real marker so we
+		// know the file was read before counting.
+		await writeFile(
+			join(dir, 'code.ts'),
+			[
+				'// this module wraps the AI',
+				'// we should call the ai',
+				'# A short history of AI',
+				'x = a * b + c AI',
+				'const u = "https://example.com/AI!";',
+				'foo(AI!);',
+				'// the one real request AI!',
+			].join('\n'),
+		);
+		// A prose file is never scanned, even with a marker in it.
+		await writeFile(join(dir, 'notes.md'), '<!-- fix this AI! -->\n# note AI?\n');
+
+		await waitFor(() => aiCommentEvents(events).length >= 1);
+		await new Promise(r => setTimeout(r, 400));
+
+		const found = aiCommentEvents(events);
+		t.is(found.length, 1);
+		t.is(found[0]?.payload.file, 'code.ts');
+		t.is(found[0]?.payload.comment, 'the one real request');
+		t.is(found[0]?.payload.line, 7);
+	} finally {
+		await cleanup();
+	}
+});
+
+test.serial('detectAiComments recognises each comment style for AI! and AI?', async t => {
+	const {dir, events, cleanup} = await watchForMarkers();
+	try {
+		await writeFile(
+			join(dir, 'styles.ts'),
+			[
+				'// slash comment AI!',
+				'# hash comment AI?',
+				'-- sql comment AI!',
+				'/* one line block AI! */',
+				'<!-- html comment AI? -->',
+				' * javadoc line AI!',
+				'run(); // trailing comment AI?',
+			].join('\n'),
+		);
+		await waitFor(() => aiCommentEvents(events).length >= 7);
+		const comments = aiCommentEvents(events).map(e => e.payload.comment);
+		t.deepEqual(comments, [
+			'slash comment',
+			'hash comment',
+			'sql comment',
+			'one line block',
+			'html comment',
+			'javadoc line',
+			'trailing comment',
+		]);
+	} finally {
+		await cleanup();
+	}
+});
+
+test.serial('detectAiComments does not re-emit a marker whose line moved', async t => {
+	const {dir, events, cleanup} = await watchForMarkers();
+	try {
+		const file = join(dir, 'moves.ts');
+		await writeFile(file, '// first AI!\n// second AI?\nbody();\n');
+		await waitFor(() => aiCommentEvents(events).length >= 2);
+		t.is(aiCommentEvents(events).length, 2);
+
+		// A header line (as an agent's own edit might add) shifts both markers.
+		await writeFile(file, 'import x;\nimport y;\n// first AI!\n// second AI?\nbody();\n');
+		await new Promise(r => setTimeout(r, 500));
+		t.is(aiCommentEvents(events).length, 2, 'moved markers are not new');
+
+		// A genuinely new marker still fires, once.
+		await writeFile(
+			file,
+			'import x;\nimport y;\n// first AI!\n// second AI?\nbody();\n// third AI!\n',
+		);
+		await waitFor(() => aiCommentEvents(events).length >= 3);
+		await new Promise(r => setTimeout(r, 300));
+		const all = aiCommentEvents(events);
+		t.is(all.length, 3);
+		t.is(all[2]?.payload.comment, 'third');
+	} finally {
+		await cleanup();
+	}
+});
+
+test.serial('detectAiComments counts repeated identical markers separately', async t => {
+	const {dir, events, cleanup} = await watchForMarkers();
+	try {
+		const file = join(dir, 'repeat.ts');
+		await writeFile(file, '// same thing AI!\n');
+		await waitFor(() => aiCommentEvents(events).length >= 1);
+
+		// The same text on a second line is a second request.
+		await writeFile(file, '// same thing AI!\nx();\n// same thing AI!\n');
+		await waitFor(() => aiCommentEvents(events).length >= 2);
+		await new Promise(r => setTimeout(r, 300));
+		t.is(aiCommentEvents(events).length, 2);
+		t.is(aiCommentEvents(events)[1]?.payload.line, 3);
+	} finally {
+		await cleanup();
+	}
+});
+
+test.serial('detectAiComments does not report markers that existed before startup', async t => {
+	const {dir, events, cleanup} = await watchForMarkers(async d => {
+		await writeFile(join(d, 'old.ts'), '// old request AI!\n// older one AI?\nbody();\n');
+	});
+	try {
+		// Nothing is emitted just for the watcher starting.
+		await new Promise(r => setTimeout(r, 300));
+		t.is(aiCommentEvents(events).length, 0);
+
+		// The first save only reports what was added.
+		await writeFile(
+			join(dir, 'old.ts'),
+			'// old request AI!\n// older one AI?\nbody();\n// brand new AI!\n',
+		);
+		await waitFor(() => aiCommentEvents(events).length >= 1);
+		await new Promise(r => setTimeout(r, 300));
+		const found = aiCommentEvents(events);
+		t.is(found.length, 1);
+		t.is(found[0]?.payload.comment, 'brand new');
+	} finally {
+		await cleanup();
+	}
+});
+
+test.serial('ignores .gitignore and .nanocoder paths and honors .nanocoderignore negation', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'fw-spec-gitignore-'));
+	await writeFile(join(dir, '.gitignore'), 'dist/\n.venv/\n*.log\ngenerated/\n');
+	await writeFile(join(dir, '.nanocoderignore'), '!build/\n');
+	await mkdir(join(dir, 'dist'), {recursive: true});
+	await mkdir(join(dir, 'build'), {recursive: true});
+	await mkdir(join(dir, '.venv'), {recursive: true});
+	await mkdir(join(dir, 'src'), {recursive: true});
+	const distFile = join(dir, 'dist', 'out.js');
+	const buildFile = join(dir, 'build', 'keep.js');
+	const venvFile = join(dir, '.venv', 'site.py');
+	const logFile = join(dir, 'debug.log');
+	const srcFile = join(dir, 'src', 'a.ts');
+	await writeFile(distFile, 'v1');
+	await writeFile(buildFile, 'v1');
+	await writeFile(venvFile, 'v1');
+	await writeFile(logFile, 'v1');
+	await writeFile(srcFile, 'v1');
+
+	const {router, events} = captureRouter();
+	router.subscribe(fileSub('s1'));
+	const source = new FileWatcherSource(router, {
+		root: dir,
+		usePolling: true,
+		pollingInterval: 50,
+	});
+	await source.start();
+	await new Promise(r => setTimeout(r, 200));
+
+	try {
+		await writeFile(distFile, 'v2');
+		await writeFile(buildFile, 'v2');
+		await writeFile(venvFile, 'v2');
+		await writeFile(logFile, 'v2');
+		await writeFile(srcFile, 'v2');
+		await mkdir(join(dir, 'generated'), {recursive: true});
+		await mkdir(join(dir, '.nanocoder'), {recursive: true});
+		await writeFile(join(dir, 'generated', 'bundle.js'), 'built');
+		await writeFile(join(dir, '.nanocoder', 'state.json'), '{}');
+		await writeFile(join(dir, 'src', 'b.ts'), 'export const ok = true;');
+
+		await waitFor(() => {
+			const seen = new Set(
+				events
+					.filter(e => e.kind === 'file.changed')
+					.map(e => e.payload.file),
+			);
+			return (
+				seen.has('src/a.ts') &&
+				seen.has('src/b.ts') &&
+				seen.has('build/keep.js')
+			);
+		});
+		await new Promise(r => setTimeout(r, 300));
+
+		const files = [
+			...new Set(
+				events
+					.filter(e => e.kind === 'file.changed')
+					.map(e => e.payload.file),
+			),
+		].sort();
+		t.deepEqual(files, ['build/keep.js', 'src/a.ts', 'src/b.ts']);
+	} finally {
+		await source.stop();
+		await rm(dir, {recursive: true, force: true});
+	}
+});
+
+test.serial('gitignore matcher handles edge paths, directory-only rules, and explicit ignored override', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'fw-spec-matcher-'));
+	await writeFile(join(dir, '.gitignore'), 'custom-dir/\n..secret\n');
+	await writeFile(join(dir, '.nanocoderignore'), '!dist/\n');
+
+	type WatchFn = typeof import('chokidar').watch;
+	type MatchFn = import('chokidar').MatchFunction;
+	let capturedIgnored: unknown;
+
+	const {router} = captureRouter();
+	const source = new FileWatcherSource(router, {
+		root: dir,
+		_watchFn: ((_paths, opts) => {
+			capturedIgnored = opts?.ignored;
+			return createFakeWatcher('ready');
+		}) as unknown as WatchFn,
+	});
+
+	try {
+		await source.start();
+		const matchers = Array.isArray(capturedIgnored) ? capturedIgnored : [];
+		const matcher = matchers.find(
+			(m): m is MatchFn => typeof m === 'function',
+		);
+		t.truthy(matcher, 'expected a gitignore match function in ignored');
+		if (!matcher) return;
+
+		const dirStats = {isDirectory: () => true} as import('node:fs').Stats;
+		const fileStats = {isDirectory: () => false} as import('node:fs').Stats;
+
+		// Root and paths outside root must never be ignored or throw.
+		t.false(matcher(dir, dirStats));
+		t.false(matcher(join(dir, '..'), dirStats));
+		t.false(matcher(join(dir, '..', 'outside.ts'), fileStats));
+
+		// Directory-only rule ignores dirs/descendants, not a regular file.
+		t.true(matcher(join(dir, 'custom-dir'), dirStats));
+		t.true(matcher(join(dir, 'custom-dir', 'out.js'), fileStats));
+		t.false(matcher(join(dir, 'custom-dir'), fileStats));
+
+		// Pre-stat check must not prune a directory re-included via !dist/ or a
+		// directory-only rule, while still pruning an un-negated default ignore.
+		t.false(matcher(join(dir, 'dist')));
+		t.false(matcher(join(dir, 'dist'), dirStats));
+		t.false(matcher(join(dir, 'custom-dir')));
+		t.true(matcher(join(dir, 'out')));
+
+		// Filenames starting with '..' inside root are still matched.
+		t.true(matcher(join(dir, '..secret'), fileStats));
+		t.false(matcher(join(dir, 'src', 'a.ts'), fileStats));
+
+		// Explicit options.ignored overrides the default list verbatim.
+		const customIgnored = [/only-this/];
+		let overrideCaptured: unknown;
+		const overrideSource = new FileWatcherSource(router, {
+			root: dir,
+			ignored: customIgnored,
+			_watchFn: ((_paths, opts) => {
+				overrideCaptured = opts?.ignored;
+				return createFakeWatcher('ready');
+			}) as unknown as WatchFn,
+		});
+		await overrideSource.start();
+		t.is(overrideCaptured, customIgnored);
+		await overrideSource.stop();
+	} finally {
+		await source.stop();
+		await rm(dir, {recursive: true, force: true});
+	}
 });

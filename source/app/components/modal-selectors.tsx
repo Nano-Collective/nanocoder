@@ -1,14 +1,26 @@
-import React from 'react';
-import {ModelDatabaseDisplay} from '@/commands/model-database';
+import React, {Suspense} from 'react';
 import CheckpointSelector from '@/components/checkpoint-selector';
 import ModelSelector from '@/components/model-selector';
 import SessionSelector from '@/components/session-selector';
 import type {ActiveMode} from '@/hooks/useAppState';
 import type {CheckpointListItem, TuneConfig} from '@/types';
-import {ProviderWizard} from '@/wizards/provider-wizard';
+import {FirstRunProviderWizard} from '@/wizards/first-run-provider-wizard';
 import type {SettingsTabId} from './settings-constants';
 import {SettingsSelector} from './settings-selector';
 import {TuneSelector} from './tune-selector';
+
+/**
+ * `@/commands/model-database` must stay out of the startup module graph: it
+ * pulls the model fetcher and, transitively, the clipboard chain into every
+ * session even though the modal is only reachable from the `/model-database`
+ * command. Load it on first render instead — `React.lazy` caches the module,
+ * so reopening the modal afterwards is synchronous. See #1775.
+ */
+const ModelDatabaseDisplay = React.lazy(() =>
+	import('@/commands/model-database').then(mod => ({
+		default: mod.ModelDatabaseDisplay,
+	})),
+);
 
 export interface ModalSelectorsProps {
 	onLaunchTune?: () => void;
@@ -47,6 +59,8 @@ export interface ModalSelectorsProps {
 	// Handlers - Session resume
 	onSessionSelect: (sessionId: string) => void;
 	onSessionCancel: () => void;
+	onSessionDelete?: (sessionId: string) => void | Promise<void>;
+	onSessionPin?: (sessionId: string, pinned: boolean) => void | Promise<void>;
 
 	// Handlers - Settings
 	onSettingsCancel: () => void;
@@ -79,6 +93,8 @@ export function ModalSelectors({
 	onCheckpointCancel,
 	onSessionSelect,
 	onSessionCancel,
+	onSessionDelete,
+	onSessionPin,
 	onSettingsCancel,
 	onLaunchTune,
 	onLaunchIde,
@@ -126,17 +142,19 @@ export function ModalSelectors({
 
 	if (activeMode === 'modelDatabase') {
 		return (
-			<ModelDatabaseDisplay
-				onCancel={onModelDatabaseCancel}
-				currentProvider={currentProvider}
-				onModelSelect={onModelSelect}
-			/>
+			<Suspense fallback={null}>
+				<ModelDatabaseDisplay
+					onCancel={onModelDatabaseCancel}
+					currentProvider={currentProvider}
+					onModelSelect={onModelSelect}
+				/>
+			</Suspense>
 		);
 	}
 
 	if (activeMode === 'configWizard') {
 		return (
-			<ProviderWizard
+			<FirstRunProviderWizard
 				projectDir={process.cwd()}
 				onComplete={configPath => void onConfigWizardComplete(configPath)}
 				onCancel={onConfigWizardCancel}
@@ -163,6 +181,8 @@ export function ModalSelectors({
 				}
 				onCancel={onSessionCancel}
 				showAll={showAllSessions}
+				onDeleteSession={onSessionDelete}
+				onPinSession={onSessionPin}
 			/>
 		);
 	}

@@ -35,6 +35,9 @@ function defaultTimeoutFor(event: HookEvent): number {
 
 /** Cap on captured stdout/stderr so a chatty hook can't blow up context. */
 const MAX_HOOK_OUTPUT_CHARS = 16 * 1024;
+/** Keep hook context values below per-string OS launch limits. */
+const MAX_HOOK_ENV_VALUE_CHARS =
+	process.platform === 'win32' ? 8_191 : 16 * 1024;
 
 /**
  * Everything a hook can be told about the moment it fired. Each populated
@@ -46,6 +49,17 @@ export interface HookContext {
 	toolResult?: string;
 	prompt?: string;
 	messageCount?: number;
+	/**
+	 * Paths the turn actually mutated, in the order they were first touched,
+	 * as the model passed them. Only successful file-mutation tool calls
+	 * contribute, so a refused or failed write never appears here. `turn-end`
+	 * only.
+	 */
+	filesChanged?: string[];
+	/** Name of the subagent that finished. `subagent-end` only. */
+	subagentName?: string;
+	/** Whether the subagent's delegated run completed without error. */
+	subagentSuccess?: boolean;
 }
 
 export interface HookOutcome {
@@ -70,6 +84,28 @@ export interface HookFailure {
 	exitCode: number;
 	/** stdout and stderr, trimmed and joined. Empty when the hook wrote nothing. */
 	output: string;
+}
+
+/**
+ * The `<hook-output>` block handed back to the model when a `turn-end` hook
+ * exits non-zero.
+ *
+ * Each hook's captured output is already capped, but several failing hooks in
+ * one event can still add up to more than the context budget for a tool result.
+ * Re-truncate the joined envelope the same way `appendPostToolUseOutput` does
+ * for `post-tool-use`; the tail (where runners print their summary) survives.
+ */
+export function buildTurnEndFeedback(failures: HookFailure[]): string {
+	return truncateToolResult(
+		failures
+			.map(
+				failure =>
+					`<hook-output event="turn-end" exit="${failure.exitCode}">\n${
+						failure.output || '(no output)'
+					}\n</hook-output>`,
+			)
+			.join('\n\n'),
+	);
 }
 
 /** Events where a non-zero exit vetoes the action instead of just logging. */
@@ -346,11 +382,75 @@ export function getToolFileArg(
 	return undefined;
 }
 
+function truncateHookArgumentValues(
+	value: unknown,
+	maxValueSize: number,
+): unknown {
+	if (typeof value === 'string') {
+		return truncateHookEnvValue(value, maxValueSize);
+	}
+	if (Array.isArray(value)) {
+		return value
+			.slice(0, maxValueSize)
+			.map(item => truncateHookArgumentValues(item, maxValueSize));
+	}
+	if (value !== null && typeof value === 'object') {
+		return Object.fromEntries(
+			Object.entries(value).map(([key, item]) => [
+				key,
+				truncateHookArgumentValues(item, maxValueSize),
+			]),
+		);
+	}
+	return value;
+}
+
+function serializeHookToolArgs(args: Record<string, unknown>): {
+	serialized: string | undefined;
+	truncated: boolean;
+} {
+	let serialized: string | undefined;
+	try {
+		serialized = JSON.stringify(args);
+	} catch {
+		return {serialized: undefined, truncated: false};
+	}
+	if (
+		serialized === undefined ||
+		serialized.length <= MAX_HOOK_ENV_VALUE_CHARS
+	) {
+		return {serialized, truncated: false};
+	}
+
+	const parsed = JSON.parse(serialized) as unknown;
+	let lower = 0;
+	let upper = MAX_HOOK_ENV_VALUE_CHARS;
+	let bounded: string | undefined;
+	while (lower <= upper) {
+		const maxValueSize = Math.floor((lower + upper) / 2);
+		const candidate = JSON.stringify(
+			truncateHookArgumentValues(parsed, maxValueSize),
+		);
+		if (
+			candidate !== undefined &&
+			candidate.length <= MAX_HOOK_ENV_VALUE_CHARS
+		) {
+			bounded = candidate;
+			lower = maxValueSize + 1;
+		} else {
+			upper = maxValueSize - 1;
+		}
+	}
+	// If the keys and non-string structure alone exceed the cap, omit the args.
+	return {serialized: bounded, truncated: true};
+}
+
 function buildEnv(
 	event: HookEvent,
 	context: HookContext,
 	cwd: string,
 ): NodeJS.ProcessEnv {
+	let contextTruncated = false;
 	const env: NodeJS.ProcessEnv = {
 		...process.env,
 		NANOCODER_HOOK_EVENT: event,
@@ -365,31 +465,100 @@ function buildEnv(
 		NANOCODER_SESSION_ID:
 			getActiveSessionContext()?.sessionId ?? getKeyGeneratorSessionId(),
 	};
+	for (const key of [
+		'NANOCODER_TOOL_NAME',
+		'NANOCODER_TOOL_ARGS',
+		'NANOCODER_FILE',
+		'NANOCODER_COMMAND',
+		'NANOCODER_TOOL_RESULT',
+		'NANOCODER_PROMPT',
+		'NANOCODER_MESSAGE_COUNT',
+		'NANOCODER_FILES_CHANGED',
+		'NANOCODER_FILES_CHANGED_JSON',
+		'NANOCODER_SUBAGENT_NAME',
+		'NANOCODER_SUBAGENT_SUCCESS',
+		'NANOCODER_HOOK_CONTEXT_TRUNCATED',
+	] as const) {
+		delete env[key];
+	}
 
-	if (context.toolName) env.NANOCODER_TOOL_NAME = context.toolName;
+	if (context.toolName) {
+		contextTruncated ||= context.toolName.length > MAX_HOOK_ENV_VALUE_CHARS;
+		env.NANOCODER_TOOL_NAME = truncateHookEnvValue(context.toolName);
+	}
 	if (context.toolArgs) {
-		try {
-			env.NANOCODER_TOOL_ARGS = JSON.stringify(context.toolArgs);
-		} catch {
-			// Unserialisable args (cycles) just mean no NANOCODER_TOOL_ARGS.
+		const toolArgs = serializeHookToolArgs(context.toolArgs);
+		if (toolArgs.serialized !== undefined) {
+			env.NANOCODER_TOOL_ARGS = toolArgs.serialized;
 		}
+		contextTruncated = contextTruncated || toolArgs.truncated;
 		const filePath = getToolFileArg(context.toolArgs);
-		if (filePath) env.NANOCODER_FILE = filePath;
+		if (filePath) {
+			contextTruncated =
+				contextTruncated || filePath.length > MAX_HOOK_ENV_VALUE_CHARS;
+			env.NANOCODER_FILE = truncateHookEnvValue(filePath);
+		}
 		const command = context.toolArgs.command;
-		if (typeof command === 'string') env.NANOCODER_COMMAND = command;
+		if (typeof command === 'string') {
+			contextTruncated =
+				contextTruncated || command.length > MAX_HOOK_ENV_VALUE_CHARS;
+			env.NANOCODER_COMMAND = truncateHookEnvValue(command);
+		}
 	}
 	if (context.toolResult !== undefined) {
-		env.NANOCODER_TOOL_RESULT = context.toolResult.slice(
-			0,
+		const maxToolResultChars = Math.min(
 			MAX_HOOK_OUTPUT_CHARS,
+			MAX_HOOK_ENV_VALUE_CHARS,
+		);
+		contextTruncated ||= context.toolResult.length > maxToolResultChars;
+		env.NANOCODER_TOOL_RESULT = sliceWholeCharacters(
+			context.toolResult,
+			maxToolResultChars,
 		);
 	}
-	if (context.prompt !== undefined) env.NANOCODER_PROMPT = context.prompt;
+	if (context.prompt !== undefined) {
+		contextTruncated =
+			contextTruncated || context.prompt.length > MAX_HOOK_ENV_VALUE_CHARS;
+		env.NANOCODER_PROMPT = truncateHookEnvValue(context.prompt);
+	}
 	if (context.messageCount !== undefined) {
 		env.NANOCODER_MESSAGE_COUNT = String(context.messageCount);
 	}
+	if (context.filesChanged) {
+		// Newline-separated, so a hook can `while read -r f` without a JSON
+		// parser. Empty means "the turn changed no files"; the variable is
+		// still set so a hook can tell that apart from "not a turn-end event".
+		// A path can itself contain a newline, which makes this form ambiguous;
+		// the JSON companion below is the lossless spelling for that case.
+		const files = context.filesChanged.join('\n');
+		contextTruncated ||= files.length > MAX_HOOK_ENV_VALUE_CHARS;
+		env.NANOCODER_FILES_CHANGED = truncateHookEnvValue(files);
+		const filesJson = JSON.stringify(context.filesChanged);
+		if (filesJson.length <= MAX_HOOK_ENV_VALUE_CHARS) {
+			env.NANOCODER_FILES_CHANGED_JSON = filesJson;
+		} else {
+			// Truncated JSON would no longer parse, so omit it rather than hand
+			// the hook a value it cannot decode. The flag below reports the loss.
+			contextTruncated = true;
+		}
+	}
+	if (context.subagentName !== undefined) {
+		contextTruncated ||= context.subagentName.length > MAX_HOOK_ENV_VALUE_CHARS;
+		env.NANOCODER_SUBAGENT_NAME = truncateHookEnvValue(context.subagentName);
+	}
+	if (context.subagentSuccess !== undefined) {
+		env.NANOCODER_SUBAGENT_SUCCESS = context.subagentSuccess ? 'true' : 'false';
+	}
+	if (contextTruncated) env.NANOCODER_HOOK_CONTEXT_TRUNCATED = 'true';
 
 	return env;
+}
+
+function truncateHookEnvValue(
+	value: string,
+	maxChars = MAX_HOOK_ENV_VALUE_CHARS,
+): string {
+	return sliceWholeCharacters(truncateToolResult(value, maxChars), maxChars);
 }
 
 export interface HookRun {
@@ -398,6 +567,8 @@ export interface HookRun {
 	stderr: string;
 	/** Set when the hook never produced a usable exit code (spawn error/timeout). */
 	failure?: string;
+	/** True when the hook process never started. */
+	failedToStart?: boolean;
 }
 
 /** Grace period between a hook's SIGTERM and the SIGKILL that follows it. */
@@ -573,14 +744,15 @@ export function toPlatformHookCommand(
 
 /**
  * Run one hook command to completion. Never rejects: a spawn failure or a
- * timeout resolves with `failure` set and no exit code, which callers treat as
- * "did not veto" so a broken script can't wedge the session.
+ * timeout resolves with `failure` set and no exit code. Vetoing events fail
+ * closed if the process could not start; a timeout is logged and skipped.
  */
 export function runHookCommand(
 	hook: HookDefinition,
 	env: NodeJS.ProcessEnv,
 	cwd: string,
 	defaultTimeoutMs: number,
+	signal?: AbortSignal,
 ): Promise<HookRun> {
 	const prepared = toPlatformHookCommand(hook.command, env);
 	if ('failure' in prepared) {
@@ -589,17 +761,41 @@ export function runHookCommand(
 			stdout: '',
 			stderr: '',
 			failure: prepared.failure,
+			failedToStart: true,
 		});
 	}
 	const command = prepared.command;
+	if (signal?.aborted) {
+		return Promise.resolve({
+			exitCode: null,
+			stdout: '',
+			stderr: '',
+			failure: 'cancelled',
+		});
+	}
 	return new Promise<HookRun>(resolve => {
 		let settled = false;
 		const finish = (run: HookRun) => {
 			if (settled) return;
 			settled = true;
 			clearTimeout(timer);
+			signal?.removeEventListener('abort', onAbort);
 			resolve(run);
 		};
+		// Escape must not leave the user staring at a hook that is still
+		// sleeping off its 30s timeout. Kill the same process tree the timeout
+		// kills and settle immediately; callers check the signal before acting
+		// on the result, so no failure is fed back to the model.
+		const onAbort = () => {
+			killHookTree(proc);
+			finish({
+				exitCode: null,
+				stdout,
+				stderr,
+				failure: 'cancelled',
+			});
+		};
+		signal?.addEventListener('abort', onAbort, {once: true});
 
 		let stdout = '';
 		let stderr = '';
@@ -638,6 +834,11 @@ export function runHookCommand(
 			env,
 			shell: true,
 			detached: process.platform !== 'win32',
+			// Nothing is written to a hook's stdin (see docs/features/hooks.md), so
+			// give it EOF immediately. A piped stdin that is never closed makes a
+			// command that reads input (`cat`, `jq`, a formatter run without a file
+			// argument) block until the timeout kills it.
+			stdio: ['ignore', 'pipe', 'pipe'],
 		});
 
 		const timeoutMs = hook.timeout ?? defaultTimeoutMs;
@@ -660,7 +861,13 @@ export function runHookCommand(
 		});
 
 		proc.on('error', (error: Error) => {
-			finish({exitCode: null, stdout, stderr, failure: error.message});
+			finish({
+				exitCode: null,
+				stdout,
+				stderr,
+				failure: error.message,
+				failedToStart: true,
+			});
 		});
 		proc.on('close', (code: number | null) => {
 			// Release whatever the decoders are still holding back. Without this
@@ -677,11 +884,10 @@ export function runHookCommand(
  * Run every hook configured for `event`, in config order.
  *
  * Hooks are deterministic and model-free: they fire every time, cost no
- * tokens, and (on `pre-tool-use` / `user-prompt-submit`) can veto the action
- * by exiting non-zero. Only a real non-zero exit vetoes — a hook that times
- * out or fails to spawn is logged and skipped, so a broken script degrades to
- * "no hook" rather than wedging the agent. The first veto ends the chain; the
- * remaining hooks for that event do not run.
+ * tokens, and can veto pre-tool and user-prompt events. A non-zero exit or a
+ * process that cannot start blocks a vetoing event. A timeout after start is
+ * logged and skipped so a hung script cannot wedge the agent. The first veto
+ * ends the chain; the remaining hooks for that event do not run.
  *
  * Hook commands come from project-local `agents.config.json`, the same file
  * that already configures `mcpServers`; both are gated by the directory-trust
@@ -690,11 +896,15 @@ export function runHookCommand(
 export async function runLifecycleHooks(
 	event: HookEvent,
 	context: HookContext = {},
+	signal?: AbortSignal,
 ): Promise<HookOutcome> {
-	const shell = await runShellHooks(event, context);
+	const shell = await runShellHooks(event, context, signal);
 	if (shell.blocked) return shell;
 
-	const plugin = await runPluginHooks(event, context);
+	// A cancelled turn must not go on to run plugin hooks either.
+	const plugin = signal?.aborted
+		? {blocked: false, output: '', failures: []}
+		: await runPluginHooks(event, context);
 	const output = [shell.output, plugin.output].filter(Boolean).join('\n');
 	return {...plugin, output, failures: shell.failures};
 }
@@ -702,6 +912,7 @@ export async function runLifecycleHooks(
 async function runShellHooks(
 	event: HookEvent,
 	context: HookContext,
+	signal?: AbortSignal,
 ): Promise<HookOutcome> {
 	const hooks = getConfiguredHooks(event).filter(hook =>
 		appliesTo(hook, context),
@@ -717,12 +928,26 @@ async function runShellHooks(
 	const defaultTimeoutMs = defaultTimeoutFor(event);
 	const collected: string[] = [];
 	const failures: HookFailure[] = [];
-
+	const block = (reason: string): HookOutcome => ({
+		blocked: true,
+		reason,
+		output: collected.join('\n').trim(),
+		failures,
+	});
 	for (const hook of hooks) {
-		const run = await runHookCommand(hook, env, cwd, defaultTimeoutMs);
+		if (signal?.aborted) break;
+		const run = await runHookCommand(hook, env, cwd, defaultTimeoutMs, signal);
+		if (signal?.aborted) break;
 		const label = hookLabel(hook);
 
 		if (run.failure) {
+			if (canVeto && run.failedToStart) {
+				const reason = `Blocked because hook "${label}" could not start: ${run.failure}.`;
+				notifyError(
+					`Hook "${label}" (${event}) could not safely run — blocking action.`,
+				);
+				return block(reason);
+			}
 			notifyError(`Hook "${label}" (${event}) ${run.failure} — skipping.`);
 			continue;
 		}

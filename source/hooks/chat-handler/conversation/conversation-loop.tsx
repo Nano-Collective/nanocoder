@@ -1,5 +1,9 @@
 import React from 'react';
-import {NO_RESPONSE_MESSAGE, runTurnEngine} from '@/agent-loop/turn-engine';
+import {
+	NO_RESPONSE_MESSAGE,
+	runTurnEngine,
+	type ToolExecutionOutcome,
+} from '@/agent-loop/turn-engine';
 import type {ConversationStateManager} from '@/app/utils/conversation-state';
 import {
 	createWalkthroughLifecycle,
@@ -12,15 +16,25 @@ import {infoMsg} from '@/components/message-factory';
 import {displayCompactCountsSummary} from '@/components/tool-result-display';
 import {getAppConfig, getRetryLimits} from '@/config/index';
 import {getShowUsageFooter} from '@/config/preferences';
-import {MAX_COMPACT_RETRIES} from '@/constants';
+import {COMPACTION_RETRY_NOTICE, MAX_COMPACT_RETRIES} from '@/constants';
 import {compressionBackup} from '@/conversation/compaction/compression-backup';
 import {compressMessages} from '@/conversation/compaction/message-compression';
 import {buildCompletionNote} from '@/conversation/completion-note';
 import {MessageBuilder} from '@/conversation/message-builder';
+import {modeTurnContext} from '@/conversation/prompt-builder';
 import {markRunFailed} from '@/conversation/run-outcome';
-import {runLifecycleHooks} from '@/services/lifecycle-hooks';
+import {
+	formatVerificationSummary,
+	takeEvidenceRejection,
+} from '@/services/completion-ledger';
+import {
+	buildTurnEndFeedback,
+	runLifecycleHooks,
+} from '@/services/lifecycle-hooks';
+import {fileMutationPaths} from '@/tools/file-ops/file-mutating-tools';
 import {signalQuestion} from '@/tools/runtime/question-queue';
 import {bumpReadContentGeneration} from '@/tools/runtime/read-tracker';
+import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
 import {createCancellationResults} from '@/tools/runtime/tool-cancellation';
 import {loadTasks} from '@/tools/tasks/storage';
 import type {Task} from '@/tools/tasks/types';
@@ -40,12 +54,28 @@ import type {
 import {buildResponseUsageBounded} from '@/usage/response-usage';
 import {generateKey} from '@/utils/key-generator';
 import {estimateTokens} from '@/utils/token-calculator';
+import {
+	EMPTY_TURN_NUDGE,
+	REASONING_ONLY_NUDGE,
+	TOOL_RESULTS_NUDGE,
+} from '../utils/headless-retry-guards';
 import {filterValidToolCalls} from '../utils/tool-filters';
 import {
 	type ArchitectCheckpointState,
 	runToolTurn,
 	type ToolTurnStop,
 } from './tool-turn';
+
+function hasReportedUsage(usage: LLMChatResponse['usage']): boolean {
+	return (
+		!!usage &&
+		(Number.isFinite(usage.inputTokens) ||
+			Number.isFinite(usage.outputTokens) ||
+			Number.isFinite(usage.totalTokens) ||
+			Number.isFinite(usage.cacheReadTokens) ||
+			Number.isFinite(usage.cacheWriteTokens))
+	);
+}
 
 interface ProcessAssistantResponseParams {
 	systemMessage: Message;
@@ -289,11 +319,22 @@ export const processAssistantResponse = async (
 	let turnUsage: LLMChatResponse['usage'];
 	let rejectedToolCalls: ToolCall[] = [];
 	let recordedToolCalls: ToolCall[] = [];
+	// Whether this turn's assistant message is already in history. A cancel
+	// that lands after the reply was recorded must not add the streamed text
+	// again: history already holds it, and a second message would split the
+	// tool call from its result.
+	let turnRecorded = false;
 
 	// Per-run state.
 	let compactRetryCount = 0;
 	let repeatedToolCallTotal = 0;
 	let finalContent = '';
+
+	// `turn-end` scope is one user prompt, not one model round-trip: the files
+	// set survives every continuation, and the retry counter bounds how many
+	// times a failing hook can reopen the turn.
+	const turnFilesChanged = new Set<string>();
+	let turnEndRetryCount = 0;
 
 	// When the repeated-call streak hits the cap: pause and ask in an
 	// interactive session (the repetition may be legitimate, e.g. polling a
@@ -353,8 +394,10 @@ export const processAssistantResponse = async (
 		}
 	};
 
-	const executeTools = (validToolCalls: ToolCall[]) =>
-		runToolTurn(validToolCalls, {
+	const executeTools = async (
+		validToolCalls: ToolCall[],
+	): Promise<ToolExecutionOutcome<ToolTurnStop>> => {
+		const outcome = await runToolTurn(validToolCalls, {
 			toolManager,
 			signal,
 			addToChatQueue,
@@ -383,6 +426,27 @@ export const processAssistantResponse = async (
 				hasLiveTaskUpdates = true;
 			},
 		});
+		// Only calls that actually produced a successful result count as
+		// changed files: a refused, failed or cancelled write never touched
+		// disk. fileMutationPaths is the same registry the --json report and
+		// ACP checkpoints use, so copy sources and mkdir directories are not
+		// misreported here.
+		for (const toolCall of validToolCalls) {
+			const succeeded = (outcome.results ?? []).some(
+				result => result.tool_call_id === toolCall.id && !result.isError,
+			);
+			if (!succeeded) continue;
+			for (const path of fileMutationPaths(
+				toolCall.function.name,
+				parseToolArguments<Record<string, unknown>>(
+					toolCall.function.arguments,
+				),
+			)) {
+				turnFilesChanged.add(path);
+			}
+		}
+		return outcome;
+	};
 
 	const result = await runTurnEngine<ToolTurnStop>({
 		client,
@@ -421,6 +485,7 @@ export const processAssistantResponse = async (
 				turnUsage = undefined;
 				rejectedToolCalls = [];
 				recordedToolCalls = [];
+				turnRecorded = false;
 
 				// Use streaming with callbacks
 				setIsGenerating(true);
@@ -454,10 +519,19 @@ export const processAssistantResponse = async (
 						undefined,
 						currentModel,
 					) ?? [];
+				// Under `nanocoder.promptLanes` the request offers the same tools
+				// in every mode, so Shift+Tab stops rewriting the schema array
+				// and costing the prefill (#1574). `availableNames` is untouched:
+				// it is still what `liveAvailableNames` re-reads and what every
+				// refusal path checks, so a masked tool is refused, not run.
+				const offeredNames =
+					getAppConfig().promptLanes === true && toolManager
+						? toolManager.getOfferedToolNames(tune, undefined, currentModel)
+						: availableNames;
 				const tools = toolManager
-					? toolManager.getFilteredTools(availableNames)
+					? toolManager.getFilteredTools(offeredNames)
 					: {};
-				return {tools, availableNames, modeOverrides};
+				return {tools, availableNames, offeredNames, modeOverrides};
 			},
 			beginModelCall: () => ({
 				callbacks: {
@@ -481,6 +555,24 @@ export const processAssistantResponse = async (
 				if (!response?.choices?.length) return;
 				fullReasoning = response.choices[0].message.reasoning;
 				turnUsage = response.usage;
+				// Record every billed model call for session /usage and lifetime
+				// /stats, including calls that trigger auto-compaction or a
+				// malformed tool-call retry.
+				const usage = response.usage;
+				if (onApiCallComplete && hasReportedUsage(usage) && usage) {
+					onApiCallComplete({
+						provider: currentProvider,
+						model: currentModel,
+						inputTokens: usage.inputTokens,
+						outputTokens: usage.outputTokens,
+						totalTokens: usage.totalTokens,
+						cacheReadTokens: usage.cacheReadTokens,
+						cacheWriteTokens: usage.cacheWriteTokens,
+						baseURL: client.getProviderConfig().config.baseURL,
+						pricingOverride: client.getProviderConfig().pricing?.[currentModel],
+						timestamp: Date.now(),
+					});
+				}
 				// Notify the user once per session when the XML fallback path is
 				// active
 				if (response.toolsDisabled && !hasShownFallbackNotice) {
@@ -550,7 +642,11 @@ export const processAssistantResponse = async (
 					// takes effect on the very next response.
 					const showUsageFooter = getShowUsageFooter();
 					const responseUsage = showUsageFooter
-						? await buildResponseUsageBounded(turnUsage, currentModel)
+						? await buildResponseUsageBounded(turnUsage, currentModel, {
+								baseURL: client.getProviderConfig().config.baseURL,
+								pricingOverride:
+									client.getProviderConfig().pricing?.[currentModel],
+							})
 						: undefined;
 					addToChatQueue(
 						<AssistantMessage
@@ -579,7 +675,20 @@ export const processAssistantResponse = async (
 				provider: currentProvider,
 				model: currentModel,
 			}),
+			// Compaction strips the turn-context blocks, the mode among them, so
+			// the rest of the turn would run with the write tools offered and
+			// nothing saying they are refused (#1574). Read live: Shift+Tab may
+			// have changed the mode since this turn started. Empty without the
+			// flag, which makes this a no-op.
+			postCompactionContext: () =>
+				modeTurnContext(
+					developmentModeRef?.current ?? developmentMode,
+					tune,
+					liveAvailableNames(),
+					currentModel,
+				),
 			onTurnRecorded: ({assistantMessage, compacted}) => {
+				turnRecorded = assistantMessage !== undefined;
 				if (assistantMessage) {
 					conversationStateManager.current.updateAssistantMessage(
 						assistantMessage,
@@ -607,33 +716,12 @@ export const processAssistantResponse = async (
 					// field (input, output, or a lump-sum total). The indicator
 					// decides how to use it; a non-finite or wholly-empty report is
 					// treated as "no usage".
-					const hasReportedUsage =
-						!compacted &&
-						!!usage &&
-						(Number.isFinite(usage.inputTokens) ||
-							Number.isFinite(usage.outputTokens) ||
-							Number.isFinite(usage.totalTokens) ||
-							Number.isFinite(usage.cacheReadTokens) ||
-							Number.isFinite(usage.cacheWriteTokens));
+					const hasUsageSnapshot = !compacted && hasReportedUsage(usage);
 					setLastApiUsage(
-						hasReportedUsage && usage
+						hasUsageSnapshot && usage
 							? {...usage, atMessageCount: history.length}
 							: null,
 					);
-
-					// Record a per-call history entry for session cost tracking
-					if (onApiCallComplete && hasReportedUsage && usage) {
-						onApiCallComplete({
-							provider: currentProvider,
-							model: currentModel,
-							inputTokens: usage.inputTokens,
-							outputTokens: usage.outputTokens,
-							totalTokens: usage.totalTokens,
-							cacheReadTokens: usage.cacheReadTokens,
-							cacheWriteTokens: usage.cacheWriteTokens,
-							timestamp: Date.now(),
-						});
-					}
 				}
 
 				// Clear streaming content (but don't set isGenerating=false yet —
@@ -671,12 +759,12 @@ export const processAssistantResponse = async (
 			emptyTurnNudge: currentHistory => {
 				const lastMessage = currentHistory[currentHistory.length - 1];
 				if (fullReasoning && fullReasoning.trim()) {
-					return 'You produced reasoning but no final response. Please provide your answer based on your reasoning above.';
+					return REASONING_ONLY_NUDGE;
 				}
 				if (lastMessage?.role === 'tool') {
-					return 'Please provide a summary or response based on the tool results above.';
+					return TOOL_RESULTS_NUDGE;
 				}
-				return 'Please continue with the task.';
+				return EMPTY_TURN_NUDGE;
 			},
 			onEmptyRetry: async (attempt, nudge) => {
 				// Coalesce auto-nudge notices into a single live counter that
@@ -743,8 +831,7 @@ export const processAssistantResponse = async (
 
 					const retryNudge: Message = {
 						role: 'user',
-						content:
-							'Context has been compacted. Please continue with the task.',
+						content: COMPACTION_RETRY_NOTICE,
 					};
 					const retryBuilder = new MessageBuilder(compressedUser);
 					retryBuilder.addMessage(retryNudge);
@@ -755,15 +842,16 @@ export const processAssistantResponse = async (
 					return undefined;
 				}
 			},
-			onFinalAnswer: async ({content}) => {
+			onFinalAnswer: async ({content, finalTurn}) => {
 				// Never spend an extra model turn on a walkthrough the user just
 				// cancelled out of.
-				const walkthroughFallback = signal.aborted
-					? null
-					: takeWalkthroughFallback(
-							walkthroughLifecycle,
-							availableNames.includes('write_walkthrough'),
-						);
+				const walkthroughFallback =
+					signal.aborted || finalTurn
+						? null
+						: takeWalkthroughFallback(
+								walkthroughLifecycle,
+								availableNames.includes('write_walkthrough'),
+							);
 				if (walkthroughFallback) {
 					setHistory([...history, walkthroughFallback]);
 					// Lock the prior turn's live task panel into scrollback before
@@ -771,21 +859,129 @@ export const processAssistantResponse = async (
 					await flushAll();
 					return {kind: 'continue', messages: [], resetRetryGuards: true};
 				}
-				finalContent = content;
-				return {kind: 'finish'};
+
+				// With `nanocoder.verify.required` set, a turn that edited files
+				// cannot end until the required commands have exited 0 since the
+				// last edit.
+				const evidenceRejection =
+					signal.aborted || finalTurn
+						? null
+						: takeEvidenceRejection(walkthroughLifecycle.ledger);
+				if (evidenceRejection) {
+					setHistory([...history, evidenceRejection]);
+					addToChatQueue(
+						<InfoMessage
+							key={generateKey('verification-required')}
+							message="Edits are not verified yet - asking the model to run the required checks."
+							hideBox={true}
+						/>,
+					);
+					await flushAll();
+					return {kind: 'continue', messages: [], resetRetryGuards: true};
+				}
+				// The prompt is really over now (any walkthrough or verification
+				// nudge above was a continuation, not the final answer).
+				if (signal.aborted) {
+					finalContent = content;
+					return {kind: 'finish'};
+				}
+				const turnEnd = await runLifecycleHooks(
+					'turn-end',
+					{
+						messageCount: history.length,
+						filesChanged: [...turnFilesChanged],
+					},
+					signal,
+				);
+				// Escape during the hook: settle the turn, but never feed a
+				// failure back or start another model round for a run the user
+				// cancelled.
+				if (signal.aborted) {
+					finalContent = content;
+					return {kind: 'finish'};
+				}
+				if (turnEnd.output) {
+					addToChatQueue(
+						<InfoMessage
+							key={generateKey('turn-end-hook')}
+							message={turnEnd.output}
+							hideBox={true}
+						/>,
+					);
+				}
+				if (turnEnd.failures.length === 0) {
+					finalContent = content;
+					return {kind: 'finish'};
+				}
+				for (const failure of turnEnd.failures) {
+					addToChatQueue(
+						<ErrorMessage
+							key={generateKey('turn-end-hook-failure')}
+							message={`turn-end hook exited ${failure.exitCode}${
+								failure.output ? `:\n${failure.output}` : '.'
+							}`}
+							hideBox={true}
+						/>,
+					);
+				}
+				// The last allowed turn has no room for another model call; report
+				// the hook failure instead of continuing into a generic max-turns
+				// error. The completed case owns the normal conversation completion.
+				if (finalTurn || turnEndRetryCount >= maxMalformedRetries) {
+					await flushAll();
+					markRunFailed('turn-end-hook-giveup');
+					addToChatQueue(
+						<ErrorMessage
+							key={generateKey('turn-end-hook-giveup')}
+							message={`The turn-end hook failed ${turnEndRetryCount + 1} time${
+								turnEndRetryCount === 0 ? '' : 's'
+							} in a row and the model could not resolve it — stopping (nanocoder.retries.maxMalformedRetries = ${maxMalformedRetries}).`}
+							hideBox={true}
+						/>,
+					);
+					finalContent = content;
+					return {kind: 'finish'};
+				}
+				turnEndRetryCount++;
+				// Same envelope as post-tool-use, re-truncated as a whole so a
+				// chatty hook cannot push the feedback past the context budget.
+				const feedback = buildTurnEndFeedback(turnEnd.failures);
+				await flushAll();
+				return {
+					kind: 'continue',
+					messages: [
+						{
+							role: 'user',
+							content: `A turn-end hook reported a problem after your last message. Address it, then give your final answer.\n\n${feedback}`,
+						},
+					],
+					resetRetryGuards: true,
+				};
 			},
 			executeTools,
 		},
 	});
 
 	switch (result.kind) {
-		case 'completed':
+		case 'completed': {
 			// Flush any residual compact counts and task updates from turns that
 			// didn't emit reasoning so they persist in scrollback at the end.
 			params.onFinalAssistantText?.(finalContent);
 			await flushAll();
 
 			setIsGenerating(false);
+			const verification = formatVerificationSummary(
+				walkthroughLifecycle.ledger,
+			);
+			if (verification) {
+				addToChatQueue(
+					<InfoMessage
+						key={generateKey('verification-summary')}
+						message={verification}
+						hideBox={true}
+					/>,
+				);
+			}
 			addToChatQueue(
 				<InfoMessage
 					key={generateKey('completion-time')}
@@ -796,7 +992,26 @@ export const processAssistantResponse = async (
 			);
 			onConversationComplete?.();
 			return;
-		case 'aborted':
+		}
+		case 'aborted': {
+			// Keep what the model had already streamed. After an interrupt the
+			// user needs to read it back, and the next request needs it in
+			// history so the model knows what it had said. This runs before the
+			// error unwinds: a real Esc surfaces as an abort *error* from the
+			// client, so the throw below would otherwise skip it. A turn that
+			// finished recording before the cancel already holds its text (and
+			// its tool calls), so only a turn cut off mid-stream adds it here.
+			const partial = turnRecorded ? '' : streamedContent.trim();
+			if (partial) {
+				setHistory([...history, {role: 'assistant', content: partial}]);
+				addToChatQueue(
+					<AssistantMessage
+						key={generateKey('assistant-aborted')}
+						message={partial}
+						model={currentModel}
+					/>,
+				);
+			}
 			// The model call raised the abort: unwind with its error.
 			if (result.error !== undefined) {
 				throw result.error;
@@ -813,6 +1028,7 @@ export const processAssistantResponse = async (
 				]);
 			}
 			throw new Error('Operation was cancelled');
+		}
 		case 'model-error':
 			throw result.error;
 		case 'no-response':

@@ -1,9 +1,15 @@
+import {homedir} from 'node:os';
+import {dirname} from 'node:path';
 import {Box, Text} from 'ink';
 import React from 'react';
 
 import BashProgress from '@/components/bash-progress';
 import {isNanocoderToolAlwaysAllowed} from '@/config/nanocoder-tools-config';
-import {TRUNCATION_OUTPUT_LIMIT} from '@/constants';
+import {
+	TIMEOUT_BASH_DEFAULT_MS,
+	TIMEOUT_EXECUTION_MAX_MS,
+	TRUNCATION_OUTPUT_LIMIT,
+} from '@/constants';
 import {useTerminalWidth} from '@/hooks/useTerminalWidth';
 import {useTheme} from '@/hooks/useTheme';
 import {type BashExecutionState, bashExecutor} from '@/services/bash-executor';
@@ -13,9 +19,41 @@ import {
 	buildFailureCapsule,
 	type RerunCommand,
 } from '@/tools/bash-failure-capsule';
+import {
+	formatBackgroundStart,
+	isRunInBackground,
+	startBackgroundJob,
+} from '@/tools/bash-jobs';
 import {truncateToolResult} from '@/tools/runtime/truncate-tool-result';
 import type {NanocoderToolExport, StructuredToolOutput} from '@/types/core';
 import {jsonSchema, tool} from '@/types/core';
+
+/**
+ * Bounds on the per-call timeout. The default is what the executor already
+ * applies when no option is passed; the ceiling is the hard limit the rest of
+ * the app uses for a single tool execution.
+ */
+const EXECUTE_BASH_MIN_TIMEOUT_SECONDS = 1;
+const EXECUTE_BASH_MAX_TIMEOUT_SECONDS = TIMEOUT_EXECUTION_MAX_MS / 1000;
+const EXECUTE_BASH_DEFAULT_TIMEOUT_SECONDS = TIMEOUT_BASH_DEFAULT_MS / 1000;
+
+/**
+ * Millisecond timeout for a call. `timeout_seconds` is clamped rather than
+ * rejected: a model asking for 10 minutes gets the 5 minute ceiling and a
+ * model asking for 0 gets one second, and the timeout message reports the
+ * limit that was actually applied.
+ */
+export function resolveBashTimeoutMs(timeoutSeconds?: number): number {
+	if (typeof timeoutSeconds !== 'number' || !Number.isFinite(timeoutSeconds)) {
+		return TIMEOUT_BASH_DEFAULT_MS;
+	}
+	return (
+		Math.min(
+			EXECUTE_BASH_MAX_TIMEOUT_SECONDS,
+			Math.max(EXECUTE_BASH_MIN_TIMEOUT_SECONDS, Math.floor(timeoutSeconds)),
+		) * 1000
+	);
+}
 
 /**
  * Execute a bash command using the bash executor service.
@@ -26,7 +64,10 @@ import {jsonSchema, tool} from '@/types/core';
  */
 export function executeBashCommand(
 	command: string,
-	options?: {timeoutMs?: number; signal?: AbortSignal},
+	options?: {
+		timeoutMs?: number;
+		signal?: AbortSignal;
+	},
 ): {
 	executionId: string;
 	promise: Promise<BashExecutionState>;
@@ -109,13 +150,37 @@ export async function distillBashResultForLLM(
 interface ExecuteBashArgs {
 	command: string;
 	description?: string;
+	timeout_seconds?: number;
+	run_in_background?: boolean;
 }
 
 const executeExecuteBash = async (
-	args: {command: string},
-	options?: {abortSignal?: AbortSignal},
+	args: {
+		command: string;
+		timeout_seconds?: number;
+		run_in_background?: boolean;
+	},
+	options?: {abortSignal?: AbortSignal; sessionId?: string},
 ): Promise<StructuredToolOutput> => {
+	if (isRunInBackground(args.run_in_background)) {
+		const {job, error} = await startBackgroundJob(args.command, {
+			sessionId: options?.sessionId,
+		});
+		if (error || !job) {
+			return {
+				llmContent: error ?? `Error: background job could not be started.`,
+				isError: true,
+			};
+		}
+		return {
+			llmContent: formatBackgroundStart(job),
+			isError: false,
+		};
+	}
+
+	const timeoutMs = resolveBashTimeoutMs(args.timeout_seconds);
 	const {promise} = bashExecutor.execute(args.command, {
+		timeoutMs,
 		signal: options?.abortSignal,
 	});
 	const result = await promise;
@@ -126,8 +191,10 @@ const executeExecuteBash = async (
 			rerun: command =>
 				options?.abortSignal?.aborted
 					? Promise.resolve(null)
-					: bashExecutor.execute(command, {signal: options?.abortSignal})
-							.promise,
+					: bashExecutor.execute(command, {
+							timeoutMs,
+							signal: options?.abortSignal,
+						}).promise,
 		}),
 		isError: bashRunFailed(result),
 	};
@@ -135,7 +202,7 @@ const executeExecuteBash = async (
 
 const executeBashCoreTool = tool({
 	description:
-		'Execute a bash command in the working directory. Returns stdout, stderr, and exit code. Commands time out after 2 minutes by default. Use for: running builds, tests, installing packages, git operations not covered by git tools, or any shell command.',
+		'Execute a bash command in the working directory. Returns stdout, stderr, and exit code. Commands time out after 2 minutes by default. Pass timeout_seconds to change that: raise it for a long build, test suite or install, or lower it for a command that should return quickly. Use for: running builds, tests, installing packages, git operations not covered by git tools, or any shell command. Set run_in_background for a long-running process (dev server, watcher, database); it returns a job id immediately, then use bash_output to read new output and kill_bash to stop it.',
 	inputSchema: jsonSchema<ExecuteBashArgs>({
 		type: 'object',
 		properties: {
@@ -147,6 +214,18 @@ const executeBashCoreTool = tool({
 				type: 'string',
 				description:
 					'Optional brief summary of the intent or purpose of this command.',
+			},
+			timeout_seconds: {
+				type: 'integer',
+				description:
+					'Optional time limit before the command is killed, in seconds. Defaults to 120 and is clamped to the 300 second maximum; a killed command reports the limit that was applied.',
+				minimum: EXECUTE_BASH_MIN_TIMEOUT_SECONDS,
+				maximum: EXECUTE_BASH_MAX_TIMEOUT_SECONDS,
+			},
+			run_in_background: {
+				type: 'boolean',
+				description:
+					'Run the command as a background job and return its job id immediately. Use for dev servers, watchers and other processes that do not exit. Read new output with bash_output and stop it with kill_bash.',
 			},
 		},
 		required: ['command'],
@@ -162,20 +241,42 @@ const executeBashCoreTool = tool({
 function ExecuteBashFormatterComponent({
 	command,
 	description,
+	timeoutSeconds,
+	runInBackground,
 }: {
 	command: string;
 	description?: string;
+	timeoutSeconds?: number;
+	runInBackground?: boolean;
 }): React.ReactElement {
 	const boxWidth = useTerminalWidth();
 	const {colors} = useTheme();
+	const appliedTimeoutSeconds = resolveBashTimeoutMs(timeoutSeconds) / 1000;
+	// Only a non-default limit is worth a line: every other command would
+	// repeat the same 2 minutes the tool description already states.
+	const showTimeout =
+		!runInBackground &&
+		appliedTimeoutSeconds !== EXECUTE_BASH_DEFAULT_TIMEOUT_SECONDS;
 
 	return (
 		<Box flexDirection="column" marginBottom={1} width={boxWidth}>
 			<Text color={colors.tool}>⚒ execute_bash</Text>
+			{runInBackground && (
+				<Box>
+					<Text color={colors.secondary}>Mode:</Text>
+					<Text color={colors.text}> background</Text>
+				</Box>
+			)}
 			{description && (
 				<Box flexDirection="column">
 					<Text color={colors.secondary}>Description:</Text>
 					<Text color={colors.text}> {description}</Text>
+				</Box>
+			)}
+			{showTimeout && (
+				<Box flexDirection="column">
+					<Text color={colors.secondary}>Timeout:</Text>
+					<Text color={colors.text}> {appliedTimeoutSeconds} seconds</Text>
 				</Box>
 			)}
 			<Box flexDirection="column">
@@ -199,6 +300,8 @@ const executeBashFormatter = (args: ExecuteBashArgs): React.ReactElement => {
 		<ExecuteBashFormatterComponent
 			command={args.command}
 			description={args.description}
+			timeoutSeconds={args.timeout_seconds}
+			runInBackground={args.run_in_background}
 		/>
 	);
 };
@@ -214,22 +317,80 @@ const executeBashStreamingFormatter = (
 	return <BashProgress executionId={executionId} command={args.command} />;
 };
 
+/** The user's home directory in the POSIX-style form used by shell commands. */
+const HOME_DIR = homedir().replace(/\\/g, '/');
+const HOME_PARENT = dirname(HOME_DIR);
+// On Windows the home directory's parent is a user directory, but one more
+// `..` lands on the drive root (`C:/`), which is as destructive as `/`.
+const HOME_DRIVE_ROOT = /^[A-Za-z]:/.test(HOME_DIR)
+	? `${HOME_DIR.slice(0, 2)}/`
+	: null;
+
 /**
- * Paths where a recursive force delete means wiping the machine or the user's
- * home rather than cleaning up a project. Anything deeper (`/tmp/build`,
- * `~/project/node_modules`) is ordinary cleanup and stays allowed.
+ * Resolve an `rm` target to the absolute path it names. Home references are
+ * expanded before `..` is applied: otherwise `~/..` pops the literal `~` and
+ * looks like a harmless empty relative path. Glob suffixes, empty segments and
+ * `.`/`..` segments are folded for the same reason.
  */
-const DESTRUCTIVE_RM_TARGETS = new Set(['/', '~', '$HOME', '${HOME}']);
+function resolveRmTarget(target: string): string {
+	const expanded = target
+		// `~` is the current user's home and `~user` is that account's home. An
+		// arbitrary user's home cannot be looked up portably, so assume they
+		// live beside the current user (the standard `/home` or `/Users`
+		// layout). `~user/..` then resolves to the shared parent and is caught
+		// like `~/..`.
+		.replace(/^~([^/]*)(?=\/|$)/, (_, user: string) =>
+			user ? `${HOME_PARENT}/${user}` : HOME_DIR,
+		)
+		// Use replacer functions rather than replacement strings so a home
+		// directory containing `$` is not interpreted as `$&`/`$1`.
+		.replace(/\$\{HOME\}|\$HOME(?![A-Za-z0-9_])/g, () => HOME_DIR);
+	const withoutGlob = expanded.replace(/\/\*+$/, '/');
+	const absolute =
+		withoutGlob.startsWith('/') || /^[A-Za-z]:\//.test(withoutGlob);
+	const resolved: string[] = [];
+	for (const segment of withoutGlob.split('/')) {
+		if (segment === '' || segment === '.') continue;
+		if (segment === '..') {
+			resolved.pop();
+			continue;
+		}
+		resolved.push(segment);
+	}
+	return `${absolute ? '/' : ''}${resolved.join('/')}`;
+}
+
+/**
+ * Paths where a recursive force delete means wiping the machine, every user's
+ * home, or the current user's home and its parent rather than cleaning up a
+ * project. Anything deeper (`/tmp/build`, `~/project/node_modules`) is
+ * ordinary cleanup and stays allowed.
+ *
+ * The home directory and its parent come from `os.homedir()` so non-standard
+ * locations are covered; `/home` and `/Users` cover the standard layouts even
+ * when the command names a user that does not exist on this machine.
+ */
+const DESTRUCTIVE_RM_TARGETS = new Set(
+	['/', '/home', '/Users', HOME_DIR, HOME_PARENT]
+		.concat(HOME_DRIVE_ROOT ? [HOME_DRIVE_ROOT] : [])
+		.map(resolveRmTarget),
+);
 
 /**
  * Flags and targets of every `rm` in a command. Argument words stop at the
  * next command separator, so `rm -rf src && ls /` is judged on its own
  * arguments instead of folding the rest of the line into them.
+ *
+ * `rm` is looked for in `searchIn`, the same command with the text of quoted
+ * arguments masked out (see `maskQuotedText`), so an `rm` that is only
+ * mentioned in a commit message or an `echo` is not read as a command. Its
+ * arguments are still read from `command`, where `rm -rf "$HOME"` keeps the
+ * quoted target.
  */
-function rmArgumentLists(command: string): string[][] {
+function rmArgumentLists(command: string, searchIn = command): string[][] {
 	const pattern = /\brm\b/gi;
 	const lists: string[][] = [];
-	let match = pattern.exec(command);
+	let match = pattern.exec(searchIn);
 	while (match) {
 		const rest = command.slice(match.index + match[0].length);
 		const separator = rest.search(/[;&|\n]/);
@@ -242,15 +403,78 @@ function rmArgumentLists(command: string): string[][] {
 				// "$HOME"` deletes the same directory as `rm -rf $HOME`.
 				.map(word => word.replace(/['"]/g, '')),
 		);
-		match = pattern.exec(command);
+		match = pattern.exec(searchIn);
 	}
 	return lists;
 }
 
 /**
- * Whether an `rm` target names the filesystem root or the user's home. `/*`,
- * `/.`, `/..`, `//` and `~/*` all name the same directory as `/` and `~`, so
- * globs, empty segments, and `.`/`..` segments are resolved before comparing.
+ * `rm` argument lists with relative targets resolved against the directory an
+ * earlier `cd` or `pushd` in the same command moved to. `cd ~ && rm -rf ..`
+ * deletes the home directory's parent, but on its own `..` is relative to an
+ * unknown working directory and looks harmless (#2323).
+ *
+ * Only a directory the command itself names is tracked. A relative `cd` from
+ * an unknown directory, and `cd -`, leave it unknown, and those targets are
+ * left to `rmArgumentLists` as before.
+ *
+ * Like `rmArgumentLists`, commands and separators are looked for in
+ * `searchIn`, the command with its quoted text masked out (see
+ * `maskQuotedText`), so `echo "cd ~ && rm -rf .."` is not read as a `cd`
+ * followed by an `rm`. Words are still read from `command`, at the same
+ * offsets.
+ */
+function rmArgumentListsAfterCd(
+	command: string,
+	searchIn = command,
+): string[][] {
+	const lists: string[][] = [];
+	const separator = /&&|\|\||[;&|\n]/g;
+	let cwd: string | null = null;
+	let start = 0;
+	for (;;) {
+		const match = separator.exec(searchIn);
+		const end = match ? match.index : searchIn.length;
+		const segment = command.slice(start, end);
+		const searchSegment = searchIn.slice(start, end);
+		if (match) start = match.index + match[0].length;
+		const words = segment
+			.trim()
+			.split(/\s+/)
+			.filter(Boolean)
+			.map(word => word.replace(/['"]/g, ''));
+		const commandWord = searchSegment.trim().split(/\s+/)[0];
+		if (commandWord === 'cd' || commandWord === 'pushd') {
+			// `cd -P dir`, `cd -- dir`: options come before the directory.
+			const dir = words
+				.slice(1)
+				.find(word => word === '-' || !word.startsWith('-'));
+			if (dir === undefined) cwd = HOME_DIR;
+			else if (dir === '-') cwd = null;
+			else if (/^(?:[/~$]|[A-Za-z]:\/)/.test(dir)) cwd = resolveRmTarget(dir);
+			else cwd = cwd === null ? null : resolveRmTarget(`${cwd}/${dir}`);
+		} else if (cwd !== null) {
+			const base = cwd;
+			for (const rmWords of rmArgumentLists(segment, searchSegment)) {
+				lists.push(
+					rmWords.map(word =>
+						word.startsWith('-') || /^(?:[/~$]|[A-Za-z]:\/)/.test(word)
+							? word
+							: resolveRmTarget(`${base}/${word}`),
+					),
+				);
+			}
+		}
+		if (!match) return lists;
+	}
+}
+
+/**
+ * Whether an `rm` target names the filesystem root, the user's home, another
+ * account's home, or the directory that holds every user's home. `/*`, `/.`,
+ * `/..`, `//`, `~/..`, `~user/..` and `$HOME/..` all name one of those after
+ * resolution, so globs, home references, empty segments, and `.`/`..` segments
+ * are resolved before comparing.
  */
 function isDestructiveRmTarget(target: string): boolean {
 	// Anything that is not a plain name directly under `/` - `/*`, `/*/`,
@@ -259,18 +483,17 @@ function isDestructiveRmTarget(target: string): boolean {
 	// an ordinary target and is left to the checks below.
 	if (/^\/(?!\w)/.test(target)) return true;
 
-	const withoutGlob = target.replace(/\/\*+$/, '/');
-	const resolved: string[] = [];
-	for (const segment of withoutGlob.split('/')) {
-		if (segment === '' || segment === '.') continue;
-		if (segment === '..') {
-			resolved.pop();
-			continue;
-		}
-		resolved.push(segment);
-	}
-	const base = `${withoutGlob.startsWith('/') ? '/' : ''}${resolved.join('/')}`;
-	return DESTRUCTIVE_RM_TARGETS.has(base);
+	const resolved = resolveRmTarget(target);
+	if (DESTRUCTIVE_RM_TARGETS.has(resolved)) return true;
+
+	// A bare `~user` and `~user/project/..` name that account's home, which is
+	// the directory `resolveRmTarget` assumed above. The shell only expands
+	// `~user` when the account exists; refusing the literal name otherwise is
+	// the safe reading for a delete guard.
+	const namedUser = /^~([^/]+)/.exec(target)?.[1];
+	return namedUser
+		? resolved === resolveRmTarget(`${HOME_PARENT}/${namedUser}`)
+		: false;
 }
 
 /**
@@ -317,22 +540,93 @@ function isDestructiveRm(words: string[]): boolean {
 const RUNS_QUOTED_TEXT =
 	/\b(?:ba|z|k|da|fi|tc|c)?sh\s+(?:-\w+\s+)*-\w*c\b|\b(?:eval|ssh|xargs)\b/;
 
+/** A double- or single-quoted span, as the shell delimits it. */
+const QUOTED_SPAN = /"(?:[^"\\]|\\.)*"|'[^']*'/g;
+
+/**
+ * Whether `QUOTED_SPAN` may read the quotes differently from the shell, so a
+ * span could cover text the shell runs. It does not follow a backslash outside
+ * quotes (`echo \" ; mkfs /dev/sda ; echo "x"`), a heredoc body, or a comment:
+ * the shell opens no quote inside a comment, but the regex does and carries
+ * the span onto the next line (`echo # "`, then `rm -rf /`, then `echo "x"`).
+ * Up to the first of these the two read the quotes alike, so a `#` that starts
+ * a comment is still outside every span.
+ */
+function mayMisreadQuotes(command: string): boolean {
+	return (
+		/\\|<</.test(command) || command.replace(QUOTED_SPAN, '').includes('#')
+	);
+}
+
+/**
+ * Whether the text before a quoted span puts it in command position or after
+ * a redirect, where its text is what runs or what gets written.
+ */
+const ENDS_IN_COMMAND_POSITION = /(?:^|[;&|(`\n>]|\bsudo)\s*$/;
+
+/**
+ * Commands whose quoted arguments are only text: printed, searched for, stored
+ * as a message, or a path. Matched against the start of each command on the
+ * line, after its quoted spans are replaced by placeholders, so a quoted
+ * command name (`"rm"`) never matches. `rg --pre` runs a program on each file,
+ * so `rg` counts only without it.
+ */
+const PASSES_QUOTED_TEXT_ONLY =
+	/^(?:echo|printf|grep|egrep|fgrep|cd|git\s+(?:add|commit)|rg(?!.*\s--pre\b))(?:\s|$)/;
+
+/**
+ * Syntax that runs or feeds text to a command: `$(`, backticks, `<<<`, `<(`,
+ * `>(`. Backslash escapes (`\"`, `$'...\'...'`) are left to
+ * `mayMisreadQuotes`.
+ */
+const RUNS_OR_FEEDS_TEXT = /\$\(|`|<<<|[<>]\(/;
+
+/**
+ * The command with the text of its quoted arguments replaced by spaces of the
+ * same length, so offsets still line up with `command`. Only when every
+ * command on the line is one that treats quoted text as text (see
+ * `PASSES_QUOTED_TEXT_ONLY`), the line has nothing that runs or feeds the text
+ * (see `RUNS_OR_FEEDS_TEXT`), and its quotes read the same to the shell (see
+ * `mayMisreadQuotes`). Anything else - a pipe into a shell, a runner such as
+ * `bash -c` or `su -c`, a prefix such as `env` or `sudo`, an assignment, a
+ * keyword, a comment - returns the command unchanged, so it is checked as
+ * before.
+ */
+function maskQuotedText(command: string): string {
+	if (RUNS_OR_FEEDS_TEXT.test(command) || mayMisreadQuotes(command)) {
+		return command;
+	}
+	const placeholders = command.replace(QUOTED_SPAN, span =>
+		'Q'.repeat(span.length),
+	);
+	const passesTextOnly = placeholders
+		// `&` followed by a digit or `-` is a redirect (`2>&1`, `>&-`), not a
+		// separator.
+		.split(/[;|\n()]|&(?![\d-])/)
+		.map(segment => segment.trim())
+		.filter(Boolean)
+		.every(segment => PASSES_QUOTED_TEXT_ONLY.test(segment));
+	if (!passesTextOnly) return command;
+	return command.replace(QUOTED_SPAN, span => ' '.repeat(span.length));
+}
+
 /**
  * The command with its quoted arguments blanked out, so `grep "dd if=" log`
  * or `echo 'never run mkfs'` is judged on what runs rather than on the text it
  * passes around. A quoted span in command position (`"mkfs" /dev/sda`) or
  * after a redirect (`> "/dev/sda"`) is what runs or what gets written, so its
  * quotes are dropped and its text kept. A command that hands a quoted string
- * to another shell is returned unchanged.
+ * to another shell, or whose quotes the shell may read differently (see
+ * `mayMisreadQuotes`), is returned unchanged.
  */
 function withoutQuotedArguments(command: string): string {
-	if (RUNS_QUOTED_TEXT.test(command)) return command;
-	return command.replace(
-		/"(?:[^"\\]|\\.)*"|'[^']*'/g,
-		(span, offset: number) =>
-			/(?:^|[;&|(`\n>]|\bsudo)\s*$/.test(command.slice(0, offset))
-				? span.slice(1, -1)
-				: "''",
+	if (RUNS_QUOTED_TEXT.test(command) || mayMisreadQuotes(command)) {
+		return command;
+	}
+	return command.replace(QUOTED_SPAN, (span, offset: number) =>
+		ENDS_IN_COMMAND_POSITION.test(command.slice(0, offset))
+			? span.slice(1, -1)
+			: "''",
 	);
 }
 
@@ -367,11 +661,15 @@ const executeBashValidator = (args: {
 	// A recursive force delete of `/`, `~` or `$HOME` is destructive however its
 	// flags are spelled, so it is parsed rather than pattern-matched. Backslash
 	// line continuations are joined first: `rm -rf \` with `/` on the next line
-	// is one command, so the target has to stay attached to its flags.
+	// is one command, so the target has to stay attached to its flags. An `rm`
+	// that only appears inside a quoted argument of a command that treats it as
+	// text (`git commit -m "..."`, `echo '...'`) is not looked at.
 	const parseable = command.replace(/\\\r?\n/g, ' ');
 	const unquoted = withoutQuotedArguments(command);
+	const masked = maskQuotedText(parseable);
 	const isDestructive =
-		rmArgumentLists(parseable).some(isDestructiveRm) ||
+		rmArgumentLists(parseable, masked).some(isDestructiveRm) ||
+		rmArgumentListsAfterCd(parseable, masked).some(isDestructiveRm) ||
 		dangerousPatterns.some(pattern => pattern.test(unquoted));
 
 	if (isDestructive) {

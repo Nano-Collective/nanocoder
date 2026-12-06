@@ -5,20 +5,20 @@ import {
 	rmSync,
 	writeFileSync,
 } from 'node:fs';
-import {tmpdir} from 'node:os';
+import {homedir, tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
 import {render} from 'ink-testing-library';
 import React from 'react';
 import {themes} from '../config/themes';
 import {ThemeContext} from '../hooks/useTheme';
-import {resetSessionCwd, setSessionCwd} from '../services/session-cwd';
-import {
+import {resetSessionCwd, setSessionCwd} from '../services/session-cwd';	import {
 	bashRunFailed,
 	distillBashResultForLLM,
 	executeBashCommand,
 	executeBashTool,
 	formatBashResultForLLM,
+	resolveBashTimeoutMs,
 } from './execute-bash';
 
 // ============================================================================
@@ -199,6 +199,34 @@ test('ExecuteBashFormatter wraps long command instead of truncating', t => {
 	);
 });
 
+test('ExecuteBashFormatter shows a non-default timeout', t => {
+	const formatter = executeBashTool.formatter;
+	if (!formatter) {
+		t.fail('Formatter is not defined');
+		return;
+	}
+
+	const element = formatter({command: 'npm run build', timeout_seconds: 300});
+	const {lastFrame} = render(<TestThemeProvider>{element}</TestThemeProvider>);
+
+	const output = lastFrame();
+	t.regex(output!, /Timeout/);
+	t.regex(output!, /300 seconds/);
+});
+
+test('ExecuteBashFormatter keeps the default timeout out of the preview', t => {
+	const formatter = executeBashTool.formatter;
+	if (!formatter) {
+		t.fail('Formatter is not defined');
+		return;
+	}
+
+	const element = formatter({command: 'ls'});
+	const {lastFrame} = render(<TestThemeProvider>{element}</TestThemeProvider>);
+
+	t.false(lastFrame()!.includes('Timeout'));
+});
+
 // execute_bash returns {llmContent, isError}. These tests assert on the text
 // the model receives, so they read llmContent; isError has its own tests.
 async function runBash(command: string): Promise<string> {
@@ -369,6 +397,34 @@ test('execute_bash tool has formatter function', t => {
 });
 
 // ============================================================================
+// Tests for the per-call timeout
+// ============================================================================
+
+test('resolveBashTimeoutMs defaults to 2 minutes', t => {
+	t.is(resolveBashTimeoutMs(), 120_000);
+	t.is(resolveBashTimeoutMs(undefined), 120_000);
+});
+
+test('resolveBashTimeoutMs clamps to 1 second and 300 seconds', t => {
+	t.is(resolveBashTimeoutMs(0), 1_000);
+	t.is(resolveBashTimeoutMs(-10), 1_000);
+	t.is(resolveBashTimeoutMs(300), 300_000);
+	t.is(resolveBashTimeoutMs(600), 300_000);
+});
+
+test('execute_bash kills a command at the requested timeout_seconds', async t => {
+	const result = await executeBashTool.tool.execute!(
+		{command: 'sleep 5', timeout_seconds: 1},
+		{toolCallId: 'test', messages: []},
+	);
+
+	// The message names the limit that was applied, in seconds, so the model
+	// can decide whether a larger timeout_seconds is worth another run.
+	t.regex(result.llmContent, /timed out after 1 seconds/);
+	t.true(result.isError);
+});
+
+// ============================================================================
 // Tests for execute_bash Tool Handler - Edge Cases
 // ============================================================================
 
@@ -485,6 +541,12 @@ for (const command of [
 	'eval "chmod -R 000 /"',
 	'ssh host "mkfs /dev/sda"',
 	'grep x file; mkfs /dev/sda',
+	// The shell opens no quote in a comment, after a backslash, or in a
+	// heredoc body, so a quote there must not hide the next command.
+	'echo # "\nmkfs /dev/sda\necho "x"',
+	"ls # '\ndd if=/dev/zero of=/dev/sda\n# '",
+	'echo \\" ; mkfs /dev/sda ; echo "x"',
+	'cat <<EOF\n"\nEOF\nchmod -R 000 /\necho "x"',
 ]) {
 	test(`execute_bash validator still blocks ${JSON.stringify(command)}`, async t => {
 		const result = await executeBashTool.validator!({command});
@@ -497,6 +559,7 @@ for (const command of [
 // through. These are the variants from the issue, plus the spellings the old
 // regex happened to catch (`/*/*`, `/.*`, `/?`) which the parser still has to
 // refuse.
+const testHome = homedir().replace(/\\/g, '/');
 for (const command of [
 	'rm -rf /',
 	'rm -fr /',
@@ -519,6 +582,51 @@ for (const command of [
 	'rm -rf ~',
 	'rm -rf ~/',
 	'rm -rf ~/*',
+	// `~/..` is the directory that holds every user's home, not a project
+	// directory, and `..` can be stacked past it. The `$HOME` spellings and
+	// the real home path are the same directory written another way.
+	'rm -rf ~/..',
+	'rm -rf ~/../..',
+	// `~user` is another account's home. `..` past it is the same shared
+	// parent as `~/..`, and the bare form is that account's home.
+	'rm -rf ~root',
+	'rm -rf ~root/',
+	'rm -rf ~root/..',
+	'rm -rf ~root/project/..',
+	'rm -rf $HOME/..',
+	'rm -rf ${HOME}/..',
+	'rm -rf "$HOME/.."',
+	'rm -rf $HOME/../..',
+	// A relative target after a `cd` is resolved against that directory, so
+	// reaching the home parent, the home or the root through `cd` is caught
+	// too (#2323).
+	'cd ~ && rm -rf ..',
+	'cd ~; rm -rf ..',
+	'cd && rm -rf ..',
+	'cd $HOME && rm -rf ../*',
+	'cd "$HOME" && rm -fr ./..',
+	'cd ~/project && rm -rf ..',
+	'cd ~/project && rm -rf ../..',
+	'cd -P ~ && rm -rf ..',
+	'pushd ~ && rm -rf ..',
+	'cd ~ && cd project && rm -rf ../..',
+	`cd "${testHome}" && rm -rf ..`,
+	'cd /tmp && rm -rf ..',
+	'cd / && rm -rf *',
+	'cd /home && rm -rf *',
+	// The real home directory and its parent, not just the `~`/`$HOME`
+	// spellings, so this asserts the `os.homedir()` derivation itself.
+	`rm -rf "${testHome}"`,
+	`rm -rf "${testHome}/.."`,
+	'rm -rf /home/user/..',
+	'rm -rf /home/user/../..',
+	'rm -rf /Users/alice/..',
+	// The parents themselves hold every account, so naming them directly is
+	// just as destructive.
+	'rm -rf /home',
+	'rm -rf /home/*',
+	'rm -rf /Users',
+	'rm -rf /Users/*',
 	'rm -rf $HOME',
 	'rm -rf "$HOME"',
 	'rm -rf "${HOME}/"',
@@ -538,12 +646,18 @@ for (const command of [
 // The guard blocks the target, not every mention of `rm`: ordinary cleanups,
 // plain deletes, and recursive deletes below the home directory stay allowed.
 for (const command of [
+	'rm -rf /tmp',
 	'rm -rf /tmp/nanocoder-build',
 	'rm -rf /tmp/*',
 	'rm -rf ./dist',
 	'rm -rf node_modules',
+	'rm -rf ~/project',
 	'rm -rf ~/project/node_modules',
+	`rm -rf "${testHome}/project"`,
+	'rm -rf $HOME/project',
 	'rm -rf $HOME/project/.cache',
+	'rm -rf /home/user/project',
+	'rm -rf /Users/alice/project',
 	'rm -rf "/tmp/build dir"',
 	'rm -rf .',
 	'rm -rf ./',
@@ -552,6 +666,14 @@ for (const command of [
 	'rm -r /tmp/foo',
 	'rm --version',
 	'rm -rf src && ls /',
+	// A `cd` into a project and a relative cleanup there stays allowed, and a
+	// relative `cd` from an unknown directory does not make `..` destructive.
+	'cd ~/project && rm -rf node_modules dist',
+	'cd ~/project/build && rm -rf ../dist',
+	'cd /tmp && rm -rf *',
+	'cd / && rm -rf tmp/nanocoder-build',
+	'cd build && rm -rf ..',
+	'cd - && rm -rf ..',
 	// A bare newline ends the command: `rm -rf` runs with no operand and `/`
 	// is a separate (permission-denied) command, so this is not a delete of /.
 	'rm -rf\n/',
@@ -563,6 +685,101 @@ for (const command of [
 	test(`execute_bash validator allows ${JSON.stringify(command)}`, async t => {
 		const result = await executeBashTool.validator!({command});
 		t.true(result.valid);
+	});
+}
+
+// An `rm` that only appears inside a quoted argument is text being passed
+// around - a commit message, a note, a search term - not a delete (#2238).
+for (const command of [
+	'git commit -m "docs: warn never to run rm -rf / on CI"',
+	"echo 'rm -rf ~' >> notes.txt",
+	'grep -rn "rm -rf /" scripts/',
+	"git commit -m 'never rm -rf $HOME'",
+	'git commit -m "never run rm -rf / on CI"',
+	'git add -A && git commit -m "drop the rm -rf / example"',
+	"cd docs && grep -rn 'rm -rf ~' . | grep -v draft",
+	'grep "rm -rf /" build.log 2>&1',
+	'git commit -m "fix #12: never run rm -rf / on CI"',
+	// A `cd` and an `rm` that are only text are not a cd-then-delete either.
+	'git commit -m "block cd ~ && rm -rf .. (#2323)"',
+	"echo 'cd ~; rm -rf ..' >> notes.txt",
+	'cd ~/project && git commit -m "never cd ~ && rm -rf .."',
+]) {
+	test(`execute_bash validator allows quoted rm ${JSON.stringify(command)}`, async t => {
+		const result = await executeBashTool.validator!({command});
+		t.true(result.valid);
+	});
+}
+
+// Quoting spares only a quoted argument. A quoted command name, a quoted
+// target, a string another shell runs, and a command substitution inside
+// double quotes (which runs) are still checked.
+for (const command of [
+	'"rm" -rf /',
+	'sudo "rm" -rf ~',
+	'ls; \'rm\' -rf /',
+	'rm -rf "/"',
+	'bash -c "rm -rf /"',
+	"sh -c 'rm -rf ~'",
+	'eval "rm -rf $HOME"',
+	'echo "$(rm -rf /)"',
+	'echo "`rm -rf /`"',
+	'git commit -m "wip" && rm -rf ~',
+	// Quoted text is masked only when every command on the line treats it as
+	// text, and nothing on the line runs or escapes it.
+	// Piped or fed to a shell.
+	'echo "rm -rf /" | sh',
+	'printf "rm -rf /" | bash',
+	'$(echo "rm -rf /")',
+	'sh<<<"rm -rf /"',
+	'bash <<< "rm -rf ~"',
+	'source <(echo "rm -rf /")',
+	'x="rm -rf /"; $x',
+	'echo "rm -rf /" > x.sh && sh x.sh',
+	// Shell flags and runners.
+	'bash --norc -c "rm -rf /"',
+	'bash --login -c "rm -rf /"',
+	'sh -o posix -c "rm -rf /"',
+	'bash +e -c "rm -rf /"',
+	'su -c "rm -rf /"',
+	'script -qc "rm -rf /"',
+	'watch "rm -rf /"',
+	'tmux new "rm -rf /"',
+	'parallel ::: "rm -rf /"',
+	'env -S "rm -rf /"',
+	"git -c alias.x='!rm -rf /' x",
+	'rg --pre "rm -rf /" pattern',
+	// A quoted `rm` after a prefix word or keyword.
+	'command "rm" -rf /',
+	'env "rm" -rf /',
+	'exec "rm" -rf /',
+	'nohup "rm" -rf /',
+	'nice "rm" -rf /',
+	'time "rm" -rf /',
+	'sudo -u root "rm" -rf /',
+	'FOO=1 "rm" -rf /',
+	'! "rm" -rf /',
+	'{ "rm" -rf /; }',
+	'if true; then "rm" -rf /; fi',
+	'for i in 1; do "rm" -rf /; done',
+	// Escapes the quote matcher does not follow.
+	'echo \\"x\\"; rm -rf /; echo \\"y\\"',
+	"echo $'a\\'b'; rm -rf /; echo 'c'",
+	// A quote inside a comment opens nothing for the shell, so it must not
+	// open a span that hides the next line.
+	'echo # "\nrm -rf /\necho "x"',
+	"git commit -m x # '\nrm -rf /\n# '",
+	'grep x f # "\nrm -rf "$HOME"\ngrep "y" f',
+	'echo x # "\nrm -rf ~\necho "y"',
+	// Nor does one in a heredoc body.
+	'cat <<EOF\n"\nEOF\nrm -rf /\necho "x"',
+	// A quoted string may span lines, as it does in the shell; reading spans
+	// line by line would pair the wrong quotes here.
+	'echo "a\nb" ; rm -rf / ; echo "c"',
+]) {
+	test(`execute_bash validator still blocks quoted rm ${JSON.stringify(command)}`, async t => {
+		const result = await executeBashTool.validator!({command});
+		t.false(result.valid);
 	});
 }
 

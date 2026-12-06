@@ -10,7 +10,9 @@ import {
 	PATH_LENGTH_NORMAL_TERMINAL,
 } from '@/constants';
 import {useResponsiveTerminal} from '@/hooks/useTerminalWidth';
+import {getWorkingDirectories} from '@/services/working-directories';
 import {formatGitStatusSummary, type GitStatusSummary} from '@/tools/git/utils';
+import {formatToolAccessSummary, getRunToolAccess} from '@/tools/tool-access';
 import type {LSPConnectionStatus, MCPConnectionStatus} from '@/types/core';
 import type {ThemePreset} from '@/types/ui';
 import type {UpdateInfo} from '@/types/utils';
@@ -86,6 +88,12 @@ export default memo(function Status({
 	const mcpTotal = mcpStatus.length;
 	const lspTotal = lspStatus.length;
 
+	// Run-level --allowed-tools/--disallowed-tools, when this process has one.
+	const runToolAccess = getRunToolAccess();
+	const toolAccessSummary = runToolAccess
+		? formatToolAccessSummary(runToolAccess)
+		: undefined;
+
 	// Get status color
 	const getStatusColor = (connected: number, total: number) => {
 		if (total === 0) return colors.secondary;
@@ -106,6 +114,16 @@ export default memo(function Status({
 		? PATH_LENGTH_NARROW_TERMINAL
 		: PATH_LENGTH_NORMAL_TERMINAL;
 
+	const directoryRows = getWorkingDirectories().map((directory, index) => (
+		<Text
+			key={`${directory.path}-${index}`}
+			color={colors.secondary}
+			wrap="wrap"
+		>
+			{index === 0 ? 'Primary directory' : 'Additional directory'}:{' '}
+			{directory.path} ({directory.mode})
+		</Text>
+	));
 	return (
 		<>
 			{/* Narrow terminal: simple text without box */}
@@ -130,6 +148,7 @@ export default memo(function Status({
 						<Text bold={true}>Theme: </Text>
 						{themes[theme].displayName}
 					</Text>
+					{directoryRows}
 					{gitStatus && (
 						<Text color={colors.primary}>
 							<Text bold={true}>Git: </Text>
@@ -152,6 +171,9 @@ export default memo(function Status({
 						<Text color={colors.secondary}>
 							✓ {customCommandsCount} custom commands
 						</Text>
+					)}
+					{toolAccessSummary && (
+						<Text color={colors.secondary}>Tools: {toolAccessSummary}</Text>
 					)}
 					{vscodeMode && vscodePort && (
 						<Text color={showPortWarning ? colors.warning : colors.secondary}>
@@ -228,6 +250,7 @@ export default memo(function Status({
 						<Text bold={true}>CWD: </Text>
 						{truncatePath(cwd, maxPathLength)}
 					</Text>
+					{directoryRows}
 					<Text color={colors.info}>
 						<Text bold={true}>Config: </Text>
 						{truncatePath(confDirMap['agents.config.json'], maxPathLength)}
@@ -263,6 +286,12 @@ export default memo(function Status({
 					{customCommandsCount !== undefined && customCommandsCount > 0 && (
 						<Text color={colors.secondary}>
 							✓ {customCommandsCount} custom commands loaded
+						</Text>
+					)}
+					{toolAccessSummary && (
+						<Text color={colors.secondary}>
+							<Text bold={true}>Tool access: </Text>
+							{toolAccessSummary}
 						</Text>
 					)}
 					{vscodeMode && vscodePort && (

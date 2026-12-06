@@ -114,7 +114,7 @@ Override the default mode with `--mode` — works both interactively and with `r
 nanocoder --mode yolo                      # interactive, no approvals
 nanocoder --mode plan run "audit auth"     # run mode, plan only
 ```
-For structured output that's easy to parse in scripts, add `--json`: `nanocoder --plain --json run "..."` prints a single JSON object to `stdout` with the final answer, tool call log, and modified files. See [Commands → JSON Output](commands.md#json-output).
+For a JSON report with the final answer, tool call log, and modified files, add `--json`: `nanocoder --plain --json run "..."`. To make the answer itself conform to a schema, use `nanocoder run --json-schema ./schema.json "..."`; see [Commands → JSON Output](commands.md#json-output) and [Validated Structured Output](commands.md#validated-structured-output).
 
 See [Commands → Non-Interactive Mode](commands.md#non-interactive-mode) and [Development Modes](development-modes.md) for details.
 
@@ -169,6 +169,11 @@ For multi-step tasks, the [task management](task-management.md) system keeps you
 
 The AI also has a task tool and will proactively create and update tasks when working on involved problems. Task state lives with the session rather than in your project directory, and is restored when you resume.
 
+For work that spans sessions or has real ordering constraints, plan mode can
+persist its output as a dependency graph instead. The graph is written to
+`.nanocoder/plans/`, and `/plans` shows a progress dashboard such as
+"3/12 done, blocked on auth". See [Persistent Plan Graphs](persistent-plans.md).
+
 ## Customizing Nanocoder
 
 ### Project Setup with `/init`
@@ -176,6 +181,10 @@ The AI also has a task tool and will proactively create and update tasks when wo
 Run `/init` or `nanocoder init` to analyze your project and generate an `AGENTS.md` file — a project-specific prompt that gives the AI context about your codebase, conventions, and tooling. Use `--preset react`, `--preset nextjs`, or `--preset rust` to add bundled stack guidance, a `.nanocoderignore`, and a `/check` command skill. Use `/init --force` to regenerate `AGENTS.md`; existing preset files are preserved.
 
 The `AGENTS.md` file is automatically loaded every session, so the AI always knows how your project works.
+
+A long `AGENTS.md` can be split into focused files and pulled back in with `@path` imports. A line that is only a reference, such as `@docs/testing.md` or `@.nanocoder/rules/style.md`, is replaced by that file's contents when the prompt is built, recursively, so the model receives the guidance itself rather than a path it has to go read.
+
+Imports resolve relative to the importing file and must stay inside the project root, checked again after resolving symlinks, so an `AGENTS.md` from a repository you cloned cannot pull in files from elsewhere on your machine, including your Nanocoder config directory (which holds `agents.config.json` and any provider credentials in it). A `@~/...` reference is home-relative but still subject to that check, so in practice it resolves only if the target is inside the project. Paths inside `.git` and files covered by the project's `.gitignore` or `.nanocoderignore` are refused as well, so a cloned repository cannot get a token from the origin URL or a local `.env` sent to the provider. The line must start at the beginning of the line and nothing else may be on it; indented lines, inline mentions and lines inside fenced code blocks are left untouched, so the syntax can be documented in place. Nesting stops after five levels and each import and the expansion as a whole are size-capped; a file imported from two unrelated places is expanded both times, while a repeat along the same chain is reported as a cycle. Anything that cannot be loaded is reported as a warning instead of failing silently.
 
 ### Skills: the unified extension model
 
@@ -200,7 +209,7 @@ These are the kinds of members a skill can contain. Each page covers its primiti
 
 ### Lifecycle Hooks
 
-Where skills bring an AI to something that changed, **[lifecycle hooks](hooks.md)** run your own shell command at a fixed point in the agent loop — before or after a tool, on session start/end, on prompt submit, before compaction. No model, no tokens, and they fire every time:
+Where skills bring an AI to something that changed, **[lifecycle hooks](hooks.md)** run your own shell command at a fixed point in the agent loop — before or after a tool, on session start/end, on prompt submit, before compaction, when a turn ends, or when a subagent finishes. No model, no tokens, and they fire every time:
 
 ```json
 {"nanocoder": {"hooks": {
@@ -210,7 +219,7 @@ Where skills bring an AI to something that changed, **[lifecycle hooks](hooks.md
 }}}
 ```
 
-A `pre-tool-use` hook that exits non-zero denies the tool call and tells the model why, which makes rules like "never touch `.env`" enforceable rather than merely requested.
+A `pre-tool-use` hook that exits non-zero denies the tool call and tells the model why, which makes rules like "never touch `.env`" enforceable rather than merely requested. A `turn-end` hook runs once the model has finished, sees the files the prompt changed in `NANOCODER_FILES_CHANGED`, and can hand a failed check back to the model for one more pass.
 
 ### Plugins
 
@@ -269,6 +278,8 @@ Run `/voice` to talk to Nanocoder instead of typing. [Voice mode](voice-mode.md)
 
 Extend Nanocoder's capabilities by connecting [MCP (Model Context Protocol) servers](../configuration/mcp-configuration.md). MCP servers add new tools the AI can use — from database queries to API calls to custom integrations.
 
+You can also run Nanocoder itself as an MCP server with [`nanocoder mcp serve`](mcp-server.md), so Codex and other stdio-capable MCP clients can call its task and review tools.
+
 ```bash
 /settings mcp   # interactive setup wizard
 /mcp            # see connected servers and tools
@@ -290,11 +301,13 @@ Extend Nanocoder's capabilities by connecting [MCP (Model Context Protocol) serv
 | [Session Management](session-management.md) | Automatic session saving and resumption |
 | [Storage Diagnostics](storage-diagnostics.md) | Read-only storage overview and JSON report |
 | [Task Management](task-management.md) | Tracking multi-step work |
+| [Persistent Plan Graphs](persistent-plans.md) | Durable, dependency-aware plans that survive session restarts |
 | [Semantic Memory](semantic-memory.md) | Save durable project facts and recall them automatically across sessions |
 | [File Explorer](file-explorer.md) | Interactive file browser for context selection |
 | [Image Attachments](image-attachments.md) | Send screenshots and images to vision-capable models |
 | [VS Code Extension](vscode-extension.md) | Editor integration with live diff previews |
 | [ACP](acp.md) | Run as an Agent Client Protocol server for editors like Zed |
+| [MCP Server](mcp-server.md) | Expose Nanocoder's task and review tools over MCP stdio |
 | [Tune](tune.md) | Runtime model tuning for tool profiles, parameters, and compaction |
 | [Desktop Notifications](notifications.md) | Get notified when Nanocoder needs your attention |
 | [Keyboard Shortcuts](keyboard-shortcuts.md) | Complete keyboard shortcut reference |
@@ -304,3 +317,7 @@ Extend Nanocoder's capabilities by connecting [MCP (Model Context Protocol) serv
 | [Edit Recovery](edit-recovery.md) | The evidence an edit tool returns when its search text does not match the file |
 | [Browser Tool](browser.md) | Headless Chromium the model can navigate, click, type into and screenshot |
 | [Voice Mode](voice-mode.md) | Push-to-talk or hands-free speech input and spoken replies |
+
+## Additional working directories
+
+Use trusted sibling repositories and read-only reference directories with `--add-dir`, `--add-dir-ro`, or `/add-dir`. See [Additional working directories](additional-directories.md).

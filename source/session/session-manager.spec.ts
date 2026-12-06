@@ -1,8 +1,10 @@
-import {
+import fs, {
 	mkdir,
 	mkdtemp,
+	open,
 	readFile,
 	readdir,
+	rename,
 	rm,
 	unlink,
 	writeFile,
@@ -10,8 +12,10 @@ import {
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
+import {mock} from 'node:test';
 import {ArtifactManager} from '@/artifacts/artifact-manager';
 import {reloadAppConfig} from '@/config/index';
+import {setRenameForTests} from '@/utils/fs/atomic-write';
 import {SessionManager} from './session-manager.js';
 
 let testDir: string;
@@ -26,6 +30,9 @@ test.beforeEach(async () => {
 });
 
 test.afterEach(async () => {
+	// A test that fails mid-way must not leave the injected rename primitive in
+	// place for the next one.
+	setRenameForTests();
 	if (testDir) {
 		await rm(testDir, {recursive: true, force: true});
 	}
@@ -125,6 +132,113 @@ test.serial('createSession adds metadata to the index', async t => {
 	t.is(sessions[0].messageCount, 2);
 });
 
+// Autosave recreates the live session with createSession() when its file
+// cannot be read. The index still has the entry, so what only the index knew
+// about the session must survive the recreate.
+async function recreateOverUnreadableFile(
+	id: string,
+	overrides: {title?: string; titleManuallySet?: boolean} = {},
+) {
+	await writeFile(join(sessionsDir, `${id}.json`), '{"truncated":');
+	return manager.createSession({
+		id,
+		title: overrides.title ?? 'Derived title',
+		titleManuallySet: overrides.titleManuallySet,
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hello'}],
+	});
+}
+
+test.serial(
+	'createSession over an indexed id keeps pinned and createdAt',
+	async t => {
+		const original = await manager.createSession(
+			newSessionData('Pinned session'),
+		);
+		await manager.setPinned(original.id, true);
+
+		const recreated = await recreateOverUnreadableFile(original.id);
+
+		t.true(recreated.pinned);
+		t.is(recreated.createdAt, original.createdAt);
+		const [entry] = await manager.listSessions();
+		t.true(entry.pinned);
+		t.is(entry.createdAt, original.createdAt);
+		t.true((await manager.readSession(original.id))?.pinned);
+	},
+);
+
+test.serial(
+	'createSession over an indexed id keeps a generated or renamed title',
+	async t => {
+		const generated = await manager.createSession(newSessionData('Derived title'));
+		await manager.saveSession({
+			...generated,
+			title: 'Generated title',
+			titleGenerated: true,
+		});
+		const renamed = await manager.createSession(newSessionData('Derived title'));
+		await manager.renameSession(renamed.id, 'Renamed title');
+
+		const regenerated = await recreateOverUnreadableFile(generated.id);
+		const rerenamed = await recreateOverUnreadableFile(renamed.id);
+
+		t.is(regenerated.title, 'Generated title');
+		t.true(regenerated.titleGenerated);
+		t.is(rerenamed.title, 'Renamed title');
+		t.true(rerenamed.titleManuallySet);
+	},
+);
+
+test.serial(
+	'createSession over an indexed id applies a rename passed by the caller',
+	async t => {
+		const original = await manager.createSession(newSessionData('Derived title'));
+		await manager.saveSession({
+			...original,
+			title: 'Generated title',
+			titleGenerated: true,
+		});
+
+		const recreated = await recreateOverUnreadableFile(original.id, {
+			title: 'Pending rename',
+			titleManuallySet: true,
+		});
+
+		t.is(recreated.title, 'Pending rename');
+		t.true(recreated.titleManuallySet);
+	},
+);
+
+test.serial(
+	'createSession over an indexed id takes the new title when the old one was only derived',
+	async t => {
+		const original = await manager.createSession(newSessionData('Old derived'));
+
+		const recreated = await recreateOverUnreadableFile(original.id, {
+			title: 'New derived',
+		});
+
+		t.is(recreated.title, 'New derived');
+		t.falsy(recreated.titleManuallySet);
+		t.falsy(recreated.titleGenerated);
+	},
+);
+
+test.serial('createSession honours a pin passed by the caller', async t => {
+	const session = await manager.createSession({
+		...newSessionData('Pinned at creation'),
+		pinned: true,
+	});
+
+	t.true(session.pinned);
+	t.true((await manager.listSessions())[0].pinned);
+	t.true((await manager.readSession(session.id))?.pinned);
+});
+
 // --- readSession ---
 
 test.serial(
@@ -163,6 +277,119 @@ test.serial('readSession returns null for non-existent session', async t => {
 	t.is(result, null);
 });
 
+test.serial('readSessionResult distinguishes corrupt files from missing ones', async t => {
+	const session = await manager.createSession({
+		title: 'Corrupt test',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	const filePath = join(sessionsDir, `${session.id}.json`);
+	await writeFile(filePath, '{"truncated":');
+
+	const corrupt = await manager.readSessionResult(session.id);
+	t.false(corrupt.ok);
+	if (!corrupt.ok) {
+		t.is(corrupt.reason, 'corrupt');
+		t.is(corrupt.filePath, filePath);
+	}
+
+	const missing = await manager.readSessionResult(
+		'00000000-0000-0000-0000-000000000000',
+	);
+	t.false(missing.ok);
+	if (!missing.ok) t.is(missing.reason, 'missing');
+});
+
+test.serial('readSessionResult reports a read error as unreadable, not corrupt', async t => {
+	const session = await manager.createSession({
+		title: 'Unreadable test',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	const filePath = join(sessionsDir, `${session.id}.json`);
+	const originalReadFile = fs.readFile;
+
+	// A permission/sharing failure is transient: the bytes on disk may still be
+	// perfectly valid, so it must not be labelled corrupt.
+	mock.method(
+		fs,
+		'readFile',
+		(async (...args: Parameters<typeof fs.readFile>) => {
+			if (args[0] === filePath) {
+				throw Object.assign(new Error('EACCES: permission denied'), {
+					code: 'EACCES',
+				});
+			}
+			return originalReadFile(...args);
+		}) as typeof fs.readFile,
+	);
+	try {
+		const result = await manager.readSessionResult(session.id);
+		t.false(result.ok);
+		if (!result.ok) {
+			t.is(result.reason, 'unreadable');
+			t.is(result.filePath, filePath);
+		}
+	} finally {
+		mock.restoreAll();
+	}
+});
+
+test.serial('quarantineCorruptSession preserves the corrupt bytes', async t => {
+	const session = await manager.createSession({
+		title: 'Backup test',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	const filePath = join(sessionsDir, `${session.id}.json`);
+	const corruptContents = '{"truncated":';
+	await writeFile(filePath, corruptContents);
+
+	const backupPath = await manager.quarantineCorruptSession(session.id);
+
+	t.is(backupPath, `${filePath}.corrupt`);
+	if (backupPath) t.is(await readFile(backupPath, 'utf-8'), corruptContents);
+	const after = await manager.readSessionResult(session.id);
+	t.false(after.ok);
+	if (!after.ok) t.is(after.reason, 'missing');
+});
+
+test.serial('quarantineCorruptSession never overwrites an earlier backup', async t => {
+	const session = await manager.createSession({
+		title: 'Second backup test',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	const filePath = join(sessionsDir, `${session.id}.json`);
+
+	await writeFile(filePath, 'first corruption');
+	const firstBackup = await manager.quarantineCorruptSession(session.id);
+	await writeFile(filePath, 'second corruption');
+	const secondBackup = await manager.quarantineCorruptSession(session.id);
+
+	t.truthy(firstBackup);
+	t.truthy(secondBackup);
+	if (firstBackup) {
+		t.is(await readFile(firstBackup, 'utf-8'), 'first corruption');
+	}
+	if (secondBackup) {
+		t.not(secondBackup, firstBackup);
+		t.is(await readFile(secondBackup, 'utf-8'), 'second corruption');
+	}
+});
+
 // --- loadSession ---
 
 test.serial(
@@ -192,6 +419,95 @@ test.serial(
 test.serial('loadSession returns null for invalid ID', async t => {
 	const result = await manager.loadSession('../../../etc/passwd');
 	t.is(result, null);
+});
+
+test.serial('loadSession reports null for a corrupt file without rewriting it', async t => {
+	const session = await manager.createSession({
+		title: 'Load corrupt test',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	const filePath = join(sessionsDir, `${session.id}.json`);
+	const corruptContents = '{"truncated":';
+	await writeFile(filePath, corruptContents);
+
+	const loaded = await manager.loadSession(session.id);
+
+	t.is(loaded, null);
+	t.is(await readFile(filePath, 'utf-8'), corruptContents);
+});
+
+test.serial('loadSession records the access in the index without rewriting the session file', async t => {
+	const session = await manager.createSession({
+		title: 'Index only access',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	const filePath = join(sessionsDir, `${session.id}.json`);
+	const before = await readFile(filePath, 'utf-8');
+	await new Promise(r => setTimeout(r, 10));
+
+	const loaded = await manager.loadSession(session.id);
+
+	t.not(loaded!.lastAccessedAt, session.lastAccessedAt);
+	t.is(await readFile(filePath, 'utf-8'), before);
+	const entry = await manager.getSessionMetadata(session.id);
+	t.is(entry?.lastAccessedAt, loaded!.lastAccessedAt);
+	t.is(entry?.title, 'Index only access');
+});
+
+test.serial('loadSession adds an index entry the index is missing', async t => {
+	const session = await manager.createSession({
+		title: 'Unindexed',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	await writeFile(join(sessionsDir, 'sessions.json'), '[]');
+
+	const loaded = await manager.loadSession(session.id);
+
+	const entry = await manager.getSessionMetadata(session.id);
+	t.is(entry?.title, 'Unindexed');
+	t.is(entry?.lastAccessedAt, loaded!.lastAccessedAt);
+});
+
+// --- getSessionMetadata ---
+
+test.serial('getSessionMetadata returns the index entry without the messages', async t => {
+	const session = await manager.createSession({
+		title: 'Metadata only',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+		pinned: true,
+	});
+
+	const entry = await manager.getSessionMetadata(session.id);
+
+	t.is(entry?.id, session.id);
+	t.is(entry?.title, 'Metadata only');
+	t.is(entry?.createdAt, session.createdAt);
+	t.true(entry?.pinned);
+	t.false(entry !== null && 'messages' in entry);
+});
+
+test.serial('getSessionMetadata returns null for an unknown or invalid id', async t => {
+	t.is(
+		await manager.getSessionMetadata('00000000-0000-4000-8000-000000000000'),
+		null,
+	);
+	t.is(await manager.getSessionMetadata('../../../etc/passwd'), null);
 });
 
 // --- saveSession (update existing) ---
@@ -469,6 +785,115 @@ test.serial(
 	},
 );
 
+test.serial(
+	'listSessions with workingDirectory filter ignores trailing separators',
+	async t => {
+		await manager.createSession({
+			title: 'Stored clean',
+			messageCount: 0,
+			provider: 'test',
+			model: 'test',
+			workingDirectory: '/project-a',
+			messages: [],
+		});
+		await manager.createSession({
+			title: 'Stored trailing',
+			messageCount: 0,
+			provider: 'test',
+			model: 'test',
+			workingDirectory: '/project-c/',
+			messages: [],
+		});
+
+		const matchA = await manager.listSessions({
+			workingDirectory: '/project-a/',
+		});
+		t.is(matchA.length, 1);
+		t.is(matchA[0].title, 'Stored clean');
+
+		const matchC = await manager.listSessions({
+			workingDirectory: '/project-c',
+		});
+		t.is(matchC.length, 1);
+		t.is(matchC[0].title, 'Stored trailing');
+	},
+);
+
+test.serial(
+	'listSessions with workingDirectory filter ignores entries with empty workingDirectory',
+	async t => {
+		await manager.createSession({
+			title: 'Empty cwd',
+			messageCount: 0,
+			provider: 'test',
+			model: 'test',
+			workingDirectory: '',
+			messages: [],
+		});
+
+		const filtered = await manager.listSessions({
+			workingDirectory: process.cwd(),
+		});
+		t.is(filtered.length, 0);
+	},
+);
+
+if (process.platform !== 'win32') {
+	test.serial(
+		'listSessions with workingDirectory filter preserves case sensitivity on POSIX',
+		async t => {
+			await manager.createSession({
+				title: 'Mixed case',
+				messageCount: 0,
+				provider: 'test',
+				model: 'test',
+				workingDirectory: '/Work/Proj',
+				messages: [],
+			});
+
+			const mismatch = await manager.listSessions({
+				workingDirectory: '/work/proj',
+			});
+			t.is(mismatch.length, 0);
+		},
+	);
+}
+
+if (process.platform === 'win32') {
+	test.serial(
+		'listSessions with workingDirectory filter matches paths differing in case on Windows',
+		async t => {
+			await manager.createSession({
+				title: 'Win Project',
+				messageCount: 0,
+				provider: 'test',
+				model: 'test',
+				workingDirectory: 'C:\\Work\\Proj',
+				messages: [],
+			});
+
+			for (const candidate of [
+				'C:\\Work\\Proj',
+				'c:\\Work\\Proj',
+				'c:\\work\\proj',
+				'C:\\work\\proj',
+				'C:\\Work\\Proj\\',
+				'c:/work/proj',
+			]) {
+				const filtered = await manager.listSessions({
+					workingDirectory: candidate,
+				});
+				t.is(filtered.length, 1, `expected match for ${candidate}`);
+			}
+
+			const other = await manager.listSessions({
+				workingDirectory: 'C:\\Work\\Other',
+			});
+			t.is(other.length, 0);
+		},
+	);
+}
+
 // --- validation ---
 
 test.serial('readSession rejects path traversal IDs', async t => {
@@ -586,6 +1011,103 @@ test.serial(
 		const parsed = JSON.parse(data);
 		t.is(parsed.id, session.id);
 		t.is(parsed.messages.length, 1);
+	},
+);
+
+function renameError(code: string): NodeJS.ErrnoException {
+	const error = new Error(
+		`${code}: injected rename failure`,
+	) as NodeJS.ErrnoException;
+	error.code = code;
+	return error;
+}
+
+const retrySessionData = {
+	title: 'Retry test',
+	messageCount: 0,
+	provider: 'test',
+	model: 'test',
+	workingDirectory: '/tmp',
+	messages: [],
+};
+
+test.serial('saveSession retries a transient EPERM rename and succeeds', async t => {
+	const indexPath = join(sessionsDir, 'sessions.json');
+	let indexFailures = 0;
+
+	setRenameForTests(async (from, to) => {
+		if (to === indexPath && indexFailures < 2) {
+			indexFailures++;
+			throw renameError('EPERM');
+		}
+		await rename(from, to);
+	});
+
+	const session = await manager.createSession(retrySessionData);
+
+	t.is(indexFailures, 2, 'the index rename should have been retried twice');
+	const index = JSON.parse(await readFile(indexPath, 'utf-8')) as Array<{
+		id: string;
+	}>;
+	t.true(index.some(entry => entry.id === session.id));
+	const tmpFiles = (await readdir(sessionsDir)).filter(e => e.endsWith('.tmp'));
+	t.is(tmpFiles.length, 0, 'no temp file should survive a successful retry');
+});
+
+test.serial('saveSession does not retry a permanent rename error', async t => {
+	let attempts = 0;
+
+	setRenameForTests(async () => {
+		attempts++;
+		throw renameError('ENOSPC');
+	});
+
+	await t.throwsAsync(manager.createSession(retrySessionData), {code: 'ENOSPC'});
+	t.is(attempts, 1, 'a non-retryable errno must surface on the first attempt');
+	const tmpFiles = (await readdir(sessionsDir)).filter(e => e.endsWith('.tmp'));
+	t.is(tmpFiles.length, 0, 'the temp file must be cleaned up on failure');
+});
+
+test.serial('saveSession gives up after the retry budget', async t => {
+	let attempts = 0;
+
+	setRenameForTests(async () => {
+		attempts++;
+		throw renameError('EPERM');
+	});
+
+	await t.throwsAsync(manager.createSession(retrySessionData), {code: 'EPERM'});
+	t.is(attempts, 9, 'one initial attempt plus eight retries');
+});
+
+(process.platform === 'win32' ? test.serial : test.skip)(
+	'saveSession survives an index reader holding the file open (Windows sharing violation)',
+	async t => {
+		const indexPath = join(sessionsDir, 'sessions.json');
+		const handle = await open(indexPath, 'r');
+		let closed = false;
+
+		try {
+			const pending = manager.createSession(retrySessionData);
+			// Let the first index rename hit the sharing violation, then let go:
+			// this is the shape of the reported bug, where the reader lives in a
+			// second Nanocoder process and closes the file milliseconds later.
+			await new Promise<void>(resolve => {
+				setTimeout(resolve, 5);
+			});
+			await handle.close();
+			closed = true;
+
+			const session = await pending;
+			const index = JSON.parse(await readFile(indexPath, 'utf-8')) as Array<{
+				id: string;
+			}>;
+			t.true(index.some(entry => entry.id === session.id));
+		} finally {
+			if (!closed) {
+				await handle.close().catch(() => {});
+			}
+		}
 	},
 );
 

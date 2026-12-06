@@ -52,11 +52,7 @@ import {
 	parseDisabledTools,
 } from '@/acp/acp-capabilities';
 import {acpContentToUserMessage} from '@/acp/acp-content';
-import {
-	clearAcpReadStubs,
-	runAcpConversation,
-	settleUnansweredToolCalls,
-} from '@/acp/acp-conversation';
+import {clearAcpReadStubs, runAcpConversation} from '@/acp/acp-conversation';
 import {
 	acpCustomCommandText,
 	builtinCommandReply,
@@ -69,7 +65,11 @@ import {appendToolDefinitionsToPrompt} from '@/ai-sdk-client/tools/system-prompt
 import {artifactManager} from '@/artifacts/artifact-manager';
 import {isInternalWalkthroughMessage} from '@/artifacts/walkthrough-lifecycle';
 import {createLLMClient} from '@/client-factory';
-import {getAppConfig} from '@/config/index';
+import {
+	getAppConfig,
+	loadAdditionalDirectoriesConfig,
+	loadDefaultMode,
+} from '@/config/index';
 import {
 	getLastUsedModel,
 	getProjectContextPreferences,
@@ -83,11 +83,15 @@ import {
 import {resolveTune} from '@/config/tune';
 import {
 	buildSystemPrompt,
+	modeTurnContext,
 	setLastBuiltPrompt,
 } from '@/conversation/prompt-builder';
+import {settleUnansweredToolCalls} from '@/conversation/settle-tool-calls';
 import {resolveStartupProvider} from '@/hooks/startup-provider';
-import {appendRelevantProjectContextWithCount} from '@/memory/project-context';
+import {buildProjectContextSection} from '@/memory/project-context';
+import {appendActivePlanContext} from '@/plans/context';
 import {withTrustedProjectPlugins} from '@/plugins/host';
+import {bashExecutor} from '@/services/bash-executor';
 import {type HookContext, runLifecycleHooks} from '@/services/lifecycle-hooks';
 import {
 	createSessionContext,
@@ -97,6 +101,12 @@ import {
 } from '@/services/session-context';
 import {cancelSubagentRun} from '@/services/subagent-events';
 import {TimelineManager} from '@/services/timeline-manager';
+import {
+	addWorkingDirectory,
+	formatWorkingDirectoriesContext,
+	getCliDirectories,
+	setCliDirectories,
+} from '@/services/working-directories';
 import {maybeGenerateTitle} from '@/session/maybe-generate-title';
 import {sessionManager} from '@/session/session-manager';
 import {
@@ -107,6 +117,7 @@ import type {ToolManager} from '@/tools/tool-manager';
 import {getTuneToolMode} from '@/types/config';
 import type {LLMClient} from '@/types/core';
 import {getLogger} from '@/utils/logging';
+import {appendTurnContext, stripTurnContext} from '@/utils/turn-context';
 
 const logger = getLogger();
 
@@ -195,6 +206,7 @@ export class AcpAgent implements Agent {
 	async newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
 		this.assertDirectoryTrusted(params.cwd);
 		const context = createSessionContext(params.cwd);
+		this.initializeWorkingDirectories(context);
 		return runInSessionContext(context, () =>
 			this.openNewSession(params, context),
 		);
@@ -249,6 +261,10 @@ export class AcpAgent implements Agent {
 	async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
 		const existing = this.sessions.get(params.sessionId);
 		const context = existing?.context ?? createSessionContext(params.cwd);
+		if (!existing) {
+			this.assertDirectoryTrusted(params.cwd);
+			this.initializeWorkingDirectories(context);
+		}
 		return runInSessionContext(context, () =>
 			this.openLoadedSession(params, existing, context),
 		);
@@ -491,6 +507,30 @@ export class AcpAgent implements Agent {
 				contextualUserText = `[Active file: ${session.activeFile}]\n\n${contextualUserText}`;
 			}
 
+			// Recalled memories ride at the end of the user message rather than
+			// being appended to the system prompt, so the system block stays
+			// byte-stable across turns for KV-cache reuse (#1574). The session
+			// keeps serving baseSystemMessage, which no longer needs a per-turn
+			// rebuild.
+			const projectContext = await buildProjectContextSection(
+				userText,
+				session.getMemoryFinder(),
+				getProjectContextPreferences(),
+			);
+			if (projectContext.memoryCount > 0) {
+				logger.info(
+					`ACP recall: session=${params.sessionId} count=${projectContext.memoryCount}`,
+				);
+			}
+			contextualUserText = appendTurnContext(contextualUserText, [
+				// Under `promptLanes` the mode's guidance rides here rather than
+				// in the system prompt, so session/set_mode adds to the cached
+				// prefix instead of rewriting it (#1574). Empty without the flag.
+				this.modeContextForSession(session),
+				formatWorkingDirectoriesContext(),
+				projectContext.content,
+			]);
+
 			const previousAssistant = findLastAssistantMessage(session);
 			session.messages = [
 				...session.messages,
@@ -502,22 +542,22 @@ export class AcpAgent implements Agent {
 			];
 
 			if (session.baseSystemMessage) {
-				const projectContext = await appendRelevantProjectContextWithCount(
+				// Recall no longer rebuilds this message — it rides in the user
+				// text above (#1574). The plan block still does: plan graphs are
+				// project state that changes between turns. This runs inside the
+				// session's context, so an editor session sees the plan for its
+				// own workspace, not the agent's launch directory.
+				//
+				// With no active plan the result equals baseSystemMessage, so the
+				// system block stays byte-identical for the whole session.
+				const systemPrompt = await appendActivePlanContext(
 					session.baseSystemMessage.content,
-					userText,
-					session.getMemoryFinder(),
-					getProjectContextPreferences(),
 				);
 				session.systemMessage = {
 					role: 'system',
-					content: projectContext.systemPrompt,
+					content: systemPrompt,
 				};
-				setLastBuiltPrompt(projectContext.systemPrompt);
-				if (projectContext.memoryCount > 0) {
-					logger.info(
-						`ACP recall: session=${params.sessionId} count=${projectContext.memoryCount}`,
-					);
-				}
+				setLastBuiltPrompt(systemPrompt);
 			}
 
 			const config = getAppConfig();
@@ -686,6 +726,8 @@ export class AcpAgent implements Agent {
 		try {
 			await whileIdle(session);
 			await this.releaseMcpServers(sessionId);
+			// Background jobs belong to the session, so closing it stops them.
+			await bashExecutor.stopSessionJobs(sessionId);
 		} finally {
 			session.releaseTurn();
 		}
@@ -984,6 +1026,12 @@ export class AcpAgent implements Agent {
 			await this.releaseMcpServers(params.sessionId);
 		}
 		await sessionManager.deleteSession(params.sessionId);
+		// Evict from in-memory map if present
+		this.sessions.delete(params.sessionId);
+		clearAcpReadStubs(params.sessionId);
+		await this.releaseMcpServers(params.sessionId);
+		// A deleted session leaves no reason to keep its background jobs alive.
+		await bashExecutor.stopSessionJobs(params.sessionId);
 		logger.info(`ACP deleteSession: ${params.sessionId}`);
 		return {};
 	}
@@ -1003,6 +1051,7 @@ export class AcpAgent implements Agent {
 		// Refused before anything is retired: a live copy keeps running.
 		this.assertDirectoryTrusted(workingDirectory);
 		const context = createSessionContext(workingDirectory);
+		this.initializeWorkingDirectories(context);
 		return runInSessionContext(context, () =>
 			this.reopenSession(params, context, live),
 		);
@@ -1222,8 +1271,15 @@ export class AcpAgent implements Agent {
 				for (let i = session.messages.length - 1; i >= 0; i--) {
 					const m = session.messages[i];
 					if (m.role !== 'user') continue;
+					// The stored message carries the per-turn context block, but
+					// the client only ever saw the text the user typed, so the
+					// block has to come off before comparing — otherwise the
+					// exact match misses and the fallback below silently retries
+					// the most recent turn instead of the named one.
 					const contentStr =
-						typeof m.content === 'string' ? m.content.trim() : '';
+						typeof m.content === 'string'
+							? stripTurnContext(m.content).trim()
+							: '';
 					if (contentStr === promptText) {
 						targetUserIdx = i;
 						break;
@@ -1283,6 +1339,23 @@ export class AcpAgent implements Agent {
 		return {};
 	}
 
+	private initializeWorkingDirectories(context: SessionContext): void {
+		const cliDirectories = getCliDirectories();
+		runInSessionContext(context, () => {
+			setCliDirectories(cliDirectories);
+			for (const directory of [
+				...loadAdditionalDirectoriesConfig(),
+				...cliDirectories,
+			]) {
+				addWorkingDirectory(
+					directory,
+					this.initContext.trustDirectory ?? false,
+					(cwd, bypass) => this.requireDirectoryTrust(cwd, bypass),
+				);
+			}
+		});
+	}
+
 	/**
 	 * A session's tools, bash and AGENTS.md all come from its own `cwd`, and
 	 * its project plugins load from there. The server checked only the folder
@@ -1293,8 +1366,13 @@ export class AcpAgent implements Agent {
 		if (launchDirectory === undefined) return;
 		const resolved = path.resolve(cwd);
 		if (resolved === path.resolve(launchDirectory)) return;
-		const trust = ensureDirectoryTrust(resolved, false);
-		if (trust.trusted) return;
+		this.requireDirectoryTrust(resolved);
+	}
+
+	private requireDirectoryTrust(cwd: string, bypass = false) {
+		const resolved = path.resolve(cwd);
+		const trust = ensureDirectoryTrust(resolved, bypass);
+		if (trust.trusted) return trust;
 		const status =
 			trust.recheck === 'changed'
 				? 'changed'
@@ -1426,7 +1504,9 @@ export class AcpAgent implements Agent {
 			cwd,
 			conn: this.conn,
 			clientCapabilities: this.clientCapabilities,
-			initialMode: this.initContext.initialMode,
+			// Called inside the session's context, so this reads the session
+			// folder's defaultMode, not the launch directory's.
+			initialMode: this.initContext.initialMode ?? loadDefaultMode(),
 			context,
 		});
 		session.disabledTools = disabledTools;
@@ -1553,7 +1633,13 @@ export class AcpAgent implements Agent {
 						sessionId: session.sessionId,
 						update: {
 							sessionUpdate: 'user_message_chunk',
-							content: {type: 'text', text: message.content},
+							// Per-turn context is harness-authored, so replay shows
+							// only what the user actually sent. The stored message
+							// keeps it, which is what preserves the cached prefix.
+							content: {
+								type: 'text',
+								text: stripTurnContext(message.content),
+							},
 						},
 					});
 				}
@@ -1698,6 +1784,33 @@ export class AcpAgent implements Agent {
 		];
 	}
 
+	/**
+	 * The mode block for this session's next turn, to carry at the end of the
+	 * user's message. Empty unless `promptLanes` is on, in which case the
+	 * system prompt is mode-neutral and this is where the mode lives (#1574).
+	 *
+	 * Callers are already inside the session's context, so the flag and the
+	 * tune come from the session's own project config.
+	 */
+	private modeContextForSession(session: AcpSession): string {
+		const tune = resolveTune(
+			getAppConfig(),
+			this.clientFor(session).getProviderConfig(),
+			loadPreferences(),
+		);
+		return modeTurnContext(
+			session.developmentMode,
+			tune,
+			this.toolManagerFor(session.sessionId).getAvailableToolNames(
+				tune,
+				session.developmentMode,
+				session.effectiveDisabledTools(),
+				session.model,
+			),
+			session.model,
+		);
+	}
+
 	private buildSystemPromptForSession(session: AcpSession): void {
 		const toolManager = this.toolManagerFor(session.sessionId);
 		const {provider, model} = session;
@@ -1717,14 +1830,24 @@ export class AcpAgent implements Agent {
 		const fallbackToolFormat: 'xml' | 'json' =
 			tuneToolMode === 'json' ? 'json' : 'xml';
 
-		const availableNames = toolManager.getAvailableToolNames(
-			tune,
-			session.developmentMode,
-			session.effectiveDisabledTools(),
-			model,
-		);
 		// Inside the session's scope, so the working directory the prompt reports
-		// and the AGENTS.md it appends come from the session's `cwd`.
+		// and the AGENTS.md it appends come from the session's `cwd`. Which also
+		// means `promptLanes` has to be read in there: the flag comes from the
+		// session's own project config, not the launch folder's.
+		const availableNames = runInSessionContext(session.context, () =>
+			getAppConfig().promptLanes === true
+				? toolManager.getOfferedToolNames(
+						tune,
+						session.effectiveDisabledTools(),
+						model,
+					)
+				: toolManager.getAvailableToolNames(
+						tune,
+						session.developmentMode,
+						session.effectiveDisabledTools(),
+						model,
+					),
+		);
 		const basePrompt = runInSessionContext(session.context, () =>
 			buildSystemPrompt(
 				session.developmentMode,
@@ -1801,10 +1924,19 @@ export class AcpAgent implements Agent {
 				return;
 			}
 
+			// A session file that cannot be read still has its index entry, which
+			// holds everything this save carries forward. Without it the pin, the
+			// creation time and a chosen title would be reset.
+			const previous =
+				existingSession ??
+				(await sessionManager.listSessions()).find(
+					s => s.id === session.sessionId,
+				);
+
 			// Simple title generation if it's new. A user-renamed title is never
 			// auto-derived over — the flag below is what tells the CLI's autosave
 			// the same thing, so it has to be carried forward on every save.
-			let title = existingSession?.title;
+			let title = previous?.title;
 			if (!title || title === 'New Session') {
 				const firstUserMessage = saveableMessages.find(m => m.role === 'user');
 				title =
@@ -1817,10 +1949,10 @@ export class AcpAgent implements Agent {
 				...this.savedModelOf(session),
 				id: session.sessionId,
 				title,
-				titleManuallySet: existingSession?.titleManuallySet,
-				pinned: existingSession?.pinned,
-				titleGenerated: existingSession?.titleGenerated,
-				createdAt: existingSession?.createdAt || timestamp,
+				titleManuallySet: previous?.titleManuallySet,
+				pinned: previous?.pinned,
+				titleGenerated: previous?.titleGenerated,
+				createdAt: previous?.createdAt || timestamp,
 				lastAccessedAt: timestamp,
 				messageCount: saveableMessages.length,
 				workingDirectory: session.cwd,

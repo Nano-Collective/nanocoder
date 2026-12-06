@@ -120,6 +120,32 @@ test('custom command args extraction - escaped quote inside quoted argument', t 
 	]);
 });
 
+test('custom command args extraction - keeps backslashes in Windows paths', t => {
+	t.deepEqual(parseCustomCommandArgs('"C:\\src\\app.ts" D:\\x\\y'), [
+		'C:\\src\\app.ts',
+		'D:\\x\\y',
+	]);
+});
+
+test('custom command args extraction - keeps backslashes in single quoted paths', t => {
+	t.deepEqual(parseCustomCommandArgs("'C:\\src\\app.ts'"), ['C:\\src\\app.ts']);
+});
+
+test('custom command args extraction - escaped space joins one argument', t => {
+	t.deepEqual(parseCustomCommandArgs('my\\ file.txt next'), [
+		'my file.txt',
+		'next',
+	]);
+});
+
+test('custom command args extraction - escaped backslash is a single backslash', t => {
+	t.deepEqual(parseCustomCommandArgs('a\\\\b'), ['a\\b']);
+});
+
+test('custom command args extraction - trailing backslash stays literal', t => {
+	t.deepEqual(parseCustomCommandArgs('path\\'), ['path\\']);
+});
+
 test('custom command args extraction - empty quoted argument', t => {
 	t.deepEqual(parseCustomCommandArgs('arg1 "" arg3'), ['arg1', '', 'arg3']);
 });
@@ -687,6 +713,7 @@ test.serial('resume command - /resume last resumes most recent session', async t
 	};
 	const origInit = sessionManager.initialize.bind(sessionManager);
 	const origList = sessionManager.listSessions.bind(sessionManager);
+	const origRead = sessionManager.readSessionResult.bind(sessionManager);
 	const origLoad = sessionManager.loadSession.bind(sessionManager);
 	sessionManager.initialize = async () => {};
 	sessionManager.listSessions = async () => [
@@ -701,6 +728,10 @@ test.serial('resume command - /resume last resumes most recent session', async t
 			workingDirectory: mockSession.workingDirectory,
 		},
 	];
+	sessionManager.readSessionResult = async (id: string) =>
+		id === mockSession.id
+			? {ok: true, session: mockSession}
+			: {ok: false, reason: 'missing'};
 	sessionManager.loadSession = async (id: string) =>
 		id === mockSession.id ? mockSession : null;
 	try {
@@ -717,6 +748,7 @@ test.serial('resume command - /resume last resumes most recent session', async t
 	} finally {
 		sessionManager.initialize = origInit;
 		sessionManager.listSessions = origList;
+		sessionManager.readSessionResult = origRead;
 		sessionManager.loadSession = origLoad;
 	}
 });
@@ -735,6 +767,7 @@ test.serial('resume command - /resume 1 resumes session at index 1', async t => 
 	};
 	const origInit = sessionManager.initialize.bind(sessionManager);
 	const origList = sessionManager.listSessions.bind(sessionManager);
+	const origRead = sessionManager.readSessionResult.bind(sessionManager);
 	const origLoad = sessionManager.loadSession.bind(sessionManager);
 	sessionManager.initialize = async () => {};
 	sessionManager.listSessions = async () => [
@@ -749,6 +782,10 @@ test.serial('resume command - /resume 1 resumes session at index 1', async t => 
 			workingDirectory: '/tmp',
 		},
 	];
+	sessionManager.readSessionResult = async (id: string) =>
+		id === mockSession.id
+			? {ok: true, session: mockSession}
+			: {ok: false, reason: 'missing'};
 	sessionManager.loadSession = async (id: string) =>
 		id === mockSession.id ? mockSession : null;
 	try {
@@ -765,6 +802,7 @@ test.serial('resume command - /resume 1 resumes session at index 1', async t => 
 	} finally {
 		sessionManager.initialize = origInit;
 		sessionManager.listSessions = origList;
+		sessionManager.readSessionResult = origRead;
 		sessionManager.loadSession = origLoad;
 	}
 });
@@ -1170,8 +1208,13 @@ test.serial(
 		const options = createProgressTestOptions({
 			onAddToChatQueue: component => queued.push(component),
 		});
-		const originalExecute = commandRegistry.execute;
-		commandRegistry.execute = async () => 'Review result';
+		const originalReview = commandRegistry.get('review');
+		commandRegistry.register({
+			name: 'review',
+			description: 'review stub',
+			echoInvocation: true,
+			run: async () => ({show: 'Review result'}),
+		});
 
 		try {
 			await handleMessageSubmission('/review quick 1467', options);
@@ -1186,7 +1229,7 @@ test.serial(
 				'Review result',
 			);
 		} finally {
-			commandRegistry.execute = originalExecute;
+			if (originalReview) commandRegistry.register(originalReview);
 		}
 	},
 );
@@ -1212,6 +1255,7 @@ test.serial(
 			onAddToChatQueue: component => queued.push(component),
 		});
 		options.client = {
+			getProviderConfig: () => ({config: {}}),
 			chat: async () => {
 				chatCalls += 1;
 				return {choices: [{message: {content: 'Mock provider review.'}}]};
