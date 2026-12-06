@@ -693,6 +693,73 @@ test.serial("a denied call does not stop an allowed call in the same turn", asyn
 	t.is(riskyCalls, 0);
 });
 
+test.serial(
+	"a command-level deny rule still refuses a later call in a batch",
+	async t => {
+		const statusCall: ToolCall = {
+			id: "call-status",
+			function: {name: "execute_bash", arguments: {command: "git status"}},
+		};
+		const pushCall: ToolCall = {
+			id: "call-push",
+			function: {name: "execute_bash", arguments: {command: "git push --force"}},
+		};
+		const client = makeFakeClient({
+			responses: [
+				{
+					choices: [
+						{
+							message: {
+								role: "assistant",
+								content: "",
+								tool_calls: [statusCall, pushCall],
+							},
+						},
+					],
+				},
+				{choices: [{message: {role: "assistant", content: "done"}}]},
+			],
+		});
+		const toolManager = makeFakeToolManager({
+			knownTools: new Set(["execute_bash"]),
+			needsApprovalByName: {execute_bash: true},
+		});
+		const executed: string[] = [];
+		setToolRegistryGetter(() => ({
+			execute_bash: (async (args: {command: string}) => {
+				executed.push(args.command);
+				return "ok";
+			}) as ToolHandler,
+		}));
+
+		const config = getAppConfig();
+		const previous = config.permissions;
+		config.permissions = {deny: ["execute_bash(git push *)"]};
+		try {
+			const outcome = await runPlainConversation({
+				client,
+				toolManager,
+				systemMessage: SYSTEM,
+				initialMessages: [USER],
+				developmentMode: "yolo",
+				nonInteractiveAlwaysAllow: [],
+				abortSignal: new AbortController().signal,
+			});
+			t.is(outcome.kind, "success");
+			// The first call runs; the later denied call is refused with a tool
+			// error instead of stopping the batch.
+			t.deepEqual(executed, ["git status"]);
+			t.is(outcome.toolCalls[0].result, "ok");
+			t.regex(
+				String(outcome.toolCalls[1].error),
+				/denied by nanocoder\.permissions/,
+			);
+		} finally {
+			config.permissions = previous;
+		}
+	},
+);
+
 test("forwards the plain session context to artifact tools", async (t) => {
 	const toolCall: ToolCall = {
 		id: "call-artifact",
