@@ -1288,6 +1288,18 @@ test('stripThinkTags: leaves a bare Qwen3 closer out of the answer', t => {
 	t.is(stripThinkTags('answer' + '<｜end▁of▁thinking｜>'), 'answer');
 });
 
+test('stripThinkTags: removes a complete block opened by Qwen3\u2019s fullwidth marker', t => {
+	t.is(stripThinkTags('<｜think｜>reasoning' + '<｜end▁of▁thinking｜>' + 'answer'), 'answer');
+});
+
+test('stripThinkTags: removes an unfinished block opened by the fullwidth marker', t => {
+	t.is(stripThinkTags('Here.\n\n' + '<｜think｜>still going'), 'Here.\n\n');
+});
+
+test('stripThinkTags: removes a fullwidth block that closes with the classic marker', t => {
+	t.is(stripThinkTags('<｜think｜>reasoning' + '</think>' + 'answer'), 'answer');
+});
+
 test('stripThinkTags: leaves text without think tags alone', t => {
 	t.is(stripThinkTags('plain answer'), 'plain answer');
 });

@@ -12,14 +12,16 @@ import {ensureString} from '@/utils/type-helpers';
 export function stripThinkTags(content: string): string {
 	return (
 		content
-			// Strip complete <think> blocks
-			.replace(/<think>[\s\S]*?<\/think>/gi, '')
-			// Strip complete Qwen3 blocks, which close with <｜end▁of▁thinking｜>
-			.replace(/<think>[\s\S]*?<｜end▁of▁thinking｜>/gi, '')
-			// Strip orphaned/incomplete think tags
-			.replace(/<think>[\s\S]*$/gi, '')
-			.replace(/<\/think>/gi, '')
-			.replace(/<｜end▁of▁thinking｜>/gi, '')
+			// Strip a complete reasoning block. A Qwen3 reply opens with <｜think｜> and
+			// closes with <｜end▁of▁thinking｜>, so both ends take either marker.
+			.replace(
+				/(?:<think>|<｜think｜>)[\s\S]*?(?:<\/think>|<｜end▁of▁thinking｜>)/gi,
+				'',
+			)
+			// Strip a block that never closes: a reply cut off mid-thought
+			.replace(/(?:<think>|<｜think｜>)[\s\S]*$/gi, '')
+			// Strip a marker left on its own
+			.replace(/(?:<\/think>|<｜end▁of▁thinking｜>)/gi, '')
 	);
 }
 
