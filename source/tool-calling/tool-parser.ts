@@ -7,16 +7,35 @@ import type {ToolCall} from '@/types/index';
 import {ensureString} from '@/utils/type-helpers';
 
 /**
- * Strip  tags from content (some models output thinking that shouldn't be shown)
+ * The two delimiters a model's chat template puts around its reasoning.
+ *
+ * `<think>` is what DeepSeek-R1 and most llama.cpp templates emit. Qwen3
+ * emits ` thinking` … `<｜end▁of▁thinking｜>` instead (U+FF5C fullwidth vertical
+ * bars), and a reply that uses it passed through this helper untouched, so
+ * the whole reasoning block reached the answer and the title/summary were
+ * generated from it (#2617).
+ */
+const THINK_OPEN = '<think>| thinking';
+const THINK_CLOSE = '</think>|<｜end▁of▁thinking｜>';
+
+/**
+ * Strip reasoning blocks from content (some models output thinking that
+ * shouldn't be shown). Either delimiter pair is removed, so a reply is read
+ * the same whatever template produced it.
  */
 export function stripThinkTags(content: string): string {
 	return (
 		content
-			// Strip complete  blocks
-			.replace(/<think>[\s\S]*?<\/think>/gi, '')
-			// Strip orphaned/incomplete think tags
-			.replace(/<think>[\s\S]*$/gi, '')
-			.replace(/<\/think>/gi, '')
+			// Complete blocks, whichever pair the template used.
+			.replace(
+				new RegExp(`(?:${THINK_OPEN})[\\s\\S]*?(?:${THINK_CLOSE})`, 'gi'),
+				'',
+			)
+			// An unclosed block runs to the end: unfinished reasoning must not
+			// be shown as an answer.
+			.replace(new RegExp(`(?:${THINK_OPEN})[\\s\\S]*$`, 'gi'), '')
+			// A closer with no opener still needs to go, or half a block shows.
+			.replace(new RegExp(THINK_CLOSE, 'gi'), '')
 	);
 }
 

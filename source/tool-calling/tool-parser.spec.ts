@@ -1,5 +1,5 @@
 import test from 'ava';
-import {parseToolCalls} from './tool-parser';
+import {parseToolCalls, stripThinkTags} from './tool-parser';
 
 console.log(`\ntool-parser.spec.ts`);
 
@@ -626,6 +626,35 @@ I'm still thinking about this...`;
 		// The incomplete thinking content should be removed
 		t.notRegex(result.cleanedContent, /still thinking/);
 	}
+});
+
+// Qwen3's chat template uses ` thinking` … `<｜end▁of▁thinking｜>` (U+FF5C
+// fullwidth bars), not the <think> pair. A reply using it used to pass through
+// untouched, so the reasoning was shown as the answer (#2617).
+test('stripThinkTags: strips the  thinking block Qwen3 emits', t => {
+	const content =
+		' thinkingI should check the flag first.<｜end▁of▁thinking｜>\n\nIt is a flag.';
+
+	t.is(stripThinkTags(content), '\n\nIt is a flag.');
+});
+
+test('stripThinkTags: strips an unclosed  thinking block', t => {
+	// A reply cut off mid-thought must not show the reasoning.
+	t.is(stripThinkTags('Here.\n\n thinkingstill deciding'), 'Here.\n\n');
+});
+
+test('stripThinkTags: strips a  thinking closer with no opener', t => {
+	t.is(stripThinkTags('Half a block<｜end▁of▁thinking｜>The answer.'), 'Half a blockThe answer.');
+});
+
+test('stripThinkTags: still strips the <think> pair it always handled', t => {
+	// The Qwen3 support is additive; the original delimiters keep working.
+	t.is(stripThinkTags('<think>reasoning</think>Answer.'), 'Answer.');
+});
+
+test('stripThinkTags: leaves ordinary text that mentions thinking alone', t => {
+	const text = 'Thinking about it, this is fine.';
+	t.is(stripThinkTags(text), text);
 });
 
 test('parseToolCalls: handles think tags with tool calls', t => {
