@@ -8,6 +8,7 @@ import {matchGlob, toPosixPath} from '@/events/event-router';
 import {runPluginHooks} from '@/plugins/host';
 import {getActiveSessionContext} from '@/services/session-context';
 import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
+import {fileMutationPaths} from '@/tools/file-ops/file-mutating-tools';
 import {truncateToolResult} from '@/tools/runtime/truncate-tool-result';
 import type {HookDefinition, HookEvent} from '@/types/config';
 import type {ToolCall} from '@/types/core';
@@ -291,9 +292,9 @@ function hookLabel(hook: HookDefinition): string {
  * Whether a hook is in scope for the moment that fired.
  *
  * A tool-scoped hook with no `matchTools` applies to every tool; otherwise the
- * tool name must be listed. `matchPaths` then narrows by the file the tool
- * acted on. Non-tool events have neither a tool nor a file, so both filters are
- * ignored there — matching how `matchTools` has always behaved.
+ * tool name must be listed. `matchPaths` then narrows by the tool's relevant
+ * file paths. Non-tool events have neither a tool nor a file, so both filters
+ * are ignored there — matching how `matchTools` has always behaved.
  *
  * The asymmetry between the two is deliberate: a missing `matchTools` widens
  * to every tool, but a `matchPaths` that cannot be evaluated *excludes*. A hook
@@ -308,12 +309,22 @@ function appliesTo(hook: HookDefinition, context: HookContext): boolean {
 	}
 
 	// Non-tool event: no file exists to match, so path scoping does not apply.
-	if (!hook.matchPaths || !toolName) return true;
+	const {matchPaths} = hook;
+	if (!matchPaths || !toolName) return true;
 
 	const filePath = getToolFileArg(context.toolArgs);
-	if (!filePath) return false;
+	const paths = filePath ? [filePath] : [];
+	// Keep source matching for existing copy hooks; the mutation helper also
+	// supplies the destination that a path-scoped veto must see.
+	if (
+		toolName === 'file_op' &&
+		(context.toolArgs?.operation === 'copy' ||
+			context.toolArgs?.operation === 'move')
+	) {
+		paths.push(...fileMutationPaths(toolName, context.toolArgs));
+	}
 
-	return matchesAnyPath(hook.matchPaths, filePath);
+	return paths.some(path => matchesAnyPath(matchPaths, path));
 }
 
 /**
@@ -469,6 +480,7 @@ function buildEnv(
 		'NANOCODER_TOOL_NAME',
 		'NANOCODER_TOOL_ARGS',
 		'NANOCODER_FILE',
+		'NANOCODER_DESTINATION',
 		'NANOCODER_COMMAND',
 		'NANOCODER_TOOL_RESULT',
 		'NANOCODER_PROMPT',
@@ -497,6 +509,18 @@ function buildEnv(
 			contextTruncated =
 				contextTruncated || filePath.length > MAX_HOOK_ENV_VALUE_CHARS;
 			env.NANOCODER_FILE = truncateHookEnvValue(filePath);
+		}
+		const destination = context.toolArgs.destination;
+		if (
+			context.toolName === 'file_op' &&
+			(context.toolArgs.operation === 'copy' ||
+				context.toolArgs.operation === 'move') &&
+			typeof destination === 'string' &&
+			destination !== ''
+		) {
+			contextTruncated =
+				contextTruncated || destination.length > MAX_HOOK_ENV_VALUE_CHARS;
+			env.NANOCODER_DESTINATION = truncateHookEnvValue(destination);
 		}
 		const command = context.toolArgs.command;
 		if (typeof command === 'string') {
@@ -662,6 +686,7 @@ function makeHookCapture(): {
 const CMD_PATH_VARIABLES: ReadonlySet<string> = new Set([
 	'FILE',
 	'NANOCODER_FILE',
+	'NANOCODER_DESTINATION',
 	'NANOCODER_CWD',
 	'NANOCODER_SESSION_CWD',
 ]);
