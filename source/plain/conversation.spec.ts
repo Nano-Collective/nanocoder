@@ -1,4 +1,4 @@
-import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from "node:fs";
+import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join, resolve} from "node:path";
 import test from "ava";
@@ -356,6 +356,65 @@ test("returns tool-approval-required when a tool needs approval and mode is not 
 	}
 });
 
+
+// Approval can depend on what's on disk (a file_op move onto an existing
+// destination), so an earlier call in the same batch can change it.
+test("re-checks approval before each call so an earlier call in the batch can't hide an overwrite", async (t) => {
+	const existing = new Set<string>();
+	const moveTo = (id: string, destination: string): ToolCall => ({
+		id,
+		function: { name: "move_file", arguments: { destination } },
+	});
+	const client = makeFakeClient({
+		responses: [
+			{
+				choices: [
+					{
+						message: {
+							role: "assistant",
+							content: "",
+							tool_calls: [moveTo("call-1", "c.txt"), moveTo("call-2", "c.txt")],
+						},
+					},
+				],
+			},
+			{
+				choices: [{ message: { role: "assistant", content: "done" } }],
+			},
+		],
+	});
+	const toolManager = makeFakeToolManager({
+		knownTools: new Set(["move_file"]),
+		needsApprovalByName: {
+			move_file: args =>
+				existing.has((args as { destination: string }).destination),
+		},
+	});
+	const moved: string[] = [];
+	setToolRegistryGetter(() => ({
+		move_file: (async (args: { destination: string }) => {
+			moved.push(args.destination);
+			existing.add(args.destination);
+			return "moved";
+		}) as ToolHandler,
+	}));
+
+	const outcome = await runPlainConversation({
+		client,
+		toolManager,
+		systemMessage: SYSTEM,
+		initialMessages: [USER],
+		developmentMode: "auto-accept",
+		nonInteractiveAlwaysAllow: [],
+		abortSignal: new AbortController().signal,
+	});
+
+	t.is(outcome.kind, TOOL_APPROVAL_REQUIRED_KIND);
+	t.deepEqual(moved, ["c.txt"]);
+	if (outcome.kind === TOOL_APPROVAL_REQUIRED_KIND) {
+		t.deepEqual(outcome.toolNames, ["move_file"]);
+	}
+});
 // Mirrors the real policies: file edits are waived in auto-accept, bash is not.
 const waivedInAutoAccept: ToolApprovalPolicy = (_args, mode) =>
 	mode !== "auto-accept";
@@ -3207,3 +3266,277 @@ test('architect stops before external mutations even when always allowed', async
 	t.is(outcome.toolCalls.length, 0);
 	if (outcome.kind === TOOL_APPROVAL_REQUIRED_KIND) t.deepEqual(outcome.toolNames, ['write_file']);
 });
+
+// --- turn-end lifecycle hook ---
+
+test.serial("a passing turn-end hook sees the files the prompt changed", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "nanocoder-plain-turn-end-"));
+	const outFile = join(dir, "hook-output.txt");
+	const previousHooks = getAppConfig().hooks;
+	const previousOut = process.env.NANOCODER_TEST_HOOK_OUT;
+	process.env.NANOCODER_TEST_HOOK_OUT = outFile;
+	getAppConfig().hooks = {
+		"turn-end": [
+			{
+				command: `node -e "require('node:fs').writeFileSync(process.env.NANOCODER_TEST_HOOK_OUT, process.env.NANOCODER_FILES_CHANGED_JSON)"`,
+			},
+		],
+	};
+
+	try {
+		const calls: RecordedCall[] = [];
+		const client = makeRecordingClient(
+			[
+				{
+					choices: [
+						{
+							message: {
+								role: "assistant",
+								content: "",
+								tool_calls: [
+									{
+										id: "write-1",
+										function: {
+											name: "write_file",
+											arguments: { file_path: "src/a.ts", content: "x" },
+										},
+									},
+								],
+							},
+						},
+					],
+				},
+				{ choices: [{ message: { role: "assistant", content: "done" } }] },
+			],
+			calls,
+		);
+		const toolManager = makeFakeToolManager({
+			knownTools: new Set(["write_file"]),
+			needsApprovalByName: { write_file: false },
+		});
+		setToolRegistryGetter(() => ({
+			write_file: (async () => "written") as ToolHandler,
+		}));
+
+		const outcome = await runPlainConversation({
+			client,
+			toolManager,
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "auto-accept",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+		});
+
+		t.is(outcome.kind, "success");
+		t.is(calls.length, 2, "a passing hook must not spend an extra turn");
+		t.deepEqual(JSON.parse(readFileSync(outFile, "utf8")), ["src/a.ts"]);
+	} finally {
+		getAppConfig().hooks = previousHooks;
+		if (previousOut === undefined) {
+			delete process.env.NANOCODER_TEST_HOOK_OUT;
+		} else {
+			process.env.NANOCODER_TEST_HOOK_OUT = previousOut;
+		}
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test.serial("a failing turn-end hook is handed back to the model and capped", async (t) => {
+	const previousHooks = getAppConfig().hooks;
+	getAppConfig().hooks = {
+		"turn-end": [
+			{
+				name: "tests",
+				command: `node -e "console.log('2 tests failed');process.exit(1)"`,
+			},
+		],
+	};
+
+	try {
+		const calls: RecordedCall[] = [];
+		const client = makeRecordingClient(
+			[
+				{ choices: [{ message: { role: "assistant", content: "first" } }] },
+				{ choices: [{ message: { role: "assistant", content: "second" } }] },
+			],
+			calls,
+		);
+		const toolManager = makeFakeToolManager();
+
+		await withRetryLimit("maxMalformedRetries", 1, async () => {
+			const outcome = await runPlainConversation({
+				client,
+				toolManager,
+				systemMessage: SYSTEM,
+				initialMessages: [USER],
+				developmentMode: "auto-accept",
+				nonInteractiveAlwaysAllow: [],
+				abortSignal: new AbortController().signal,
+			});
+
+			t.is(outcome.kind, "error");
+			if (outcome.kind === "error") {
+				t.regex(outcome.message, /turn-end hook failed 2 times/);
+			}
+			t.is(calls.length, 2, "one continuation, then the retry cap");
+
+			const feedback = calls[1].messages.find(
+				(message) =>
+					message.role === "user" &&
+					String(message.content).includes('<hook-output event="turn-end"'),
+			);
+			t.truthy(feedback, "the failure should reach the model");
+			t.true(String(feedback?.content).includes("2 tests failed"));
+		});
+	} finally {
+		getAppConfig().hooks = previousHooks;
+	}
+});
+
+test.serial("aborting a turn-end hook starts no continuation", async (t) => {
+	const previousHooks = getAppConfig().hooks;
+	getAppConfig().hooks = {
+		"turn-end": [{ command: `node -e "setTimeout(() => {}, 10000)"` }],
+	};
+
+	try {
+		const calls: RecordedCall[] = [];
+		const client = makeRecordingClient(
+			[{ choices: [{ message: { role: "assistant", content: "done" } }] }],
+			calls,
+		);
+		const controller = new AbortController();
+		const abortTimer = setTimeout(() => controller.abort(), 50);
+		const started = Date.now();
+		try {
+			const outcome = await runPlainConversation({
+				client,
+				toolManager: makeFakeToolManager(),
+				systemMessage: SYSTEM,
+				initialMessages: [USER],
+				developmentMode: "auto-accept",
+				nonInteractiveAlwaysAllow: [],
+				abortSignal: controller.signal,
+			});
+			t.true(Date.now() - started < 3_000, "Escape must not wait out the hook");
+			t.is(outcome.kind, "success");
+			t.is(calls.length, 1, "a cancelled turn must not get another model round");
+		} finally {
+			clearTimeout(abortTimer);
+		}
+	} finally {
+		getAppConfig().hooks = previousHooks;
+	}
+});
+
+test.serial("turn-end waits for JSON schema validation", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "nanocoder-plain-schema-hook-"));
+	const outFile = join(dir, "hook-runs.txt");
+	const previousHooks = getAppConfig().hooks;
+	const previousOut = process.env.NANOCODER_TEST_HOOK_OUT;
+	process.env.NANOCODER_TEST_HOOK_OUT = outFile;
+	getAppConfig().hooks = {
+		"turn-end": [
+			{
+				command: `node -e "require('node:fs').appendFileSync(process.env.NANOCODER_TEST_HOOK_OUT, 'x')"`,
+			},
+		],
+	};
+
+	try {
+		const calls: RecordedCall[] = [];
+		const client = makeRecordingClient(
+			[
+				{
+					choices: [
+						{ message: { role: "assistant", content: '{"verdict":"pass"}' } },
+					],
+				},
+				{
+					choices: [
+						{
+							message: {
+								role: "assistant",
+								content: '{"verdict":"pass","issues":[]}',
+							},
+						},
+					],
+				},
+			],
+			calls,
+		);
+
+		const outcome = await runPlainConversation({
+			client,
+			toolManager: makeFakeToolManager(),
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "auto-accept",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+			jsonSchema: reviewSchema,
+		});
+
+		t.is(outcome.kind, "success");
+		t.is(calls.length, 2, "the invalid answer is retried before turn-end");
+		t.is(
+			readFileSync(outFile, "utf8"),
+			"x",
+			"only the validated answer reaches turn-end",
+		);
+	} finally {
+		getAppConfig().hooks = previousHooks;
+		if (previousOut === undefined) {
+			delete process.env.NANOCODER_TEST_HOOK_OUT;
+		} else {
+			process.env.NANOCODER_TEST_HOOK_OUT = previousOut;
+		}
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test.serial(
+	"a final-turn turn-end failure reports the hook error instead of continuing",
+	async (t) => {
+		const previousHooks = getAppConfig().hooks;
+		const previousHeadless = getAppConfig().headless;
+		getAppConfig().headless = { maxTurns: 1 };
+		getAppConfig().hooks = {
+			"turn-end": [
+				{
+					name: "tests",
+					command: `node -e "console.log('2 tests failed');process.exit(1)"`,
+				},
+			],
+		};
+
+		try {
+			const calls: RecordedCall[] = [];
+			const client = makeRecordingClient(
+				[{ choices: [{ message: { role: "assistant", content: "done" } }] }],
+				calls,
+			);
+
+			const outcome = await runPlainConversation({
+				client,
+				toolManager: makeFakeToolManager(),
+				systemMessage: SYSTEM,
+				initialMessages: [USER],
+				developmentMode: "auto-accept",
+				nonInteractiveAlwaysAllow: [],
+				abortSignal: new AbortController().signal,
+			});
+
+			t.is(outcome.kind, "error");
+			if (outcome.kind === "error") {
+				t.regex(outcome.message, /turn-end hook failed 1 time/);
+				t.notRegex(outcome.message, /exceeded .* turns/);
+			}
+			t.is(calls.length, 1, "the final turn must not start a continuation");
+		} finally {
+			getAppConfig().hooks = previousHooks;
+			getAppConfig().headless = previousHeadless;
+		}
+	},
+);

@@ -26,6 +26,7 @@ import {
 	getRetryLimits,
 } from '@/config/index';
 import {getNestedAgentsMdSection} from '@/conversation/agents-md';
+import {modeTurnContext} from '@/conversation/prompt-builder';
 import {partitionUnknownToolCalls} from '@/hooks/chat-handler/utils/tool-filters';
 import {processToolUse} from '@/message-handler';
 import {
@@ -404,9 +405,19 @@ async function runTurn(
 					session.developmentMode,
 					disabledTools,
 				);
+				// Under `nanocoder.promptLanes` the schemas are the same in
+				// every mode, so a session/set_mode mid-session no longer
+				// rewrites them and costs the prefill (#1574). `availableNames`
+				// still carries the mode, and the per-call check below re-reads
+				// it live, so a masked tool is refused rather than run.
+				const offeredNames =
+					getAppConfig().promptLanes === true
+						? toolManager.getOfferedToolNames(undefined, disabledTools)
+						: availableNames;
 				return {
-					tools: toolManager.getFilteredTools(availableNames),
+					tools: toolManager.getFilteredTools(offeredNames),
 					availableNames,
+					offeredNames,
 					modeOverrides: {
 						nonInteractiveMode: true,
 						nonInteractiveAlwaysAllow,
@@ -456,6 +467,19 @@ async function runTurn(
 			partitionToolCalls: toolCalls =>
 				partitionUnknownToolCalls(toolCalls, toolManager),
 			compactOptions: () => ({aggressiveCompact: session.aggressiveCompact}),
+			// See the TUI adapter: compaction takes the mode block with it, and
+			// the turn has to keep being told which mode it is in (#1574).
+			postCompactionContext: () =>
+				modeTurnContext(
+					session.developmentMode,
+					undefined,
+					toolManager.getAvailableToolNames(
+						undefined,
+						session.developmentMode,
+						session.effectiveDisabledTools(),
+					),
+					session.model,
+				),
 			onFinalAnswer: async ({content, finalTurn, turn, prepared}) => {
 				if (
 					session.developmentMode === 'plan' &&

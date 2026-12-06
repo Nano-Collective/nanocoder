@@ -225,6 +225,22 @@ function agentsMdBlock(file: AgentsMdFile): string {
 }
 
 /**
+ * Build the stable (config-dir + project-root) AGENTS.md section. Nested files
+ * are excluded; they belong in turn context. Returns an empty string when there
+ * is nothing to add.
+ */
+export function getStableAgentsMdSection(): string {
+	const blocks: string[] = [];
+	for (const filePath of getAgentsMdPaths(false)) {
+		const file = readAgentsMdFile(filePath);
+		if (!file) continue;
+		blocks.push(agentsMdBlock(file));
+	}
+	if (blocks.length === 0) return '';
+	return `\n\n${AGENTS_MD_HEADER}\n\n${blocks.join('\n\n')}`;
+}
+
+/**
  * Append the stable layers of AGENTS.md to a system prompt. Idempotent: a file
  * whose marker is already present is skipped. Nested files are deliberately
  * excluded here. They are injected at request time, where they cannot break

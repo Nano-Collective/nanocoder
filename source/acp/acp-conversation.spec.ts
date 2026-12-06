@@ -14,6 +14,7 @@ import test from 'ava';
 import type {AgentSideConnection} from '@agentclientprotocol/sdk';
 import {AcpSession} from '@/acp/acp-session';
 import {runAcpConversation} from '@/acp/acp-conversation';
+import {clearAppConfig, reloadAppConfig} from '@/config/index';
 import {settleUnansweredToolCalls} from '@/conversation/settle-tool-calls';
 import {MCPClient} from '@/mcp/mcp-client';
 import {
@@ -3592,6 +3593,23 @@ test.serial('runAcpConversation - concurrent sessions keep their own working dir
 // mode while the model is "answering", which is after that request's tool list
 // was built and before its calls are approved - the window the bug lived in.
 
+/** Read `nanocoder.*` from `dir` for the duration of one test. */
+const useProjectConfig = (
+	t: any,
+	dir: string,
+	nanocoder: Record<string, unknown>,
+) => {
+	const previous = process.env.NANOCODER_CONFIG_DIR;
+	writeFileSync(join(dir, 'agents.config.json'), JSON.stringify({nanocoder}));
+	process.env.NANOCODER_CONFIG_DIR = dir;
+	reloadAppConfig();
+	t.teardown(() => {
+		if (previous === undefined) delete process.env.NANOCODER_CONFIG_DIR;
+		else process.env.NANOCODER_CONFIG_DIR = previous;
+		clearAppConfig();
+	});
+};
+
 const runModeSwitchTurn = async (
 	t: any,
 	devMode: DevelopmentMode,
@@ -3599,8 +3617,12 @@ const runModeSwitchTurn = async (
 	answer: 'allow' | 'deny' = 'deny',
 	onUpdate?: (update: any, session: AcpSession) => void,
 	alwaysAllow: string[] = [],
+	// `nanocoder.promptLanes`: the request then offers the same tools in every
+	// mode, so a set_mode mid-turn no longer rewrites the schema array (#1574).
+	promptLanes = false,
 ) => {
 	const cwd = createCwdProject(t, 'MODE');
+	if (promptLanes) useProjectConfig(t, cwd, {promptLanes: true});
 	const permissionRequests: any[] = [];
 	const offered: string[][] = [];
 	let session: AcpSession;
@@ -3619,6 +3641,8 @@ const runModeSwitchTurn = async (
 		...createMockToolManager(),
 		getAvailableToolNames: (_tune: unknown, mode: DevelopmentMode) =>
 			mode === 'plan' ? ['read_file'] : ['read_file', 'write_file'],
+		// Mode-independent, as the real one is.
+		getOfferedToolNames: () => ['read_file', 'write_file'],
 		// What each model request is actually offered.
 		getFilteredTools: (names: string[]) => {
 			offered.push(names);
@@ -3696,6 +3720,33 @@ test.serial('runAcpConversation - the next model request offers the tools of the
 	]);
 
 	t.deepEqual(offered.slice(0, 2), [['read_file', 'write_file'], ['read_file']]);
+});
+
+test.serial('runAcpConversation - promptLanes keeps the offered tools the same across a set_mode', async t => {
+	const {offered, session} = await runModeSwitchTurn(
+		t,
+		'yolo',
+		[
+			{
+				toolCalls: [
+					createMockToolCall('read_file', {path: 'marker.txt'}, 'call-1'),
+				],
+				switchTo: 'plan',
+			},
+		],
+		'deny',
+		undefined,
+		[],
+		true,
+	);
+
+	// Two requests, one schema array: the switch costs the cached prefix
+	// nothing. The mode itself still changed, and still governs every call.
+	t.deepEqual(offered.slice(0, 2), [
+		['read_file', 'write_file'],
+		['read_file', 'write_file'],
+	]);
+	t.is(session.developmentMode, 'plan');
 });
 
 test.serial('runAcpConversation - a call the model already returned is refused once the mode no longer offers it', async t => {

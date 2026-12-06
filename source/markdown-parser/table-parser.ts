@@ -66,17 +66,42 @@ export function parseMarkdownTable(
 	const isSeparator = separatorRow?.every(cell => /^:?-+:?$/.test(cell));
 	if (!isSeparator || rows.length < 3) return tableText;
 
-	// Helper to clean cell content - remove all markdown and HTML
+	// Only strip real HTML tags (not TypeScript generics like Promise<Config>, Foo<A>, or comparisons like a < b > c)
+	const multiLetterHtmlTagRegex =
+		/<\/?(?:br|em|strong|code|kbd|sub|sup|span|div|del|ins|mark|small|pre|tt|var|samp)(?:\s[^>]*)?\/?>/gi;
+	const singleLetterHtmlTagRegex = /<\/?(?:b|i|a|p|u|s)(?:\s[^>]*)?\/?>/g;
+
+	// Helper to clean cell content - preserve inline code spans verbatim, strip HTML/markdown outside them
 	const cleanCell = (text: string): string => {
-		let result = text;
-		// Treat escaped table pipes as literal pipes in the rendered cell.
-		result = result.replace(/\\\|/g, '|');
-		// Remove inline code backticks (extract the content)
-		result = result.replace(/`([^`]+)`/g, '$1');
-		// Remove HTML tags
-		result = result.replace(/<[^>]+>/g, '');
-		// Strip markdown formatting (bold, italic, links)
+		// Treat escaped table pipes as literal pipes in the rendered cell (including inside code spans per GFM).
+		const unescaped = text.replace(/\\\|/g, '|');
+
+		let ns = 0;
+		let codePrefix = `__NANOCODER_TBL_CODE_${ns}_`;
+		while (unescaped.includes(codePrefix)) {
+			ns++;
+			codePrefix = `__NANOCODER_TBL_CODE_${ns}_`;
+		}
+
+		const codeSpans: string[] = [];
+		const withPlaceholders = unescaped.replace(
+			/`([^`]+)`/g,
+			(_match, code: string) => {
+				const idx = codeSpans.length;
+				codeSpans.push(code);
+				return `${codePrefix}${idx}__`;
+			},
+		);
+
+		let result = withPlaceholders
+			.replace(multiLetterHtmlTagRegex, '')
+			.replace(singleLetterHtmlTagRegex, '');
 		result = stripMarkdown(result);
+		const placeholderRegex = new RegExp(`${codePrefix}(\\d+)__`, 'g');
+		result = result.replace(
+			placeholderRegex,
+			(_match, idx: string) => codeSpans[Number(idx)] ?? '',
+		);
 		return result.trim();
 	};
 

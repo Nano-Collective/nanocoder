@@ -83,6 +83,7 @@ import {
 import {resolveTune} from '@/config/tune';
 import {
 	buildSystemPrompt,
+	modeTurnContext,
 	setLastBuiltPrompt,
 	shouldIncludeAgentsMd,
 } from '@/conversation/prompt-builder';
@@ -523,6 +524,10 @@ export class AcpAgent implements Agent {
 				);
 			}
 			contextualUserText = appendTurnContext(contextualUserText, [
+				// Under `promptLanes` the mode's guidance rides here rather than
+				// in the system prompt, so session/set_mode adds to the cached
+				// prefix instead of rewriting it (#1574). Empty without the flag.
+				this.modeContextForSession(session),
 				formatWorkingDirectoriesContext(),
 				projectContext.content,
 			]);
@@ -1780,6 +1785,33 @@ export class AcpAgent implements Agent {
 		];
 	}
 
+	/**
+	 * The mode block for this session's next turn, to carry at the end of the
+	 * user's message. Empty unless `promptLanes` is on, in which case the
+	 * system prompt is mode-neutral and this is where the mode lives (#1574).
+	 *
+	 * Callers are already inside the session's context, so the flag and the
+	 * tune come from the session's own project config.
+	 */
+	private modeContextForSession(session: AcpSession): string {
+		const tune = resolveTune(
+			getAppConfig(),
+			this.clientFor(session).getProviderConfig(),
+			loadPreferences(),
+		);
+		return modeTurnContext(
+			session.developmentMode,
+			tune,
+			this.toolManagerFor(session.sessionId).getAvailableToolNames(
+				tune,
+				session.developmentMode,
+				session.effectiveDisabledTools(),
+				session.model,
+			),
+			session.model,
+		);
+	}
+
 	private buildSystemPromptForSession(session: AcpSession): void {
 		const toolManager = this.toolManagerFor(session.sessionId);
 		const {provider, model} = session;
@@ -1799,14 +1831,24 @@ export class AcpAgent implements Agent {
 		const fallbackToolFormat: 'xml' | 'json' =
 			tuneToolMode === 'json' ? 'json' : 'xml';
 
-		const availableNames = toolManager.getAvailableToolNames(
-			tune,
-			session.developmentMode,
-			session.effectiveDisabledTools(),
-			model,
-		);
 		// Inside the session's scope, so the working directory the prompt reports
-		// and the AGENTS.md it appends come from the session's `cwd`.
+		// and the AGENTS.md it appends come from the session's `cwd`. Which also
+		// means `promptLanes` has to be read in there: the flag comes from the
+		// session's own project config, not the launch folder's.
+		const availableNames = runInSessionContext(session.context, () =>
+			getAppConfig().promptLanes === true
+				? toolManager.getOfferedToolNames(
+						tune,
+						session.effectiveDisabledTools(),
+						model,
+					)
+				: toolManager.getAvailableToolNames(
+						tune,
+						session.developmentMode,
+						session.effectiveDisabledTools(),
+						model,
+					),
+		);
 		const basePrompt = runInSessionContext(session.context, () =>
 			buildSystemPrompt(
 				session.developmentMode,
