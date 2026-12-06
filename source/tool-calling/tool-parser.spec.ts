@@ -1,5 +1,5 @@
 import test from 'ava';
-import {parseToolCalls} from './tool-parser';
+import {parseToolCalls, stripThinkTags} from './tool-parser';
 
 console.log(`\ntool-parser.spec.ts`);
 
@@ -1268,4 +1268,26 @@ test('parseToolCalls: without tool names, broken calls are handled as before', t
 	if (mismatched.success) {
 		t.deepEqual(mismatched.toolCalls[0].function.arguments, {});
 	}
+});
+
+// stripThinkTags tests
+
+test('stripThinkTags: removes a complete <think> block', t => {
+	t.is(stripThinkTags('<think>reasoning' + '</think>' + 'answer'), 'answer');
+});
+
+test('stripThinkTags: removes a complete Qwen3 block closed by <｜end▁of▁thinking｜>', t => {
+	t.is(stripThinkTags('<think>reasoning' + '<｜end▁of▁thinking｜>' + 'answer'), 'answer');
+});
+
+test('stripThinkTags: removes an unfinished Qwen3 block to the end', t => {
+	t.is(stripThinkTags('intro ' + '<think>reasoning that never closes'), 'intro ');
+});
+
+test('stripThinkTags: leaves a bare Qwen3 closer out of the answer', t => {
+	t.is(stripThinkTags('answer' + '<｜end▁of▁thinking｜>'), 'answer');
+});
+
+test('stripThinkTags: leaves text without think tags alone', t => {
+	t.is(stripThinkTags('plain answer'), 'plain answer');
 });
