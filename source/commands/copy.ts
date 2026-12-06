@@ -31,12 +31,18 @@ function findLastAssistantContent(messages: Message[]): string | undefined {
  */
 function extractCodeBlocks(markdown: string): string[] {
 	const blocks: string[] = [];
+	// The docs say this mirrors `source/markdown-parser/index.ts`, and the two
+	// have to agree or `/copy code <n>` counts a different set of blocks than
+	// the reader sees. Same shape as the parser's: either fence character, a
+	// run of three or more, closed by a run of at least the same character and
+	// length, and a free-form info string (`json title="a.json"`,
+	// `python:main.py`) instead of a bare language word.
 	const pattern =
-		/^([ \t]*)```[a-zA-Z0-9\-+#]*[ \t]*\r?\n([\s\S]*?)^\1```[ \t]*$/gm;
+		/^([ \t]*)(`{3,}|~{3,})[^\r\n]*\r?\n([\s\S]*?)^\1\2`{0,}[ \t]*$/gm;
 	let match: RegExpExecArray | null;
 	while ((match = pattern.exec(markdown)) !== null) {
 		const indent = match[1] ?? '';
-		let code = match[2] ?? '';
+		let code = match[3] ?? '';
 		if (indent) {
 			code = code
 				.split('\n')

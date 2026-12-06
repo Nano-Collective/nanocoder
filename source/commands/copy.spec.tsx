@@ -167,6 +167,29 @@ test('copyCommand code copies the last block when multiple exist', async t => {
 	t.true(output.includes('2 lines'));
 });
 
+// The fence forms a model actually emits. Only the first was recognised
+// before, so a reply written with `~~~`, an info string, or a `lang:file`
+// info string copied nothing at all.
+for (const [name, block, expected] of [
+	['a tilde fence', '~~~bash\nnpm install foo\n~~~', 'npm install foo'],
+	[
+		'an info string with a title',
+		'```json title="config.json"\n{"a":1}\n```',
+		'{"a":1}',
+	],
+	['a colon info string', '```python:main.py\nx = 1\n```', 'x = 1'],
+	['a plain fence', '```\nplain\n```', 'plain'],
+] as const) {
+	test(`copyCommand code copies a block written with ${name}`, async t => {
+		const messages: Message[] = [
+			{role: 'assistant', content: `Here:\n\n${block}\n\nDone.`},
+		];
+
+		await copyCommand.handler(['code'], messages, testMetadata);
+		t.is(lastWritten, expected);
+	});
+}
+
 test('copyCommand CODE works case-insensitively', async t => {
 	const messages: Message[] = [
 		{role: 'assistant', content: '```js\nconst x = 1;\n```'},
