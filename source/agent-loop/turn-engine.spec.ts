@@ -1,3 +1,9 @@
+import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {clearAppConfig, reloadAppConfig} from '@/config/index';
+import {setAutoCompactEnabled, setAutoCompactThreshold} from '@/conversation/compaction/auto-compact';
+import {resetSessionContextLimit, setSessionContextLimit} from '@/models/index';
 import test from 'ava';
 import {getRetryLimits} from '@/config/index';
 import {partitionUnknownToolCalls} from '@/hooks/chat-handler/utils/tool-filters';
@@ -911,3 +917,80 @@ test('autoCompact false skips auto-compaction and finalTurnInstruction overrides
 	);
 });
 
+
+test('postCompactionContext is restated into history when a compaction ran (#1574)', async t => {
+	// Under `nanocoder.promptLanes` the mode and its guidance travel in the
+	// turn-context lane, and compaction strips that lane. Without this hook the
+	// rest of the turn runs with the write tools offered and nothing left
+	// saying they are refused.
+	const configDir = mkdtempSync(join(tmpdir(), 'nanocoder-engine-compact-'));
+	writeFileSync(
+		join(configDir, 'agents.config.json'),
+		JSON.stringify({nanocoder: {autoCompact: {enabled: true, threshold: 50}}}),
+	);
+	const previousConfigDir = process.env.NANOCODER_CONFIG_DIR;
+	process.env.NANOCODER_CONFIG_DIR = configDir;
+	reloadAppConfig();
+	t.teardown(() => {
+		if (previousConfigDir === undefined) {
+			delete process.env.NANOCODER_CONFIG_DIR;
+		} else {
+			process.env.NANOCODER_CONFIG_DIR = previousConfigDir;
+		}
+		clearAppConfig();
+		resetSessionContextLimit();
+		setAutoCompactEnabled(null);
+		setAutoCompactThreshold(null);
+		rmSync(configDir, {recursive: true, force: true});
+	});
+	// A context small enough that the padded history below is over threshold.
+	setSessionContextLimit(900);
+	setAutoCompactEnabled(true);
+	setAutoCompactThreshold(50);
+
+	const MODE_BLOCK = '## CURRENT MODE: plan\n\nTASK APPROACH — PLANNING MODE';
+	let hookCalls = 0;
+	const padding = 'earlier work '.repeat(200);
+	// Held here, not read back through `setup`: overriding `history` replaces
+	// the adapter's store, while setup's own getter still reports its default.
+	let rows: Message[] = [
+		{role: 'user', content: `audit the repo. ${padding}`},
+		{role: 'assistant', content: padding},
+		{role: 'tool', content: padding} as Message,
+	];
+	const {run, requests} = setup(
+		[call('c1'), text('done')],
+		{
+			history: {
+				get: () => rows,
+				set: next => {
+					rows = next;
+				},
+			},
+			// The harness client reports no provider, and createTokenizer needs one
+			// or performAutoCompact bails before it ever measures anything.
+			compactOptions: () => ({provider: 'openai', model: 'fake-model'}),
+			postCompactionContext: () => {
+				hookCalls++;
+				return MODE_BLOCK;
+			},
+		},
+		{maxTurns: 3, policy: {capHistory: false}},
+	);
+
+	await run();
+
+	t.true(hookCalls > 0, 'the engine asked the adapter for the mode');
+	const finalHistory = rows.map(m => m.content).join('\n');
+	t.true(
+		finalHistory.includes('CURRENT MODE: plan'),
+		'the mode is back in history after the compaction',
+	);
+	// And it reached the model, not just the local copy.
+	t.true(
+		requests.some(request =>
+			request.some(m => (m.content ?? '').includes('CURRENT MODE: plan')),
+		),
+		'the restated mode was sent on a later request',
+	);
+});

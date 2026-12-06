@@ -256,8 +256,11 @@ export interface VerifyConfig {
  * Points in the agent lifecycle a user-defined shell command can be attached
  * to. `pre-tool-use` and `user-prompt-submit` are the vetoing points: a
  * non-zero exit denies the tool call (or the prompt) and its stdout is handed
- * back to the model as the reason. The rest are observe-only — a non-zero exit
- * there is logged, and the remaining hooks still run.
+ * back to the model as the reason. `turn-end` is not a veto, but a non-zero
+ * exit hands the hook output back to the model as a new user turn so it can
+ * address the failure; the loop caps how many times that can happen. The rest
+ * are observe-only — a non-zero exit there is logged, and the remaining hooks
+ * still run.
  */
 export const HOOK_EVENTS = [
 	'session-start',
@@ -266,6 +269,8 @@ export const HOOK_EVENTS = [
 	'pre-tool-use',
 	'post-tool-use',
 	'pre-compact',
+	'turn-end',
+	'subagent-end',
 ] as const;
 
 export type HookEvent = (typeof HOOK_EVENTS)[number];
@@ -451,6 +456,16 @@ export interface DiskNanocoderConfig {
 	autoCommit?: boolean;
 	/** Add a snapshot of the git repository (branch, upstream, status, recent commits) to the system prompt at session start. On by default; never added under the nano tool profile. */
 	gitContext?: boolean;
+	/**
+	 * Hold the system prompt and the tool schemas byte-identical for a whole
+	 * session, so a local backend keeps its KV cache (#1574). AGENTS.md, the
+	 * system information block and a `systemPrompt` file are read once per
+	 * session instead of per turn, and switching mode no longer rewrites the
+	 * prompt or the tool list — the mode travels with each message and is
+	 * enforced when a tool runs. Off by default: a masked mode offers tools it
+	 * will refuse.
+	 */
+	promptLanes?: boolean;
 	/** Negative-space mutation firewall. Off by default. */
 	firewall?: Partial<FirewallConfig>;
 	/**
@@ -638,6 +653,10 @@ export interface AppConfig {
 
 	// Git snapshot (branch, status, recent commits) in the system prompt.
 	gitContext?: boolean;
+
+	// Keep the system prompt and tool schemas byte-identical for the session,
+	// masking a mode's tools instead of removing them (#1574).
+	promptLanes?: boolean;
 
 	// Agent-loop retry limits (interactive conversation loop)
 	retries?: RetryLimitsConfig;

@@ -264,6 +264,10 @@
 					"$ref": "#/definitions/DiskProfilesConfig",
 					"description": "Named configuration profiles that bundle provider, model, mode, and section overrides."
 				},
+				"promptLanes": {
+					"description": "Hold the system prompt and the tool schemas byte-identical for a whole\nsession, so a local backend keeps its KV cache (#1574). AGENTS.md, the\nsystem information block and a `systemPrompt` file are read once per\nsession instead of per turn, and switching mode no longer rewrites the\nprompt or the tool list — the mode travels with each message and is\nenforced when a tool runs. Off by default: a masked mode offers tools it\nwill refuse.",
+					"type": "boolean"
+				},
 				"providers": {
 					"description": "AI provider configurations (all OpenAI-compatible).",
 					"items": {
@@ -459,6 +463,10 @@
 					},
 					"type": "object",
 					"additionalProperties": false
+				},
+				"promptLanes": {
+					"description": "Hold the system prompt and the tool schemas byte-identical for a whole\nsession, so a local backend keeps its KV cache (#1574). AGENTS.md, the\nsystem information block and a `systemPrompt` file are read once per\nsession instead of per turn, and switching mode no longer rewrites the\nprompt or the tool list — the mode travels with each message and is\nenforced when a tool runs. Off by default: a masked mode offers tools it\nwill refuse.",
+					"type": "boolean"
 				},
 				"provider": {
 					"description": "Active provider to use for this profile.",
@@ -904,6 +912,18 @@
 					"type": "array"
 				},
 				"session-start": {
+					"items": {
+						"$ref": "#/definitions/HookDefinition"
+					},
+					"type": "array"
+				},
+				"subagent-end": {
+					"items": {
+						"$ref": "#/definitions/HookDefinition"
+					},
+					"type": "array"
+				},
+				"turn-end": {
 					"items": {
 						"$ref": "#/definitions/HookDefinition"
 					},

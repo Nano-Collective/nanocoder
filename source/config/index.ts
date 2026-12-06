@@ -495,6 +495,23 @@ function loadGitContextConfig(cwd: string): boolean {
 	);
 }
 
+function loadPromptLanesConfig(cwd: string): boolean {
+	return (
+		loadHierarchicalConfig(cwd, 'agents.config.json', 'promptLanes', config => {
+			const value = config.nanocoder?.promptLanes;
+			if (value === true) return true;
+			if (value === false) return false;
+			if (value !== undefined) {
+				notifyWarning(
+					`nanocoder.promptLanes must be true or false (got ${JSON.stringify(value)}); treating as off`,
+				);
+				return false;
+			}
+			return null;
+		}) ?? false
+	);
+}
+
 function loadFirewallConfig(cwd: string): Partial<FirewallConfig> | undefined {
 	return (
 		loadHierarchicalConfig(cwd, 'agents.config.json', 'firewall', config => {
@@ -1092,6 +1109,8 @@ function loadAppConfig(cwd: string): AppConfig {
 
 	const gitContext = loadGitContextConfig(cwd);
 
+	const promptLanes = loadPromptLanesConfig(cwd);
+
 	const firewall = loadFirewallConfig(cwd);
 
 	const untrustedContent = loadUntrustedContentConfig(cwd);
@@ -1125,6 +1144,7 @@ function loadAppConfig(cwd: string): AppConfig {
 		sandbox,
 		autoCommit,
 		gitContext,
+		promptLanes,
 		firewall,
 		untrustedContent,
 	};

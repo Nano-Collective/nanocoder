@@ -1,7 +1,9 @@
 import {execSync} from 'node:child_process';
 import {
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	realpathSync,
 	rmSync,
 	writeFileSync,
@@ -2377,6 +2379,111 @@ test.serial('post-tool-use fires when a subagent tool throws', async t => {
 		content.includes('audited'),
 		'an audit-log hook must see the failed delegated call too',
 	);
+});
+
+test.serial('subagent-end sees the delegated run and its success', async t => {
+	const outputFile = join(SUBAGENT_HOOK_DIR, 'subagent-end-ok.txt');
+	const leave = enterSubagentHookFixture({
+		'subagent-end': [
+			{
+				command: subagentHookNode(
+					"require('node:fs').writeFileSync(process.env.NANOCODER_SUBAGENT_TEST_OUT,[process.env.NANOCODER_HOOK_EVENT,process.env.NANOCODER_SUBAGENT_NAME,process.env.NANOCODER_SUBAGENT_SUCCESS].join('|'))",
+				),
+			},
+		],
+	});
+	let result: Awaited<ReturnType<SubagentExecutor['execute']>>;
+	try {
+		process.env.NANOCODER_SUBAGENT_TEST_OUT = outputFile;
+		result = await new SubagentExecutor(
+			createMockToolManager({}),
+			createMockClient([{content: 'Done.'}]),
+		).execute({subagent_type: 'explore', description: 'Say done'});
+	} finally {
+		delete process.env.NANOCODER_SUBAGENT_TEST_OUT;
+		leave();
+	}
+
+	t.true(result.success, result.error);
+	t.is(readFileSync(outputFile, 'utf-8'), 'subagent-end|explore|true');
+});
+
+test.serial('subagent-end reports a failed delegated run', async t => {
+	const outputFile = join(SUBAGENT_HOOK_DIR, 'subagent-end-fail.txt');
+	const client = createMockClient([{content: 'Done.'}]);
+	client.chat = async () => {
+		throw new Error('provider exploded');
+	};
+
+	const leave = enterSubagentHookFixture({
+		'subagent-end': [
+			{
+				command: subagentHookNode(
+					"require('node:fs').writeFileSync(process.env.NANOCODER_SUBAGENT_TEST_OUT,[process.env.NANOCODER_SUBAGENT_NAME,process.env.NANOCODER_SUBAGENT_SUCCESS].join('|'))",
+				),
+			},
+		],
+	});
+	let result: Awaited<ReturnType<SubagentExecutor['execute']>>;
+	try {
+		process.env.NANOCODER_SUBAGENT_TEST_OUT = outputFile;
+		result = await new SubagentExecutor(
+			createMockToolManager({}),
+			client,
+		).execute({subagent_type: 'explore', description: 'Explode'});
+	} finally {
+		delete process.env.NANOCODER_SUBAGENT_TEST_OUT;
+		leave();
+	}
+
+	t.false(result.success);
+	t.regex(result.error || '', /provider exploded/);
+	t.is(readFileSync(outputFile, 'utf-8'), 'explore|false');
+});
+
+test.serial('aborting a run also cancels a slow subagent-end hook', async t => {
+	const startedFile = join(SUBAGENT_HOOK_DIR, 'subagent-end-started.txt');
+	const finishedFile = join(SUBAGENT_HOOK_DIR, 'subagent-end-finished.txt');
+	const leave = enterSubagentHookFixture({
+		'subagent-end': [
+			{
+				command: subagentHookNode(
+					"require('node:fs').writeFileSync(process.env.NANOCODER_SUBAGENT_TEST_STARTED,'started');setTimeout(()=>{require('node:fs').writeFileSync(process.env.NANOCODER_SUBAGENT_TEST_FINISHED,'finished')},10000)",
+				),
+			},
+		],
+	});
+	const controller = new AbortController();
+	let result: Awaited<ReturnType<SubagentExecutor['execute']>>;
+	try {
+		process.env.NANOCODER_SUBAGENT_TEST_STARTED = startedFile;
+		process.env.NANOCODER_SUBAGENT_TEST_FINISHED = finishedFile;
+		const run = new SubagentExecutor(
+			createMockToolManager({}),
+			createMockClient([{content: 'Done.'}]),
+		).execute({subagent_type: 'explore', description: 'Say done'}, controller.signal);
+
+		const deadline = Date.now() + 5_000;
+		while (!existsSync(startedFile) && Date.now() < deadline) {
+			await new Promise(resolve => setTimeout(resolve, 10));
+		}
+		t.true(existsSync(startedFile), 'the hook must have started before the abort');
+
+		const abortedAt = Date.now();
+		controller.abort();
+		result = await run;
+		t.true(
+			Date.now() - abortedAt < 3_000,
+			'aborting must not wait out the hook',
+		);
+	} finally {
+		delete process.env.NANOCODER_SUBAGENT_TEST_STARTED;
+		delete process.env.NANOCODER_SUBAGENT_TEST_FINISHED;
+		leave();
+	}
+
+	t.true(result.success);
+	t.false(existsSync(finishedFile), 'the hook was killed before it finished');
 });
 
 test.serial(

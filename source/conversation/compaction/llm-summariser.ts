@@ -1,3 +1,4 @@
+import {stripThinkTags} from '@/tool-calling/index';
 import type {LLMClient, Message} from '@/types/core';
 import type {Tokenizer} from '@/types/tokenization';
 import {stripTurnContext} from '@/utils/turn-context';
@@ -127,7 +128,9 @@ export async function summariseWithLLM(
 		return {messages: null, reason: 'failed'};
 	}
 
-	let summaryContent = response?.choices?.[0]?.message?.content?.trim();
+	let summaryContent = stripThinkTags(
+		response?.choices?.[0]?.message?.content ?? '',
+	).trim();
 	if (!summaryContent) {
 		return {messages: null, reason: 'failed'};
 	}
