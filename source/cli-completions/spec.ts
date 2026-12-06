@@ -85,7 +85,8 @@ export const COMPLETION_SUBCOMMANDS: readonly CompletionSubcommand[] = [
 	},
 	{
 		name: 'trust',
-		description: 'Check or grant trust for this folder (--status, --grant)',
+		description:
+			'Check, grant or remove trust (--status, --grant, --revoke, --list)',
 		flags: [
 			{
 				name: 'status',
@@ -99,9 +100,19 @@ export const COMPLETION_SUBCOMMANDS: readonly CompletionSubcommand[] = [
 				description: 'Trust this folder if its fingerprint still matches',
 			},
 			{
+				name: 'revoke',
+				takesValue: false,
+				description: 'Remove the saved trust for this folder or a path',
+			},
+			{
+				name: 'list',
+				takesValue: false,
+				description: 'List the folders that have saved trust',
+			},
+			{
 				name: 'json',
 				takesValue: false,
-				description: 'Print --status as JSON',
+				description: 'Print --status or --list as JSON',
 			},
 		],
 	},
@@ -212,6 +223,20 @@ export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
 		takesValue: true,
 		valueName: 'file',
 		description: 'Read the run prompt from a file (run mode only)',
+	},
+	{
+		name: 'allowed-tools',
+		takesValue: true,
+		valueName: 'tools',
+		description:
+			'Only offer these comma-separated tools for this run (* globs allowed)',
+	},
+	{
+		name: 'disallowed-tools',
+		takesValue: true,
+		valueName: 'tools',
+		description:
+			'Remove these comma-separated tools for this run (deny wins over allow)',
 	},
 	{
 		name: 'json',

@@ -26,7 +26,16 @@ async function ensureCacheDir(): Promise<void> {
 	}
 }
 
-export async function readCache(): Promise<CachedModelsData | null> {
+/**
+ * Read the models cache. An expired cache counts as a miss unless
+ * `allowExpired` is set, which the offline fallback uses so stale data
+ * beats no data when models.dev cannot be reached.
+ */
+export async function readCache({
+	allowExpired = false,
+}: {
+	allowExpired?: boolean;
+} = {}): Promise<CachedModelsData | null> {
 	try {
 		const cachePath = getCacheFilePath();
 
@@ -36,7 +45,7 @@ export async function readCache(): Promise<CachedModelsData | null> {
 		const cached = JSON.parse(content) as CachedModelsData;
 
 		// Check if cache is expired
-		if (Date.now() > cached.expiresAt) {
+		if (!allowExpired && Date.now() > cached.expiresAt) {
 			return null;
 		}
 
