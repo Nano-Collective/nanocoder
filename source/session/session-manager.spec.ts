@@ -785,6 +785,115 @@ test.serial(
 	},
 );
 
+test.serial(
+	'listSessions with workingDirectory filter ignores trailing separators',
+	async t => {
+		await manager.createSession({
+			title: 'Stored clean',
+			messageCount: 0,
+			provider: 'test',
+			model: 'test',
+			workingDirectory: '/project-a',
+			messages: [],
+		});
+		await manager.createSession({
+			title: 'Stored trailing',
+			messageCount: 0,
+			provider: 'test',
+			model: 'test',
+			workingDirectory: '/project-c/',
+			messages: [],
+		});
+
+		const matchA = await manager.listSessions({
+			workingDirectory: '/project-a/',
+		});
+		t.is(matchA.length, 1);
+		t.is(matchA[0].title, 'Stored clean');
+
+		const matchC = await manager.listSessions({
+			workingDirectory: '/project-c',
+		});
+		t.is(matchC.length, 1);
+		t.is(matchC[0].title, 'Stored trailing');
+	},
+);
+
+test.serial(
+	'listSessions with workingDirectory filter ignores entries with empty workingDirectory',
+	async t => {
+		await manager.createSession({
+			title: 'Empty cwd',
+			messageCount: 0,
+			provider: 'test',
+			model: 'test',
+			workingDirectory: '',
+			messages: [],
+		});
+
+		const filtered = await manager.listSessions({
+			workingDirectory: process.cwd(),
+		});
+		t.is(filtered.length, 0);
+	},
+);
+
+if (process.platform !== 'win32') {
+	test.serial(
+		'listSessions with workingDirectory filter preserves case sensitivity on POSIX',
+		async t => {
+			await manager.createSession({
+				title: 'Mixed case',
+				messageCount: 0,
+				provider: 'test',
+				model: 'test',
+				workingDirectory: '/Work/Proj',
+				messages: [],
+			});
+
+			const mismatch = await manager.listSessions({
+				workingDirectory: '/work/proj',
+			});
+			t.is(mismatch.length, 0);
+		},
+	);
+}
+
+if (process.platform === 'win32') {
+	test.serial(
+		'listSessions with workingDirectory filter matches paths differing in case on Windows',
+		async t => {
+			await manager.createSession({
+				title: 'Win Project',
+				messageCount: 0,
+				provider: 'test',
+				model: 'test',
+				workingDirectory: 'C:\\Work\\Proj',
+				messages: [],
+			});
+
+			for (const candidate of [
+				'C:\\Work\\Proj',
+				'c:\\Work\\Proj',
+				'c:\\work\\proj',
+				'C:\\work\\proj',
+				'C:\\Work\\Proj\\',
+				'c:/work/proj',
+			]) {
+				const filtered = await manager.listSessions({
+					workingDirectory: candidate,
+				});
+				t.is(filtered.length, 1, `expected match for ${candidate}`);
+			}
+
+			const other = await manager.listSessions({
+				workingDirectory: 'C:\\Work\\Other',
+			});
+			t.is(other.length, 0);
+		},
+	);
+}
+
 // --- validation ---
 
 test.serial('readSession rejects path traversal IDs', async t => {
