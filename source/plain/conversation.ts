@@ -561,7 +561,33 @@ async function runPlainConversationBody(
 				}
 
 				const toolResults: ToolResult[] = [];
-				for (const toolCall of toolsToExecute) {
+				for (const [index, toolCall] of toolsToExecute.entries()) {
+					// Approval can depend on the disk (a file_op move onto an
+					// existing destination), so a call that ran earlier in this
+					// batch can change it; re-check before running the rest.
+					if (
+						index > 0 &&
+						(await evaluateNeedsApproval(
+							toolCall,
+							toolManager,
+							nonInteractiveAlwaysAllow,
+							developmentMode,
+						))
+					) {
+						return {
+							kind: 'stop',
+							payload: {
+								toolNames: [toolCall.function.name],
+								autoAcceptWouldRun: await evaluateAutoAcceptWouldRun(
+									[toolCall],
+									toolManager,
+									nonInteractiveAlwaysAllow,
+									developmentMode,
+								),
+							},
+							results: toolResults,
+						};
+					}
 					options.onProgress?.({
 						type: 'tool',
 						name: toolCall.function.name,
