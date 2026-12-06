@@ -208,6 +208,8 @@ test.serial('visibility receipts bind ranges to the exact observed file content'
 	const firstVersion = 'first\nsecond\nthird\n';
 	recordVisibilityReceipt('/tmp/versioned.txt', stats, 1, 1, firstVersion);
 	recordVisibilityReceipt('/tmp/versioned.txt', stats, 2, 4, firstVersion);
+	// Search receipts identify visible ranges but do not carry the complete file.
+	recordVisibilityReceipt('/tmp/versioned.txt', stats, 1, 1);
 
 	t.true(hasVisibleLines('/tmp/versioned.txt', stats, [1, 2, 3, 4]).visible);
 	t.true(matchesVisibilityContent('/tmp/versioned.txt', firstVersion));

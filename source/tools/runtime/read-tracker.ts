@@ -386,8 +386,7 @@ export function recordVisibilityReceipt(
 		(existing.contentDigest !== undefined &&
 			contentDigest !== undefined &&
 			existing.contentDigest !== contentDigest) ||
-		(existing.contentDigest === undefined && contentDigest !== undefined) ||
-		(existing.contentDigest !== undefined && contentDigest === undefined)
+		(existing.contentDigest === undefined && contentDigest !== undefined)
 	) {
 		scope.visibilityReceipts.set(path, {
 			mtimeMs: stats.mtimeMs,
@@ -399,7 +398,8 @@ export function recordVisibilityReceipt(
 		return;
 	}
 
-	// Merge ranges - add new range to existing
+	// Search receipts may add visible lines without knowing the full-file digest.
+	// Keep an existing digest so the write guard can still detect stale bytes.
 	existing.visibleRanges.push(newRange);
 }
 

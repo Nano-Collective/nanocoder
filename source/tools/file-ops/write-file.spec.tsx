@@ -30,6 +30,7 @@ import {readFileTool} from '../read-file.js';
 import {writeFileTool} from './write-file.js';
 import {stringReplaceTool} from './string-replace.js';
 import {diffEditTool} from './diff-edit.js';
+import {searchFileContentsTool} from '../search-file-contents.js';
 import {
 	clearReadTracker,
 	hasFileSnapshot,
@@ -37,6 +38,11 @@ import {
 } from '../runtime/read-tracker.js';
 import {readFileTool} from '../read-file.js';
 import {withValidation} from '../runtime/tool-validation.js';
+import {
+	resetSessionCwd,
+	setProjectRoot,
+	setSessionCwd,
+} from '../../services/session-cwd.js';
 import {setRenameForTests} from '../../utils/fs/atomic-write.js';
 import {
 	resetFirewallConfig,
@@ -164,6 +170,13 @@ async function executeReadFile(args: {
 }): Promise<string> {
 	// biome-ignore lint/suspicious/noExplicitAny: Tool internals require any
 	return await (readFileTool.tool as any).execute(args, {
+		toolCallId: 'test',
+		messages: [],
+	});
+}
+
+async function executeSearchFileContents(args: {query: string; path?: string}): Promise<string> {
+	return await searchFileContentsTool.tool.execute!(args, {
 		toolCallId: 'test',
 		messages: [],
 	});
@@ -553,6 +566,39 @@ test.serial('write_file allows overwriting after reading a large-file preview an
 	}
 });
 
+test.serial('search_file_contents keeps earlier ranged reads visible for a later edit', async t => {
+	const filePath = join(testDir, 'ranged-search.txt');
+	const lines = Array.from({length: 400}, (_, index) => {
+		if (index === 49) return 'SEARCH_MATCH_50';
+		if (index === 299) return 'target-line-300';
+		return `line-${index + 1}`;
+	});
+	await writeFile(filePath, lines.join('\n'), 'utf-8');
+	const originalCwd = process.cwd();
+	try {
+		process.chdir(testDir);
+		setProjectRoot(testDir);
+		setSessionCwd(testDir);
+		await executeReadFile({path: 'ranged-search.txt', start_line: 1, end_line: 200});
+		await executeReadFile({path: 'ranged-search.txt', start_line: 201, end_line: 400});
+		const search = await executeSearchFileContents({
+			query: 'SEARCH_MATCH_50',
+			path: 'ranged-search.txt',
+		});
+		t.true(search.includes('SEARCH_MATCH_50'));
+
+		await executeValidatedStringReplace({
+			path: 'ranged-search.txt',
+			old_str: 'target-line-300',
+			new_str: 'updated-line-300',
+		});
+		t.is((await readFile(filePath, 'utf-8')).split('\n')[299], 'updated-line-300');
+	} finally {
+		process.chdir(originalCwd);
+		resetSessionCwd();
+	}
+});
+
 test.serial('write_file validator gives the exact range missing after a large-file preview', async t => {
 	const totalLines = FILE_READ_PREVIEW_THRESHOLD_LINES + 20;
 	const content = Array.from(
@@ -638,7 +684,7 @@ test.serial('write_file does not recreate a file deleted while approval was open
 
 		await rm(filePath);
 		await t.throwsAsync(
-			executeValidatedWriteFile({
+				executeWriteFileWithoutRead({
 				path: 'ranged-deleted.txt',
 				content: 'agent replacement\n',
 			}),
@@ -2112,7 +2158,7 @@ test.serial('write_file refuses to overwrite a path that appeared after approval
 	}
 });
 
-test.serial('write_file allows creating a file again after reporting that the read target was deleted', async t => {
+test.serial('write_file allows recreating a deleted read target without a retry', async t => {
 	const filePath = join(testDir, 'deleted-after-read.txt');
 	await writeFile(filePath, 'original\n', 'utf-8');
 
@@ -2122,26 +2168,46 @@ test.serial('write_file allows creating a file again after reporting that the re
 		await executeReadFile({path: 'deleted-after-read.txt'});
 		await rm(filePath);
 
-		const staleWrite = await writeFileTool.validator!({
+		const createWrite = await writeFileTool.validator!({
 			path: 'deleted-after-read.txt',
 			content: 'replacement\n',
 		});
-		t.false(staleWrite.valid);
-		if (!staleWrite.valid) {
-			t.regex(staleWrite.error, /no longer available at this path/);
-		}
-
-		const createWrite = await writeFileTool.validator!({
-			path: 'deleted-after-read.txt',
-			content: 'new file\n',
-		});
 		t.true(createWrite.valid);
 
-		await executeWriteFileWithoutRead({
+		await executeValidatedWriteFile({
 			path: 'deleted-after-read.txt',
-			content: 'new file\n',
+			content: 'replacement\n',
 		});
-		t.is(await readFile(filePath, 'utf-8'), 'new file\n');
+		t.is(await readFile(filePath, 'utf-8'), 'replacement\n');
+	} finally {
+		process.chdir(originalCwd);
+	}
+});
+
+test.serial('write_file refuses to recreate a file deleted while approval was open', async t => {
+	const filePath = join(testDir, 'deleted-during-approval.txt');
+	await writeFile(filePath, 'original\n', 'utf-8');
+
+	const originalCwd = process.cwd();
+	try {
+		process.chdir(testDir);
+		await executeReadFile({path: 'deleted-during-approval.txt'});
+
+		const validation = await writeFileTool.validator!({
+			path: 'deleted-during-approval.txt',
+			content: 'replacement\n',
+		});
+		t.true(validation.valid);
+
+		await rm(filePath);
+		await t.throwsAsync(
+			executeWriteFileWithoutRead({
+				path: 'deleted-during-approval.txt',
+				content: 'replacement\n',
+			}),
+			{message: /no longer available at this path after it was read/},
+		);
+		t.false(existsSync(filePath));
 	} finally {
 		process.chdir(originalCwd);
 	}
