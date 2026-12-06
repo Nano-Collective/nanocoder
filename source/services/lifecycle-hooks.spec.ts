@@ -9,6 +9,7 @@ import {
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
+import {MAX_TOOL_RESULT_CHARS} from '@/constants';
 import {clearAppConfig, reloadAppConfig} from '@/config/index';
 import {processToolUse, setToolRegistryGetter} from '@/message-handler';
 import {
@@ -22,6 +23,7 @@ import {truncateToolResult} from '@/tools/runtime/truncate-tool-result';
 import {
 	addPendingHookContext,
 	beginSessionStartHooks,
+	buildTurnEndFeedback,
 	clearPendingHookContext,
 	drainPendingHookContext,
 	getConfiguredHooks,
@@ -643,6 +645,10 @@ test.serial('a hook run does not inherit stale context variables', async t => {
 		NANOCODER_TOOL_RESULT: 'stale-result',
 		NANOCODER_PROMPT: 'stale-prompt',
 		NANOCODER_MESSAGE_COUNT: '99',
+		NANOCODER_FILES_CHANGED: 'stale-changed',
+		NANOCODER_FILES_CHANGED_JSON: '["stale-changed"]',
+		NANOCODER_SUBAGENT_NAME: 'stale-subagent',
+		NANOCODER_SUBAGENT_SUCCESS: 'true',
 		NANOCODER_HOOK_CONTEXT_TRUNCATED: 'true',
 	};
 	const originalContext = Object.fromEntries(
@@ -653,7 +659,7 @@ test.serial('a hook run does not inherit stale context variables', async t => {
 		'session-start': [
 			{
 				command: node(
-					"const keys=['NANOCODER_TOOL_NAME','NANOCODER_TOOL_ARGS','NANOCODER_FILE','NANOCODER_COMMAND','NANOCODER_TOOL_RESULT','NANOCODER_PROMPT','NANOCODER_MESSAGE_COUNT','NANOCODER_HOOK_CONTEXT_TRUNCATED'];require('node:fs').writeFileSync(process.env.NANOCODER_CWD+'/hook-stale-context.json',JSON.stringify(Object.fromEntries(keys.map(key=>[key,process.env[key]||null]))))",
+					"const keys=['NANOCODER_TOOL_NAME','NANOCODER_TOOL_ARGS','NANOCODER_FILE','NANOCODER_COMMAND','NANOCODER_TOOL_RESULT','NANOCODER_PROMPT','NANOCODER_MESSAGE_COUNT','NANOCODER_FILES_CHANGED','NANOCODER_FILES_CHANGED_JSON','NANOCODER_SUBAGENT_NAME','NANOCODER_SUBAGENT_SUCCESS','NANOCODER_HOOK_CONTEXT_TRUNCATED'];require('node:fs').writeFileSync(process.env.NANOCODER_CWD+'/hook-stale-context.json',JSON.stringify(Object.fromEntries(keys.map(key=>[key,process.env[key]||null]))))",
 				),
 			},
 		],
@@ -738,6 +744,161 @@ test.serial('hook context reaches the command as NANOCODER_* env vars', async t 
 		outcome.output,
 		'post-tool-use|write_file|src/app.ts|{"path":"src/app.ts","content":"x"}',
 	);
+});
+
+test.serial('turn-end exposes the message count and changed files', async t => {
+	withHooks({
+		'turn-end': [
+			{
+				command: node(
+					"console.log(JSON.stringify([process.env.NANOCODER_MESSAGE_COUNT,process.env.NANOCODER_FILES_CHANGED]))",
+				),
+			},
+		],
+	});
+
+	const outcome = await runLifecycleHooks('turn-end', {
+		messageCount: 12,
+		filesChanged: ['src/a.ts', 'src/b.ts'],
+	});
+
+	t.is(outcome.output, JSON.stringify(['12', 'src/a.ts\nsrc/b.ts']));
+});
+
+test.serial('turn-end with no changed files still sets the variable', async t => {
+	withHooks({
+		'turn-end': [
+			{
+				command: node(
+					"console.log(JSON.stringify(process.env.NANOCODER_FILES_CHANGED))",
+				),
+			},
+		],
+	});
+
+	const outcome = await runLifecycleHooks('turn-end', {
+		messageCount: 2,
+		filesChanged: [],
+	});
+
+	t.is(outcome.output, JSON.stringify(''));
+});
+
+test.serial(
+	'a failing turn-end is observe-only and reports its output',
+	async t => {
+		withHooks({
+			'turn-end': [
+				{
+					name: 'tests',
+					command: node("console.log('2 tests failed');process.exit(1)"),
+				},
+			],
+		});
+
+		const outcome = await runLifecycleHooks('turn-end', {messageCount: 3});
+
+		// Not a veto: the turn is over. The caller decides to hand the failure
+		// back to the model, which is why it must land in `failures`.
+		t.false(outcome.blocked);
+		t.deepEqual(outcome.failures, [{exitCode: 1, output: '2 tests failed'}]);
+	},
+);
+
+test.serial('turn-end exposes a lossless JSON path list too', async t => {
+	const paths = ['src/a.ts', 'src/b\nc.ts'];
+	withHooks({
+		'turn-end': [
+			{
+				command: node(
+					"console.log(process.env.NANOCODER_FILES_CHANGED_JSON)",
+				),
+			},
+		],
+	});
+
+	const outcome = await runLifecycleHooks('turn-end', {
+		messageCount: 4,
+		filesChanged: paths,
+	});
+
+	t.is(outcome.output, JSON.stringify(paths));
+});
+
+test.serial('an oversized changed-file list is bounded and flagged', async t => {
+	const path = 'x'.repeat(maxHookEnvValueChars);
+	withHooks({
+		'turn-end': [
+			{
+				command: node(
+					"console.log(JSON.stringify([process.env.NANOCODER_FILES_CHANGED.length,process.env.NANOCODER_FILES_CHANGED_JSON === undefined,process.env.NANOCODER_HOOK_CONTEXT_TRUNCATED]))",
+				),
+			},
+		],
+	});
+
+	const outcome = await runLifecycleHooks('turn-end', {
+		filesChanged: [path, path],
+	});
+	const [length, jsonOmitted, truncated] = JSON.parse(outcome.output);
+
+	t.true(length <= maxHookEnvValueChars);
+	t.true(jsonOmitted, 'truncated JSON must be omitted rather than handed over');
+	t.is(truncated, 'true');
+});
+
+test.serial('turn-end feedback is re-truncated as a whole', async t => {
+	const failures = Array.from({length: 4}, (_, index) => ({
+		exitCode: 1,
+		output: `hook-${index}: ${'x'.repeat(16 * 1024)}`,
+	}));
+
+	const feedback = buildTurnEndFeedback(failures);
+
+	t.true(feedback.length <= MAX_TOOL_RESULT_CHARS);
+	t.true(feedback.includes('[Output truncated:'));
+	t.true(feedback.includes('<hook-output event="turn-end" exit="1">'));
+});
+
+test.serial('aborting a turn-end hook kills it and reports no failure', async t => {
+	withHooks({
+		'turn-end': [{command: node('setTimeout(() => {}, 10000)')}],
+	});
+	const controller = new AbortController();
+	const run = runLifecycleHooks(
+		'turn-end',
+		{messageCount: 1},
+		controller.signal,
+	);
+	const abortTimer = setTimeout(() => controller.abort(), 50);
+	const started = Date.now();
+	try {
+		const outcome = await run;
+		t.true(Date.now() - started < 3_000, 'the hook must not be waited out');
+		t.false(outcome.blocked);
+		t.deepEqual(outcome.failures, []);
+	} finally {
+		clearTimeout(abortTimer);
+	}
+});
+
+test.serial('subagent-end exposes the name and success flag', async t => {
+	withHooks({
+		'subagent-end': [
+			{
+				command: node(
+					"console.log([process.env.NANOCODER_SUBAGENT_NAME,process.env.NANOCODER_SUBAGENT_SUCCESS].join('|'))",
+				),
+			},
+		],
+	});
+
+	const outcome = await runLifecycleHooks('subagent-end', {
+		subagentName: 'explore',
+		subagentSuccess: false,
+	});
+
+	t.is(outcome.output, 'explore|false');
 });
 
 test.serial('every hook gets the session id and working directory', async t => {

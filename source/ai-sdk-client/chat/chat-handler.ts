@@ -340,9 +340,14 @@ export async function handleChat(
 				modeOverrides?.modelParameters?.maxTokens ??
 				providerConfig.maxOutputTokens;
 
+			// Codex gets the system prompt as `instructions` (see
+			// buildProviderOptions); a `system` here would put it in the
+			// Responses input a second time.
+			const sendsInstructions = providerConfig.sdkProvider === 'chatgpt-codex';
+
 			const result = streamText({
 				model,
-				...(finalSystemContent && !promptCaching
+				...(finalSystemContent && !promptCaching && !sendsInstructions
 					? {system: finalSystemContent}
 					: {}),
 				...(promptCaching ? {allowSystemInMessages: true} : {}),

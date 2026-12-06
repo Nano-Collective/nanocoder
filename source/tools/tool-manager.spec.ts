@@ -708,6 +708,27 @@ test('discovery mode: disconnectMCP removes a tool loaded on demand, not a built
 	t.is(manager.getToolEntry('list_directory'), builtIn);
 });
 
+test('discovery mode: a tool two servers share loads the entry of the server its calls route to', async t => {
+	// The call handler routes by name to the server listed last; the loaded
+	// entry has to be that server's, or it carries the other server's approval.
+	const {manager, servers} = fakeMCPServers({
+		'pg-dev': ['query'],
+		'pg-prod': ['query'],
+	});
+	await manager.initializeMCP(servers, undefined, undefined, discovery);
+
+	t.true(manager.loadMcpTool('query'));
+
+	t.is(
+		manager.getToolEntry('query')?.tool.description,
+		'[MCP:pg-prod] query',
+	);
+	t.deepEqual(manager.getMCPToolInfo('query'), {
+		isMCPTool: true,
+		serverName: 'pg-prod',
+	});
+});
+
 test('discovery mode: an outage and recovery keep a built-in and never drop the loaded MCP tool', async t => {
 	const {manager, servers, setHealth} = fakeMCPServer('fs', [
 		'list_directory',

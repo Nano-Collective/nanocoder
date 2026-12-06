@@ -206,13 +206,18 @@ export const usageCommand: Command = {
 			(providerConfig?.disableToolModels?.includes(model) ?? false) ||
 			getTuneToolMode(tune) !== 'native';
 
+		// Under `nanocoder.promptLanes` the request offers the same tools in
+		// every mode, so counting the mode-filtered list would report a schema
+		// cost the model is never sent — in plan mode, well under it (#1574).
 		const availableNames =
-			toolManager?.getAvailableToolNames(
-				tune,
-				developmentMode,
-				undefined,
-				model,
-			) ?? [];
+			(config.promptLanes === true
+				? toolManager?.getOfferedToolNames(tune, undefined, model)
+				: toolManager?.getAvailableToolNames(
+						tune,
+						developmentMode,
+						undefined,
+						model,
+					)) ?? [];
 
 		let systemPrompt: string;
 		if (toolManager) {
