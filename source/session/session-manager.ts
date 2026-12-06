@@ -18,7 +18,13 @@ import {atomicWriteFile, renameWithRetry} from '@/utils/fs/atomic-write';
 import {withExclusiveLock} from '@/utils/fs/exclusive-file-lock';
 import {normalizeForCompare} from '@/utils/fs/path-validation';
 
-export interface Session {
+/**
+ * What a session file holds beyond its messages. `Session` is derived from
+ * this, so a field added here reaches both and a field added only to
+ * `Session` is a compile error — autosave rebuilds a session from the index
+ * entry, and a field the index lacks is silently dropped from disk.
+ */
+export interface SessionMetadata {
 	id: string;
 	title: string;
 	createdAt: string;
@@ -27,7 +33,6 @@ export interface Session {
 	provider: string;
 	model: string;
 	workingDirectory: string;
-	messages: Message[];
 	/** True once a user has explicitly renamed this session, so autosave's
 	 * auto-derived title (from the latest message) stops overwriting it. */
 	titleManuallySet?: boolean;
@@ -43,20 +48,22 @@ export interface Session {
 	source?: 'run';
 }
 
-export interface SessionMetadata {
-	id: string;
-	title: string;
-	createdAt: string;
-	lastAccessedAt: string;
-	messageCount: number;
-	provider: string;
-	model: string;
-	workingDirectory: string;
-	titleManuallySet?: boolean;
-	titleGenerated?: boolean;
-	pinned?: boolean;
-	source?: 'run';
+export interface Session extends SessionMetadata {
+	messages: Message[];
 }
+
+/**
+ * `Session` may add nothing but `messages` to `SessionMetadata`. `extends`
+ * alone does not say that — a field declared on `Session` but not on the
+ * metadata still satisfies it — and such a field is dropped on the next
+ * autosave, which rebuilds the session from the index entry (#2607).
+ */
+type SessionAddsOnlyMessages = keyof Omit<Session, keyof SessionMetadata>;
+const _onlyMessages: SessionAddsOnlyMessages extends 'messages'
+	? 'messages' extends SessionAddsOnlyMessages
+		? true
+		: never
+	: never = true;
 
 /** Distinguishes a missing session file from a corrupt one and from a transient read failure. */
 export type SessionReadResult =
@@ -83,7 +90,7 @@ async function pathExists(filePath: string): Promise<boolean> {
 }
 
 function toSessionMetadata(session: Session): SessionMetadata {
-	return {
+	const metadata = {
 		id: session.id,
 		title: session.title,
 		createdAt: session.createdAt,
@@ -96,7 +103,10 @@ function toSessionMetadata(session: Session): SessionMetadata {
 		titleGenerated: session.titleGenerated,
 		pinned: session.pinned,
 		source: session.source,
-	};
+		// A field added to SessionMetadata but missed above is a compile error,
+		// so the index cannot quietly lose it on the next autosave.
+	} satisfies {[K in keyof Required<SessionMetadata>]: SessionMetadata[K]};
+	return metadata;
 }
 
 export class SessionManager {

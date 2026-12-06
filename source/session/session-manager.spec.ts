@@ -480,6 +480,36 @@ test.serial('loadSession adds an index entry the index is missing', async t => {
 	t.is(entry?.lastAccessedAt, loaded!.lastAccessedAt);
 });
 
+test.serial('every optional metadata field survives repeated saves', async t => {
+	// Autosave rebuilds the session from the index entry after the first save,
+	// so a field the index lacks is dropped from disk from the second save on.
+	// Setting every optional field here is the runtime half of the type check
+	// in `toSessionMetadata`: a new field that the index misses fails there at
+	// build time, and this case proves the existing ones round-trip.
+	const session = await manager.createSession({
+		title: 'All fields',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+		titleManuallySet: true,
+		titleGenerated: true,
+		pinned: true,
+		source: 'run',
+	});
+
+	const filePath = join(sessionsDir, `${session.id}.json`);
+	for (let save = 0; save < 3; save++) {
+		await manager.saveSession({...session, lastAccessedAt: new Date().toISOString()});
+		const onDisk = JSON.parse(await readFile(filePath, 'utf-8'));
+		t.is(onDisk.titleManuallySet, true, `save ${save + 1}: titleManuallySet`);
+		t.is(onDisk.titleGenerated, true, `save ${save + 1}: titleGenerated`);
+		t.is(onDisk.pinned, true, `save ${save + 1}: pinned`);
+		t.is(onDisk.source, 'run', `save ${save + 1}: source`);
+	}
+});
+
 // --- getSessionMetadata ---
 
 test.serial('getSessionMetadata returns the index entry without the messages', async t => {
