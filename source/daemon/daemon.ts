@@ -60,6 +60,8 @@ import {isTrustLevel} from '@/verify/trust-level';
 import {readCiWatchState, writeCiWatchState} from './ci-watch-state';
 import {DaemonIpcServer} from './ipc';
 import {
+	claimLockfile,
+	claimLockfileIfLive,
 	getSocketPath,
 	readLiveLockfile,
 	removeLockfile,
@@ -150,6 +152,32 @@ export async function startDaemon(opts: DaemonOptions): Promise<DaemonHandle> {
 	if (existing) {
 		throw new Error(
 			`Daemon already running for ${opts.projectRoot} (pid ${existing.pid}, socket ${existing.socketPath}).`,
+		);
+	}
+
+	// Take the lockfile before the slow work below. Reading "nothing running"
+	// and writing the lockfile were separated by the watcher and IPC start, so
+	// two starts in the same tick both saw an empty lockfile and the loser
+	// surfaced as a raw `listen EADDRINUSE` instead of "already running"
+	// (#2490). The exclusive create is the arbitration; the loser reports the
+	// same message as a daemon that was already up.
+	const claimed = await claimLockfile({
+		pid: process.pid,
+		// Filled in once the IPC server is listening. Readers treat an empty
+		// path as a start in progress, not as a dead daemon.
+		socketPath: '',
+		startedAt: Date.now(),
+		projectRoot: opts.projectRoot,
+		ciTrustLevel: isTrustLevel(process.env.NANOCODER_CI_TRUST_LEVEL)
+			? process.env.NANOCODER_CI_TRUST_LEVEL
+			: 'comment-only',
+	});
+	if (!claimed) {
+		const holder = await claimLockfileIfLive(opts.projectRoot);
+		throw new Error(
+			holder
+				? `Daemon already running for ${opts.projectRoot} (pid ${holder.pid}${holder.socketPath ? `, socket ${holder.socketPath}` : ', starting up'}).`
+				: `Daemon already running for ${opts.projectRoot}.`,
 		);
 	}
 
@@ -452,10 +480,21 @@ export async function startDaemon(opts: DaemonOptions): Promise<DaemonHandle> {
 	};
 	stopHandler.fn = stop;
 
-	await watcher.start();
-	await ipcServer.start();
+	// If either start throws, the claim taken above must be released: leaving
+	// it behind would make every later start report "already running" for a
+	// daemon that never came up.
+	try {
+		await watcher.start();
+		await ipcServer.start();
+	} catch (err) {
+		await removeLockfile(opts.projectRoot, process.pid);
+		throw err;
+	}
 
 	try {
+		// Rewrite the claim with the socket path now that the endpoint exists.
+		// `writeLockfile` renames into place, so a reader sees either the
+		// claim or this, never a half-written file.
 		await writeLockfile({
 			pid: process.pid,
 			socketPath: getSocketPath(opts.projectRoot),
