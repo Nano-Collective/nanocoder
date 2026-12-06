@@ -140,6 +140,12 @@ test('parseEditorConfig: later section overrides for matching file', t => {
 	t.deepEqual(parsed, {insertSpaces: true, tabSize: 2});
 });
 
+test('parseEditorConfig: a section with a path matches from its own directory only', t => {
+	const content = '[b/*.ts]\nindent_size = 8\n';
+	t.is(parseEditorConfig(content, 'b/c.ts').properties.get('indent_size'), '8');
+	t.false(parseEditorConfig(content, 'a/b/c.ts').properties.has('indent_size'));
+});
+
 test('parseEditorConfig: brace glob matches', t => {
 	const parsed = indentFor(
 		'[*.{ts,tsx}]\nindent_style = space\nindent_size = 4\n',

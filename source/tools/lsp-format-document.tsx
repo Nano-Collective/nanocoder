@@ -156,7 +156,8 @@ function sectionMatches(pattern: string, relativePath: string): boolean {
 
 /**
  * Read one .editorconfig body for the file at `relativePath`, its path from
- * that .editorconfig's directory with `/` separators. Returns whether the
+ * that .editorconfig's directory with `/` separators: `src/a.ts` for
+ * `<dir>/src/a.ts`, not a path from the project root. Returns whether the
  * preamble (before any section) says `root = true`, and the properties set by
  * the sections that match, a later section overriding an earlier one key by
  * key. Keys and values are lowercased.
