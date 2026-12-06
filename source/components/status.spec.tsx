@@ -6,6 +6,10 @@ import React from 'react';
 import {themes} from '../config/themes';
 import {createSessionContext, runInSessionContext} from '../services/session-context';
 import {renderWithTheme} from '../test-utils/render-with-theme.js';
+import {
+	resetRunToolAccess,
+	setRunToolAccess,
+} from '../tools/tool-access';
 import type {TuneConfig} from '../types/config';
 import Status from './status';
 
@@ -968,6 +972,24 @@ test('Status keeps the /init hint only when no instruction file exists', t => {
 		t.regex(output!, /\/init/);
 		t.notRegex(output!, /found but not sent/);
 	} finally {
+		process.stdout.columns = originalColumns;
+	}
+});
+
+test.serial('Status names the run tool filter', t => {
+	const originalColumns = process.stdout.columns;
+	process.stdout.columns = 120;
+	setRunToolAccess({allowed: ['read_file'], disallowed: ['execute_bash']});
+
+	try {
+		const {lastFrame} = renderWithTheme(<Status {...defaultProps} />);
+		const output = lastFrame();
+		t.truthy(output);
+		t.regex(output!, /Tool access:/);
+		t.regex(output!, /only read_file/);
+		t.regex(output!, /execute_bash/);
+	} finally {
+		resetRunToolAccess();
 		process.stdout.columns = originalColumns;
 	}
 });

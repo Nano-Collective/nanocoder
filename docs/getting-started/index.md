@@ -69,6 +69,8 @@ nanocoder -h
 | `--mouse` | | In fullscreen mode, the mouse wheel scrolls the chat viewport; select text with Shift+drag (Option+drag in iTerm2). Enabled by default. |
 | `--no-mouse` | | Disable mouse reporting in fullscreen mode: native text selection works directly, but the wheel no longer scrolls chat history. |
 | `--prompt-file <path>` | | Read the `run` prompt from a file instead of the command line. Takes precedence over a positional prompt. Pass `-` to read it from stdin (`git diff \| nanocoder run --prompt-file -`). Use it for large prompts: Linux caps a single argument at 128 KiB, and anything bigger fails to launch with `E2BIG`. Only valid with `run`. |
+| `--allowed-tools <names>` | | Offer only these tools for this run, comma-separated. Accepts built-in, custom and MCP tool names, plus `*` globs (`read_file,search_*`). Unknown names are an error listing the valid tools. See Tool Access Flags below. |
+| `--disallowed-tools <names>` | | Remove these tools for this run, comma-separated. Deny wins over `--allowed-tools`. Unknown names are an error. See Tool Access Flags below. |
 | `--continue` | `-c` | Resume the most recent [saved session](../features/session-management.md) for the current directory; starts a fresh session if none exists. Works with `run`. Mutually exclusive with `--resume`. |
 | `--resume [id]` | `-r` | Resume a [saved session](../features/session-management.md) by session ID, 1-based list index, or `last`. With no ID, opens the picker in interactive mode; `run` requires an ID. Errors if the session is not found. |
 | `--save-session` | | Save a new `run` session so a later run can resume it. Plain runs are ephemeral without this or a resume flag. |
@@ -80,6 +82,8 @@ nanocoder -h
 | `skills add <target>` | | Install a skill bundle from an index name, `owner/repo`, a git URL or a local path. Flags: `--ref`, `--subdir`, `--global`, `--force`, `--yes`, `--index` |
 | `trust --status [--json]` | | Show whether this folder is trusted (`trusted`, `not-trusted`, `changed` or `needs-re-approval`), what it will run, and its fingerprint. Runs nothing from the folder |
 | `trust --grant <fingerprint>` | | Trust this folder only if its fingerprint still matches `<fingerprint>` |
+| `trust --revoke [<path>]` | | Remove the saved trust for this folder, or for `<path>` (which can be a folder that no longer exists), so it is asked about again |
+| `trust --list [--json]` | | List the folders that have saved trust |
 | `verify --pr <n> [--post-review]` | | Headless, read-only review of a GitHub PR: runs the `verify-pr-review` subagent plus a semgrep pass and prints the review, or posts it as a PR comment with `--post-review`. Also accepts `--provider`, `--model` and `--trust-directory`. Refuses an untrusted directory. See [Verify](../features/verify.md) |
 | `storage [--format json]` | | Read-only inspector for saved sessions, artifacts and checkpoint data. Interactive by default; `--format json` prints a report without a TTY. See [Storage Diagnostics](../features/storage-diagnostics.md) |
 | `config <list\|show [key]\|diff>` | | Inspect the resolved configuration and where each value came from. Add `--json` for machine output |
@@ -109,6 +113,29 @@ nanocoder --mode normal run "refactor db module"
 ```
 
 If `--mode` is omitted, `run` mode starts in `auto-accept`. Interactive mode starts in the `defaultMode` set in `agents.config.json` (see [Default Development Mode](../configuration/index.md#default-development-mode)), or `normal` if none is set.
+
+**Tool Access Flags:**
+
+`--allowed-tools` and `--disallowed-tools` narrow what the model can use for one run, in every mode (including `plan`, `auto-accept` and headless `run`):
+
+```bash
+# Read-only analysis: only read and search tools are offered
+nanocoder --allowed-tools read_file,search_file_contents,list_directory run "summarize the auth module"
+
+# Everything except shell access, including delegated subagents
+nanocoder --disallowed-tools execute_bash run "fix the failing test"
+
+# Globs match a family of tools; deny wins over allow. MCP tools use their bare names.
+nanocoder --allowed-tools "read_file,github_*" --disallowed-tools "github_delete_repo" run "inspect the issues"
+```
+
+- Filtered tools are removed from the tool list the model sees, not merely blocked when called.
+- Names are built-in tools, custom tools, skill tools and MCP tool names. MCP tools are matched by the bare name their server registers (for example `github_list_issues`), not by a server prefix; `*` is a simple glob (`search_*`, `github_*`).
+- These flags only narrow which tools are offered; they never auto-approve a call. A named tool can still need approval under the active mode and permission rules.
+- An unknown name fails the run with an error listing the valid tools, so a typo cannot silently widen access.
+- The filter also applies to subagents, and to `tools` / `disallowedTools` in a subagent's frontmatter.
+- `/status`, the boot summary and the `--json` report show the active filter.
+- Not supported with `--acp`; an ACP client restricts tools per session instead.
 
 ## Project Initialization Presets
 
@@ -271,7 +298,7 @@ In CI/CD or scripted contexts there's no one to confirm, so non-interactive runs
   ```
 
 - **`NANOCODER_TRUST_DIRECTORY=1`** trusts the folder and saves it to `trustedDirectories`, so later runs no longer need it. It is honoured by the interactive TUI, `run` (including `--plain`), headless `nanocoder review`, `nanocoder daemon start`, `nanocoder verify` and `--acp`. Set it in your shell: a project `.env` cannot set it.
-- **`nanocoder trust`** checks or grants trust without starting anything from the folder. `nanocoder trust --status` (add `--json` for machine output) prints the status (`trusted`, `not-trusted`, `changed` or `needs-re-approval`), what the folder will run, and its fingerprint. After reviewing that, `nanocoder trust --grant <fingerprint>` saves trust, and fails if the folder changed since the fingerprint was taken.
+- **`nanocoder trust`** checks, grants or removes trust without starting anything from the folder. `nanocoder trust --status` (add `--json` for machine output) prints the status (`trusted`, `not-trusted`, `changed` or `needs-re-approval`), what the folder will run, and its fingerprint. After reviewing that, `nanocoder trust --grant <fingerprint>` saves trust, and fails if the folder changed since the fingerprint was taken. `nanocoder trust --list` (add `--json` for machine output) shows the folders with saved trust, and `nanocoder trust --revoke` removes this folder's entry so it is asked about again. Give `--revoke` a path to remove the entry for another folder, including one that no longer exists.
 
 ## Next Steps
 

@@ -440,6 +440,76 @@ test.serial('loadSession reports null for a corrupt file without rewriting it', 
 	t.is(await readFile(filePath, 'utf-8'), corruptContents);
 });
 
+test.serial('loadSession records the access in the index without rewriting the session file', async t => {
+	const session = await manager.createSession({
+		title: 'Index only access',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	const filePath = join(sessionsDir, `${session.id}.json`);
+	const before = await readFile(filePath, 'utf-8');
+	await new Promise(r => setTimeout(r, 10));
+
+	const loaded = await manager.loadSession(session.id);
+
+	t.not(loaded!.lastAccessedAt, session.lastAccessedAt);
+	t.is(await readFile(filePath, 'utf-8'), before);
+	const entry = await manager.getSessionMetadata(session.id);
+	t.is(entry?.lastAccessedAt, loaded!.lastAccessedAt);
+	t.is(entry?.title, 'Index only access');
+});
+
+test.serial('loadSession adds an index entry the index is missing', async t => {
+	const session = await manager.createSession({
+		title: 'Unindexed',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	await writeFile(join(sessionsDir, 'sessions.json'), '[]');
+
+	const loaded = await manager.loadSession(session.id);
+
+	const entry = await manager.getSessionMetadata(session.id);
+	t.is(entry?.title, 'Unindexed');
+	t.is(entry?.lastAccessedAt, loaded!.lastAccessedAt);
+});
+
+// --- getSessionMetadata ---
+
+test.serial('getSessionMetadata returns the index entry without the messages', async t => {
+	const session = await manager.createSession({
+		title: 'Metadata only',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+		pinned: true,
+	});
+
+	const entry = await manager.getSessionMetadata(session.id);
+
+	t.is(entry?.id, session.id);
+	t.is(entry?.title, 'Metadata only');
+	t.is(entry?.createdAt, session.createdAt);
+	t.true(entry?.pinned);
+	t.false(entry !== null && 'messages' in entry);
+});
+
+test.serial('getSessionMetadata returns null for an unknown or invalid id', async t => {
+	t.is(
+		await manager.getSessionMetadata('00000000-0000-4000-8000-000000000000'),
+		null,
+	);
+	t.is(await manager.getSessionMetadata('../../../etc/passwd'), null);
+});
+
 // --- saveSession (update existing) ---
 
 test.serial('saveSession updates an existing session', async t => {
@@ -714,6 +784,115 @@ test.serial(
 		t.is(all.length, 2);
 	},
 );
+
+test.serial(
+	'listSessions with workingDirectory filter ignores trailing separators',
+	async t => {
+		await manager.createSession({
+			title: 'Stored clean',
+			messageCount: 0,
+			provider: 'test',
+			model: 'test',
+			workingDirectory: '/project-a',
+			messages: [],
+		});
+		await manager.createSession({
+			title: 'Stored trailing',
+			messageCount: 0,
+			provider: 'test',
+			model: 'test',
+			workingDirectory: '/project-c/',
+			messages: [],
+		});
+
+		const matchA = await manager.listSessions({
+			workingDirectory: '/project-a/',
+		});
+		t.is(matchA.length, 1);
+		t.is(matchA[0].title, 'Stored clean');
+
+		const matchC = await manager.listSessions({
+			workingDirectory: '/project-c',
+		});
+		t.is(matchC.length, 1);
+		t.is(matchC[0].title, 'Stored trailing');
+	},
+);
+
+test.serial(
+	'listSessions with workingDirectory filter ignores entries with empty workingDirectory',
+	async t => {
+		await manager.createSession({
+			title: 'Empty cwd',
+			messageCount: 0,
+			provider: 'test',
+			model: 'test',
+			workingDirectory: '',
+			messages: [],
+		});
+
+		const filtered = await manager.listSessions({
+			workingDirectory: process.cwd(),
+		});
+		t.is(filtered.length, 0);
+	},
+);
+
+if (process.platform !== 'win32') {
+	test.serial(
+		'listSessions with workingDirectory filter preserves case sensitivity on POSIX',
+		async t => {
+			await manager.createSession({
+				title: 'Mixed case',
+				messageCount: 0,
+				provider: 'test',
+				model: 'test',
+				workingDirectory: '/Work/Proj',
+				messages: [],
+			});
+
+			const mismatch = await manager.listSessions({
+				workingDirectory: '/work/proj',
+			});
+			t.is(mismatch.length, 0);
+		},
+	);
+}
+
+if (process.platform === 'win32') {
+	test.serial(
+		'listSessions with workingDirectory filter matches paths differing in case on Windows',
+		async t => {
+			await manager.createSession({
+				title: 'Win Project',
+				messageCount: 0,
+				provider: 'test',
+				model: 'test',
+				workingDirectory: 'C:\\Work\\Proj',
+				messages: [],
+			});
+
+			for (const candidate of [
+				'C:\\Work\\Proj',
+				'c:\\Work\\Proj',
+				'c:\\work\\proj',
+				'C:\\work\\proj',
+				'C:\\Work\\Proj\\',
+				'c:/work/proj',
+			]) {
+				const filtered = await manager.listSessions({
+					workingDirectory: candidate,
+				});
+				t.is(filtered.length, 1, `expected match for ${candidate}`);
+			}
+
+			const other = await manager.listSessions({
+				workingDirectory: 'C:\\Work\\Other',
+			});
+			t.is(other.length, 0);
+		},
+	);
+}
 
 // --- validation ---
 
