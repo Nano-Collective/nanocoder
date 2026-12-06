@@ -24,7 +24,10 @@ import {
 import {resolveTune} from '@/config/tune';
 import {TOOL_APPROVAL_REQUIRED_KIND} from '@/constants';
 import {applyTuneCompaction} from '@/conversation/compaction/auto-compact';
-import {setLastBuiltPrompt} from '@/conversation/prompt-builder';
+import {
+	modeTurnContext,
+	setLastBuiltPrompt,
+} from '@/conversation/prompt-builder';
 import {buildProjectContextSection} from '@/memory/project-context';
 import {SemanticMemoryManager} from '@/memory/semantic-memory-manager';
 import {runPlainConversation} from '@/plain/conversation';
@@ -467,7 +470,13 @@ async function runNanocoderTaskInContext(
 					hookContext
 						? `<hook-context>\n${hookContext}\n</hook-context>\n\n${input.prompt}`
 						: input.prompt,
-					[projectContext.content],
+					[
+						// Under `promptLanes` the system prompt carries no mode, so
+						// the guidance arrives here. A hosted task never changes
+						// mode, so this is for uniformity, not cache (#1574).
+						modeTurnContext(input.mode, tune, availableNames, init.model),
+						projectContext.content,
+					],
 				),
 			},
 		];
