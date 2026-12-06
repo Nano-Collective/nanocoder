@@ -77,6 +77,8 @@ interface OpaqueCaptureContext {
 	mode: 'opaque';
 	beforeKeys: Set<string>;
 	files: Map<string, string | null>;
+	/** The HEAD commit the call started from; see `finishTimelineCapture`. */
+	headCommit: string | null;
 	toolCallId: string;
 	toolName: string;
 	title: string;
@@ -158,6 +160,7 @@ export async function beginTimelineCapture(
 				mode: 'opaque',
 				beforeKeys: new Set(files.keys()),
 				files,
+				headCommit: session.timeline.getHeadCommit(),
 				...meta,
 			};
 		}
@@ -187,27 +190,25 @@ export async function finishTimelineCapture(
 			return null;
 		}
 
-		const dirtyBefore = new Set<string>();
-		const newlyDirty: string[] = [];
+		const afterKeys = new Set<string>();
 		for (const filePath of after.files) {
 			const relative = session.timeline.toRelativePath(filePath);
-			if (!relative) {
-				continue;
-			}
-			if (context.beforeKeys.has(relative)) {
-				dirtyBefore.add(relative);
-			} else {
-				newlyDirty.push(relative);
+			if (relative) {
+				afterKeys.add(relative);
 			}
 		}
 
-		// A file that was already dirty before the call is only the tool's
-		// doing if its bytes moved during the call. Without this, a user edit
-		// made between the command finishing and `/rewind` is snapshotted with
-		// its pre-command content and the later edit is silently lost.
-		if (dirtyBefore.size > 0) {
-			const now = await session.timeline.snapshotPaths([...dirtyBefore]);
-			for (const relative of dirtyBefore) {
+		// A path recorded before the call is only the tool's doing if its bytes
+		// moved during the call. Every such path is compared, not just the ones
+		// still dirty afterwards: `git add`, `git commit`, `git reset --soft`
+		// and `git stash` can make a path clean without changing its content,
+		// and leaving its before-image behind would make a later `/rewind` undo
+		// a change the command never made. Comparing also drops the entry for a
+		// user edit made between the command finishing and the rewind, which the
+		// pre-command snapshot would otherwise overwrite.
+		if (context.beforeKeys.size > 0) {
+			const now = await session.timeline.snapshotPaths([...context.beforeKeys]);
+			for (const relative of context.beforeKeys) {
 				if (
 					now.has(relative) &&
 					now.get(relative) === context.files.get(relative)
@@ -217,17 +218,26 @@ export async function finishTimelineCapture(
 			}
 		}
 
-		for (const relative of newlyDirty) {
-			// Clean before the call, dirty after it. HEAD is the before-image
-			// only if the path was already tracked; a path absent from HEAD is
-			// either the tool's new file or one the user created while the call
-			// ran, and the two cannot be told apart. Recording it as created
-			// would delete a user's file on revert, so leave it alone.
-			const head = session.timeline.readHeadSnapshot(relative);
-			if (head.kind !== 'text') {
-				continue;
+		// HEAD is a before-image only while it still names the commit the call
+		// started from. After a commit, reset or checkout it describes a state
+		// the command created, so using it would "restore" a file the command
+		// never changed (or the wrong side of a reset).
+		if (session.timeline.getHeadCommit() === context.headCommit) {
+			for (const relative of afterKeys) {
+				if (context.beforeKeys.has(relative)) {
+					continue;
+				}
+				// Clean before the call, dirty after it. HEAD is the before-image
+				// only if the path was already tracked; a path absent from HEAD is
+				// either the tool's new file or one the user created while the
+				// call ran, and the two cannot be told apart. Recording it as
+				// created would delete a user's file on revert, so leave it alone.
+				const head = session.timeline.readHeadSnapshot(relative);
+				if (head.kind !== 'text') {
+					continue;
+				}
+				context.files.set(relative, head.content);
 			}
-			context.files.set(relative, head.content);
 		}
 
 		return await session.timeline.capture({

@@ -174,6 +174,49 @@ test.serial('TimelineManager revert of a later entry keeps earlier checkpoints',
 	}
 });
 
+test.serial('TimelineManager revert groups turns by turnId, not message index', async t => {
+	const tempDir = await createTempDir();
+	try {
+		await writeFile(tempDir, 'a.ts', 'a-agent');
+		await writeFile(tempDir, 'b.ts', 'b-agent');
+		const manager = new TimelineManager(tempDir, 'session-turn-id');
+
+		// Compaction renumbers the history, so a later prompt's index can equal
+		// an earlier prompt's last tool checkpoint. They are still two turns.
+		const first = await manager.capture({
+			toolCallId: 'c1',
+			toolName: 'write_file',
+			title: 'first prompt',
+			truncateToMessageIndex: 4,
+			turnId: 'turn-a',
+			promptText: 'first prompt',
+			files: filesMap([['a.ts', 'a-before']]),
+		});
+		const second = await manager.capture({
+			toolCallId: 'c2',
+			toolName: 'write_file',
+			title: 'second prompt',
+			truncateToMessageIndex: 4,
+			turnId: 'turn-b',
+			promptText: 'second prompt',
+			files: filesMap([['b.ts', 'b-before']]),
+		});
+
+		// The picker and the confirmation dialog must agree on the same turn.
+		t.deepEqual((await manager.describeRevert(second!.id)).restore, ['b.ts']);
+
+		const result = await manager.revertTo(second!.id);
+		t.deepEqual(result.filesRestored, ['b.ts']);
+		t.is(await fs.readFile(path.join(tempDir, 'a.ts'), 'utf-8'), 'a-agent');
+		t.is(await fs.readFile(path.join(tempDir, 'b.ts'), 'utf-8'), 'b-before');
+		const left = await manager.list();
+		t.is(left.length, 1);
+		t.is(left[0].id, first!.id);
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
+
 test.serial('TimelineManager revert deletes files created after the checkpoint', async t => {
 	const tempDir = await createTempDir();
 	try {

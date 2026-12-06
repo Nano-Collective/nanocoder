@@ -518,6 +518,25 @@ export class FileSnapshotService {
 	}
 
 	/**
+	 * The commit HEAD points at, or null when git is unavailable or HEAD is
+	 * unborn. A caller that compares two probes can tell whether a command
+	 * moved HEAD (commit, reset, checkout) and so whether HEAD still describes
+	 * the state the command started from.
+	 */
+	getHeadCommit(): string | null {
+		try {
+			const output = execFileSync('git', ['rev-parse', 'HEAD'], {
+				cwd: this.workspaceRoot,
+				encoding: 'utf-8',
+				stdio: ['pipe', 'pipe', 'pipe'],
+			});
+			return output.trim() || null;
+		} catch {
+			return null;
+		}
+	}
+
+	/**
 	 * Return HEAD contents of a tracked file, or null if git is unavailable
 	 * or the path is not in HEAD (untracked / unknown).
 	 */

@@ -179,6 +179,16 @@ export class TimelineManager {
 	}
 
 	/**
+	 * The commit HEAD points at, or null when git is unavailable or HEAD is
+	 * unborn. Two probes around a tool call tell whether that call moved HEAD
+	 * (`git commit`, `git reset`, `git checkout`) and therefore whether HEAD
+	 * still describes the state the call started from.
+	 */
+	getHeadCommit(): string | null {
+		return this.fileSnapshotService.getHeadCommit();
+	}
+
+	/**
 	 * The before-image for a file that was clean when the tool started.
 	 *
 	 * `absent` means the path is not in HEAD, so the tool created it and a
@@ -522,15 +532,26 @@ export class TimelineManager {
 	/**
 	 * Index of the first checkpoint belonging to the same assistant turn as
 	 * `entryIndex`.
+	 *
+	 * Grouped by `turnId`, not `truncateToMessageIndex`: compaction renumbers
+	 * the history, and a later prompt's index can then equal an earlier
+	 * prompt's last tool checkpoint. Matching on the index would widen the
+	 * later rewind over the earlier prompt's files. Checkpoints recorded before
+	 * `turnId` existed fall back to the index, which is all they carry.
 	 */
 	private expandToTurnStart(index: TimelineIndex, entryIndex: number): number {
-		const turn = index.entries[entryIndex].truncateToMessageIndex;
+		const entry = index.entries[entryIndex];
+		const turnId = entry.turnId;
 		let start = entryIndex;
 
-		while (
-			start > 0 &&
-			index.entries[start - 1].truncateToMessageIndex === turn
-		) {
+		while (start > 0) {
+			const previous = index.entries[start - 1];
+			const sameTurn =
+				turnId !== undefined
+					? previous.turnId === turnId
+					: previous.turnId === undefined &&
+						previous.truncateToMessageIndex === entry.truncateToMessageIndex;
+			if (!sameTurn) break;
 			start -= 1;
 		}
 
