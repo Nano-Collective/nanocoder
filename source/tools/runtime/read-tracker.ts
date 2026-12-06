@@ -96,7 +96,7 @@ export function markFileSeen(absPath: string): void {
 	seenFiles.add(path);
 }
 
-/** Require a fresh read after a file operation removes or relocates a path. */
+/** Record that a file operation removed or relocated a path. */
 export function markFilePathStale(absPath: string): void {
 	const path = resolve(absPath);
 	const wasSeen = seenFiles.has(path);
@@ -104,12 +104,12 @@ export function markFilePathStale(absPath: string): void {
 	if (wasSeen) staleFilePaths.add(path);
 }
 
-/** Whether a file operation invalidated this path until the next explicit read. */
+/** Whether a file operation removed or relocated this path. */
 export function hasStaleFilePath(absPath: string): boolean {
 	return staleFilePaths.has(resolve(absPath));
 }
 
-/** Clear the one-time stale-path warning after it has been returned to the model. */
+/** Clear the deleted-path state after an explicit read or successful write. */
 export function clearStaleFilePath(absPath: string): void {
 	staleFilePaths.delete(resolve(absPath));
 }

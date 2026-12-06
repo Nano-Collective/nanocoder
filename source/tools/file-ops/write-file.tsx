@@ -203,11 +203,8 @@ const executeWriteFile = async (args: {
 		await validateNotebookCreation(args.path, absPath, contentStr);
 	}
 	const fileExists = !creatingNotebook && existsSync(absPath);
-	if (!creatingNotebook && hasStaleFilePath(absPath)) {
-		clearStaleFilePath(absPath);
-		throw new Error(staleReadError(args.path, absPath));
-	}
-	if (!creatingNotebook && !fileExists && hasSeenFile(absPath)) {
+	const pathWasDeleted = hasStaleFilePath(absPath);
+	if (!fileExists && hasSeenFile(absPath)) {
 		invalidateStaleReadState(absPath);
 		throw new Error(staleReadError(args.path, absPath));
 	}
@@ -275,7 +272,7 @@ const executeWriteFile = async (args: {
 	} else {
 		let expectedTargetPath: string | undefined;
 		if (fileExists) {
-			if (!(await matchesCurrentReadState(absPath))) {
+			if (!pathWasDeleted && !(await matchesCurrentReadState(absPath))) {
 				invalidateStaleReadState(absPath);
 				throw new Error(staleReadError(args.path, absPath));
 			}
@@ -296,7 +293,8 @@ const executeWriteFile = async (args: {
 
 			if (
 				targetPath !== expectedTargetPath ||
-				!(await matchesCurrentReadState(absPath, targetPath))
+				(!pathWasDeleted &&
+					!(await matchesCurrentReadState(absPath, targetPath)))
 			) {
 				invalidateStaleReadState(absPath);
 				throw new Error(staleReadError(args.path, absPath));
@@ -309,6 +307,7 @@ const executeWriteFile = async (args: {
 	// The file's contents are now known to the model (it just wrote them), so a
 	// follow-up edit or rewrite is not blind.
 	markFileSeen(absPath);
+	clearStaleFilePath(absPath);
 	forgetReadContent(absPath);
 	// Record full-file visibility receipt since the model just wrote all content
 	forgetVisibilityReceipt(absPath);
@@ -771,7 +770,7 @@ const writeFileValidator = async (args: {
 		}
 	}
 
-	if (existsSync(absPath)) {
+	if (existsSync(absPath) && !hasStaleFilePath(absPath)) {
 		const snapshotMatches = await matchesCurrentReadState(absPath);
 		if (!snapshotMatches) {
 			invalidateStaleReadState(absPath);

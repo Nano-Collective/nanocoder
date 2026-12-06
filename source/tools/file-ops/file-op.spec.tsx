@@ -254,7 +254,7 @@ test.serial('file_op delete makes write_file reject recreation once before allow
 	t.true(overwrite.valid);
 });
 
-test.serial('file_op delete rejects an identical replacement at the same path until it is reread', async t => {
+test.serial('file_op delete allows write_file to replace a recreated path immediately', async t => {
 	const absPath = join(workspace, 'greet.py');
 	const replacementPath = join(workspace, 'replacement.py');
 	setProjectRoot(workspace);
@@ -266,21 +266,12 @@ test.serial('file_op delete rejects an identical replacement at the same path un
 	await rename(replacementPath, absPath);
 	t.is(await readFile(absPath, 'utf-8'), originalContent);
 
-	await t.throwsAsync(runValidatedWrite({path: 'greet.py', content: 'new\n'}), {
-		message: /changed since it was read/,
-	});
-	t.true(hasStaleFilePath(absPath), 'validation keeps the marker until read_file runs');
-	await t.throwsAsync(runValidatedWrite({path: 'greet.py', content: 'new\n'}), {
-		message: /changed since it was read/,
-	});
-	t.is(await readFile(absPath, 'utf-8'), originalContent);
-
-	await runReadFile('greet.py');
 	await runValidatedWrite({path: 'greet.py', content: 'new\n'});
 	t.is(await readFile(absPath, 'utf-8'), 'new\n');
+	t.false(hasStaleFilePath(absPath));
 });
 
-test.serial('file_op move rejects an identical source replacement until it is reread', async t => {
+test.serial('file_op move allows write_file to replace a recreated source immediately', async t => {
 	const sourcePath = join(workspace, 'greet.py');
 	const replacementPath = join(workspace, 'replacement.py');
 	setProjectRoot(workspace);
@@ -292,18 +283,19 @@ test.serial('file_op move rejects an identical source replacement until it is re
 	await rename(replacementPath, sourcePath);
 	t.is(await readFile(sourcePath, 'utf-8'), originalContent);
 
-	await t.throwsAsync(runValidatedWrite({path: 'greet.py', content: 'new\n'}), {
-		message: /changed since it was read/,
-	});
-	t.true(hasStaleFilePath(sourcePath), 'validation keeps the marker until read_file runs');
-	await t.throwsAsync(runValidatedWrite({path: 'greet.py', content: 'new\n'}), {
-		message: /changed since it was read/,
-	});
-	t.is(await readFile(sourcePath, 'utf-8'), originalContent);
-
-	await runReadFile('greet.py');
 	await runValidatedWrite({path: 'greet.py', content: 'new\n'});
 	t.is(await readFile(sourcePath, 'utf-8'), 'new\n');
+	t.false(hasStaleFilePath(sourcePath));
+});
+
+test.serial('write_file allows recreating a path after an external delete', async t => {
+	const absPath = join(workspace, 'greet.py');
+	setProjectRoot(workspace);
+	await runReadFile('greet.py');
+	await rm(absPath);
+
+	await runValidatedWrite({path: 'greet.py', content: 'recreated\n'});
+	t.is(await readFile(absPath, 'utf-8'), 'recreated\n');
 });
 
 test.serial('file_op delete of an unread file does not block creating it later', async t => {
