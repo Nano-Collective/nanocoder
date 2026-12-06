@@ -345,6 +345,65 @@ test("returns tool-approval-required when a tool needs approval and mode is not 
 	}
 });
 
+
+// Approval can depend on what's on disk (a file_op move onto an existing
+// destination), so an earlier call in the same batch can change it.
+test("re-checks approval before each call so an earlier call in the batch can't hide an overwrite", async (t) => {
+	const existing = new Set<string>();
+	const moveTo = (id: string, destination: string): ToolCall => ({
+		id,
+		function: { name: "move_file", arguments: { destination } },
+	});
+	const client = makeFakeClient({
+		responses: [
+			{
+				choices: [
+					{
+						message: {
+							role: "assistant",
+							content: "",
+							tool_calls: [moveTo("call-1", "c.txt"), moveTo("call-2", "c.txt")],
+						},
+					},
+				],
+			},
+			{
+				choices: [{ message: { role: "assistant", content: "done" } }],
+			},
+		],
+	});
+	const toolManager = makeFakeToolManager({
+		knownTools: new Set(["move_file"]),
+		needsApprovalByName: {
+			move_file: args =>
+				existing.has((args as { destination: string }).destination),
+		},
+	});
+	const moved: string[] = [];
+	setToolRegistryGetter(() => ({
+		move_file: (async (args: { destination: string }) => {
+			moved.push(args.destination);
+			existing.add(args.destination);
+			return "moved";
+		}) as ToolHandler,
+	}));
+
+	const outcome = await runPlainConversation({
+		client,
+		toolManager,
+		systemMessage: SYSTEM,
+		initialMessages: [USER],
+		developmentMode: "auto-accept",
+		nonInteractiveAlwaysAllow: [],
+		abortSignal: new AbortController().signal,
+	});
+
+	t.is(outcome.kind, TOOL_APPROVAL_REQUIRED_KIND);
+	t.deepEqual(moved, ["c.txt"]);
+	if (outcome.kind === TOOL_APPROVAL_REQUIRED_KIND) {
+		t.deepEqual(outcome.toolNames, ["move_file"]);
+	}
+});
 // Mirrors the real policies: file edits are waived in auto-accept, bash is not.
 const waivedInAutoAccept: ToolApprovalPolicy = (_args, mode) =>
 	mode !== "auto-accept";
