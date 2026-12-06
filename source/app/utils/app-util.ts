@@ -6,11 +6,11 @@ import {clearExpandableToolResults} from '@/components/tool-result-display';
 import {BASH_OUTPUT_PREFIX} from '@/constants';
 import {clearPendingHookContext} from '@/services/lifecycle-hooks';
 import {getActiveSessionContext} from '@/services/session-context';
-import {clearSessionExternalContent} from '@/tools/runtime/external-content';
 import {
 	distillBashResultForLLM,
 	executeBashCommand,
 } from '@/tools/execute-bash';
+import {clearSessionExternalContent} from '@/tools/runtime/external-content';
 import {clearReadTracker} from '@/tools/runtime/read-tracker';
 import type {ImageAttachment, LLMClient} from '@/types/core';
 import type {Message, MessageSubmissionOptions} from '@/types/index';
