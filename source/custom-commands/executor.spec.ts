@@ -1,5 +1,9 @@
 import test from 'ava';
 import type {CustomCommand} from '@/types/index';
+import {
+	createSessionContext,
+	runInSessionContext,
+} from '@/services/session-context';
 import {CustomCommandExecutor, expandCustomCommandPrompt} from './executor';
 
 const executor = new CustomCommandExecutor();
@@ -31,6 +35,21 @@ test('execute substitutes cwd variable', t => {
 	const result = executor.execute(command, []);
 	const expectedCwd = process.cwd();
 	t.true(result.includes(expectedCwd));
+});
+
+test('execute uses the session folder for cwd, not the launch folder', t => {
+	// ACP serves one process for sessions opened on any folder the editor
+	// sends, so process.cwd() is the launch folder and the session root is the
+	// one a command means by "here".
+	const sessionRoot = '/workspace/the-project';
+	runInSessionContext(createSessionContext(sessionRoot), () => {
+		const result = executor.execute(
+			createTestCommand({content: 'Working in {{cwd}}'}),
+			[],
+		);
+		t.true(result.includes(sessionRoot), result);
+		t.false(result.includes(process.cwd()), result);
+	});
 });
 
 test('execute substitutes command variable', t => {
