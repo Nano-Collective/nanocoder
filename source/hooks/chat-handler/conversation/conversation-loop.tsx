@@ -22,7 +22,10 @@ import {compressionBackup} from '@/conversation/compaction/compression-backup';
 import {compressMessages} from '@/conversation/compaction/message-compression';
 import {buildCompletionNote} from '@/conversation/completion-note';
 import {MessageBuilder} from '@/conversation/message-builder';
-import {modeTurnContext, shouldIncludeAgentsMd} from '@/conversation/prompt-builder';
+import {
+	modeTurnContext,
+	shouldIncludeAgentsMd,
+} from '@/conversation/prompt-builder';
 import {markRunFailed} from '@/conversation/run-outcome';
 import {
 	formatVerificationSummary,

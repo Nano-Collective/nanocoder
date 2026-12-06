@@ -244,7 +244,7 @@ function agentsMdSection(): string {
 
 function appendAgentsMd(prompt: string): string {
 	const section = agentsMdSection();
-	return section ? \\\\ : prompt;
+	return section ? `${prompt}${section}` : prompt;
 }
 
 // Search/discovery tools that justify a "prefer native over bash" instruction

@@ -14,7 +14,10 @@ import {
 	getNestedAgentsMdSection,
 	resetAgentsMdTracker,
 } from '@/conversation/agents-md';
-import {modeTurnContext, shouldIncludeAgentsMd} from '@/conversation/prompt-builder';
+import {
+	modeTurnContext,
+	shouldIncludeAgentsMd,
+} from '@/conversation/prompt-builder';
 import {partitionUnknownToolCalls} from '@/hooks/chat-handler/utils/tool-filters';
 import {processToolUse} from '@/message-handler';
 import {
