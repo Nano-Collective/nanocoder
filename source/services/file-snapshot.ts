@@ -317,11 +317,13 @@ export class FileSnapshotService {
 			// any fs call can open, so such files were silently dropped from
 			// every checkpoint. `-z` emits raw, unquoted, NUL-separated paths -
 			// the same idiom as the other git readers in this codebase.
+			// Match ls-files' workspace-relative paths when launched below the
+			// repo root, excluding changes outside this workspace.
 			let modifiedOutput = '';
 			try {
 				modifiedOutput = execFileSync(
 					'git',
-					['diff', '--name-only', '-z', 'HEAD'],
+					['diff', '--name-only', '-z', '--relative', 'HEAD'],
 					{
 						cwd: this.workspaceRoot,
 						encoding: 'utf-8',
@@ -337,7 +339,7 @@ export class FileSnapshotService {
 				// captured rather than silently skipped.
 				modifiedOutput = execFileSync(
 					'git',
-					['diff', '--name-only', '-z', '--cached'],
+					['diff', '--name-only', '-z', '--relative', '--cached'],
 					{
 						cwd: this.workspaceRoot,
 						encoding: 'utf-8',
@@ -444,7 +446,8 @@ export class FileSnapshotService {
 	 */
 	getHeadContent(relativePath: string): string | null {
 		try {
-			return execFileSync('git', ['show', `HEAD:${relativePath}`], {
+			// The ./ prefix makes Git resolve the path from cwd, not the repo root.
+			return execFileSync('git', ['show', `HEAD:./${relativePath}`], {
 				cwd: this.workspaceRoot,
 				encoding: 'utf-8',
 				stdio: ['pipe', 'pipe', 'pipe'],
