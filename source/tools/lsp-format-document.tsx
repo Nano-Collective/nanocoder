@@ -1,6 +1,6 @@
 import {constants} from 'node:fs';
 import {access, readFile} from 'node:fs/promises';
-import {basename, dirname, join, resolve} from 'node:path';
+import {dirname, join, relative, resolve, sep} from 'node:path';
 import {Box, Text} from 'ink';
 import React from 'react';
 import ToolMessage from '@/components/tool-message';
@@ -114,21 +114,40 @@ export function applyTextEdits(content: string, edits: TextEdit[]): string {
 	return result;
 }
 
-function globMatches(pattern: string, fileName: string): boolean {
+function globMatches(pattern: string, relPath: string): boolean {
 	if (pattern === '*') return true;
+
+	// A `**` spans folders, per EditorConfig. Segment-wise so `*` never
+	// crosses a `/` on its own, and no RegExp is built from config text.
+	if (pattern.includes('/') || pattern.includes('**')) {
+		return pathSegmentsMatch(pattern.split('/'), relPath.split('/'));
+	}
 
 	// One-level brace expansion: *.{ts,tsx} → *.ts | *.tsx
 	const brace = pattern.match(/^(.*)\{([^}]+)\}(.*)$/);
 	if (brace) {
 		return brace[2]
 			.split(',')
-			.some(alt =>
-				globMatches(`${brace[1]}${alt.trim()}${brace[3]}`, fileName),
-			);
+			.some(alt => globMatches(`${brace[1]}${alt.trim()}${brace[3]}`, relPath));
 	}
 
 	// Star-only matching — no RegExp built from config text (Semgrep-safe).
-	return starMatch(pattern, fileName);
+	return starMatch(pattern, relPath);
+}
+
+/** Match `/`-split EditorConfig glob segments, where `**` spans any folders. */
+function pathSegmentsMatch(pattern: string[], target: string[]): boolean {
+	if (pattern.length === 0) return target.length === 0;
+	const [head, ...rest] = pattern;
+	if (head === '**') {
+		// `**` matches zero or more segments.
+		for (let skip = 0; skip <= target.length; skip++) {
+			if (pathSegmentsMatch(rest, target.slice(skip))) return true;
+		}
+		return false;
+	}
+	if (target.length === 0) return false;
+	return starMatch(head, target[0]) && pathSegmentsMatch(rest, target.slice(1));
 }
 
 /** Match `*` wildcards without constructing a RegExp from untrusted input. */
@@ -197,32 +216,65 @@ async function readEditorConfigIndent(
 	filePath: string,
 ): Promise<FormatOptions | null> {
 	const projectRoot = getProjectRoot();
-	let dir = dirname(resolve(filePath));
-	const fileName = basename(filePath);
+	const abs = resolve(filePath);
+	let dir = dirname(abs);
+	// Closer files override only the keys they set, so collect upward and let
+	// the nearest value win per key, per the EditorConfig spec.
+	let merged: IndentSettings | null = null;
 
 	while (true) {
 		const configPath = join(dir, '.editorconfig');
 		try {
 			const content = await readFile(configPath, 'utf-8');
-			const parsed = parseEditorConfigIndent(content, fileName);
-			if (parsed) return parsed;
-			if (/^\s*root\s*=\s*true\s*$/im.test(content)) return null;
+			const relPath = relative(dir, abs).split(sep).join('/');
+			const parsed = parseEditorConfigKeys(content, relPath);
+			if (parsed) {
+				const prior: IndentSettings = merged ?? {};
+				merged = {
+					indentStyle: prior.indentStyle ?? parsed.indentStyle,
+					indentSize: prior.indentSize ?? parsed.indentSize,
+				};
+			}
+			if (/^\s*root\s*=\s*true\s*$/im.test(content)) break;
 		} catch {
 			// Missing / unreadable — keep walking up.
 		}
 
-		if (dir === projectRoot || dirname(dir) === dir) {
-			return null;
-		}
+		if (dir === projectRoot || dirname(dir) === dir) break;
 		dir = dirname(dir);
 	}
+
+	if (!merged || (!merged.indentStyle && merged.indentSize === undefined)) {
+		return null;
+	}
+	return toFormatOptions(merged);
 }
 
-/** Parse indent_style / indent_size for `fileName` from one .editorconfig body. */
+/** The indent keys one .editorconfig sets, either of which may be absent. */
+interface IndentSettings {
+	indentStyle?: 'tab' | 'space';
+	indentSize?: number;
+}
+
+/**
+ * Parse indent_style / indent_size for `relPath` from one .editorconfig body.
+ * `relPath` is the file's path relative to this file's folder, so a section
+ * like `[src/*.ts]` matches the way the spec says it should.
+ */
 export function parseEditorConfigIndent(
 	content: string,
-	fileName: string,
+	relPath: string,
 ): FormatOptions | null {
+	const parsed = parseEditorConfigKeys(content, relPath);
+	if (!parsed) return null;
+	return toFormatOptions(parsed);
+}
+
+/** The keys one .editorconfig sets for `relPath`, without the caller's defaults. */
+function parseEditorConfigKeys(
+	content: string,
+	relPath: string,
+): IndentSettings | null {
 	let currentMatch = false;
 	let indentStyle: 'tab' | 'space' | undefined;
 	let indentSize: number | undefined;
@@ -234,7 +286,7 @@ export function parseEditorConfigIndent(
 		const section = line.match(/^\[(.+)\]$/);
 		if (section) {
 			const patterns = splitSectionPatterns(section[1]);
-			currentMatch = patterns.some(pattern => globMatches(pattern, fileName));
+			currentMatch = patterns.some(pattern => globMatches(pattern, relPath));
 			continue;
 		}
 
@@ -254,10 +306,16 @@ export function parseEditorConfigIndent(
 	}
 
 	if (!indentStyle && indentSize === undefined) return null;
+	return {indentStyle, indentSize};
+}
 
+/** Fill a partial indent setting with the defaults a formatter would use. */
+function toFormatOptions(settings: IndentSettings): FormatOptions {
 	return {
-		insertSpaces: indentStyle ? indentStyle === 'space' : true,
-		tabSize: indentSize ?? (indentStyle === 'tab' ? 4 : 2),
+		insertSpaces: settings.indentStyle
+			? settings.indentStyle === 'space'
+			: true,
+		tabSize: settings.indentSize ?? (settings.indentStyle === 'tab' ? 4 : 2),
 	};
 }
 

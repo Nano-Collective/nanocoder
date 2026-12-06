@@ -1,4 +1,4 @@
-import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
@@ -188,6 +188,56 @@ test('resolveFormatOptions: reads nearest editorconfig tabs', async t => {
 // ============================================================================
 // formatFileWithLsp orchestration
 // ============================================================================
+
+test('resolveFormatOptions: a section glob with a folder matches the file', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'nc-fmt-ec-'));
+	t.teardown(async () => {
+		resetSessionCwd();
+		await rm(dir, {recursive: true, force: true});
+	});
+	await mkdir(join(dir, 'src'), {recursive: true});
+	// `src/*.ts` is matched against the file's path from this folder, not its
+	// basename, which is what the spec says a section with a `/` means.
+	await writeFile(
+		join(dir, '.editorconfig'),
+		'root = true\n[src/*.ts]\nindent_style = tab\n',
+		'utf-8',
+	);
+	const filePath = join(dir, 'src', 'a.ts');
+	await writeFile(filePath, 'x\n', 'utf-8');
+	setProjectRoot(dir);
+	setSessionCwd(dir);
+
+	const options = await resolveFormatOptions(filePath);
+	t.deepEqual(options, {tabSize: 4, insertSpaces: false});
+});
+
+test('resolveFormatOptions: a nested editorconfig merges with its parent', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'nc-fmt-ec-'));
+	t.teardown(async () => {
+		resetSessionCwd();
+		await rm(dir, {recursive: true, force: true});
+	});
+	await mkdir(join(dir, 'src'), {recursive: true});
+	await writeFile(
+		join(dir, '.editorconfig'),
+		'root = true\n[*]\nindent_style = tab\n',
+		'utf-8',
+	);
+	// Only indent_size here; the parent's indent_style must still apply.
+	await writeFile(
+		join(dir, 'src', '.editorconfig'),
+		'[*.ts]\nindent_size = 4\n',
+		'utf-8',
+	);
+	const filePath = join(dir, 'src', 'a.ts');
+	await writeFile(filePath, 'x\n', 'utf-8');
+	setProjectRoot(dir);
+	setSessionCwd(dir);
+
+	const options = await resolveFormatOptions(filePath);
+	t.deepEqual(options, {tabSize: 4, insertSpaces: false});
+});
 
 test('formatFileWithLsp: returns clear message when LSP not initialized', async t => {
 	const message = await formatFileWithLsp(
