@@ -833,8 +833,12 @@ export async function getCommits(
 			};
 		});
 	} catch (error) {
+		// A mistyped branch, an invalid range or a `grep` git cannot compile all
+		// reach here. Swallowing them turned a wrong argument into "no commits",
+		// which reads to the model as "this branch is empty" — the opposite of
+		// what happened. The caller turns this into an `Error:` the model can act on.
 		logger.debug('Failed to get commits', {error});
-		return [];
+		throw error;
 	}
 }
 

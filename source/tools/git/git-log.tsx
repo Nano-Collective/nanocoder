@@ -55,15 +55,23 @@ const executeGitLog = async (args: GitLogInput): Promise<string> => {
 		);
 		const branch = args.branch || (await getCurrentBranch());
 
-		const commits = await getCommits({
-			count,
-			branch: args.branch,
-			file: args.file,
-			follow: args.follow,
-			author: args.author,
-			since: args.since,
-			grep: args.grep,
-		});
+		let commits: Awaited<ReturnType<typeof getCommits>>;
+		try {
+			commits = await getCommits({
+				count,
+				branch: args.branch,
+				file: args.file,
+				follow: args.follow,
+				author: args.author,
+				since: args.since,
+				grep: args.grep,
+			});
+		} catch (error) {
+			// git rejected the arguments (unknown revision, bad range, invalid
+			// pattern). Report its message so the model can correct the call,
+			// the way git_diff already does, instead of reading "No commits found".
+			return `Error: ${formatError(error)}`;
+		}
 
 		if (commits.length === 0) {
 			const filters: string[] = [];

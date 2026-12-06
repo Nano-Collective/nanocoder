@@ -262,13 +262,32 @@ test.serial(
 );
 
 test.serial(
-	'git_log reports the branch when it has no matching commits',
+	'git_log reports git\'s error when the branch does not exist',
 	async t => {
+		// A wrong branch is not an empty result: git rejects the revision, and
+		// saying "No commits found" would read to the model as "this branch has
+		// nothing on it", which is the opposite of what happened.
 		const result = await runInRepoWithFeatureBranch({
 			branch: 'does-not-exist',
 		});
 
-		t.is(result, 'No commits found matching filters: branch: does-not-exist');
+		t.true(result.startsWith('Error: '), result);
+		t.regex(result, /does-not-exist/);
+	},
+);
+
+test.serial(
+	'git_log still reports no commits for a real branch with no match',
+	async t => {
+		const result = await runInRepoWithFeatureBranch({
+			branch: 'main',
+			grep: 'no-such-commit-message-anywhere',
+		});
+
+		t.is(
+			result,
+			'No commits found matching filters: branch: main, grep: no-such-commit-message-anywhere',
+		);
 	},
 );
 
