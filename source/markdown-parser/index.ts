@@ -63,10 +63,14 @@ function _parseMarkdownCore(
 	const codeMarkers: string[] = [];
 	const inlineMarkers: string[] = [];
 
-	// Extract and protect fenced code blocks BEFORE HTML processing
+	// Extract and protect fenced code blocks BEFORE HTML processing. CommonMark
+	// allows either fence character (``` or ~~~), any run of three or more, a
+	// free-form info string whose first word is the language, and CRLF line
+	// ends; a fence closes only with the same character and at least as many of
+	// them, which is why the closer is back-referenced.
 	result = result.replace(
-		/^([ \t]*)```([a-zA-Z0-9\-+#]+)?\n([\s\S]*?)^\1```/gm,
-		(_match, indent: string, lang: string | undefined, code: string) => {
+		/^([ \t]*)(`{3,}|~{3,})([^\r\n]*)\r?\n([\s\S]*?)^\1\2`{0,}\s*$/gm,
+		(_match, indent: string, fence: string, info: string, code: string) => {
 			const dedented = indent
 				? code
 						.split('\n')
@@ -75,6 +79,10 @@ function _parseMarkdownCore(
 						)
 						.join('\n')
 				: code;
+			// CommonMark: the info string is free-form; its first word is the
+			// language, so `python title="main.py"` and `python:main.py` both
+			// highlight as python.
+			const lang = info.trim().split(/[\s:]/)[0] ?? '';
 			try {
 				// Convert tabs to 2 spaces to prevent terminal rendering at 8-space width
 				const codeStr = dedented.trim().replace(/\t/g, '  ');

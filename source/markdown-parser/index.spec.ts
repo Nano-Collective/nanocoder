@@ -326,6 +326,40 @@ test('parseMarkdown handles code blocks with language', t => {
 	t.true(plainResult.includes('const x = 5'));
 });
 
+// #2568: CommonMark allows any fence character, any run of three or more, a
+// free-form info string, and CRLF line ends. Each of these used to fall through
+// to plain text, so the block rendered as prose.
+for (const [name, text] of Object.entries({
+	'info string with a title': '```python title="main.py"\nx = 1\n```',
+	'info string with a colon': '```python:main.py\nx = 1\n```',
+	'trailing space after the language': '```python \nx = 1\n```',
+	'tilde fence': '~~~python\nx = 1\n~~~',
+	'CRLF line ends': '```python\r\nx = 1\r\n```',
+})) {
+	test(`parseMarkdown reads a fenced block with ${name}`, t => {
+		const parts = parseMarkdownParts(text, mockColors, 80);
+		t.deepEqual(
+			parts.map(p => p.type),
+			['code'],
+			`${name} did not parse as one code block`,
+		);
+		t.true(
+			parts[0]?.content.includes('x = 1'),
+			`${name} lost the block content`,
+		);
+	});
+}
+
+test('parseMarkdown keeps an inner shorter fence inside a longer one', t => {
+	const parts = parseMarkdownParts(
+		'````md\n```\ninner\n```\n````',
+		mockColors,
+		80,
+	);
+	const code = parts.filter(p => p.type === 'code').map(p => p.content).join('');
+	t.true(code.includes('inner'), 'the inner fence closed the outer block');
+});
+
 test('parseMarkdown handles code blocks without language', t => {
 	const text = '```\nPlain code\n```';
 	const result = parseMarkdown(text, mockColors);
