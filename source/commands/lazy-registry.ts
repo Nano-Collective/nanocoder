@@ -67,7 +67,7 @@ export const lazyCommands: LazyCommand[] = [
 	{
 		name: 'copy',
 		description:
-			'Copy the last assistant response to the clipboard (/copy [code] for the last code block)',
+			'Copy the last assistant response to the clipboard (/copy code [n|all] for code blocks)',
 		load: () => import('@/commands/copy').then(m => m.copyCommand),
 	},
 	{

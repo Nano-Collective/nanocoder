@@ -46,7 +46,7 @@ test('copyCommand has correct name and description', t => {
 	t.is(copyCommand.name, 'copy');
 	t.is(
 		copyCommand.description,
-		'Copy the last assistant response to the clipboard (/copy [code] for the last code block)',
+		'Copy the last assistant response to the clipboard (/copy code [n|all] for code blocks)',
 	);
 });
 
@@ -193,20 +193,110 @@ test('copyCommand warns on an unknown argument', async t => {
         t.is(lastWritten, null);
 });
 
-test('copyCommand warns when multiple arguments are provided', async t => {
-        const result = await copyCommand.handler(
-                ['code', 'extra'],
-                baseMessages,
-                testMetadata,
-        );
+test('copyCommand warns when more than one selector is provided', async t => {
+	const result = await copyCommand.handler(
+		['code', '1', 'extra'],
+		baseMessages,
+		testMetadata,
+	);
 
-        t.truthy(React.isValidElement(result));
+	t.truthy(React.isValidElement(result));
 
-        const {lastFrame} = renderWithTheme(result as React.ReactElement);
-        const output = lastFrame() || '';
+	const {lastFrame} = renderWithTheme(result as React.ReactElement);
+	const output = lastFrame() || '';
 
-        t.true(output.includes('Too many arguments. Usage: /copy [code]'));
-        t.is(lastWritten, null);
+	t.true(output.includes('Too many arguments. Usage: /copy [code [n|all]]'));
+	t.is(lastWritten, null);
+});
+
+test('copyCommand warns when a selector follows something other than code', async t => {
+	const result = await copyCommand.handler(
+		['response', '2'],
+		baseMessages,
+		testMetadata,
+	);
+	t.truthy(React.isValidElement(result));
+	const {lastFrame} = renderWithTheme(result as React.ReactElement);
+	t.true((lastFrame() || '').includes('Usage: /copy [code [n|all]]'));
+	t.is(lastWritten, null);
+});
+
+const threeBlockMessages: Message[] = [
+	{role: 'user', content: 'show me three things'},
+	{
+		role: 'assistant',
+		content: [
+			'Install first:',
+			'```bash',
+			'npm i foo',
+			'```',
+			'Then the config:',
+			'```json',
+			'{"a": 1}',
+			'```',
+			'And the code:',
+			'```ts',
+			'const a = 1;',
+			'const b = 2;',
+			'```',
+		].join('\n'),
+	},
+];
+
+test('copyCommand code <n> copies the nth block counting from one', async t => {
+	const result = await copyCommand.handler(
+		['code', '1'],
+		threeBlockMessages,
+		testMetadata,
+	);
+	t.is(lastWritten, 'npm i foo');
+	const {lastFrame} = renderWithTheme(result as React.ReactElement);
+	t.true((lastFrame() || '').includes('code block 1 of 3'));
+});
+
+test('copyCommand code 2 copies the second block, not the last', async t => {
+	const result = await copyCommand.handler(
+		['code', '2'],
+		threeBlockMessages,
+		testMetadata,
+	);
+	t.is(lastWritten, '{"a": 1}');
+	const {lastFrame} = renderWithTheme(result as React.ReactElement);
+	t.true((lastFrame() || '').includes('code block 2 of 3'));
+});
+
+test('copyCommand code -1 copies the last block', async t => {
+	await copyCommand.handler(['code', '-1'], threeBlockMessages, testMetadata);
+	t.is(lastWritten, 'const a = 1;\nconst b = 2;');
+});
+
+test('copyCommand code all copies every block joined by a blank line', async t => {
+	const result = await copyCommand.handler(
+		['code', 'all'],
+		threeBlockMessages,
+		testMetadata,
+	);
+	t.is(lastWritten, 'npm i foo\n\n{"a": 1}\n\nconst a = 1;\nconst b = 2;');
+	const {lastFrame} = renderWithTheme(result as React.ReactElement);
+	t.true((lastFrame() || '').includes('all code blocks'));
+});
+
+test('copyCommand code <out of range> warns with the block count', async t => {
+	for (const selector of ['4', '-4', '0', 'nine']) {
+		const result = await copyCommand.handler(
+			['code', selector],
+			threeBlockMessages,
+			testMetadata,
+		);
+		const {lastFrame} = renderWithTheme(result as React.ReactElement);
+		t.true(
+			(lastFrame() || '').includes(
+				'The last response has 3 code blocks. Usage: /copy code [n|all]',
+			),
+			selector,
+		);
+	}
+	t.is(lastWritten, null);
 });
 
 test('copyCommand code warns when no code blocks exist', async t => {

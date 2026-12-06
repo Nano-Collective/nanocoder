@@ -73,12 +73,23 @@ function copiedMessage(
 export const copyCommand: Command = {
 	name: 'copy',
 	description:
-		'Copy the last assistant response to the clipboard (/copy [code] for the last code block)',
+		'Copy the last assistant response to the clipboard (/copy code [n|all] for code blocks)',
 	handler: async (args, messages) => {
 		const argument = args[0]?.toLowerCase();
+		const selector = args[1]?.toLowerCase();
 
-		if (args.length > 1) {
-			return warningMsg('Too many arguments. Usage: /copy [code]', 'copy');
+		if (args.length > 2) {
+			return warningMsg(
+				'Too many arguments. Usage: /copy [code [n|all]]',
+				'copy',
+			);
+		}
+
+		if (selector !== undefined && argument !== 'code') {
+			return warningMsg(
+				`Unknown option "${args[0]}". Usage: /copy [code [n|all]]`,
+				'copy',
+			);
 		}
 
 		if (args.length === 1 && argument !== 'code') {
@@ -100,9 +111,37 @@ export const copyCommand: Command = {
 				return warningMsg('No code blocks found in the last response.', 'copy');
 			}
 
-			// Copy the most recent block, matching the VS Code webview's
-			// `/copy code` (last `pre code` of the last turn).
-			const code = blocks[blocks.length - 1] ?? '';
+			// No selector keeps the most recent block, matching the VS Code
+			// webview's `/copy code` (last `pre code` of the last turn).
+			let code: string;
+			let subject: string;
+			if (selector === undefined) {
+				code = blocks[blocks.length - 1] ?? '';
+				subject = 'code block';
+			} else if (selector === 'all') {
+				code = blocks.join('\n\n');
+				subject = 'all code blocks';
+			} else {
+				const wanted = Number.parseInt(selector, 10);
+				// 1-based from the top, negative from the end: -1 is the last.
+				const index =
+					Number.isNaN(wanted) || wanted === 0
+						? -1
+						: wanted > 0
+							? wanted - 1
+							: blocks.length + wanted;
+				const picked = index >= 0 ? blocks[index] : undefined;
+				if (picked === undefined) {
+					return warningMsg(
+						`The last response has ${blocks.length} code ${
+							blocks.length === 1 ? 'block' : 'blocks'
+						}. Usage: /copy code [n|all]`,
+						'copy',
+					);
+				}
+				code = picked;
+				subject = `code block ${wanted > 0 ? wanted : blocks.length + wanted + 1} of ${blocks.length}`;
+			}
 
 			let route: ClipboardRoute;
 			try {
@@ -116,7 +155,7 @@ export const copyCommand: Command = {
 			return successMsg(
 				copiedMessage(
 					route,
-					'code block',
+					subject,
 					`${lineCount} ${lineCount === 1 ? 'line' : 'lines'}`,
 				),
 				'copy',
