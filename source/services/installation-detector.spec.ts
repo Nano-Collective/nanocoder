@@ -13,6 +13,7 @@ test.beforeEach(() => {
 	delete process.env.npm_config_prefix;
 	delete process.env.npm_config_global;
 	delete process.env.PNPM_HOME;
+	delete process.env.BUN_INSTALL;
 	delete process.env.npm_execpath;
 	delete process.env.HOMEBREW_PREFIX;
 	delete process.env.HOMEBREW_CELLAR;
@@ -22,6 +23,16 @@ test.beforeEach(() => {
 test('detectInstallationMethod: respects env override for npm', t => {
 	process.env.NANOCODER_INSTALL_METHOD = 'npm';
 	t.is(detectInstallationMethod(), 'npm');
+});
+
+test('detectInstallationMethod: respects env override for pnpm', t => {
+	process.env.NANOCODER_INSTALL_METHOD = 'pnpm';
+	t.is(detectInstallationMethod(), 'pnpm');
+});
+
+test('detectInstallationMethod: respects env override for bun', t => {
+	process.env.NANOCODER_INSTALL_METHOD = 'bun';
+	t.is(detectInstallationMethod(), 'bun');
 });
 
 test('detectInstallationMethod: respects env override for homebrew', t => {
@@ -60,9 +71,14 @@ test('detectFromEnv: detects npm via npm_config_global', t => {
 	t.is(detectFromEnv(), 'npm');
 });
 
-test('detectFromEnv: detects npm via PNPM_HOME', t => {
+test('detectFromEnv: detects pnpm via PNPM_HOME', t => {
 	process.env.PNPM_HOME = '/home/user/.local/share/pnpm';
-	t.is(detectFromEnv(), 'npm');
+	t.is(detectFromEnv(), 'pnpm');
+});
+
+test('detectFromEnv: detects bun via BUN_INSTALL', t => {
+	process.env.BUN_INSTALL = '/home/user/.bun';
+	t.is(detectFromEnv(), 'bun');
 });
 
 test('detectFromEnv: detects npm via npm_execpath', t => {
@@ -101,9 +117,12 @@ test('detectFromPath: detects homebrew from Cellar path (macOS ARM)', t => {
 	t.is(detectFromPath(path), 'homebrew');
 });
 
-test('detectFromPath: detects homebrew from generic homebrew path', t => {
+test('detectFromPath: detects npm from Homebrew Node prefix', t => {
+	// A Homebrew-installed Node puts npm globals under
+	// /opt/homebrew/lib/node_modules/ — that is an npm install, not a
+	// Homebrew formula install, so it must not match the homebrew branch.
 	const path = '/opt/homebrew/lib/node_modules/@nanocollective/nanocoder/dist';
-	t.is(detectFromPath(path), 'homebrew');
+	t.is(detectFromPath(path), 'npm');
 });
 
 test('detectFromPath: detects homebrew from Linux homebrew path', t => {
@@ -122,10 +141,22 @@ test('detectFromPath: detects npm from node_modules path (local)', t => {
 	t.is(detectFromPath(path), 'npm');
 });
 
-test('detectFromPath: detects npm from pnpm store path', t => {
+test('detectFromPath: detects pnpm from pnpm store path', t => {
 	const path =
 		'/home/user/.pnpm-store/.pnpm/@nanocollective+nanocoder@1.0.0/node_modules/@nanocollective/nanocoder/dist';
-	t.is(detectFromPath(path), 'npm');
+	t.is(detectFromPath(path), 'pnpm');
+});
+
+test('detectFromPath: detects pnpm from pnpm global path', t => {
+	const path =
+		'/home/user/Library/pnpm/global/5/node_modules/@nanocollective/nanocoder/dist';
+	t.is(detectFromPath(path), 'pnpm');
+});
+
+test('detectFromPath: detects bun from bun global path', t => {
+	const path =
+		'/home/user/.bun/install/global/node_modules/@nanocollective/nanocoder/dist';
+	t.is(detectFromPath(path), 'bun');
 });
 
 test('detectFromPath: detects npm from .bin directory', t => {
@@ -179,7 +210,7 @@ test('detectInstallationMethod: ignores invalid env override and continues detec
 	// Should still return a valid installation method after warning
 	// (will be detected from the actual running environment - npm in this case since we're in node_modules)
 	t.true(
-		['npm', 'homebrew', 'nix', 'unknown'].includes(result),
+		['npm', 'pnpm', 'bun', 'homebrew', 'nix', 'unknown'].includes(result),
 		`Should return valid installation method when invalid env var is set, got: ${result}`,
 	);
 
