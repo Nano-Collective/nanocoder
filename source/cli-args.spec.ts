@@ -1,9 +1,10 @@
 import test from 'ava';
 import {
+	MCP_SERVER_CLI_USAGE,
+	parseMcpServeArgs,
 	parseWorktreeArgs,
 	validateCliArgs,
-	validateInitArgs,
-} from './cli-args.js';
+	validateInitArgs, parseSwarmArgs} from './cli-args.js';
 
 test('suggests the correct option for a transposed unknown flag', t => {
 	t.is(
@@ -55,6 +56,69 @@ test('does not validate free-form prompt tokens after run', t => {
 test('accepts review targets and resume session identifiers', t => {
 	t.is(validateCliArgs(['review', 'main']), undefined);
 	t.is(validateCliArgs(['--resume', 'last']), undefined);
+	t.is(validateCliArgs(['--save-session', 'run', 'first step']), undefined);
+	t.is(validateCliArgs(['--resume', 'last', 'run', 'next step']), undefined);
+});
+
+test('parseSwarmArgs reads the goal and its options', t => {
+	t.deepEqual(parseSwarmArgs(['swarm', 'add tests']), {
+		config: {
+			prompt: 'add tests',
+			workers: 4,
+			swarmMode: 'review',
+			timeoutMs: 1_800_000,
+		},
+		trustDirectory: false,
+	});
+	t.deepEqual(
+		parseSwarmArgs([
+			'swarm',
+			'--workers=3',
+			'--swarm-mode',
+			'apply',
+			'--model',
+			'swarm',
+			'--timeout',
+			'5',
+			'--trust-directory',
+			'add',
+			'tests',
+		]),
+		{
+			config: {
+				prompt: 'add tests',
+				workers: 3,
+				swarmMode: 'apply',
+				timeoutMs: 300_000,
+			},
+			trustDirectory: true,
+		},
+	);
+});
+
+test('parseSwarmArgs rejects bad input', t => {
+	const error = (...args: string[]) => {
+		const result = parseSwarmArgs(['swarm', ...args]);
+		return 'error' in result ? result.error : '';
+	};
+	t.regex(error(), /^Usage: nanocoder swarm/);
+	t.regex(error('   '), /^Usage: nanocoder swarm/);
+	for (const value of ['0', '11', '2.5', 'many', '-1']) {
+		t.regex(error('--workers', value, 'x'), /Invalid --workers value/, value);
+	}
+	t.regex(error('x', '--workers'), /Invalid --workers value/);
+	t.regex(error('--swarm-mode', 'now', 'x'), /Invalid --swarm-mode value/);
+	t.regex(error('--timeout', '0', 'x'), /Invalid --timeout value/);
+	t.regex(error('--mode', 'yolo', 'x'), /--mode/);
+	t.regex(error('--worker', '2', 'x'), /--worker/);
+});
+
+test('validateCliArgs checks swarm options', t => {
+	t.is(
+		validateCliArgs(['swarm', '--workers', '3', '--swarm-mode', 'apply', 'task']),
+		undefined,
+	);
+	t.regex(validateCliArgs(['swarm']) ?? '', /^Usage: nanocoder swarm/);
 });
 
 test('review rejects unknown options instead of calling them extra targets', t => {
@@ -198,5 +262,60 @@ test('suggests verify for a misspelled verify command', t => {
 	t.is(
 		validateCliArgs(['verfy', '--pr', '1']),
 		'Unknown command "verfy". Did you mean "verify"?',
+	);
+});
+
+test('mcp serve accepts provider, model, mode and trust options', t => {
+	t.deepEqual(
+		parseMcpServeArgs([
+			'--provider',
+			'GitHub Copilot',
+			'--model=qwen2.5:7b',
+			'--mode',
+			'plan',
+			'--trust-directory',
+		]),
+		{
+			options: {
+				provider: 'GitHub Copilot',
+				model: 'qwen2.5:7b',
+				mode: 'plan',
+				trustDirectory: true,
+			},
+		},
+	);
+	t.deepEqual(parseMcpServeArgs([]), {
+		options: {trustDirectory: false},
+	});
+	t.deepEqual(parseMcpServeArgs(['--provider', 'run']), {
+		options: {provider: 'run', trustDirectory: false},
+	});
+	t.is(validateCliArgs(['mcp', 'serve', '--mode', 'plan']), undefined);
+	t.is(
+		validateCliArgs(['mcp', 'serve', '--provider', 'ollama', '--model', 'qwen3']),
+		undefined,
+	);
+});
+
+test('mcp serve rejects unsupported arguments and invalid modes', t => {
+	t.is(
+		validateCliArgs(['mcp', 'serve', '--mod', 'plan']),
+		'Unknown option "--mod". Did you mean "--mode"?',
+	);
+	t.is(
+		validateCliArgs(['mcp', 'serve', '--mode', 'fast']),
+		'Invalid --mode value: "fast". Must be one of: normal, auto-accept, yolo, plan, architect',
+	);
+	t.is(
+		validateCliArgs(['mcp', 'serve', '--provider']),
+		'--provider requires a value.',
+	);
+	t.is(
+		validateCliArgs(['mcp', 'serve', 'extra']),
+		MCP_SERVER_CLI_USAGE,
+	);
+	t.is(
+		validateCliArgs(['mcp', 'serbe']),
+		'Unknown mcp subcommand "serbe". Did you mean "serve"?',
 	);
 });

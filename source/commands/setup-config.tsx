@@ -1,4 +1,3 @@
-import {execSync} from 'child_process';
 import {existsSync, mkdirSync, writeFileSync} from 'fs';
 import {Box, Text} from 'ink';
 import {dirname, join} from 'path';
@@ -9,7 +8,13 @@ import {getConfigPath} from '@/config/paths';
 import {useTerminalWidth} from '@/hooks/useTerminalWidth';
 import {useTheme} from '@/hooks/useTheme';
 import type {Command} from '@/types/commands';
+import {
+	EditorExitError,
+	getEditor,
+	openInEditor as launchEditor,
+} from '@/utils/editor';
 import {formatError} from '@/utils/error-formatter';
+import {atomicWritePrivateJson} from '@/utils/fs/atomic-write';
 
 interface ConfigOption {
 	label: string;
@@ -72,16 +77,6 @@ function getConfigOptions(): ConfigOption[] {
 	return options;
 }
 
-function getEditor(): string {
-	if (process.env.EDITOR) return process.env.EDITOR;
-	if (process.env.VISUAL) return process.env.VISUAL;
-
-	// When running inside VS Code's integrated terminal, default to code
-	if (process.env.TERM_PROGRAM === 'vscode') return 'code --wait';
-
-	return 'vi';
-}
-
 function ensureFileExists(filePath: string): void {
 	const dir = dirname(filePath);
 	if (!existsSync(dir)) {
@@ -89,7 +84,9 @@ function ensureFileExists(filePath: string): void {
 	}
 	if (!existsSync(filePath)) {
 		if (filePath.endsWith('.json')) {
-			writeFileSync(filePath, '{}\n', 'utf-8');
+			// agents.config.json / .mcp.json can hold plaintext API keys, so a
+			// file created here must be owner-only like the wizard's writes.
+			atomicWritePrivateJson(filePath, {});
 		} else {
 			writeFileSync(filePath, '', 'utf-8');
 		}
@@ -97,10 +94,8 @@ function ensureFileExists(filePath: string): void {
 }
 
 function openInEditor(filePath: string): void {
-	const editor = getEditor();
 	ensureFileExists(filePath);
-	// nosemgrep: javascript.lang.security.detect-child-process.detect-child-process
-	execSync(`${editor} ${JSON.stringify(filePath)}`, {stdio: 'inherit'});
+	launchEditor(filePath);
 }
 
 function SetupConfigResult({
@@ -213,7 +208,10 @@ export const setupConfigCommand: Command = {
 		} catch (error) {
 			return React.createElement(SetupConfigResult, {
 				options,
-				error: `Failed to open editor: ${formatError(error)}`,
+				error:
+					error instanceof EditorExitError
+						? error.message
+						: `Failed to open editor: ${formatError(error)}`,
 			});
 		}
 	},

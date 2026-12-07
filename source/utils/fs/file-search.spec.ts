@@ -1,4 +1,11 @@
-import {chmodSync, mkdirSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
+import {
+	chmodSync,
+	mkdirSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from 'node:fs';
 import {writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -7,8 +14,10 @@ import test from 'ava';
 import {
 	findMatchingPaths,
 	matchesGlob,
+	normalizeMaxResults,
 	searchProjectContents,
 	SearchTimeoutError,
+	splitFileRecords,
 	walkProjectEntries,
 } from './file-search';
 import {GLOB_TOKEN_CACHE_MAX_TOKENS, globTokenCache} from './glob-match';
@@ -194,6 +203,43 @@ test.serial('findMatchingPaths returns files and directories cross-platform', as
 		rmSync(testDir, {recursive: true, force: true});
 	}
 });
+
+// Windows rejects newlines in filenames, so the case can only be built there on
+// a POSIX filesystem. Skipping beats pretending it ran.
+const newlineNameTest = process.platform === 'win32' ? test.skip : test.serial;
+
+test('splitFileRecords keeps a filename containing a newline as one path', t => {
+	// The tail used to come back as its own path ("second.txt"), which the
+	// find_files tool then failed to resolve relative to the project root.
+	t.deepEqual(splitFileRecords('first\nsecond.txt\0plain.txt\0'), [
+		'first\nsecond.txt',
+		'plain.txt',
+	]);
+	t.deepEqual(splitFileRecords(''), []);
+	t.deepEqual(splitFileRecords('only.ts\0'), ['only.ts']);
+});
+
+newlineNameTest(
+	'findMatchingPaths keeps a filename containing a newline whole',
+	async t => {
+		const testDir = createTempDir('test-file-search-newline-name');
+		const newlineName = 'first\nsecond.txt';
+
+		try {
+			mkdirSync(testDir, {recursive: true});
+			writeFileSync(join(testDir, newlineName), 'content');
+			writeFileSync(join(testDir, 'plain.txt'), 'content');
+
+			const result = await findMatchingPaths('*.txt', testDir, 50);
+
+			// The old newline-splitting read this as two paths, "first" and
+			// "second.txt", so only the tail matched.
+			t.deepEqual(result.files.sort(), [newlineName, 'plain.txt']);
+		} finally {
+			rmSync(testDir, {recursive: true, force: true});
+		}
+	},
+);
 
 test.serial('findMatchingPaths finds an empty, nested directory', async t => {
 	const testDir = createTempDir('test-file-search-empty-dir-temp');
@@ -488,6 +534,101 @@ test.serial(
 			t.false(result.truncated);
 		} finally {
 			rmSync(testDir, {recursive: true, force: true});
+		}
+	},
+);
+
+test.serial(
+	"walkProjectEntries from a subdir applies every .gitignore from ignoreRoot down, pruning the root's",
+	async t => {
+		const root = createTempDir('test-file-search-ignore-root');
+
+		try {
+			mkdirSync(join(root, 'a', 'b', 'fixtures'), {recursive: true});
+			mkdirSync(join(root, 'a', 'b', 'secrets'), {recursive: true});
+			writeFileSync(join(root, '.gitignore'), 'fixtures/\n');
+			writeFileSync(join(root, 'a', '.gitignore'), 'secrets/\n');
+			// Sorts before keep.ts, so without rg pruning the root's rule these
+			// would spend the whole scan budget.
+			for (let index = 0; index < 20; index++) {
+				writeFileSync(join(root, 'a', 'b', 'fixtures', `f${index}.txt`), '');
+			}
+			writeFileSync(join(root, 'a', 'b', 'secrets', 'key.txt'), '');
+			writeFileSync(join(root, 'a', 'b', 'keep.ts'), '');
+
+			const seen: string[] = [];
+			const result = await walkProjectEntries(
+				join(root, 'a', 'b'),
+				undefined,
+				entry => {
+					seen.push(entry.relativePath);
+					return false;
+				},
+				{maxRawFilesScanned: 5, ignoreRoot: root},
+			);
+
+			t.deepEqual(seen, ['keep.ts']);
+			t.false(result.truncated);
+		} finally {
+			rmSync(root, {recursive: true, force: true});
+		}
+	},
+);
+
+test.serial(
+	'searches from a subdir anchor root ignore rules at the root, not the subdir',
+	async t => {
+		const tempRoot = createTempDir('test-file-search-anchored-root');
+		mkdirSync(join(tempRoot, 'artifacts'), {recursive: true});
+		// rg resolves its working directory through symlinks (macOS /var), and
+		// only anchors --ignore-file rules to paths spelled under it.
+		const root = realpathSync(tempRoot);
+
+		try {
+			mkdirSync(join(root, 'sub', 'artifacts'), {recursive: true});
+			mkdirSync(join(root, 'sub', 'generated'), {recursive: true});
+			// `/artifacts` only matches the root's artifacts/; `generated/` matches at any depth.
+			writeFileSync(join(root, '.gitignore'), '/artifacts\ngenerated/\n');
+			writeFileSync(join(root, 'artifacts', 'a.ts'), 'needle\n');
+			writeFileSync(join(root, 'sub', 'artifacts', 'b.ts'), 'needle\n');
+			writeFileSync(join(root, 'sub', 'generated', 'c.ts'), 'needle\n');
+			const cwd = join(root, 'sub');
+
+			const sortedSeen: string[] = [];
+			await walkProjectEntries(
+				cwd,
+				undefined,
+				entry => {
+					sortedSeen.push(entry.relativePath);
+					return false;
+				},
+				{includeDirectories: false, ignoreRoot: root},
+			);
+			t.deepEqual(sortedSeen, ['artifacts/b.ts']);
+
+			const found = await findMatchingPaths('*.ts', cwd, 50, [], root);
+			t.deepEqual(found.files, ['artifacts/b.ts']);
+
+			const searched = await searchProjectContents(
+				'needle',
+				cwd,
+				50,
+				false,
+				'*.ts',
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				root,
+			);
+			t.deepEqual(
+				searched.matches.map(match => match.file),
+				['artifacts/b.ts'],
+			);
+		} finally {
+			rmSync(root, {recursive: true, force: true});
 		}
 	},
 );
@@ -1292,3 +1433,19 @@ test.serial(
 		}
 	},
 );
+
+test('normalizeMaxResults clamps and normalizes numeric, string, and invalid limits', t => {
+	t.is(normalizeMaxResults(undefined, 30, 100), 30);
+	t.is(normalizeMaxResults(null, 30, 100), 30);
+	t.is(normalizeMaxResults(0, 30, 100), 30);
+	t.is(normalizeMaxResults(-1, 30, 100), 30);
+	t.is(normalizeMaxResults(Number.NaN, 30, 100), 30);
+	t.is(normalizeMaxResults(Number.POSITIVE_INFINITY, 30, 100), 30);
+	t.is(normalizeMaxResults(0.5, 30, 100), 1);
+	t.is(normalizeMaxResults(2.5, 30, 100), 2);
+	t.is(normalizeMaxResults(1000, 30, 100), 100);
+	t.is(normalizeMaxResults('5', 30, 100), 5);
+	t.is(normalizeMaxResults('2.9', 30, 100), 2);
+	t.is(normalizeMaxResults('  ', 30, 100), 30);
+	t.is(normalizeMaxResults('abc', 30, 100), 30);
+});

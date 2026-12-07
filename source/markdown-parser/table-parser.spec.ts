@@ -123,6 +123,19 @@ test('parseMarkdownTable preserves column alignment when header corner cell is e
 	]);
 });
 
+test('parseMarkdownTable keeps escaped pipes inside their cells', t => {
+	const table = `| Option | Type |
+|---|---|
+| timeout | \`number \\| null\` |
+| cmd | \`ls \\| wc -l\` |`;
+	const result = parseMarkdownTable(table, mockColors, 80);
+	t.deepEqual(getRenderedCells(result), [
+		['Option', 'Type'],
+		['timeout', 'number | null'],
+		['cmd', 'ls | wc -l'],
+	]);
+});
+
 test('parseMarkdownTable returns original text when separator row has blank cells', t => {
 	const partialBlankSep = `| A | B |
 |---|---|
@@ -228,4 +241,22 @@ test('parseMarkdownTable keeps a many-column table within the terminal width', t
 
 test('parseMarkdownTable leaves a table that cannot fit as markdown', t => {
 	t.is(parseMarkdownTable(wideTable, mockColors, 20), wideTable);
+});
+test('parseMarkdownTable preserves generic types and angle-bracket comparisons in cells', t => {
+	const table = `| Function | Returns |
+|---|---|
+| \`load()\` | \`Promise<Config>\` |
+| \`keys()\` | \`Map<string, number>\` |
+| fn | Promise<Config> |
+| single | Foo<A> |
+| \`cmp(a, b)\` | a < b > c |`;
+	const result = parseMarkdownTable(table, mockColors, 100);
+	t.deepEqual(getRenderedCells(result), [
+		['Function', 'Returns'],
+		['load()', 'Promise<Config>'],
+		['keys()', 'Map<string, number>'],
+		['fn', 'Promise<Config>'],
+		['single', 'Foo<A>'],
+		['cmp(a, b)', 'a < b > c'],
+	]);
 });

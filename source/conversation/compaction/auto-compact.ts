@@ -22,7 +22,7 @@ import {
 	resetAutoCompactSession as resetAutoCompactSessionOverrides,
 } from './auto-compact-session';
 import {compressionBackup} from './compression-backup';
-import {summariseWithLLM} from './llm-summariser';
+import {type SummariseSkipReason, summariseWithLLM} from './llm-summariser';
 import {COMPRESSION_CONSTANTS, compressMessages} from './message-compression';
 
 export {
@@ -33,11 +33,20 @@ export {
 	setAutoCompactThreshold,
 } from './auto-compact-session';
 
+const LLM_SKIP_NOTICES: Record<SummariseSkipReason, string> = {
+	failed: ' (summary degraded: LLM call failed)',
+	'not-smaller': ' (LLM summary was not smaller, used mechanical compaction)',
+	'nothing-to-compress': ' (nothing to summarise)',
+};
+
 // Tune's "Aggressive Compact" preset. It sits between the config file and the
 // user's explicit `/compact` session overrides, so turning tune on or off never
 // clobbers a threshold or mode the user set by hand.
 // Per session: in ACP each session applies the tune of its own provider.
 const tuneAggressiveCompact = defineSessionValue<boolean>();
+
+// Deduplicates the fixed-overhead warning per limit and threshold per session.
+const warnedFixedOverheadKey = defineSessionValue<string>();
 
 /** Threshold used by tune's aggressive compact (the lowest supported value). */
 export const AGGRESSIVE_COMPACT_THRESHOLD =
@@ -174,9 +183,15 @@ export async function performAutoCompact(
 		// tokens the model never receives — but they stay in `allMessages`, which
 		// is what compaction rewrites and the UI renders.
 		const allMessages = [systemMessage, ...messages];
-		let messageTokens = 0;
+		let systemTokens = 0;
+		let conversationTokens = 0;
 		for (const msg of filterModelFacing(allMessages)) {
-			messageTokens += tokenizer.countTokens(msg);
+			const tokens = tokenizer.countTokens(msg);
+			if (msg.role === 'system') {
+				systemTokens += tokens;
+			} else {
+				conversationTokens += tokens;
+			}
 		}
 
 		// Native tool definitions occupy context but aren't in the message list
@@ -186,7 +201,36 @@ export async function performAutoCompact(
 		const toolDefTokens = nativeTools
 			? calculateToolDefinitionsTokensFromDefs(nativeTools, tokenizer)
 			: 0;
-		const totalTokens = messageTokens + toolDefTokens;
+		const fixedTokens = systemTokens + toolDefTokens;
+		const totalTokens = fixedTokens + conversationTokens;
+
+		// Fixed overhead cannot be compacted. Skip at or above the limit, or below
+		// the midpoint to the limit so compaction leaves headroom for the next turn.
+		const fixedPercentage = (fixedTokens / contextLimit) * 100;
+		const fixedAtOrAboveLimit = fixedTokens >= contextLimit;
+		const fixedAtOrAboveThreshold = fixedPercentage >= threshold;
+		const inBandSkipLimit = fixedTokens + (contextLimit - fixedTokens) / 2;
+		if (
+			fixedAtOrAboveLimit ||
+			(fixedAtOrAboveThreshold && totalTokens < inBandSkipLimit)
+		) {
+			const warningKey = `${contextLimit}:${threshold}`;
+			if (
+				config.notifyUser &&
+				onNotify &&
+				warnedFixedOverheadKey.get() !== warningKey
+			) {
+				warnedFixedOverheadKey.set(warningKey);
+				const fixedSubject =
+					toolDefTokens > 0
+						? 'system prompt and tool definitions use'
+						: 'system prompt uses';
+				onNotify(
+					`Auto-compaction skipped: ${fixedSubject} ${fixedTokens.toLocaleString()} of ${contextLimit.toLocaleString()} tokens (${Math.round(fixedPercentage)}%, threshold ${threshold}%). Raise the context limit or switch to a smaller tool profile with /tune (such as nano).`,
+				);
+			}
+			return null;
+		}
 
 		// Check if threshold is reached
 		const usagePercentage = (totalTokens / contextLimit) * 100;
@@ -205,17 +249,16 @@ export async function performAutoCompact(
 		// a single synthetic message. Falls back to mechanical on any failure
 		// (network error, malformed response, etc.) so a transient model issue
 		// never blocks compaction.
-		let llmFallback = false;
+		let llmSkipReason: SummariseSkipReason | null = null;
 		if (strategy === 'llm' && client) {
 			if (signal?.aborted) {
 				return null;
 			}
-			llmFallback = true;
 			if (config.notifyUser && onNotify) {
 				onNotify('auto-compacting context...');
 			}
 			try {
-				const llmCompressed = await summariseWithLLM({
+				const summary = await summariseWithLLM({
 					messages,
 					systemMessage,
 					client,
@@ -227,8 +270,8 @@ export async function performAutoCompact(
 					return null;
 				}
 
+				const llmCompressed = summary.messages;
 				if (llmCompressed) {
-					llmFallback = false;
 					// Tool definitions are constant across compaction, so include them on
 					// both sides — otherwise the reduction % is inflated by tokens that
 					// never get removed.
@@ -253,10 +296,12 @@ export async function performAutoCompact(
 					invalidateAllVisibilityReceipts();
 					return llmCompressed;
 				}
+				llmSkipReason = summary.reason;
 			} catch (_error) {
 				if (signal?.aborted) {
 					return null;
 				}
+				llmSkipReason = 'failed';
 				// fall through to mechanical
 			}
 		}
@@ -279,8 +324,8 @@ export async function performAutoCompact(
 		// Show notification if enabled
 		if (config.notifyUser && onNotify) {
 			const reduction = Math.round(result.reductionPercentage);
-			const fallbackNotice = llmFallback
-				? ' (summary degraded: LLM call failed)'
+			const fallbackNotice = llmSkipReason
+				? LLM_SKIP_NOTICES[llmSkipReason]
 				: '';
 			onNotify(
 				`Context at ${Math.round(usagePercentage)}% capacity - auto-compacting${fallbackNotice}...\n\nContext Compacted: ${result.originalTokenCount.toLocaleString()} tokens → ${result.compressedTokenCount.toLocaleString()} tokens (${reduction}% reduction)`,
@@ -356,4 +401,5 @@ export async function maybeAutoCompact(
 export function resetAutoCompactSession(): void {
 	resetAutoCompactSessionOverrides();
 	tuneAggressiveCompact.reset();
+	warnedFixedOverheadKey.reset();
 }

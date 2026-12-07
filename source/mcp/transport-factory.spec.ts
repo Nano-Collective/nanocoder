@@ -47,6 +47,44 @@ test('TransportFactory.createTransport: creates http transport', t => {
 	t.truthy(transport);
 });
 
+test('TransportFactory.createTransport: http transport accepts an OAuth provider', t => {
+	const server: MCPServer = {
+		name: 'test-http-oauth',
+		transport: 'http',
+		url: 'https://example.com/mcp',
+		headers: {'X-Custom': 'yes'},
+	};
+	const authProvider = {
+		redirectUrl: undefined,
+		clientMetadata: {redirect_uris: []},
+		clientInformation: () => undefined,
+		tokens: () => undefined,
+		saveTokens: () => {},
+		redirectToAuthorization: () => {},
+		saveCodeVerifier: () => {},
+		codeVerifier: () => 'v',
+	};
+
+	const transport = TransportFactory.createTransport(server, {authProvider});
+
+	t.truthy(transport);
+	// Non-http transports ignore the option rather than failing.
+	t.truthy(
+		TransportFactory.createTransport(
+			{name: 'ws', transport: 'websocket', url: 'ws://localhost:3000/mcp'},
+			{authProvider},
+		),
+	);
+});
+
+test('TransportFactory.getTransportTips: http tips mention /mcp login', t => {
+	t.true(
+		TransportFactory.getTransportTips('http').some(tip =>
+			tip.includes('/mcp login'),
+		),
+	);
+});
+
 test('TransportFactory.createTransport: throws error for unsupported transport', t => {
 	const server = {
 		name: 'test-unsupported',
@@ -523,4 +561,125 @@ test('TransportFactory.validateServerConfig: validates existing command (node)',
 
 	t.true(result.valid);
 	t.is(result.errors.length, 0);
+});
+
+// ============================================================================
+// Tests for stdio environment isolation (Issue #2329)
+// ============================================================================
+
+test('TransportFactory.createTransport: stdio server with env does not inherit the parent environment', t => {
+	process.env.NC_VERIFY_SECRET_KEY = 'parent-secret-value';
+	try {
+		const transport = TransportFactory.createTransport({
+			name: 'test-stdio-env-leak',
+			transport: 'stdio',
+			command: 'node',
+			env: {FOO: 'bar'},
+		});
+		const env = (
+			transport as unknown as {_serverParams: {env?: Record<string, string>}}
+		)._serverParams.env;
+
+		t.truthy(env);
+		t.is(env?.FOO, 'bar');
+		t.false('NC_VERIFY_SECRET_KEY' in (env ?? {}));
+	} finally {
+		delete process.env.NC_VERIFY_SECRET_KEY;
+	}
+});
+
+test('TransportFactory.createTransport: stdio server with env still gets the safe default environment', t => {
+	const transport = TransportFactory.createTransport({
+		name: 'test-stdio-env-defaults',
+		transport: 'stdio',
+		command: 'node',
+		env: {FOO: 'bar'},
+	});
+	const env = (
+		transport as unknown as {_serverParams: {env?: Record<string, string>}}
+	)._serverParams.env;
+
+	// PATH is part of the MCP SDK's safe default environment.
+	if (process.env.PATH !== undefined) {
+		t.is(env?.PATH, process.env.PATH);
+	}
+});
+
+test('TransportFactory.createTransport: stdio server with env passes proxy and CA variables through by default', t => {
+	const passthrough = {
+		HTTP_PROXY: 'http://proxy.example:8080',
+		HTTPS_PROXY: 'http://proxy.example:8080',
+		NO_PROXY: 'localhost,example.com',
+		http_proxy: 'http://proxy.example:8080',
+		https_proxy: 'http://proxy.example:8080',
+		no_proxy: 'localhost',
+		NODE_EXTRA_CA_CERTS: '/etc/ssl/corp-ca.pem',
+		SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt',
+	};
+	const previous = new Map<string, string | undefined>();
+	try {
+		for (const [name, value] of Object.entries(passthrough)) {
+			previous.set(name, process.env[name]);
+			process.env[name] = value;
+		}
+		const transport = TransportFactory.createTransport({
+			name: 'test-stdio-env-passthrough',
+			transport: 'stdio',
+			command: 'node',
+			env: {FOO: 'bar'},
+		});
+		const env = (
+			transport as unknown as {_serverParams: {env?: Record<string, string>}}
+		)._serverParams.env;
+
+		t.truthy(env);
+		for (const [name, value] of Object.entries(passthrough)) {
+			t.is(env?.[name], value);
+		}
+	} finally {
+		for (const [name, value] of previous) {
+			if (value === undefined) {
+				delete process.env[name];
+			} else {
+				process.env[name] = value;
+			}
+		}
+	}
+});
+
+test('TransportFactory.createTransport: explicit server env wins over passed-through proxy variables', t => {
+	const previous = process.env.HTTPS_PROXY;
+	try {
+		process.env.HTTPS_PROXY = 'http://proxy.example:8080';
+		const transport = TransportFactory.createTransport({
+			name: 'test-stdio-env-passthrough-override',
+			transport: 'stdio',
+			command: 'node',
+			env: {HTTPS_PROXY: 'http://custom-proxy:3128'},
+		});
+		const env = (
+			transport as unknown as {_serverParams: {env?: Record<string, string>}}
+		)._serverParams.env;
+
+		t.is(env?.HTTPS_PROXY, 'http://custom-proxy:3128');
+	} finally {
+		if (previous === undefined) {
+			delete process.env.HTTPS_PROXY;
+		} else {
+			process.env.HTTPS_PROXY = previous;
+		}
+	}
+});
+
+test('TransportFactory.createTransport: stdio server without env passes undefined so the SDK uses its safe defaults', t => {
+	const transport = TransportFactory.createTransport({
+		name: 'test-stdio-no-env',
+		transport: 'stdio',
+		command: 'node',
+	});
+	const env = (
+		transport as unknown as {_serverParams: {env?: Record<string, string>}}
+	)._serverParams.env;
+
+	t.is(env, undefined);
 });

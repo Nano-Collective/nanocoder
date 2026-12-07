@@ -1,12 +1,17 @@
 import * as path from 'path';
+import {renameSync} from 'node:fs';
 import test from 'ava';
 import * as fs from 'fs/promises';
 import {
 	atomicWriteFile,
+	atomicWriteFileSync,
+	atomicWriteJson,
+	atomicWritePrivateJson,
 	atomicWriteUserFile,
 	publishFileNoClobber,
 	setLinkSyncForTests,
 	setRenameForTests,
+	setRenameSyncForTests,
 } from './atomic-write';
 
 async function createTempDir(): Promise<string> {
@@ -71,6 +76,158 @@ test.serial('atomicWriteFile honours the requested file mode', async t => {
 	}
 });
 
+test.serial('atomicWriteFileSync honours the requested file mode', async t => {
+	if (process.platform === 'win32') {
+		t.pass('skipped: POSIX file modes are not meaningful on Windows');
+		return;
+	}
+	const tempDir = await createTempDir();
+	try {
+		const filePath = path.join(tempDir, 'restricted-sync.txt');
+		atomicWriteFileSync(filePath, 'secret', {mode: 0o600});
+
+		const stats = await fs.stat(filePath);
+		t.is(stats.mode & 0o777, 0o600);
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
+
+test.serial('atomicWriteJson preserves the mode of an existing file', async t => {
+	if (process.platform === 'win32') {
+		t.pass('skipped: POSIX file modes are not meaningful on Windows');
+		return;
+	}
+	const tempDir = await createTempDir();
+	try {
+		const filePath = path.join(tempDir, 'config.json');
+		await fs.writeFile(filePath, '{}', 'utf-8');
+		await fs.chmod(filePath, 0o600);
+
+		atomicWriteJson(filePath, {updated: true});
+
+		t.is((await fs.stat(filePath)).mode & 0o777, 0o600);
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
+
+test.serial('atomicWriteJson leaves new files at the process umask', async t => {
+	if (process.platform === 'win32') {
+		t.pass('skipped: POSIX file modes are not meaningful on Windows');
+		return;
+	}
+	const tempDir = await createTempDir();
+	try {
+		const filePath = path.join(tempDir, 'new-config.json');
+		atomicWriteJson(filePath, {ok: true});
+
+		t.is((await fs.stat(filePath)).mode & 0o777, 0o666 & ~process.umask());
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
+
+test.serial('atomicWritePrivateJson creates a new file owner-only', async t => {
+	if (process.platform === 'win32') {
+		t.pass('skipped: POSIX file modes are not meaningful on Windows');
+		return;
+	}
+	const tempDir = await createTempDir();
+	try {
+		const filePath = path.join(tempDir, 'nested', 'config.json');
+		atomicWritePrivateJson(filePath, {apiKey: 'sk-test'});
+
+		t.deepEqual(JSON.parse(await fs.readFile(filePath, 'utf-8')), {
+			apiKey: 'sk-test',
+		});
+		const stats = await fs.stat(filePath);
+		t.is(stats.mode & 0o777, 0o600);
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
+
+test.serial(
+	'atomicWritePrivateJson preserves the mode of an existing file',
+	async t => {
+		if (process.platform === 'win32') {
+			t.pass('skipped: POSIX file modes are not meaningful on Windows');
+			return;
+		}
+		const tempDir = await createTempDir();
+		try {
+			const filePath = path.join(tempDir, 'existing.json');
+			await fs.writeFile(filePath, '{}', 'utf-8');
+			await fs.chmod(filePath, 0o640);
+
+			atomicWritePrivateJson(filePath, {updated: true});
+
+			t.deepEqual(JSON.parse(await fs.readFile(filePath, 'utf-8')), {
+				updated: true,
+			});
+			const stats = await fs.stat(filePath);
+			t.is(stats.mode & 0o777, 0o640);
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial('atomicWritePrivateJson follows a symlinked config file', async t => {
+	if (process.platform === 'win32') {
+		t.pass('skipped: symlink creation is not reliable on Windows CI');
+		return;
+	}
+	const tempDir = await createTempDir();
+	try {
+		const realPath = path.join(tempDir, 'dotfiles', 'agents.config.json');
+		const linkPath = path.join(tempDir, 'agents.config.json');
+		await fs.mkdir(path.dirname(realPath), {recursive: true});
+		await fs.writeFile(realPath, '{}', 'utf-8');
+		await fs.chmod(realPath, 0o640);
+		await fs.symlink(realPath, linkPath);
+
+		atomicWritePrivateJson(linkPath, {apiKey: 'sk-test'});
+
+		t.true((await fs.lstat(linkPath)).isSymbolicLink());
+		t.deepEqual(JSON.parse(await fs.readFile(realPath, 'utf-8')), {
+			apiKey: 'sk-test',
+		});
+		const stats = await fs.stat(realPath);
+		t.is(stats.mode & 0o777, 0o640);
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
+
+test.serial(
+	'atomicWritePrivateJson writes through a dangling symlink',
+	async t => {
+		if (process.platform === 'win32') {
+			t.pass('skipped: symlink creation is not reliable on Windows CI');
+			return;
+		}
+		const tempDir = await createTempDir();
+		try {
+			const targetPath = path.join(tempDir, 'dotfiles', 'agents.config.json');
+			const linkPath = path.join(tempDir, 'agents.config.json');
+			await fs.mkdir(path.dirname(targetPath), {recursive: true});
+			await fs.symlink(targetPath, linkPath);
+
+			atomicWritePrivateJson(linkPath, {apiKey: 'sk-test'});
+
+			t.true((await fs.lstat(linkPath)).isSymbolicLink());
+			t.deepEqual(JSON.parse(await fs.readFile(targetPath, 'utf-8')), {
+				apiKey: 'sk-test',
+			});
+			t.is((await fs.stat(targetPath)).mode & 0o777, 0o600);
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
 test.serial('atomicWriteFile leaves no temp file behind on failure', async t => {
 	const tempDir = await createTempDir();
 	try {
@@ -95,6 +252,19 @@ test.serial('publishFileNoClobber publishes when the destination is absent', asy
 		// No temp litter left behind.
 		const dirListing = await fs.readdir(tempDir);
 		t.false(dirListing.some(name => name.includes('.tmp')));
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
+
+test.serial('publishFileNoClobber creates a file with a long notebook name', async t => {
+	const tempDir = await createTempDir();
+	try {
+		const name = `${'a'.repeat(249)}.ipynb`;
+		const filePath = path.join(tempDir, name);
+		t.true(publishFileNoClobber(filePath, 'notebook contents'));
+		t.is(await fs.readFile(filePath, 'utf-8'), 'notebook contents');
+		t.deepEqual(await fs.readdir(tempDir), [name]);
 	} finally {
 		await cleanupTempDir(tempDir);
 	}
@@ -399,6 +569,152 @@ test.serial('atomicWriteUserFile edits files whose names are near the 255-byte l
 			await atomicWriteUserFile(filePath, 'new');
 			t.is(await fs.readFile(filePath, 'utf-8'), 'new', name);
 		}
+		t.deepEqual(await listTempFiles(tempDir), []);
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
+
+test.serial('atomicWriteFile retries a transient rename error and succeeds', async t => {
+	const tempDir = await createTempDir();
+	try {
+		for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
+			const filePath = path.join(tempDir, `${code}.json`);
+			let failures = 0;
+			setRenameForTests(async (from, to) => {
+				if (failures < 2) {
+					failures++;
+					throw errnoError(code);
+				}
+				await fs.rename(from, to);
+			});
+			try {
+				await atomicWriteFile(filePath, code);
+			} finally {
+				setRenameForTests();
+			}
+			t.is(failures, 2, `${code} should have been retried twice`);
+			t.is(await fs.readFile(filePath, 'utf-8'), code);
+		}
+		t.deepEqual(await listTempFiles(tempDir), []);
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
+
+test.serial('atomicWriteFile does not retry a permanent rename error', async t => {
+	const tempDir = await createTempDir();
+	try {
+		let attempts = 0;
+		setRenameForTests(async () => {
+			attempts++;
+			throw errnoError('ENOSPC');
+		});
+		try {
+			await t.throwsAsync(atomicWriteFile(path.join(tempDir, 'a.json'), 'x'), {
+				code: 'ENOSPC',
+			});
+		} finally {
+			setRenameForTests();
+		}
+		t.is(attempts, 1);
+		t.deepEqual(await listTempFiles(tempDir), []);
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
+
+test.serial('atomicWriteFile gives up after the retry budget', async t => {
+	const tempDir = await createTempDir();
+	try {
+		let attempts = 0;
+		setRenameForTests(async () => {
+			attempts++;
+			throw errnoError('EPERM');
+		});
+		try {
+			await t.throwsAsync(atomicWriteFile(path.join(tempDir, 'a.json'), 'x'), {
+				code: 'EPERM',
+			});
+		} finally {
+			setRenameForTests();
+		}
+		t.is(attempts, 9, 'one initial attempt plus eight retries');
+		t.deepEqual(await listTempFiles(tempDir), []);
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
+
+test.serial('atomicWriteFileSync retries a transient rename error and succeeds', async t => {
+	const tempDir = await createTempDir();
+	try {
+		const filePath = path.join(tempDir, 'prefs.json');
+		let failures = 0;
+		setRenameSyncForTests((from, to) => {
+			if (failures < 2) {
+				failures++;
+				throw errnoError('EPERM');
+			}
+			renameSync(from, to);
+		});
+		try {
+			atomicWriteFileSync(filePath, 'ok');
+		} finally {
+			setRenameSyncForTests();
+		}
+		t.is(failures, 2);
+		t.is(await fs.readFile(filePath, 'utf-8'), 'ok');
+		t.deepEqual(await listTempFiles(tempDir), []);
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
+
+test.serial('atomicWriteFileSync does not retry a permanent rename error', async t => {
+	const tempDir = await createTempDir();
+	try {
+		let attempts = 0;
+		setRenameSyncForTests(() => {
+			attempts++;
+			throw errnoError('ENOSPC');
+		});
+		try {
+			t.throws(() => atomicWriteFileSync(path.join(tempDir, 'a.json'), 'x'), {
+				code: 'ENOSPC',
+			});
+		} finally {
+			setRenameSyncForTests();
+		}
+		t.is(attempts, 1);
+		t.deepEqual(await listTempFiles(tempDir), []);
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
+
+// The reported bug: on Windows, renames onto the same file from concurrent
+// writers fail with EPERM. POSIX renames never collide this way, so this also
+// passes there.
+test.serial('atomicWriteFile survives concurrent writers to the same file', async t => {
+	const tempDir = await createTempDir();
+	try {
+		const filePath = path.join(tempDir, 'shared.json');
+		const failures: string[] = [];
+		for (let round = 0; round < 10; round++) {
+			const results = await Promise.allSettled(
+				Array.from({length: 16}, (_, i) =>
+					atomicWriteFile(filePath, `round ${round} writer ${i}`),
+				),
+			);
+			for (const result of results) {
+				if (result.status === 'rejected') {
+					failures.push((result.reason as NodeJS.ErrnoException).code ?? '?');
+				}
+			}
+		}
+		t.deepEqual(failures, []);
+		t.regex(await fs.readFile(filePath, 'utf-8'), /^round 9 writer \d+$/);
 		t.deepEqual(await listTempFiles(tempDir), []);
 	} finally {
 		await cleanupTempDir(tempDir);

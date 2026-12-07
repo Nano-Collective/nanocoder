@@ -10,6 +10,7 @@ import {
 	getRetryLimits,
 } from '@/config/index';
 import {TOOL_APPROVAL_REQUIRED_KIND} from '@/constants';
+import {modeTurnContext} from '@/conversation/prompt-builder';
 import {partitionUnknownToolCalls} from '@/hooks/chat-handler/utils/tool-filters';
 import {processToolUse} from '@/message-handler';
 import {
@@ -23,8 +24,17 @@ import {
 	recordToolOutcome,
 	takeEvidenceRejection,
 } from '@/services/completion-ledger';
-import {resolveToolApproval} from '@/tools/approval-policy';
+import {
+	buildTurnEndFeedback,
+	runLifecycleHooks,
+} from '@/services/lifecycle-hooks';
+import {
+	getFileMutationCheckpointWarning,
+	resolveToolApproval,
+} from '@/tools/approval-policy';
+import {fileMutationPaths} from '@/tools/file-ops/file-mutating-tools';
 import type {JsonSchemaDocument} from '@/tools/runtime/schema-validate';
+import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
 import type {ToolManager} from '@/tools/tool-manager';
 import {getTuneToolMode, type TuneConfig} from '@/types/config';
 import type {
@@ -36,6 +46,7 @@ import type {
 	ToolResult,
 } from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
+import {getRestrictedScope} from '@/utils/restricted-scope';
 
 export interface ToolCallLog {
 	name: string;
@@ -64,6 +75,8 @@ export interface RunPlainConversationOptions {
 	 * `error` outcome instead of a success.
 	 */
 	jsonSchema?: JsonSchemaDocument;
+	/** Optional progress hook for frontends that own their own output protocol. */
+	onProgress?: (event: PlainConversationProgress) => void;
 	/**
 	 * Force a walkthrough after approved-plan work. Off by default: the plain
 	 * shell's artifact directory is ephemeral, so a forced walkthrough there
@@ -71,6 +84,10 @@ export interface RunPlainConversationOptions {
 	 */
 	enforceWalkthrough?: boolean;
 }
+
+export type PlainConversationProgress =
+	| {type: 'model'; step: number}
+	| {type: 'tool'; name: string};
 
 export interface PlainConversationUsage {
 	inputTokens: number;
@@ -92,6 +109,7 @@ export type PlainConversationOutcome =
 			toolCalls: ToolCallLog[];
 			steps: number;
 			usage?: PlainConversationUsage;
+			messages?: Message[];
 	  }
 	| {
 			kind: 'tool-approval-required';
@@ -106,6 +124,7 @@ export type PlainConversationOutcome =
 			toolCalls: ToolCallLog[];
 			steps: number;
 			usage?: PlainConversationUsage;
+			messages?: Message[];
 	  }
 	| {
 			kind: 'error';
@@ -115,6 +134,7 @@ export type PlainConversationOutcome =
 			toolCalls: ToolCallLog[];
 			steps: number;
 			usage?: PlainConversationUsage;
+			messages?: Message[];
 	  };
 
 // What a run that stopped on a call needing approval reports, on top of the
@@ -144,16 +164,14 @@ export async function runPlainConversation(
 ): Promise<PlainConversationOutcome> {
 	const {client, initialMessages, model} = options;
 
-	// Lifetime /stats: count each initial user prompt in this headless run.
+	// Initial messages may include a resumed session's history. Only the last
+	// user message is the prompt submitted by this run.
 	try {
 		const {recordUserPrompt} = await import('@/stats/record');
 		const provider = client.getProviderConfig().name;
 		const modelName = model ?? client.getCurrentModel();
-		for (const msg of initialMessages) {
-			if (msg.role === 'user') {
-				recordUserPrompt(provider, modelName);
-			}
-		}
+		if (initialMessages.some(msg => msg.role === 'user'))
+			recordUserPrompt(provider, modelName);
 	} catch {
 		// Stats must never fail the plain loop.
 	}
@@ -165,7 +183,7 @@ export async function runPlainConversation(
 		// --plain / headless runs don't lose the ledger.
 		try {
 			const {finalizeStatsForExit} = await import('@/stats/record');
-			finalizeStatsForExit();
+			await finalizeStatsForExit();
 		} catch {
 			// Stats must never fail the plain loop.
 		}
@@ -191,6 +209,10 @@ async function runPlainConversationBody(
 		jsonSchema,
 		enforceWalkthrough = false,
 	} = options;
+
+	// A run limited to some paths is unattended work inside a larger job, so a
+	// call it cannot approve is refused and the model carries on without it.
+	const refuseUnapproved = getRestrictedScope() !== undefined;
 
 	const isJson = outputFormat === 'json';
 	// With a schema, stdout belongs to the validated document. Status lines
@@ -274,6 +296,10 @@ async function runPlainConversationBody(
 				cacheReadTokens: cacheReadTokens ?? undefined,
 				cacheWriteTokens: cacheWriteTokens ?? undefined,
 				baseURL: client.getProviderConfig().config.baseURL,
+				pricingOverride:
+					client.getProviderConfig().pricing?.[
+						options.model ?? client.getCurrentModel()
+					],
 			});
 		} catch {
 			// Stats must never fail the plain loop.
@@ -304,6 +330,15 @@ async function runPlainConversationBody(
 	// consumers).
 	let finalTextBeforeTurn = '';
 	let reasoningBeforeTurn = '';
+	let modelStep = 0;
+
+	// `turn-end` scope is one prompt: files from every tool round-trip count,
+	// and the retry counter bounds how often a failing hook can reopen it.
+	const turnFilesChanged = new Set<string>();
+	let turnEndRetryCount = 0;
+	// `onFinalAnswer` cannot return an error outcome, so a hook that exhausts
+	// the cap records its message here for the result switch below.
+	let turnEndGiveUpMessage: string | undefined;
 
 	const result = await runTurnEngine<ApprovalRequired>({
 		client,
@@ -332,10 +367,13 @@ async function runPlainConversationBody(
 						nonInteractiveMode: true,
 						nonInteractiveAlwaysAllow,
 						nativeToolsDisabled: getTuneToolMode(tune) !== 'native',
+						modelParameters: tune?.enabled ? tune.modelParameters : undefined,
 					},
 				};
 			},
 			beginModelCall: () => {
+				modelStep += 1;
+				options.onProgress?.({type: 'model', step: modelStep});
 				let streamedReasoning = '';
 				let reasoningPrinted = false;
 				let contentStarted = false;
@@ -398,6 +436,20 @@ async function runPlainConversationBody(
 					? undefined
 					: message => writeStatus(message.split('\n')[0] ?? message),
 			}),
+			// A plain run cannot change mode, but compaction still strips the
+			// block the prompt put there, so it is restated here too (#1574).
+			postCompactionContext: () =>
+				modeTurnContext(
+					developmentMode,
+					tune,
+					toolManager.getAvailableToolNames(
+						tune,
+						developmentMode,
+						undefined,
+						model,
+					),
+					model,
+				),
 			onMalformedRetry: ({error, attempt}) => {
 				accumulatedFinalText = finalTextBeforeTurn;
 				accumulatedReasoning = reasoningBeforeTurn;
@@ -458,7 +510,6 @@ async function runPlainConversationBody(
 					finalTextBeforeWalkthroughNudge ??= accumulatedFinalText;
 					return {kind: 'continue', messages: [evidenceRejection]};
 				}
-
 				if (jsonSchema) {
 					const validation = await validateStructuredOutput(
 						content,
@@ -466,39 +517,80 @@ async function runPlainConversationBody(
 					);
 					if (validation.ok) {
 						structuredValue = validation.value;
-						return {kind: 'finish'};
-					}
+					} else {
+						const problem = describeStructuredOutputFailure(validation);
+						// The last allowed turn has no room for another model call;
+						// give up with the validation errors instead of letting the
+						// engine replace them with a generic max-turns message.
+						if (finalTurn || schemaRetryCount >= maxMalformedRetries) {
+							schemaFailure = `Final answer did not validate against the JSON Schema after ${schemaRetryCount + 1} attempt${schemaRetryCount === 0 ? '' : 's'}: ${problem}`;
+							return {kind: 'finish'};
+						}
 
-					const problem = describeStructuredOutputFailure(validation);
-					// The last allowed turn has no room for another model call;
-					// give up with the validation errors instead of letting the
-					// engine replace them with a generic max-turns message.
-					if (finalTurn || schemaRetryCount >= maxMalformedRetries) {
-						schemaFailure = `Final answer did not validate against the JSON Schema after ${schemaRetryCount + 1} attempt${schemaRetryCount === 0 ? '' : 's'}: ${problem}`;
-						return {kind: 'finish'};
+						// A rejected answer is not part of the result returned to the
+						// caller. The engine keeps it in model history for correction;
+						// the plain outcome's accumulated text must roll back like the
+						// malformed-tool retry path does.
+						accumulatedFinalText = finalTextBeforeTurn;
+						accumulatedReasoning = reasoningBeforeTurn;
+						schemaRetryCount += 1;
+						if (!isJson) {
+							writeError(
+								`JSON schema validation failed: ${problem}, asking the model to retry (${schemaRetryCount}/${maxMalformedRetries}).`,
+							);
+						}
+						return {
+							kind: 'continue',
+							messages: [
+								{role: 'user', content: schemaCorrectionMessage(problem)},
+							],
+						};
 					}
-
-					// A rejected answer is not part of the result returned to the
-					// caller. The engine keeps it in model history for correction;
-					// the plain outcome's accumulated text must roll back like the
-					// malformed-tool retry path does.
-					accumulatedFinalText = finalTextBeforeTurn;
-					accumulatedReasoning = reasoningBeforeTurn;
-					schemaRetryCount += 1;
-					if (!isJson) {
-						writeError(
-							`JSON schema validation failed: ${problem}, asking the model to retry (${schemaRetryCount}/${maxMalformedRetries}).`,
-						);
-					}
-					return {
-						kind: 'continue',
-						messages: [
-							{role: 'user', content: schemaCorrectionMessage(problem)},
-						],
-					};
 				}
 
-				return {kind: 'finish'};
+				// Only fire once the prompt is genuinely over: the nudge/schema
+				// branches above return `continue` and will reach onFinalAnswer
+				// again. Schema validation (when present) has already passed.
+				const turnEnd = await runLifecycleHooks(
+					'turn-end',
+					{
+						messageCount: messages.length,
+						filesChanged: [...turnFilesChanged],
+					},
+					abortSignal,
+				);
+				if (abortSignal.aborted) return {kind: 'finish'};
+				if (turnEnd.output && !isJson) {
+					writeStatus(turnEnd.output);
+				}
+				if (turnEnd.failures.length === 0) return {kind: 'finish'};
+				if (!isJson) {
+					for (const failure of turnEnd.failures) {
+						writeError(
+							`turn-end hook exited ${failure.exitCode}${failure.output ? `:\n${failure.output}` : '.'}`,
+						);
+					}
+				}
+				// The last allowed turn has no room for another model call; report
+				// the hook failure instead of continuing into a generic max-turns
+				// error.
+				if (finalTurn || turnEndRetryCount >= maxMalformedRetries) {
+					turnEndGiveUpMessage = `The turn-end hook failed ${turnEndRetryCount + 1} time${turnEndRetryCount === 0 ? '' : 's'} in a row and the model could not resolve it — stopping (nanocoder.retries.maxMalformedRetries = ${maxMalformedRetries}).`;
+					return {kind: 'finish'};
+				}
+				turnEndRetryCount++;
+				return {
+					kind: 'continue',
+					messages: [
+						{
+							role: 'user',
+							content: `A turn-end hook reported a problem after your last message. Address it, then give your final answer.\n\n${buildTurnEndFeedback(
+								turnEnd.failures,
+							)}`,
+						},
+					],
+					resetRetryGuards: true,
+				};
 			},
 			executeTools: async toolCalls => {
 				const toolsNeedingApproval: ToolCall[] = [];
@@ -512,6 +604,13 @@ async function runPlainConversationBody(
 						developmentMode,
 					);
 					if (needsApproval) {
+						if (!isJson && developmentMode === 'architect') {
+							const warning = getFileMutationCheckpointWarning(
+								toolCall.function.name,
+								toolCall.function.arguments,
+							);
+							if (warning) writeError(warning);
+						}
 						toolsNeedingApproval.push(toolCall);
 					} else {
 						toolsToExecute.push(toolCall);
@@ -520,7 +619,7 @@ async function runPlainConversationBody(
 
 				// Plain mode has no interactive prompt, so a call that needs
 				// approval ends the run before anything executes.
-				if (toolsNeedingApproval.length > 0) {
+				if (toolsNeedingApproval.length > 0 && !refuseUnapproved) {
 					return {
 						kind: 'stop',
 						payload: {
@@ -536,7 +635,58 @@ async function runPlainConversationBody(
 				}
 
 				const toolResults: ToolResult[] = [];
-				for (const toolCall of toolsToExecute) {
+				const refuse = (toolCall: ToolCall) => {
+					const content = `⚒ ${toolCall.function.name} needs approval, which this run cannot give. Finish the task without it.`;
+					toolResults.push({
+						tool_call_id: toolCall.id,
+						role: 'tool',
+						name: toolCall.function.name,
+						content,
+						isError: true,
+					});
+					toolCallsLog.push({
+						name: toolCall.function.name,
+						arguments: toolCall.function.arguments || {},
+						result: null,
+						error: content,
+					});
+				};
+				for (const toolCall of toolsNeedingApproval) refuse(toolCall);
+				for (const [index, toolCall] of toolsToExecute.entries()) {
+					// Approval can depend on the disk (a file_op move onto an
+					// existing destination), so a call that ran earlier in this
+					// batch can change it; re-check before running the rest.
+					if (
+						index > 0 &&
+						(await evaluateNeedsApproval(
+							toolCall,
+							toolManager,
+							nonInteractiveAlwaysAllow,
+							developmentMode,
+						))
+					) {
+						if (refuseUnapproved) {
+							refuse(toolCall);
+							continue;
+						}
+						return {
+							kind: 'stop',
+							payload: {
+								toolNames: [toolCall.function.name],
+								autoAcceptWouldRun: await evaluateAutoAcceptWouldRun(
+									[toolCall],
+									toolManager,
+									nonInteractiveAlwaysAllow,
+									developmentMode,
+								),
+							},
+							results: toolResults,
+						};
+					}
+					options.onProgress?.({
+						type: 'tool',
+						name: toolCall.function.name,
+					});
 					if (!isJson) {
 						writeStatus(`tool: ${toolCall.function.name}`);
 					}
@@ -550,6 +700,14 @@ async function runPlainConversationBody(
 					recordToolOutcome(walkthroughLifecycle.ledger, toolCall, toolResult);
 					if (!toolResult.isError) {
 						observeSuccessfulLifecycleTool(walkthroughLifecycle, toolCall);
+						for (const path of fileMutationPaths(
+							toolCall.function.name,
+							parseToolArguments<Record<string, unknown>>(
+								toolCall.function.arguments,
+							),
+						)) {
+							turnFilesChanged.add(path);
+						}
 					}
 
 					const contentStr = toolResult.content
@@ -577,6 +735,7 @@ async function runPlainConversationBody(
 
 	// The report fields every outcome carries.
 	const snapshot = () => ({
+		messages,
 		finalText: accumulatedFinalText,
 		reasoning: accumulatedReasoning || null,
 		toolCalls: toolCallsLog,
@@ -599,7 +758,9 @@ async function runPlainConversationBody(
 			if (schemaFailure) {
 				return error(schemaFailure);
 			}
-
+			// A failing turn-end hook that used up the continuation cap ends the
+			// run with an error rather than a successful answer.
+			if (turnEndGiveUpMessage) return error(turnEndGiveUpMessage);
 			const verification = formatVerificationSummary(
 				walkthroughLifecycle.ledger,
 			);

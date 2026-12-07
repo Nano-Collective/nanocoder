@@ -1,4 +1,4 @@
-import {
+import fs, {
 	mkdir,
 	mkdtemp,
 	open,
@@ -12,9 +12,11 @@ import {
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
+import {mock} from 'node:test';
 import {ArtifactManager} from '@/artifacts/artifact-manager';
 import {reloadAppConfig} from '@/config/index';
-import {SessionManager, setRenameForTests} from './session-manager.js';
+import {setRenameForTests} from '@/utils/fs/atomic-write';
+import {SessionManager} from './session-manager.js';
 
 let testDir: string;
 let manager: SessionManager;
@@ -275,6 +277,119 @@ test.serial('readSession returns null for non-existent session', async t => {
 	t.is(result, null);
 });
 
+test.serial('readSessionResult distinguishes corrupt files from missing ones', async t => {
+	const session = await manager.createSession({
+		title: 'Corrupt test',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	const filePath = join(sessionsDir, `${session.id}.json`);
+	await writeFile(filePath, '{"truncated":');
+
+	const corrupt = await manager.readSessionResult(session.id);
+	t.false(corrupt.ok);
+	if (!corrupt.ok) {
+		t.is(corrupt.reason, 'corrupt');
+		t.is(corrupt.filePath, filePath);
+	}
+
+	const missing = await manager.readSessionResult(
+		'00000000-0000-0000-0000-000000000000',
+	);
+	t.false(missing.ok);
+	if (!missing.ok) t.is(missing.reason, 'missing');
+});
+
+test.serial('readSessionResult reports a read error as unreadable, not corrupt', async t => {
+	const session = await manager.createSession({
+		title: 'Unreadable test',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	const filePath = join(sessionsDir, `${session.id}.json`);
+	const originalReadFile = fs.readFile;
+
+	// A permission/sharing failure is transient: the bytes on disk may still be
+	// perfectly valid, so it must not be labelled corrupt.
+	mock.method(
+		fs,
+		'readFile',
+		(async (...args: Parameters<typeof fs.readFile>) => {
+			if (args[0] === filePath) {
+				throw Object.assign(new Error('EACCES: permission denied'), {
+					code: 'EACCES',
+				});
+			}
+			return originalReadFile(...args);
+		}) as typeof fs.readFile,
+	);
+	try {
+		const result = await manager.readSessionResult(session.id);
+		t.false(result.ok);
+		if (!result.ok) {
+			t.is(result.reason, 'unreadable');
+			t.is(result.filePath, filePath);
+		}
+	} finally {
+		mock.restoreAll();
+	}
+});
+
+test.serial('quarantineCorruptSession preserves the corrupt bytes', async t => {
+	const session = await manager.createSession({
+		title: 'Backup test',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	const filePath = join(sessionsDir, `${session.id}.json`);
+	const corruptContents = '{"truncated":';
+	await writeFile(filePath, corruptContents);
+
+	const backupPath = await manager.quarantineCorruptSession(session.id);
+
+	t.is(backupPath, `${filePath}.corrupt`);
+	if (backupPath) t.is(await readFile(backupPath, 'utf-8'), corruptContents);
+	const after = await manager.readSessionResult(session.id);
+	t.false(after.ok);
+	if (!after.ok) t.is(after.reason, 'missing');
+});
+
+test.serial('quarantineCorruptSession never overwrites an earlier backup', async t => {
+	const session = await manager.createSession({
+		title: 'Second backup test',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	const filePath = join(sessionsDir, `${session.id}.json`);
+
+	await writeFile(filePath, 'first corruption');
+	const firstBackup = await manager.quarantineCorruptSession(session.id);
+	await writeFile(filePath, 'second corruption');
+	const secondBackup = await manager.quarantineCorruptSession(session.id);
+
+	t.truthy(firstBackup);
+	t.truthy(secondBackup);
+	if (firstBackup) {
+		t.is(await readFile(firstBackup, 'utf-8'), 'first corruption');
+	}
+	if (secondBackup) {
+		t.not(secondBackup, firstBackup);
+		t.is(await readFile(secondBackup, 'utf-8'), 'second corruption');
+	}
+});
+
 // --- loadSession ---
 
 test.serial(
@@ -304,6 +419,95 @@ test.serial(
 test.serial('loadSession returns null for invalid ID', async t => {
 	const result = await manager.loadSession('../../../etc/passwd');
 	t.is(result, null);
+});
+
+test.serial('loadSession reports null for a corrupt file without rewriting it', async t => {
+	const session = await manager.createSession({
+		title: 'Load corrupt test',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	const filePath = join(sessionsDir, `${session.id}.json`);
+	const corruptContents = '{"truncated":';
+	await writeFile(filePath, corruptContents);
+
+	const loaded = await manager.loadSession(session.id);
+
+	t.is(loaded, null);
+	t.is(await readFile(filePath, 'utf-8'), corruptContents);
+});
+
+test.serial('loadSession records the access in the index without rewriting the session file', async t => {
+	const session = await manager.createSession({
+		title: 'Index only access',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	const filePath = join(sessionsDir, `${session.id}.json`);
+	const before = await readFile(filePath, 'utf-8');
+	await new Promise(r => setTimeout(r, 10));
+
+	const loaded = await manager.loadSession(session.id);
+
+	t.not(loaded!.lastAccessedAt, session.lastAccessedAt);
+	t.is(await readFile(filePath, 'utf-8'), before);
+	const entry = await manager.getSessionMetadata(session.id);
+	t.is(entry?.lastAccessedAt, loaded!.lastAccessedAt);
+	t.is(entry?.title, 'Index only access');
+});
+
+test.serial('loadSession adds an index entry the index is missing', async t => {
+	const session = await manager.createSession({
+		title: 'Unindexed',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+	});
+	await writeFile(join(sessionsDir, 'sessions.json'), '[]');
+
+	const loaded = await manager.loadSession(session.id);
+
+	const entry = await manager.getSessionMetadata(session.id);
+	t.is(entry?.title, 'Unindexed');
+	t.is(entry?.lastAccessedAt, loaded!.lastAccessedAt);
+});
+
+// --- getSessionMetadata ---
+
+test.serial('getSessionMetadata returns the index entry without the messages', async t => {
+	const session = await manager.createSession({
+		title: 'Metadata only',
+		messageCount: 1,
+		provider: 'test',
+		model: 'test',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hi'}],
+		pinned: true,
+	});
+
+	const entry = await manager.getSessionMetadata(session.id);
+
+	t.is(entry?.id, session.id);
+	t.is(entry?.title, 'Metadata only');
+	t.is(entry?.createdAt, session.createdAt);
+	t.true(entry?.pinned);
+	t.false(entry !== null && 'messages' in entry);
+});
+
+test.serial('getSessionMetadata returns null for an unknown or invalid id', async t => {
+	t.is(
+		await manager.getSessionMetadata('00000000-0000-4000-8000-000000000000'),
+		null,
+	);
+	t.is(await manager.getSessionMetadata('../../../etc/passwd'), null);
 });
 
 // --- saveSession (update existing) ---
@@ -581,6 +785,115 @@ test.serial(
 	},
 );
 
+test.serial(
+	'listSessions with workingDirectory filter ignores trailing separators',
+	async t => {
+		await manager.createSession({
+			title: 'Stored clean',
+			messageCount: 0,
+			provider: 'test',
+			model: 'test',
+			workingDirectory: '/project-a',
+			messages: [],
+		});
+		await manager.createSession({
+			title: 'Stored trailing',
+			messageCount: 0,
+			provider: 'test',
+			model: 'test',
+			workingDirectory: '/project-c/',
+			messages: [],
+		});
+
+		const matchA = await manager.listSessions({
+			workingDirectory: '/project-a/',
+		});
+		t.is(matchA.length, 1);
+		t.is(matchA[0].title, 'Stored clean');
+
+		const matchC = await manager.listSessions({
+			workingDirectory: '/project-c',
+		});
+		t.is(matchC.length, 1);
+		t.is(matchC[0].title, 'Stored trailing');
+	},
+);
+
+test.serial(
+	'listSessions with workingDirectory filter ignores entries with empty workingDirectory',
+	async t => {
+		await manager.createSession({
+			title: 'Empty cwd',
+			messageCount: 0,
+			provider: 'test',
+			model: 'test',
+			workingDirectory: '',
+			messages: [],
+		});
+
+		const filtered = await manager.listSessions({
+			workingDirectory: process.cwd(),
+		});
+		t.is(filtered.length, 0);
+	},
+);
+
+if (process.platform !== 'win32') {
+	test.serial(
+		'listSessions with workingDirectory filter preserves case sensitivity on POSIX',
+		async t => {
+			await manager.createSession({
+				title: 'Mixed case',
+				messageCount: 0,
+				provider: 'test',
+				model: 'test',
+				workingDirectory: '/Work/Proj',
+				messages: [],
+			});
+
+			const mismatch = await manager.listSessions({
+				workingDirectory: '/work/proj',
+			});
+			t.is(mismatch.length, 0);
+		},
+	);
+}
+
+if (process.platform === 'win32') {
+	test.serial(
+		'listSessions with workingDirectory filter matches paths differing in case on Windows',
+		async t => {
+			await manager.createSession({
+				title: 'Win Project',
+				messageCount: 0,
+				provider: 'test',
+				model: 'test',
+				workingDirectory: 'C:\\Work\\Proj',
+				messages: [],
+			});
+
+			for (const candidate of [
+				'C:\\Work\\Proj',
+				'c:\\Work\\Proj',
+				'c:\\work\\proj',
+				'C:\\work\\proj',
+				'C:\\Work\\Proj\\',
+				'c:/work/proj',
+			]) {
+				const filtered = await manager.listSessions({
+					workingDirectory: candidate,
+				});
+				t.is(filtered.length, 1, `expected match for ${candidate}`);
+			}
+
+			const other = await manager.listSessions({
+				workingDirectory: 'C:\\Work\\Other',
+			});
+			t.is(other.length, 0);
+		},
+	);
+}
+
 // --- validation ---
 
 test.serial('readSession rejects path traversal IDs', async t => {
@@ -764,7 +1077,7 @@ test.serial('saveSession gives up after the retry budget', async t => {
 	});
 
 	await t.throwsAsync(manager.createSession(retrySessionData), {code: 'EPERM'});
-	t.is(attempts, 6, 'one initial attempt plus five retries');
+	t.is(attempts, 9, 'one initial attempt plus eight retries');
 });
 
 (process.platform === 'win32' ? test.serial : test.skip)(
@@ -1575,4 +1888,122 @@ test.serial('deleteSession still removes a pinned session and its artifacts', as
 	t.is(await mgr.readSession(session.id), null);
 	t.deepEqual(await mgr.listSessions(), []);
 	t.is(await artifacts.readArtifact(session.id, 'implementation_plan'), null);
+});
+
+// --- forkSession ---
+
+test.serial('forkSession copies messages into a new session', async t => {
+	const parent = await manager.createSession({
+		title: 'Original',
+		messageCount: 2,
+		provider: 'ollama',
+		model: 'qwen3',
+		workingDirectory: '/tmp',
+		messages: [
+			{role: 'user', content: 'hello'},
+			{role: 'assistant', content: 'hi'},
+		],
+	});
+
+	const fork = await manager.forkSession(parent.id);
+
+	t.truthy(fork);
+	t.not(fork!.id, parent.id);
+	t.is(fork!.title, 'Original (fork)');
+	t.is(fork!.parentId, parent.id);
+	t.is(fork!.messageCount, 2);
+	t.deepEqual(fork!.messages, parent.messages);
+	t.true(fork!.titleManuallySet);
+});
+
+test.serial('forkSession does not mutate the parent session', async t => {
+	const parent = await manager.createSession({
+		title: 'Original',
+		messageCount: 1,
+		provider: 'ollama',
+		model: 'qwen3',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hello'}],
+	});
+
+	const fork = await manager.forkSession(parent.id);
+	fork!.messages.push({role: 'user', content: 'only in the fork'});
+	await manager.saveSession(fork!);
+
+	const reloadedParent = await manager.readSession(parent.id);
+	t.is(reloadedParent?.messages.length, 1);
+	t.is(reloadedParent?.messageCount, 1);
+});
+
+test.serial('forkSession accepts a custom title', async t => {
+	const parent = await manager.createSession({
+		title: 'Original',
+		messageCount: 1,
+		provider: 'ollama',
+		model: 'qwen3',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hello'}],
+	});
+
+	const fork = await manager.forkSession(parent.id, {title: 'Try another way'});
+	t.is(fork?.title, 'Try another way');
+});
+
+test.serial('forkSession truncates an over-long title', async t => {
+	const parent = await manager.createSession({
+		title: 'x'.repeat(100),
+		messageCount: 0,
+		provider: 'ollama',
+		model: 'qwen3',
+		workingDirectory: '/tmp',
+		messages: [],
+	});
+
+	const fork = await manager.forkSession(parent.id);
+	t.is(fork?.title.length, 100);
+});
+
+test.serial('forkSession records the parent in the index', async t => {
+	const parent = await manager.createSession({
+		title: 'Original',
+		messageCount: 1,
+		provider: 'ollama',
+		model: 'qwen3',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hello'}],
+	});
+
+	const fork = await manager.forkSession(parent.id);
+	const listed = await manager.listSessions();
+	t.is(listed.find(s => s.id === fork!.id)?.parentId, parent.id);
+
+	// A rebuilt index must keep the relationship too.
+	await writeFile(join(sessionsDir, 'sessions.json'), 'not json at all');
+	const rebuilt = await manager.listSessions();
+	t.is(rebuilt.find(s => s.id === fork!.id)?.parentId, parent.id);
+});
+
+test.serial(
+	'createSession keeps a fork parent when autosave recreates it',
+	async t => {
+		const parent = await manager.createSession(newSessionData('Original'));
+		const fork = await manager.forkSession(parent.id);
+		t.truthy(fork);
+
+		const recreated = await recreateOverUnreadableFile(fork!.id);
+
+		t.is(recreated.parentId, parent.id);
+		t.is(
+			(await manager.listSessions()).find(s => s.id === fork!.id)?.parentId,
+			parent.id,
+		);
+		t.is((await manager.readSession(fork!.id))?.parentId, parent.id);
+	},
+);
+
+test.serial('forkSession returns null for an unknown session', async t => {
+	t.is(
+		await manager.forkSession('11111111-1111-4111-8111-111111111111'),
+		null,
+	);
 });

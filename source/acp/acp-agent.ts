@@ -52,11 +52,7 @@ import {
 	parseDisabledTools,
 } from '@/acp/acp-capabilities';
 import {acpContentToUserMessage} from '@/acp/acp-content';
-import {
-	clearAcpReadStubs,
-	runAcpConversation,
-	settleUnansweredToolCalls,
-} from '@/acp/acp-conversation';
+import {clearAcpReadStubs, runAcpConversation} from '@/acp/acp-conversation';
 import {
 	acpCustomCommandText,
 	builtinCommandReply,
@@ -69,7 +65,11 @@ import {appendToolDefinitionsToPrompt} from '@/ai-sdk-client/tools/system-prompt
 import {artifactManager} from '@/artifacts/artifact-manager';
 import {isInternalWalkthroughMessage} from '@/artifacts/walkthrough-lifecycle';
 import {createLLMClient} from '@/client-factory';
-import {getAppConfig} from '@/config/index';
+import {
+	getAppConfig,
+	loadAdditionalDirectoriesConfig,
+	loadDefaultMode,
+} from '@/config/index';
 import {
 	getLastUsedModel,
 	getProjectContextPreferences,
@@ -77,14 +77,19 @@ import {
 	updateLastUsed,
 } from '@/config/preferences';
 import {
+	directoryTrustReport,
 	ensureDirectoryTrust,
+	grantTrustIfUnchanged,
+	revokeSavedTrust,
 	untrustedReason,
 } from '@/config/trust/directory-trust';
 import {resolveTune} from '@/config/tune';
 import {
 	buildSystemPrompt,
+	modeTurnContext,
 	setLastBuiltPrompt,
 } from '@/conversation/prompt-builder';
+import {settleUnansweredToolCalls} from '@/conversation/settle-tool-calls';
 import {resolveStartupProvider} from '@/hooks/startup-provider';
 import {buildProjectContextSection} from '@/memory/project-context';
 import {appendActivePlanContext} from '@/plans/context';
@@ -99,6 +104,12 @@ import {
 } from '@/services/session-context';
 import {cancelSubagentRun} from '@/services/subagent-events';
 import {TimelineManager} from '@/services/timeline-manager';
+import {
+	addWorkingDirectory,
+	formatWorkingDirectoriesContext,
+	getCliDirectories,
+	setCliDirectories,
+} from '@/services/working-directories';
 import {maybeGenerateTitle} from '@/session/maybe-generate-title';
 import {sessionManager} from '@/session/session-manager';
 import {
@@ -108,6 +119,7 @@ import {
 import type {ToolManager} from '@/tools/tool-manager';
 import {getTuneToolMode} from '@/types/config';
 import type {LLMClient} from '@/types/core';
+import {normalizeForCompare} from '@/utils/fs/path-validation';
 import {getLogger} from '@/utils/logging';
 import {appendTurnContext, stripTurnContext} from '@/utils/turn-context';
 
@@ -198,6 +210,7 @@ export class AcpAgent implements Agent {
 	async newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
 		this.assertDirectoryTrusted(params.cwd);
 		const context = createSessionContext(params.cwd);
+		this.initializeWorkingDirectories(context);
 		return runInSessionContext(context, () =>
 			this.openNewSession(params, context),
 		);
@@ -252,6 +265,10 @@ export class AcpAgent implements Agent {
 	async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
 		const existing = this.sessions.get(params.sessionId);
 		const context = existing?.context ?? createSessionContext(params.cwd);
+		if (!existing) {
+			this.assertDirectoryTrusted(params.cwd);
+			this.initializeWorkingDirectories(context);
+		}
 		return runInSessionContext(context, () =>
 			this.openLoadedSession(params, existing, context),
 		);
@@ -510,6 +527,11 @@ export class AcpAgent implements Agent {
 				);
 			}
 			contextualUserText = appendTurnContext(contextualUserText, [
+				// Under `promptLanes` the mode's guidance rides here rather than
+				// in the system prompt, so session/set_mode adds to the cached
+				// prefix instead of rewriting it (#1574). Empty without the flag.
+				this.modeContextForSession(session),
+				formatWorkingDirectoriesContext(),
 				projectContext.content,
 			]);
 
@@ -1033,6 +1055,7 @@ export class AcpAgent implements Agent {
 		// Refused before anything is retired: a live copy keeps running.
 		this.assertDirectoryTrusted(workingDirectory);
 		const context = createSessionContext(workingDirectory);
+		this.initializeWorkingDirectories(context);
 		return runInSessionContext(context, () =>
 			this.reopenSession(params, context, live),
 		);
@@ -1212,12 +1235,21 @@ export class AcpAgent implements Agent {
 			});
 			await this.saveAcpSessionToDisk(session);
 			await this.replaySessionHistory(session);
+			if (result.filesFailed.length > 0) {
+				// The conversation is truncated and the entries are gone either way,
+				// so the client must learn which paths did not land instead of
+				// reporting a clean revert.
+				logger.warn(
+					`ACP extMethod timeline/revert: ${result.filesFailed.length} file(s) could not be restored: ${result.filesFailed.join(', ')}`,
+				);
+			}
 			logger.info(
 				`ACP extMethod timeline/revert: session=${sessionId} checkpoint=${checkpointId}`,
 			);
 			return {
 				revertedTo: result.revertedTo,
 				filesRestored: result.filesRestored,
+				filesFailed: result.filesFailed,
 			};
 		}
 
@@ -1232,6 +1264,14 @@ export class AcpAgent implements Agent {
 			this.requireSession(sessionId);
 			// False, not an error, when the run already ended: that race is normal.
 			return {cancelled: cancelSubagentRun(sessionId, childRunId)};
+		}
+
+		if (
+			method === 'trust/status' ||
+			method === 'trust/grant' ||
+			method === 'trust/revoke'
+		) {
+			return this.trustMethod(method, params);
 		}
 
 		if (method === 'retryTurn') {
@@ -1320,6 +1360,23 @@ export class AcpAgent implements Agent {
 		return {};
 	}
 
+	private initializeWorkingDirectories(context: SessionContext): void {
+		const cliDirectories = getCliDirectories();
+		runInSessionContext(context, () => {
+			setCliDirectories(cliDirectories);
+			for (const directory of [
+				...loadAdditionalDirectoriesConfig(),
+				...cliDirectories,
+			]) {
+				addWorkingDirectory(
+					directory,
+					this.initContext.trustDirectory ?? false,
+					(cwd, bypass) => this.requireDirectoryTrust(cwd, bypass),
+				);
+			}
+		});
+	}
+
 	/**
 	 * A session's tools, bash and AGENTS.md all come from its own `cwd`, and
 	 * its project plugins load from there. The server checked only the folder
@@ -1330,8 +1387,13 @@ export class AcpAgent implements Agent {
 		if (launchDirectory === undefined) return;
 		const resolved = path.resolve(cwd);
 		if (resolved === path.resolve(launchDirectory)) return;
-		const trust = ensureDirectoryTrust(resolved, false);
-		if (trust.trusted) return;
+		this.requireDirectoryTrust(resolved);
+	}
+
+	private requireDirectoryTrust(cwd: string, bypass = false) {
+		const resolved = path.resolve(cwd);
+		const trust = ensureDirectoryTrust(resolved, bypass);
+		if (trust.trusted) return trust;
 		const status =
 			trust.recheck === 'changed'
 				? 'changed'
@@ -1344,6 +1406,71 @@ export class AcpAgent implements Agent {
 			`Directory ${resolved} ${untrustedReason(trust.recheck)}. Trust it by running nanocoder there once, or with "nanocoder trust --status" and "nanocoder trust --grant <fingerprint>" in that folder.`,
 			{'nanocoder/trustRequired': {cwd: resolved, status}},
 		);
+	}
+
+	/**
+	 * Directory trust for a client that stays connected: the same report,
+	 * fingerprint-checked grant and removal as `nanocoder trust`, for the folder
+	 * in `cwd`. Nothing the folder defines is loaded or run. A revoke ends the
+	 * sessions open in that folder and shuts down its MCP servers; a server
+	 * started in that folder keeps what it loaded at startup until it restarts.
+	 */
+	private async trustMethod(
+		method: 'trust/status' | 'trust/grant' | 'trust/revoke',
+		params: Record<string, unknown>,
+	): Promise<Record<string, unknown>> {
+		const {cwd, fingerprint} = params;
+		if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) {
+			throw new Error(`${method} requires an absolute string cwd`);
+		}
+		const directory = path.resolve(cwd);
+
+		if (method === 'trust/status') return directoryTrustReport(directory);
+
+		if (method === 'trust/grant') {
+			if (typeof fingerprint !== 'string') {
+				throw new Error('trust/grant requires a string fingerprint');
+			}
+			const result = grantTrustIfUnchanged(directory, fingerprint);
+			if (result === 'changed') {
+				throw new Error(
+					`Not trusted: ${directory} changed since that fingerprint was taken. Ask for trust/status again and review it.`,
+				);
+			}
+			if (result === 'not-saved') {
+				throw new Error(`Could not save trust for ${directory}.`);
+			}
+			logger.info(`ACP trust/grant: ${directory}`);
+			return directoryTrustReport(directory);
+		}
+
+		const result = revokeSavedTrust(directory);
+		if (result === 'not-saved') {
+			throw new Error(`Could not remove trust for ${directory}.`);
+		}
+		const normalized = normalizeForCompare(directory); // nosemgrep
+		const closedSessions: string[] = [];
+		for (const session of [...this.sessions.values()]) {
+			if (normalizeForCompare(session.cwd) !== normalized) continue; // nosemgrep
+			closedSessions.push(session.sessionId);
+			await this.evictSession(session.sessionId, async closing => {
+				await closing.timeline.dispose();
+			});
+		}
+		// Folder tools outlive the sessions that used them, MCP servers included.
+		for (const [root, tools] of [...this.folderTools]) {
+			if (normalizeForCompare(root) !== normalized) continue; // nosemgrep
+			this.folderTools.delete(root);
+			try {
+				await (await tools).toolManager.disconnectMCP();
+			} catch (error) {
+				logger.warn(`ACP folder MCP disconnect failed: ${String(error)}`);
+			}
+		}
+		logger.info(
+			`ACP trust/revoke: ${directory} (${closedSessions.length} sessions closed)`,
+		);
+		return {path: directory, revoked: result === 'revoked', closedSessions};
 	}
 
 	private requireSession(sessionId: string): AcpSession {
@@ -1463,7 +1590,9 @@ export class AcpAgent implements Agent {
 			cwd,
 			conn: this.conn,
 			clientCapabilities: this.clientCapabilities,
-			initialMode: this.initContext.initialMode,
+			// Called inside the session's context, so this reads the session
+			// folder's defaultMode, not the launch directory's.
+			initialMode: this.initContext.initialMode ?? loadDefaultMode(),
 			context,
 		});
 		session.disabledTools = disabledTools;
@@ -1741,6 +1870,33 @@ export class AcpAgent implements Agent {
 		];
 	}
 
+	/**
+	 * The mode block for this session's next turn, to carry at the end of the
+	 * user's message. Empty unless `promptLanes` is on, in which case the
+	 * system prompt is mode-neutral and this is where the mode lives (#1574).
+	 *
+	 * Callers are already inside the session's context, so the flag and the
+	 * tune come from the session's own project config.
+	 */
+	private modeContextForSession(session: AcpSession): string {
+		const tune = resolveTune(
+			getAppConfig(),
+			this.clientFor(session).getProviderConfig(),
+			loadPreferences(),
+		);
+		return modeTurnContext(
+			session.developmentMode,
+			tune,
+			this.toolManagerFor(session.sessionId).getAvailableToolNames(
+				tune,
+				session.developmentMode,
+				session.effectiveDisabledTools(),
+				session.model,
+			),
+			session.model,
+		);
+	}
+
 	private buildSystemPromptForSession(session: AcpSession): void {
 		const toolManager = this.toolManagerFor(session.sessionId);
 		const {provider, model} = session;
@@ -1760,14 +1916,24 @@ export class AcpAgent implements Agent {
 		const fallbackToolFormat: 'xml' | 'json' =
 			tuneToolMode === 'json' ? 'json' : 'xml';
 
-		const availableNames = toolManager.getAvailableToolNames(
-			tune,
-			session.developmentMode,
-			session.effectiveDisabledTools(),
-			model,
-		);
 		// Inside the session's scope, so the working directory the prompt reports
-		// and the AGENTS.md it appends come from the session's `cwd`.
+		// and the AGENTS.md it appends come from the session's `cwd`. Which also
+		// means `promptLanes` has to be read in there: the flag comes from the
+		// session's own project config, not the launch folder's.
+		const availableNames = runInSessionContext(session.context, () =>
+			getAppConfig().promptLanes === true
+				? toolManager.getOfferedToolNames(
+						tune,
+						session.effectiveDisabledTools(),
+						model,
+					)
+				: toolManager.getAvailableToolNames(
+						tune,
+						session.developmentMode,
+						session.effectiveDisabledTools(),
+						model,
+					),
+		);
 		const basePrompt = runInSessionContext(session.context, () =>
 			buildSystemPrompt(
 				session.developmentMode,

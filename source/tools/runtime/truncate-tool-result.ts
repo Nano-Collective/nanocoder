@@ -9,9 +9,19 @@ const HEAD_SHARE = 0.4;
 // about these tokens to avoid landing inside one.
 const PLACEHOLDER_PATTERN = /«[A-Za-z]+_\d+»/g;
 
-function createElisionMarker(totalLength: number): string {
-	return `\n... [Output truncated: ${totalLength} characters total; request a narrower result to inspect omitted content] ...\n`;
+function createElisionMarker(totalLabel: string): string {
+	return `\n... [Output truncated: ${totalLabel}; request a narrower result to inspect omitted content] ...\n`;
 }
+
+export type TruncateToolResultOptions = {
+	/**
+	 * Replace the marker's default `${content.length} characters total` with a
+	 * total the caller knows is real. Callers that pre-bound their output (bash
+	 * streams keep a head and tail) use this so the marker still describes the
+	 * original command output, not the retained window the cut sees.
+	 */
+	totalLabel?: string;
+};
 
 /**
  * If `index` falls strictly inside a «Category_N» placeholder token, move it
@@ -111,11 +121,14 @@ function snapOutsideToken(
 export function truncateToolResult(
 	content: string,
 	maxLength = MAX_TOOL_RESULT_CHARS,
+	options?: TruncateToolResultOptions,
 ): string {
 	if (content.length <= maxLength) return content;
 	if (maxLength <= 0) return '';
 
-	const marker = createElisionMarker(content.length);
+	const marker = createElisionMarker(
+		options?.totalLabel ?? `${content.length} characters total`,
+	);
 	const contentBudget = maxLength - marker.length;
 	if (contentBudget <= 0) return marker.slice(0, maxLength);
 

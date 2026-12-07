@@ -25,6 +25,7 @@ import {
 	getAppConfig,
 	getRetryLimits,
 } from '@/config/index';
+import {modeTurnContext} from '@/conversation/prompt-builder';
 import {partitionUnknownToolCalls} from '@/hooks/chat-handler/utils/tool-filters';
 import {processToolUse} from '@/message-handler';
 import {
@@ -56,7 +57,6 @@ import type {
 	ApiUsage,
 	DevelopmentMode,
 	LLMClient,
-	Message,
 	ToolCall,
 	ToolResult,
 } from '@/types/core';
@@ -240,33 +240,6 @@ export function clearAcpReadStubs(sessionId: string): void {
 
 const SUBAGENT_TOOL_CALL_PREFIX = 'subagent:';
 
-/**
- * Give every tool call of the latest assistant message a result, for a turn
- * that threw part way through its batch. History keeps the round-trips that
- * ran, and a stored tool call with no result would have the provider reject
- * every later prompt of the session.
- */
-export function settleUnansweredToolCalls(messages: Message[]): Message[] {
-	let index = messages.length - 1;
-	while (index >= 0 && messages[index].role === 'tool') index--;
-	const calls = index >= 0 ? (messages[index].tool_calls ?? []) : [];
-	const answered = new Set(
-		messages.slice(index + 1).map(message => message.tool_call_id),
-	);
-	const unanswered = calls.filter(call => !answered.has(call.id));
-	if (unanswered.length === 0) return messages;
-	return [
-		...messages,
-		...unanswered.map(call => ({
-			role: 'tool' as const,
-			tool_call_id: call.id,
-			name: call.function.name,
-			content:
-				'Error: the turn ended before the result of this tool call was recorded.',
-		})),
-	];
-}
-
 async function runTurn(
 	options: RunAcpConversationOptions,
 ): Promise<PromptResponse> {
@@ -343,7 +316,11 @@ async function runTurn(
 		const priced = await buildResponseUsage(
 			turnUsage,
 			client.getCurrentModel(),
-			{baseURL: client.getProviderConfig().config.baseURL},
+			{
+				baseURL: client.getProviderConfig().config.baseURL,
+				pricingOverride:
+					client.getProviderConfig().pricing?.[client.getCurrentModel()],
+			},
 		);
 		const input = turnUsage.inputTokens ?? 0;
 		const output = turnUsage.outputTokens ?? 0;
@@ -420,9 +397,19 @@ async function runTurn(
 					session.developmentMode,
 					disabledTools,
 				);
+				// Under `nanocoder.promptLanes` the schemas are the same in
+				// every mode, so a session/set_mode mid-session no longer
+				// rewrites them and costs the prefill (#1574). `availableNames`
+				// still carries the mode, and the per-call check below re-reads
+				// it live, so a masked tool is refused rather than run.
+				const offeredNames =
+					getAppConfig().promptLanes === true
+						? toolManager.getOfferedToolNames(undefined, disabledTools)
+						: availableNames;
 				return {
-					tools: toolManager.getFilteredTools(availableNames),
+					tools: toolManager.getFilteredTools(offeredNames),
 					availableNames,
+					offeredNames,
 					modeOverrides: {
 						nonInteractiveMode: true,
 						nonInteractiveAlwaysAllow,
@@ -472,6 +459,19 @@ async function runTurn(
 			partitionToolCalls: toolCalls =>
 				partitionUnknownToolCalls(toolCalls, toolManager),
 			compactOptions: () => ({aggressiveCompact: session.aggressiveCompact}),
+			// See the TUI adapter: compaction takes the mode block with it, and
+			// the turn has to keep being told which mode it is in (#1574).
+			postCompactionContext: () =>
+				modeTurnContext(
+					session.developmentMode,
+					undefined,
+					toolManager.getAvailableToolNames(
+						undefined,
+						session.developmentMode,
+						session.effectiveDisabledTools(),
+					),
+					session.model,
+				),
 			onFinalAnswer: async ({content, finalTurn, turn, prepared}) => {
 				if (
 					session.developmentMode === 'plan' &&

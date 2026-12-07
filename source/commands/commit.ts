@@ -1,4 +1,5 @@
 import {errorMsg, successMsg, warningMsg} from '@/components/message-factory';
+import {stripThinkTags} from '@/tool-calling/index';
 import {COMMIT_SYSTEM_PROMPT} from '@/tools/git/commit-prompt';
 import {execGit, hasStagedChanges, truncateDiff} from '@/tools/git/utils';
 import type {Command} from '@/types/commands';
@@ -80,7 +81,9 @@ export function createCommitCommand(
 			try {
 				const response = await client.chat(commitMessages, {}, {});
 
-				const commitMessage = response?.choices?.[0]?.message?.content?.trim();
+				const commitMessage = stripThinkTags(
+					response?.choices?.[0]?.message?.content ?? '',
+				).trim();
 
 				if (!commitMessage) {
 					return warningMsg(
@@ -95,9 +98,11 @@ export function createCommitCommand(
 						return successMsg(
 							route === 'osc52'
 								? `${commitMessage}\n\nSent to the terminal clipboard via OSC 52 (the terminal does not confirm receipt).`
-								: route === 'system-remote'
-									? `${commitMessage}\n\nCopied to the clipboard of the remote machine; it was not sent to the terminal clipboard.`
-									: `${commitMessage}\n\nCopied to clipboard.`,
+								: route === 'system-remote-too-large'
+									? `${commitMessage}\n\nCopied to the clipboard of the remote machine; text exceeds the OSC 52 size limit.`
+									: route === 'system-remote'
+										? `${commitMessage}\n\nCopied to the clipboard of the remote machine; it was not sent to the terminal clipboard.`
+										: `${commitMessage}\n\nCopied to clipboard.`,
 							'commit',
 						);
 					} catch (error) {

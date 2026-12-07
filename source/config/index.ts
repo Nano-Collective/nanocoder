@@ -1,5 +1,5 @@
 import {existsSync, realpathSync} from 'fs';
-import {join, resolve} from 'path';
+import {isAbsolute, join, resolve} from 'path';
 import {type CliMode, VALID_MODES} from '@/app/types';
 import {
 	clearConfigFileCache,
@@ -141,9 +141,7 @@ function loadHierarchicalConfig<T>(
 			const synthetic = {
 				nanocoder: {
 					...activeProfile,
-					defaultMode:
-						activeProfile.mode ??
-						(activeProfile as Record<string, unknown>).defaultMode,
+					defaultMode: activeProfile.mode ?? activeProfile.defaultMode,
 				},
 			};
 			const profileResult = extract(synthetic);
@@ -497,6 +495,23 @@ function loadGitContextConfig(cwd: string): boolean {
 	);
 }
 
+function loadPromptLanesConfig(cwd: string): boolean {
+	return (
+		loadHierarchicalConfig(cwd, 'agents.config.json', 'promptLanes', config => {
+			const value = config.nanocoder?.promptLanes;
+			if (value === true) return true;
+			if (value === false) return false;
+			if (value !== undefined) {
+				notifyWarning(
+					`nanocoder.promptLanes must be true or false (got ${JSON.stringify(value)}); treating as off`,
+				);
+				return false;
+			}
+			return null;
+		}) ?? false
+	);
+}
+
 function loadFirewallConfig(cwd: string): Partial<FirewallConfig> | undefined {
 	return (
 		loadHierarchicalConfig(cwd, 'agents.config.json', 'firewall', config => {
@@ -520,6 +535,75 @@ function loadAlwaysAllowConfig(cwd: string): string[] | undefined {
 			}
 			return null;
 		}) ?? undefined
+	);
+}
+
+/**
+ * Fallback project instruction filenames. This option is deliberately read
+ * only from the user-level config: a cloned `agents.config.json` (or project
+ * profile) is untrusted until the folder is approved, and it must not be able
+ * to name an arbitrary project file for inclusion in the system prompt. Keep
+ * entries relative to the project root as defence in depth.
+ */
+function loadInstructionFilesConfig(): string[] | undefined {
+	return (
+		tryLoadConfig(
+			join(getConfigPath(), 'agents.config.json'), // nosemgrep
+			'instructionFiles',
+			config => {
+				const value = config.nanocoder?.instructionFiles;
+				if (!Array.isArray(value)) return null;
+
+				const files: string[] = [];
+				const seen = new Set<string>();
+				for (const item of value) {
+					if (typeof item !== 'string') continue;
+					const name = item.trim();
+					if (!name || isAbsolute(name)) continue;
+					if (name.split(/[\\/]/).includes('..')) continue;
+					const key = name.toLowerCase();
+					if (seen.has(key)) continue;
+					seen.add(key);
+					files.push(name);
+				}
+				return files;
+			},
+		) ?? undefined
+	);
+}
+
+export function loadAdditionalDirectoriesConfig(
+	cwd = getConfigRoot(),
+): NonNullable<AppConfig['additionalDirectories']> {
+	return (
+		loadHierarchicalConfig(
+			cwd,
+			'agents.config.json',
+			'additionalDirectories',
+			config => {
+				const directories = config.nanocoder?.additionalDirectories;
+				if (directories === undefined) return null;
+				if (!Array.isArray(directories))
+					throw new Error('additionalDirectories must be a list');
+				return directories.map((entry: unknown) => {
+					if (typeof entry === 'string' && entry.trim()) return {path: entry};
+					if (
+						entry &&
+						typeof entry === 'object' &&
+						'path' in entry &&
+						typeof entry.path === 'string' &&
+						entry.path.trim()
+					) {
+						const mode = 'mode' in entry ? entry.mode : 'read-write';
+						if (mode === 'read-only' || mode === 'read-write')
+							return {path: entry.path, mode};
+					}
+					throw new Error(
+						'Invalid additionalDirectories entry: expected a path or {path, mode: "read-only" | "read-write"}',
+					);
+				});
+			},
+		) ?? []
 	);
 }
 
@@ -949,20 +1033,22 @@ function loadCiWatchConfig(cwd: string): CiWatchConfig | undefined {
 	};
 }
 
+export function parseDefaultMode(value: unknown): CliMode | undefined {
+	if (typeof value !== 'string') return undefined;
+	const mode = value.toLowerCase().trim() as CliMode;
+	return VALID_MODES.includes(mode) ? mode : undefined;
+}
+
 export function loadDefaultMode(
 	cwd: string = getConfigRoot(),
 ): CliMode | undefined {
 	return (
-		loadHierarchicalConfig(cwd, 'agents.config.json', 'defaultMode', config => {
-			const defaultMode = config.nanocoder?.defaultMode;
-			if (typeof defaultMode === 'string') {
-				const normalized = defaultMode.toLowerCase().trim();
-				if ((VALID_MODES as readonly string[]).includes(normalized)) {
-					return normalized as CliMode;
-				}
-			}
-			return null;
-		}) ?? undefined
+		loadHierarchicalConfig(
+			cwd,
+			'agents.config.json',
+			'defaultMode',
+			config => parseDefaultMode(config.nanocoder?.defaultMode) ?? null,
+		) ?? undefined
 	);
 }
 
@@ -1004,6 +1090,9 @@ function loadAppConfig(cwd: string): AppConfig {
 	// Load top-level disabledTools (filtered out of every tool-availability path)
 	const disabledTools = loadDisabledToolsConfig(cwd);
 
+	// Load fallback project instruction filenames from the user-level config.
+	const instructionFiles = loadInstructionFilesConfig();
+
 	// Load custom system prompt override
 	const systemPrompt = loadSystemPromptConfig(cwd);
 
@@ -1032,6 +1121,8 @@ function loadAppConfig(cwd: string): AppConfig {
 
 	const gitContext = loadGitContextConfig(cwd);
 
+	const promptLanes = loadPromptLanesConfig(cwd);
+
 	const firewall = loadFirewallConfig(cwd);
 
 	// Load user-defined LSP servers (auto-discovery still runs alongside)
@@ -1051,6 +1142,8 @@ function loadAppConfig(cwd: string): AppConfig {
 		nanocoderTools,
 		alwaysAllow,
 		disabledTools,
+		instructionFiles,
+		additionalDirectories: loadAdditionalDirectoriesConfig(cwd),
 		systemPrompt,
 		hooks,
 		formatters,
@@ -1062,6 +1155,7 @@ function loadAppConfig(cwd: string): AppConfig {
 		sandbox,
 		autoCommit,
 		gitContext,
+		promptLanes,
 		firewall,
 	};
 }

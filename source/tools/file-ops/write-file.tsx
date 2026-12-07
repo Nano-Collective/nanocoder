@@ -21,6 +21,7 @@ import {
 	computeLineDiff,
 } from '@/tools/file-ops/inline-diff';
 import {fitContentToLineEndings} from '@/tools/file-ops/line-endings';
+import {isNotebookPath, parseNotebook} from '@/tools/file-ops/notebook';
 import {
 	validateEditableEncoding,
 	validateEditableFormat,
@@ -39,7 +40,10 @@ import {createFileToolApproval} from '@/tools/runtime/tool-approval';
 import type {NanocoderToolExport} from '@/types/core';
 import {jsonSchema, tool} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
-import {atomicWriteUserFile} from '@/utils/fs/atomic-write';
+import {
+	atomicWriteUserFile,
+	publishFileNoClobber,
+} from '@/utils/fs/atomic-write';
 import {getCachedFileContent, invalidateCache} from '@/utils/fs/file-cache';
 import {estimateTokens} from '@/utils/token-calculator';
 import {truncateText} from '@/utils/truncate-text';
@@ -58,17 +62,48 @@ import {
 // never runs).
 const previousContentCache = new Map<string, string | null>();
 
+function notebookAlreadyExists(path: string): Error {
+	return new Error(
+		`Cannot create "${path}": the path already exists. Use read_file and edit_notebook to edit an existing notebook.`,
+	);
+}
+
+async function validateNotebookCreation(
+	path: string,
+	absPath: string,
+	content: string,
+): Promise<void> {
+	// lstat also sees a dangling symlink. Creation must never follow it.
+	const entry = await lstat(absPath).catch((error: NodeJS.ErrnoException) => {
+		if (error.code === 'ENOENT') return undefined;
+		throw error;
+	});
+	if (entry) throw notebookAlreadyExists(path);
+	await parseNotebook(content);
+}
+
+function requireValidNotebookPath(path: string): void {
+	const validation = validatePath(path);
+	if (!validation.valid) throw new Error(validation.error);
+}
+
 const executeWriteFile = async (args: {
 	path: string;
 	content: unknown; // Note: change type to unknown to accept non-string
 }): Promise<string> => {
-	const formatResult = validateEditableFormat(args.path);
-	if (!formatResult.valid) {
-		throw new Error(formatResult.error);
+	const creatingNotebook = isNotebookPath(args.path);
+	if (!creatingNotebook) {
+		const formatResult = validateEditableFormat(args.path);
+		if (!formatResult.valid) throw new Error(formatResult.error);
 	}
 
 	const absPath = resolve(getSafeSessionCwd(), args.path);
-	const fileExists = existsSync(absPath);
+	const contentStr = ensureString(args.content);
+	if (creatingNotebook) {
+		requireValidNotebookPath(absPath);
+		await validateNotebookCreation(args.path, absPath, contentStr);
+	}
+	const fileExists = !creatingNotebook && existsSync(absPath);
 
 	if (fileExists) {
 		let cached: Awaited<ReturnType<typeof getCachedFileContent>> | undefined;
@@ -90,9 +125,6 @@ const executeWriteFile = async (args: {
 		previousContentCache.set(absPath, null);
 	}
 
-	// Type guard: ensure content is string for write operation
-	// Storage is safe (fs.writeFile ensures string-only), but we need to convert for safety
-	const contentStr = ensureString(args.content);
 	let originalContent = '';
 	if (fileExists) {
 		const cached = previousContentCache.get(absPath);
@@ -126,7 +158,16 @@ const executeWriteFile = async (args: {
 	);
 	const firewallWarning = enforceFirewall(firewallResult);
 
-	await atomicWriteUserFile(absPath, content);
+	if (creatingNotebook) {
+		// Recheck the path after parsing, then publish without replacing a file
+		// that appeared after validation.
+		requireValidNotebookPath(absPath);
+		if (!publishFileNoClobber(absPath, content)) {
+			throw notebookAlreadyExists(args.path);
+		}
+	} else {
+		await atomicWriteUserFile(absPath, content);
+	}
 
 	// Invalidate cache after write
 	invalidateCache(absPath);
@@ -158,7 +199,7 @@ const executeWriteFile = async (args: {
 
 const writeFileCoreTool = tool({
 	description:
-		'Write content to a file (creates new file or overwrites existing file). Use this for complete file rewrites, generated code, or when most of the file needs to change. For small targeted edits, use string_replace instead.',
+		'Write content to a file (creates a new file or overwrites an existing text file). Use this for complete file rewrites or generated code. For a new Jupyter .ipynb notebook, provide complete nbformat 4 JSON. Use edit_notebook to edit existing notebooks and string_replace for small text edits.',
 	inputSchema: jsonSchema<{
 		path: string;
 		content: unknown;
@@ -486,8 +527,11 @@ const writeFileValidator = async (args: {
 	const pathResult = validatePath(args.path);
 	if (!pathResult.valid) return pathResult;
 
-	const formatResult = validateEditableFormat(args.path);
-	if (!formatResult.valid) return formatResult;
+	const creatingNotebook = isNotebookPath(args.path);
+	if (!creatingNotebook) {
+		const formatResult = validateEditableFormat(args.path);
+		if (!formatResult.valid) return formatResult;
+	}
 
 	const absPath = resolve(getSafeSessionCwd(), args.path);
 
@@ -517,6 +561,19 @@ const writeFileValidator = async (args: {
 			valid: false,
 			error: `Invalid content: content cannot be null or undefined.`,
 		};
+	}
+
+	if (creatingNotebook) {
+		try {
+			await validateNotebookCreation(
+				args.path,
+				absPath,
+				ensureString(args.content),
+			);
+			return {valid: true};
+		} catch (error) {
+			return {valid: false, error: formatError(error)};
+		}
 	}
 
 	// Read-before-overwrite: refuse to clobber an existing file the model has

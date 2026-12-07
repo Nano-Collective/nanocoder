@@ -88,6 +88,7 @@ import type {
 	ToolCall,
 	ToolResult,
 } from '@/types/core';
+import {restateTurnContext} from '@/utils/turn-context';
 
 // On the last allowed turn we strip tools and inject this so the model
 // finalizes cleanly instead of the loop bailing out with a hard error and
@@ -122,8 +123,19 @@ export interface TurnContext {
 export interface PreparedTurn {
 	/** Every tool the turn offers. The engine sends none on the final turn. */
 	tools: Record<string, AISDKCoreTool>;
-	/** Names behind `tools`, for adapters that check what was offered. */
+	/**
+	 * Names the active mode permits. This is the enforcement list: every
+	 * refusal path checks it, so a call to anything outside it is refused
+	 * rather than run.
+	 */
 	availableNames: string[];
+	/**
+	 * Names behind `tools` — what the model was actually shown. Defaults to
+	 * `availableNames`, and is wider than it under `nanocoder.promptLanes`,
+	 * where the request offers a mode-independent set so that switching mode
+	 * no longer rewrites the schema array (#1574).
+	 */
+	offeredNames?: string[];
 	modeOverrides?: ModeOverrides;
 }
 
@@ -182,6 +194,16 @@ export interface TurnEngineAdapter<S> {
 		NonNullable<Parameters<typeof maybeAutoCompact>[4]>,
 		'signal'
 	>;
+	/**
+	 * A turn-context section to re-state when a compaction rewrote history.
+	 *
+	 * Compaction strips the per-turn context blocks, which is right for
+	 * per-request context but wrong for live state. Under
+	 * `nanocoder.promptLanes` the active mode and its guidance travel in that
+	 * lane instead of the system prompt, so a frontend returns them here or the
+	 * model finishes the turn with no statement of the mode it is in.
+	 */
+	postCompactionContext?(): string | undefined;
 	executeTools(
 		toolCalls: ToolCall[],
 		context: TurnContext,
@@ -270,9 +292,11 @@ export interface TurnEnginePolicy {
 	repeatedToolCallGuard?: boolean;
 	/**
 	 * Drop text-parsed tool calls that do not name an offered tool
-	 * (`prepared.availableNames`), so quoted markup (for example JSX in a
-	 * review finding) is not run as a tool call. When none is offered, the
-	 * raw text is left untouched.
+	 * (`prepared.offeredNames`, else `availableNames`), so quoted markup (for
+	 * example JSX in a review finding) is not run as a tool call. When none is
+	 * offered, the raw text is left untouched. It checks what the model was
+	 * shown, not what the mode permits: a call naming a tool it really was
+	 * offered is one to refuse with a reason, not markup to drop in silence.
 	 */
 	onlyOfferedTextToolCalls?: boolean;
 	/**
@@ -391,6 +415,11 @@ export async function runTurnEngine<S>(
 		const {finalTurn} = context;
 		const prepared = await adapter.prepareTurn(context);
 		const tools = finalTurn ? {} : prepared.tools;
+		// What the model was shown, as opposed to what its mode permits. The
+		// two differ only under `nanocoder.promptLanes`; everything that asks
+		// "could the model have named this?" reads this one, and everything
+		// that decides "may it run?" reads `prepared.availableNames` (#1574).
+		const shownToolNames = prepared.offeredNames ?? prepared.availableNames;
 
 		const systemMessage = adapter.getSystemMessage();
 		if (!systemMessage) {
@@ -449,7 +478,7 @@ export async function runTurnEngine<S>(
 		// truncated turn, not a malformed one, so it is left to the truncation
 		// handling below.
 		const offeredNames =
-			result.finishReason === 'length' ? undefined : prepared.availableNames;
+			result.finishReason === 'length' ? undefined : shownToolNames;
 		const toolSchemas = getToolSchemas(prepared.tools);
 		let parsed: ReturnType<typeof parseToolCalls>;
 		if (textToolCalls === 'off' || finalTurn) {
@@ -461,9 +490,7 @@ export async function runTurnEngine<S>(
 		} else if (nativeToolCalls.length > 0) {
 			// Trust the native calls, but drop any tool-call text the model
 			// echoed alongside them so it does not leak into history.
-			parsed = unparsed(
-				stripEmbeddedToolCallText(fullContent, prepared.availableNames),
-			);
+			parsed = unparsed(stripEmbeddedToolCallText(fullContent, shownToolNames));
 		} else {
 			parsed = parseToolCalls(fullContent, offeredNames, toolSchemas);
 		}
@@ -488,6 +515,7 @@ export async function runTurnEngine<S>(
 				{
 					role: 'user',
 					content: malformedToolCallNudge(parsed.error, parsed.examples),
+					synthetic: true,
 				},
 			);
 			continue;
@@ -495,7 +523,7 @@ export async function runTurnEngine<S>(
 
 		if (onlyOfferedTextToolCalls && parsed.toolCalls.length > 0) {
 			const offeredCalls = parsed.toolCalls.filter(call =>
-				prepared.availableNames.includes(call.function.name),
+				shownToolNames.includes(call.function.name),
 			);
 			parsed =
 				offeredCalls.length > 0
@@ -563,7 +591,12 @@ export async function runTurnEngine<S>(
 			// would discard history the cap only meant to hide from one request.
 			compactionRan = compacted !== compactGateInput;
 			if (compactionRan) {
-				history.set(compacted);
+				// Re-state the mode before the loop continues: compaction took the
+				// turn-context blocks with it, and the rest of this turn would run
+				// with the write tools offered and nothing saying they are refused.
+				history.set(
+					restateTurnContext(compacted, adapter.postCompactionContext?.()),
+				);
 			}
 		}
 		adapter.onTurnRecorded?.({assistantMessage, compacted: compactionRan});
@@ -611,7 +644,7 @@ export async function runTurnEngine<S>(
 				const nudge =
 					adapter.emptyTurnNudge?.(history.get()) ?? EMPTY_TURN_NUDGE;
 				await adapter.onEmptyRetry?.(verdict.attempt, nudge);
-				append({role: 'user', content: nudge});
+				append({role: 'user', content: nudge, synthetic: true});
 				continue;
 			}
 
@@ -629,7 +662,11 @@ export async function runTurnEngine<S>(
 				const verdict = guards.truncated();
 				if (verdict.action === 'retry') {
 					adapter.onTruncatedRetry?.(verdict.attempt);
-					append({role: 'user', content: TRUNCATED_TURN_INSTRUCTION});
+					append({
+						role: 'user',
+						content: TRUNCATED_TURN_INSTRUCTION,
+						synthetic: true,
+					});
 					continue;
 				}
 				adapter.onTruncatedGiveUp?.(verdict.message);
