@@ -242,7 +242,7 @@ Each profile can specify:
 - `provider` (string): AI provider name (from configured providers)
 - `model` (string): Model ID for the provider
 - `mode` (string): Starting development mode (`normal`, `auto-accept`, `yolo`, `plan`, `architect`)
-- Any `nanocoder.*` settings: `autoCompact`, `hooks`, `formatters`, `alwaysAllow`, `disabledTools`, `sandbox`, `firewall`, `retries`, `tune`, `systemPrompt`, etc.
+- Any `nanocoder.*` settings: `autoCompact`, `hooks`, `formatters`, `alwaysAllow`, `disabledTools`, `sandbox`, `firewall`, `retries`, `tune`, `systemPrompt`, etc. (`instructionFiles` is user-level only.)
 - Profile-specific `providers` array, merged into the available providers when the profile is active
 - Profile-specific `mcpServers` object keyed by server name, with the same server fields as [`.mcp.json`](mcp-configuration.md#named-profiles). Only servers in the active profile are loaded from `agents.config.json`.
 
@@ -439,6 +439,41 @@ Set `nanocoder.gitContext` to `false` to turn it off (default `true`):
 }
 ```
 
+### Prompt Lanes
+
+Local inference is bottlenecked by prefill. A backend such as llama.cpp, vLLM or Ollama reuses its KV cache only for the longest byte-identical *prefix* of a request, and a request is laid out `[system prompt][tool schemas][history]` — so changing one byte near the top of the system prompt costs a full re-prefill of the whole context, not just the part that changed.
+
+Two things do that mid-session by default:
+
+- **Re-read inputs.** `AGENTS.md` (with its `@path` imports), a `nanocoder.systemPrompt` file and the date in the system information block are sampled again on every prompt rebuild.
+- **Mode switching.** The mode's task-approach section sits near the top of the prompt, and each mode offers a different tool list. One Shift+Tab therefore invalidates the system prompt, every tool schema and all of history.
+
+Set `nanocoder.promptLanes` to `true` and both stop (default `false`):
+
+```json
+{
+  "nanocoder": {
+    "promptLanes": true
+  }
+}
+```
+
+With it on:
+
+- `AGENTS.md`, a `systemPrompt` file and the date are read **once per session**. Editing `AGENTS.md` while a session runs no longer takes effect until you restart, `/clear`, or `/init` — the last two drop the cached prefix anyway, so both re-read the files. (Without the flag the edit takes effect at whatever moment the prompt happens to rebuild, which is not predictable either.)
+- **The date is frozen too.** A session running past UTC midnight keeps reporting the day it started, rather than rewriting the system block for a fact that does not affect the work in progress.
+- The system prompt no longer mentions the mode. The active mode and its guidance travel at the end of each message instead, where they only add to the cached prefix.
+- **The tool list stops changing with the mode.** Every mode is offered the same tools, so plan mode now lists `write_file`, `execute_bash` and the rest.
+
+That last point is why the flag is off by default. The mode is still enforced — calling a tool the mode does not permit is refused before any approval prompt, exactly as before, so nothing new can run and plan mode still cannot write. But a small local model may spend a turn discovering that a listed tool is refused. The per-message block tells it the list is not the permission, which is usually enough.
+
+Switching model still rebuilds everything, which costs nothing: a different model has a different cache.
+
+Two things still rewrite the prefix with the flag on:
+
+- **An active plan.** While a plan is open, the plan block is appended to the system prompt and changes as tasks are checked off, so each turn re-prefills. Moving it out of the system prompt is a separate change.
+- **Compaction.** Auto-compaction rewrites the stretch of history it summarises, which breaks the prefix by design — that is what reclaims the context. The active mode is re-stated afterwards so the rest of the turn still knows which mode it is in.
+
 ### Completion Evidence
 
 Models sometimes edit code and say "fixed" without ever running the tests. Set `nanocoder.verify.required` and a turn that edited files is not accepted as finished until each required command has run through `execute_bash` and exited `0` **after the last edit**. Off by default.
@@ -486,14 +521,14 @@ Caps on how many times the conversation loop auto-retries a failing pattern with
 |--------|------|---------|-------------|
 | `maxRepeatedToolCalls` | number | `3` | Pause threshold for consecutive identical tool calls (minimum 2). The check fires when the same call (or set of calls) is emitted for the Nth consecutive turn, before that call runs - so the default of 3 executes the repeated call twice and pauses on the third emission. In an interactive session you are asked whether to continue - useful when the repetition is legitimate, such as polling a long-running job - or stop. `--plain` and other non-interactive runs stop with a clear error. Calls to unknown tools, and calls whose arguments aren't valid JSON (for example cut off at the output-token limit), count toward the streak too, so a model stuck on a bad call hits the same cap. Such calls aren't run. |
 | `maxEmptyTurns` | number | `2` | Consecutive empty assistant turns that are auto-nudged before giving up (minimum 0). The interactive loop additionally compacts the context and retries once before stopping; `--plain`, ACP and subagent runs stop directly after the nudges. |
-| `maxMalformedRetries` | number | `2` | Malformed self-correction retries allowed for text-parsed tool calls before the loop gives up (minimum 0). Applies to the XML fallback path in every loop. The interactive loop also parses tool-call text from native-tool models that emit it instead of native calls, so the cap covers that case there; `--plain`, ACP and subagent runs only parse text on the XML fallback path. |
+| `maxMalformedRetries` | number | `2` | Malformed self-correction retries allowed for text-parsed tool calls before the loop gives up (minimum 0). Applies to the XML fallback path in every loop. The interactive loop also parses tool-call text from native-tool models that emit it instead of native calls, so the cap covers that case there; `--plain`, ACP and subagent runs only parse text on the XML fallback path. Also caps how many times a failing [`turn-end`](../features/hooks.md#lifecycle-points) hook may hand its output back to the model in one prompt. |
 | `maxTruncatedTurns` | number | `2` | Consecutive turns cut off at the provider's output-token limit that are asked to continue before the loop accepts what it has (minimum 0). `--plain`, ACP and subagent runs. A truncated turn carries no tool calls, so without this the loop reads the fragment as a finished answer - see the note below. |
 
 Choosing "Continue" at the repeated-tool-call prompt runs the paused call and re-checks after `maxRepeatedToolCalls` further identical calls, so a genuinely stuck model is re-prompted rather than left looping.
 
 `maxTruncatedTurns` covers a quieter failure. When a provider stops generating because the response hit its output-token limit, what comes back is a fragment - and a fragment with no tool calls is indistinguishable from a model that finished talking. The `--plain` loop used to accept it and exit `0`, which meant a run whose entire deliverable was a tool call (write this file, open this PR) could report success having produced nothing. It now asks the model to continue from where it was cut off, up to this many times, and only then returns what it has. Tasks that spend their whole output budget narrating before acting are the ones that hit it.
 
-Setting `maxEmptyTurns` or `maxMalformedRetries` to `0` disables the nudge entirely, so the first empty or malformed turn ends the run - the fail-fast behaviour `--plain` had before these limits existed, worth setting when a silent or malformed-output model should cost one model call rather than three. The interactive loop still runs its single compact-and-retry after an empty turn even at `0`.
+Setting `maxEmptyTurns` or `maxMalformedRetries` to `0` disables the nudge entirely, so the first empty or malformed turn ends the run - the fail-fast behaviour `--plain` had before these limits existed, worth setting when a silent or malformed-output model should cost one model call rather than three. The interactive loop still runs its single compact-and-retry after an empty turn even at `0`. For a failing `turn-end` hook, `maxMalformedRetries: 0` means its output is still shown and logged, but the turn ends without a continuation.
 
 > **Warning - CI polling patterns:** in `--plain` runs (`nanocoder run "..."` in CI and non-TTY environments) there is no prompt to answer, so `maxRepeatedToolCalls` is a hard stop. A workflow whose model legitimately repeats the identical command - polling a deploy, re-running the same check while waiting on an external state change - aborts with exit code `1` once the cap is hit, by default on the third consecutive identical call. Raise `nanocoder.retries.maxRepeatedToolCalls` in that project's `agents.config.json` before relying on such a polling pattern.
 
@@ -598,7 +633,7 @@ An [ACP](../features/acp.md) client can add to this list for a single session, w
 
 ### Lifecycle Hooks
 
-Run your own shell commands at fixed points in the agent loop — before/after a tool, on session start/end, on prompt submit, before compaction. Hooks cost no tokens and fire every time, and a `pre-tool-use` hook that exits non-zero denies the tool call.
+Run your own shell commands at fixed points in the agent loop - before/after a tool, on session start/end, on prompt submit, before compaction, when a turn ends, or when a subagent finishes. Hooks cost no tokens and fire every time, and a `pre-tool-use` hook that exits non-zero denies the tool call. A failing `turn-end` hook hands its output back to the model as a new turn so it can fix what the hook found, capped by [`maxMalformedRetries`](#retry-limits).
 
 ```json
 {
@@ -718,6 +753,32 @@ Use `"mode": "append"` to keep the built-in prompt and add your text at the end:
 - Tool definitions are still injected into the prompt for providers that don't support native tool calling. Tool availability is controlled separately via `disabledTools` and `/tune`.
 - If the file can't be read, Nanocoder logs a warning and falls back to the built-in prompt.
 - Project-level `agents.config.json` wins over the global config.
+
+### Project Instruction Files
+
+Nanocoder appends a project instruction file to the system prompt as `Additional Context...`. It uses the first file it finds, in this order:
+
+1. `AGENTS.md`
+2. `CLAUDE.md`
+3. `GEMINI.md`
+4. `.github/copilot-instructions.md`
+5. `.cursorrules`
+
+This lets a repo that already maintains guidance for another tool work with Nanocoder without creating a duplicate `AGENTS.md`. Candidates must be regular files inside the project root and must not live under `.git`. A regular file is loaded even when your `.gitignore` or `.nanocoderignore` lists it — gitignoring a personal `AGENTS.md` is a normal setup. Symlinks are held to stricter rules: a target that escapes the project, lands under `.git`, or matches the project's ignore rules is refused with a warning naming the file and the reason. That includes a symlinked `AGENTS.md` pointing outside the project, which older versions loaded; it is now refused with a warning. `@path` imports in the selected file are expanded first, then the result is capped at 32,000 characters by keeping the head, with an instruction-file marker and a warning, so keep critical rules near the start of the file.
+
+Change the fallback list (or its order) with `nanocoder.instructionFiles` in your **user-level** config:
+
+```json
+{
+  "nanocoder": {
+    "instructionFiles": ["CLAUDE.md", ".cursorrules"]
+  }
+}
+```
+
+`AGENTS.md` is always checked first. An explicit empty list (`"instructionFiles": []`) disables all fallbacks. Project-level `agents.config.json` files cannot set this option: a cloned repository must not decide which of its files are read into the system prompt. The value shown by `/status` and `/doctor` is the file that was actually selected.
+
+The existing `tune.includeAgentsMd` switch (and the `nano` profile) still controls whether any project instruction file is sent to the model, regardless of which filename was found.
 
 ### Web Search
 

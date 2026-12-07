@@ -187,7 +187,15 @@ Run these in the project folder. Neither loads the folder's config, `.env` or an
 - `nanocoder trust --status [--json]` prints the folder, a `status` (`trusted`, `not-trusted`, `changed` or `needs-re-approval`), a `summary` of what the folder will run, and its `fingerprint`.
 - `nanocoder trust --grant <fingerprint>` saves the folder only if its fingerprint still matches the one given. It exits `1` if the folder changed in the meantime, so the user can be asked about the new contents.
 
+- `nanocoder trust --list [--json]` lists the folders that have saved trust, and `nanocoder trust --revoke [<path>]` removes the entry for the folder, or for `<path>`, so it is asked about again.
+
 Each trust entry records which fingerprint version it was saved with. An entry from another version reads as `needs-re-approval` instead of `changed`.
+
+A client that stays connected can do the same without starting a CLI process, with these requests. Each takes an absolute `cwd`, and none of them loads anything the folder defines. They are advertised in `agentCapabilities._meta.nanocoder.extMethods`.
+
+- `_nanocoder/trust/status` returns `{path, status, summary, fingerprint}`, as `trust --status --json` does.
+- `_nanocoder/trust/grant` takes `{cwd, fingerprint}` and saves the folder only if its fingerprint still matches. It fails if the folder changed in the meantime, and returns the new status when it succeeds.
+- `_nanocoder/trust/revoke` removes the entry and returns `{path, revoked, closedSessions}`. It ends every session open in that folder and disconnects the MCP servers it set up for them. An agent that was started in that folder keeps what it loaded at startup until it restarts.
 
 A session's `cwd` is checked too. `session/new`, `session/load` and `session/resume` for a folder other than the one `nanocoder --acp` started in fail unless that folder is trusted on its own. The error has code `-32003` and `data["nanocoder/trustRequired"]` = `{cwd, status}` (status as in `trust --status`), so a client can run the two commands above in that folder and retry.
 

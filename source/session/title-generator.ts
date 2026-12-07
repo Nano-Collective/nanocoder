@@ -1,4 +1,5 @@
 import {MAX_SESSION_NAME_LENGTH} from '@/constants';
+import {stripThinkTags} from '@/tool-calling/index';
 import type {LLMClient, Message} from '@/types/core';
 import {stripTurnContext} from '@/utils/turn-context';
 
@@ -144,7 +145,9 @@ export function extractToolSummaries(messages: Message[]): string[] {
  * null when nothing usable is left, and null means we keep the existing title.
  */
 export function sanitizeTitle(raw: string): string | null {
-	const firstLine = raw.split('\n').find(line => line.trim().length > 0);
+	const firstLine = stripThinkTags(raw)
+		.split('\n')
+		.find(line => line.trim().length > 0);
 	if (!firstLine) return null;
 
 	const cleaned = firstLine

@@ -217,3 +217,38 @@ test.serial('with a source, a raw session id still loads any session', async t =
 	t.true(result.ok);
 	if (result.ok) t.is(result.session.id, tui.id);
 });
+
+test.serial(
+	'resolves "last" when workingDirectory has a trailing separator',
+	async t => {
+		const session = await createSession(CWD_A, 'trailing-sep');
+
+		const result = await resolveSession('last', `${CWD_A}/`, {manager});
+
+		t.true(result.ok);
+		if (result.ok) t.is(result.session.id, session.id);
+	},
+);
+
+if (process.platform === 'win32') {
+	test.serial(
+		'resolves "last" and undefined when workingDirectory differs only in case on Windows',
+		async t => {
+			const session = await createSession('C:\\Work\\Proj', 'win-case');
+
+			const resumeLast = await resolveSession('last', 'c:\\work\\proj', {
+				manager,
+			});
+			t.true(resumeLast.ok);
+			if (resumeLast.ok) t.is(resumeLast.session.id, session.id);
+
+			const continueFlag = await resolveSession(
+				undefined,
+				'C:\\work\\proj\\',
+				{manager},
+			);
+			t.true(continueFlag.ok);
+			if (continueFlag.ok) t.is(continueFlag.session.id, session.id);
+		},
+	);
+}

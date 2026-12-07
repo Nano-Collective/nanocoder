@@ -20,7 +20,10 @@ import {
 	TOOL_APPROVAL_REQUIRED_PREFIX,
 } from '@/constants';
 import {applyTuneCompaction} from '@/conversation/compaction/auto-compact';
-import {setLastBuiltPrompt} from '@/conversation/prompt-builder';
+import {
+	modeTurnContext,
+	setLastBuiltPrompt,
+} from '@/conversation/prompt-builder';
 import {settleUnansweredToolCalls} from '@/conversation/settle-tool-calls';
 import {buildProjectContextSection} from '@/memory/project-context';
 import {SemanticMemoryManager} from '@/memory/semantic-memory-manager';
@@ -92,6 +95,8 @@ export interface RunPlainShellOptions {
 	 * `--output-format json` mode.
 	 */
 	jsonSchema?: JsonSchemaDocument;
+	/** Report model turns and tool calls as JSON lines on stderr. */
+	telemetry?: boolean;
 	/**
 	 * Injectable seams for testing. Each defaults to the real implementation,
 	 * so production call sites never need to pass this. Mirrors the pattern
@@ -156,6 +161,7 @@ export async function runPlainShell(
 		trustDirectory,
 		outputFormat,
 		jsonSchema,
+		telemetry,
 		continueRequested,
 		resumeArg,
 		saveSession,
@@ -429,7 +435,15 @@ export async function runPlainShell(
 				hookContext
 					? `<hook-context>\n${hookContext}\n</hook-context>\n\n${prompt}`
 					: prompt,
-				[projectContext.content, formatWorkingDirectoriesContext()],
+				[
+					// Under `promptLanes` the system prompt carries no mode, so the
+					// guidance has to arrive here instead. A plain run never
+					// changes mode, so this costs it nothing either way — it is
+					// here so the flag means one thing on every surface (#1574).
+					modeTurnContext(developmentMode, tune, availableNames, model),
+					projectContext.content,
+					formatWorkingDirectoriesContext(),
+				],
 			),
 		},
 	];
@@ -510,6 +524,9 @@ export async function runPlainShell(
 			sessionId,
 			workingDirectory: process.cwd(),
 			jsonSchema,
+			onProgress: telemetry
+				? event => process.stderr.write(`${JSON.stringify(event)}\n`)
+				: undefined,
 		});
 		outcome = await conversationPromise;
 	} catch (error) {

@@ -785,6 +785,115 @@ test.serial(
 	},
 );
 
+test.serial(
+	'listSessions with workingDirectory filter ignores trailing separators',
+	async t => {
+		await manager.createSession({
+			title: 'Stored clean',
+			messageCount: 0,
+			provider: 'test',
+			model: 'test',
+			workingDirectory: '/project-a',
+			messages: [],
+		});
+		await manager.createSession({
+			title: 'Stored trailing',
+			messageCount: 0,
+			provider: 'test',
+			model: 'test',
+			workingDirectory: '/project-c/',
+			messages: [],
+		});
+
+		const matchA = await manager.listSessions({
+			workingDirectory: '/project-a/',
+		});
+		t.is(matchA.length, 1);
+		t.is(matchA[0].title, 'Stored clean');
+
+		const matchC = await manager.listSessions({
+			workingDirectory: '/project-c',
+		});
+		t.is(matchC.length, 1);
+		t.is(matchC[0].title, 'Stored trailing');
+	},
+);
+
+test.serial(
+	'listSessions with workingDirectory filter ignores entries with empty workingDirectory',
+	async t => {
+		await manager.createSession({
+			title: 'Empty cwd',
+			messageCount: 0,
+			provider: 'test',
+			model: 'test',
+			workingDirectory: '',
+			messages: [],
+		});
+
+		const filtered = await manager.listSessions({
+			workingDirectory: process.cwd(),
+		});
+		t.is(filtered.length, 0);
+	},
+);
+
+if (process.platform !== 'win32') {
+	test.serial(
+		'listSessions with workingDirectory filter preserves case sensitivity on POSIX',
+		async t => {
+			await manager.createSession({
+				title: 'Mixed case',
+				messageCount: 0,
+				provider: 'test',
+				model: 'test',
+				workingDirectory: '/Work/Proj',
+				messages: [],
+			});
+
+			const mismatch = await manager.listSessions({
+				workingDirectory: '/work/proj',
+			});
+			t.is(mismatch.length, 0);
+		},
+	);
+}
+
+if (process.platform === 'win32') {
+	test.serial(
+		'listSessions with workingDirectory filter matches paths differing in case on Windows',
+		async t => {
+			await manager.createSession({
+				title: 'Win Project',
+				messageCount: 0,
+				provider: 'test',
+				model: 'test',
+				workingDirectory: 'C:\\Work\\Proj',
+				messages: [],
+			});
+
+			for (const candidate of [
+				'C:\\Work\\Proj',
+				'c:\\Work\\Proj',
+				'c:\\work\\proj',
+				'C:\\work\\proj',
+				'C:\\Work\\Proj\\',
+				'c:/work/proj',
+			]) {
+				const filtered = await manager.listSessions({
+					workingDirectory: candidate,
+				});
+				t.is(filtered.length, 1, `expected match for ${candidate}`);
+			}
+
+			const other = await manager.listSessions({
+				workingDirectory: 'C:\\Work\\Other',
+			});
+			t.is(other.length, 0);
+		},
+	);
+}
+
 // --- validation ---
 
 test.serial('readSession rejects path traversal IDs', async t => {
@@ -1779,4 +1888,122 @@ test.serial('deleteSession still removes a pinned session and its artifacts', as
 	t.is(await mgr.readSession(session.id), null);
 	t.deepEqual(await mgr.listSessions(), []);
 	t.is(await artifacts.readArtifact(session.id, 'implementation_plan'), null);
+});
+
+// --- forkSession ---
+
+test.serial('forkSession copies messages into a new session', async t => {
+	const parent = await manager.createSession({
+		title: 'Original',
+		messageCount: 2,
+		provider: 'ollama',
+		model: 'qwen3',
+		workingDirectory: '/tmp',
+		messages: [
+			{role: 'user', content: 'hello'},
+			{role: 'assistant', content: 'hi'},
+		],
+	});
+
+	const fork = await manager.forkSession(parent.id);
+
+	t.truthy(fork);
+	t.not(fork!.id, parent.id);
+	t.is(fork!.title, 'Original (fork)');
+	t.is(fork!.parentId, parent.id);
+	t.is(fork!.messageCount, 2);
+	t.deepEqual(fork!.messages, parent.messages);
+	t.true(fork!.titleManuallySet);
+});
+
+test.serial('forkSession does not mutate the parent session', async t => {
+	const parent = await manager.createSession({
+		title: 'Original',
+		messageCount: 1,
+		provider: 'ollama',
+		model: 'qwen3',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hello'}],
+	});
+
+	const fork = await manager.forkSession(parent.id);
+	fork!.messages.push({role: 'user', content: 'only in the fork'});
+	await manager.saveSession(fork!);
+
+	const reloadedParent = await manager.readSession(parent.id);
+	t.is(reloadedParent?.messages.length, 1);
+	t.is(reloadedParent?.messageCount, 1);
+});
+
+test.serial('forkSession accepts a custom title', async t => {
+	const parent = await manager.createSession({
+		title: 'Original',
+		messageCount: 1,
+		provider: 'ollama',
+		model: 'qwen3',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hello'}],
+	});
+
+	const fork = await manager.forkSession(parent.id, {title: 'Try another way'});
+	t.is(fork?.title, 'Try another way');
+});
+
+test.serial('forkSession truncates an over-long title', async t => {
+	const parent = await manager.createSession({
+		title: 'x'.repeat(100),
+		messageCount: 0,
+		provider: 'ollama',
+		model: 'qwen3',
+		workingDirectory: '/tmp',
+		messages: [],
+	});
+
+	const fork = await manager.forkSession(parent.id);
+	t.is(fork?.title.length, 100);
+});
+
+test.serial('forkSession records the parent in the index', async t => {
+	const parent = await manager.createSession({
+		title: 'Original',
+		messageCount: 1,
+		provider: 'ollama',
+		model: 'qwen3',
+		workingDirectory: '/tmp',
+		messages: [{role: 'user', content: 'hello'}],
+	});
+
+	const fork = await manager.forkSession(parent.id);
+	const listed = await manager.listSessions();
+	t.is(listed.find(s => s.id === fork!.id)?.parentId, parent.id);
+
+	// A rebuilt index must keep the relationship too.
+	await writeFile(join(sessionsDir, 'sessions.json'), 'not json at all');
+	const rebuilt = await manager.listSessions();
+	t.is(rebuilt.find(s => s.id === fork!.id)?.parentId, parent.id);
+});
+
+test.serial(
+	'createSession keeps a fork parent when autosave recreates it',
+	async t => {
+		const parent = await manager.createSession(newSessionData('Original'));
+		const fork = await manager.forkSession(parent.id);
+		t.truthy(fork);
+
+		const recreated = await recreateOverUnreadableFile(fork!.id);
+
+		t.is(recreated.parentId, parent.id);
+		t.is(
+			(await manager.listSessions()).find(s => s.id === fork!.id)?.parentId,
+			parent.id,
+		);
+		t.is((await manager.readSession(fork!.id))?.parentId, parent.id);
+	},
+);
+
+test.serial('forkSession returns null for an unknown session', async t => {
+	t.is(
+		await manager.forkSession('11111111-1111-4111-8111-111111111111'),
+		null,
+	);
 });
