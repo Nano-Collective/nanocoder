@@ -60,7 +60,7 @@ test('updateCommand: runs update command when installed via npm', async t => {
 	setToolManagerGetter(() =>
 		mockToolManager(async ({command}: {command: string}) => {
 			called = true;
-			t.is(command, 'npm update -g @nanocollective/nanocoder');
+			t.is(command, 'npm i -g @nanocollective/nanocoder@latest');
 			return 'ok';
 		}),
 	);
@@ -73,6 +73,46 @@ test('updateCommand: runs update command when installed via npm', async t => {
 	delete process.env.NANOCODER_INSTALL_METHOD;
 
 	t.true(called);
+});
+
+test('updateCommand: reports when the update command ran but the installed version did not change', async t => {
+	// Regression: a package manager can exit 0 without updating the copy
+	// this process runs from (e.g. `npm update` on a pnpm/bun install),
+	// and /update used to report success anyway.
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = (async () => {
+		return {
+			ok: true,
+			status: 200,
+			statusText: 'OK',
+			json: async () => ({
+				version: '99.99.99',
+				name: '@nanocollective/nanocoder',
+			}),
+		} as unknown as Response;
+	}) as typeof fetch;
+
+	process.env.NANOCODER_INSTALL_METHOD = 'npm';
+
+	setToolManagerGetter(() =>
+		mockToolManager(async () => {
+			return 'EXIT_CODE: 0\nadded 1 package';
+		}),
+	);
+
+	const result = await updateCommand.handler([]);
+
+	// Cleanup
+	setToolManagerGetter(() => null);
+	globalThis.fetch = originalFetch;
+	delete process.env.NANOCODER_INSTALL_METHOD;
+
+	// The installed version (this repo's package.json) is not 99.99.99,
+	// so the handler must say the version did not change, not claim success.
+	// @ts-ignore
+	t.regex(result.props?.message, /still .* \(expected 99\.99\.99\)/);
+	// @ts-ignore
+	t.false(result.props?.message?.includes('has been updated'));
 });
 
 test('updateCommand: does not run execute_bash for nix installations', async t => {
