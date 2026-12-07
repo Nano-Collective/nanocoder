@@ -387,6 +387,26 @@ test.serial('file_op move makes write_file reject source recreation once before 
 	}
 });
 
+test.serial('file_op deleted path refuses a file that appears after approval', async t => {
+	const absPath = join(workspace, 'greet.py');
+	setProjectRoot(workspace);
+	await runReadFile('greet.py');
+	await runFileOp({operation: 'delete', path: 'greet.py'});
+
+	const validation = await writeFileTool.validator!({
+		path: 'greet.py',
+		content: 'agent replacement\n',
+	});
+	t.true(validation.valid);
+
+	await writeFile(absPath, 'external reappearance\n');
+	await t.throwsAsync(
+		runValidatedWrite({path: 'greet.py', content: 'agent replacement\n'}),
+		{message: /not read it this session/i},
+	);
+	t.is(await readFile(absPath, 'utf-8'), 'external reappearance\n');
+});
+
 test.serial('file_op firewall: strict mode refuses to delete a protected file', async t => {
 	setProjectRoot(workspace);
 	setFirewallConfig({mode: 'strict', protectedPatterns: ['greet.py']});

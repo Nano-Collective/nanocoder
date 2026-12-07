@@ -667,7 +667,7 @@ test.serial('write_file validator: rejects stale content after full ranged reads
 	}
 });
 
-test.serial('write_file does not recreate a file deleted while approval was open after ranged reads', async t => {
+test.serial('write_file recreates a file deleted while approval was open after ranged reads', async t => {
 	const filePath = join(testDir, 'ranged-deleted.txt');
 	await writeFile(filePath, 'first\nsecond\n', 'utf-8');
 	const originalCwd = process.cwd();
@@ -683,24 +683,12 @@ test.serial('write_file does not recreate a file deleted while approval was open
 		t.true(validation.valid);
 
 		await rm(filePath);
-		await t.throwsAsync(
-				executeWriteFileWithoutRead({
-				path: 'ranged-deleted.txt',
-				content: 'agent replacement\n',
-			}),
-			{message: /no longer available at this path/},
-		);
-		t.false(existsSync(filePath));
-		// After the stale-read warning, a deliberate retry may create the now-
-		// missing file; the first execution must not silently recreate it.
-		t.true(
-			(
-				await writeFileTool.validator!({
-					path: 'ranged-deleted.txt',
-					content: 'agent replacement\n',
-				})
-			).valid,
-		);
+		await executeValidatedWriteFile({
+			path: 'ranged-deleted.txt',
+			content: 'agent replacement\n',
+		});
+		t.true(existsSync(filePath));
+		t.is(await readFile(filePath, 'utf-8'), 'agent replacement\n');
 	} finally {
 		process.chdir(originalCwd);
 	}
@@ -2184,7 +2172,7 @@ test.serial('write_file allows recreating a deleted read target without a retry'
 	}
 });
 
-test.serial('write_file refuses to recreate a file deleted while approval was open', async t => {
+test.serial('write_file recreates a file deleted while approval was open', async t => {
 	const filePath = join(testDir, 'deleted-during-approval.txt');
 	await writeFile(filePath, 'original\n', 'utf-8');
 
@@ -2200,14 +2188,12 @@ test.serial('write_file refuses to recreate a file deleted while approval was op
 		t.true(validation.valid);
 
 		await rm(filePath);
-		await t.throwsAsync(
-			executeWriteFileWithoutRead({
-				path: 'deleted-during-approval.txt',
-				content: 'replacement\n',
-			}),
-			{message: /no longer available at this path after it was read/},
-		);
-		t.false(existsSync(filePath));
+		await executeValidatedWriteFile({
+			path: 'deleted-during-approval.txt',
+			content: 'replacement\n',
+		});
+		t.true(existsSync(filePath));
+		t.is(await readFile(filePath, 'utf-8'), 'replacement\n');
 	} finally {
 		process.chdir(originalCwd);
 	}

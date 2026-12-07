@@ -204,10 +204,6 @@ const executeWriteFile = async (args: {
 	}
 	const fileExists = !creatingNotebook && existsSync(absPath);
 	const pathWasDeleted = !fileExists && hasStaleFilePath(absPath);
-	if (!fileExists && hasSeenFile(absPath)) {
-		invalidateStaleReadState(absPath);
-		throw new Error(staleReadError(args.path, absPath));
-	}
 
 	if (fileExists) {
 		let cached: Awaited<ReturnType<typeof getCachedFileContent>> | undefined;
