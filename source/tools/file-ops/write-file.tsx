@@ -35,7 +35,6 @@ import {
 	forgetVisibilityReceipt,
 	hasFileSnapshot,
 	hasSeenFile,
-	hasStaleFilePath,
 	hasVisibleLines,
 	markFileSeen,
 	matchesFileSnapshot,
@@ -203,7 +202,6 @@ const executeWriteFile = async (args: {
 		await validateNotebookCreation(args.path, absPath, contentStr);
 	}
 	const fileExists = !creatingNotebook && existsSync(absPath);
-	const pathWasDeleted = !fileExists && hasStaleFilePath(absPath);
 
 	if (fileExists) {
 		let cached: Awaited<ReturnType<typeof getCachedFileContent>> | undefined;
@@ -258,6 +256,14 @@ const executeWriteFile = async (args: {
 	);
 	const firewallWarning = enforceFirewall(firewallResult);
 
+	let expectedTargetPath: string | undefined;
+	if (fileExists) {
+		if (!(await matchesCurrentReadState(absPath))) {
+			invalidateStaleReadState(absPath);
+			throw new Error(staleReadError(args.path, absPath));
+		}
+		expectedTargetPath = await realpath(absPath);
+	}
 	if (creatingNotebook) {
 		// Recheck the path after parsing, then publish without replacing a file
 		// that appeared after validation.
@@ -266,15 +272,6 @@ const executeWriteFile = async (args: {
 			throw notebookAlreadyExists(args.path);
 		}
 	} else {
-		let expectedTargetPath: string | undefined;
-		if (fileExists) {
-			if (!pathWasDeleted && !(await matchesCurrentReadState(absPath))) {
-				invalidateStaleReadState(absPath);
-				throw new Error(staleReadError(args.path, absPath));
-			}
-			expectedTargetPath = await realpath(absPath);
-		}
-
 		await atomicWriteUserFile(absPath, content, async targetPath => {
 			if (!fileExists) {
 				// Do not turn a path that appeared while the approval UI was open into
@@ -289,8 +286,7 @@ const executeWriteFile = async (args: {
 
 			if (
 				targetPath !== expectedTargetPath ||
-				(!pathWasDeleted &&
-					!(await matchesCurrentReadState(absPath, targetPath)))
+				!(await matchesCurrentReadState(absPath, targetPath))
 			) {
 				invalidateStaleReadState(absPath);
 				throw new Error(staleReadError(args.path, absPath));
@@ -668,14 +664,7 @@ const writeFileValidator = async (args: {
 	}
 
 	const absPath = resolve(getSafeSessionCwd(), args.path);
-	// The approval preview and execution wrapper both run this validator. Keep
-	// stale-path state intact here; executeWriteFile consumes it authoritatively.
-	const stalePath = hasStaleFilePath(absPath);
 	const fileExists = existsSync(absPath);
-	if (!stalePath && !fileExists && hasSeenFile(absPath)) {
-		invalidateStaleReadState(absPath);
-		return {valid: false, error: staleReadError(args.path, absPath)};
-	}
 
 	// Check if parent directory exists
 	const parentDir = dirname(absPath);

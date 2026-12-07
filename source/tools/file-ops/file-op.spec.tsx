@@ -223,7 +223,14 @@ const runValidatedWrite = withValidation(
 	writeFileTool.validator,
 );
 
-test.serial('file_op delete makes write_file reject recreation once before allowing a retry', async t => {
+const runWriteWithoutValidation = (args: {
+	path: string;
+	content: string;
+}): Promise<unknown> =>
+	// biome-ignore lint/suspicious/noExplicitAny: Tool internals require any
+	(writeFileTool.tool as any).execute(args, {toolCallId: 'test', messages: []});
+
+test.serial('file_op delete allows write_file to recreate the removed path immediately', async t => {
 	const absPath = join(workspace, 'greet.py');
 	setProjectRoot(workspace);
 	await runReadFile('greet.py');
@@ -242,14 +249,9 @@ test.serial('file_op delete makes write_file reject recreation once before allow
 	});
 	t.true(preview.valid);
 	t.true(hasStaleFilePath(absPath), 'preview validation must not consume the marker');
-	await t.throwsAsync(runValidatedWrite({path: 'greet.py', content: 'new\n'}), {
-		message: /no longer available at this path/,
-	});
-	t.false(existsSync(absPath));
-	t.false(hasSeenFile(absPath));
-	t.false(hasFileSnapshot(absPath));
 	await runValidatedWrite({path: 'greet.py', content: 'new\n'});
 	t.is(await readFile(absPath, 'utf-8'), 'new\n');
+	t.false(hasStaleFilePath(absPath));
 	const overwrite = await writeFileTool.validator!({path: 'greet.py', content: 'again\n'});
 	t.true(overwrite.valid);
 });
@@ -401,8 +403,8 @@ test.serial('file_op deleted path refuses a file that appears after approval', a
 
 	await writeFile(absPath, 'external reappearance\n');
 	await t.throwsAsync(
-		runValidatedWrite({path: 'greet.py', content: 'agent replacement\n'}),
-		{message: /not read it this session/i},
+		runWriteWithoutValidation({path: 'greet.py', content: 'agent replacement\n'}),
+		{message: /has changed since it was read/i},
 	);
 	t.is(await readFile(absPath, 'utf-8'), 'external reappearance\n');
 });
