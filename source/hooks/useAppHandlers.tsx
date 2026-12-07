@@ -177,7 +177,7 @@ export interface AppHandlers {
 	) => Promise<void>;
 	handleCheckpointCancel: () => void;
 	enterSessionSelectorMode: (showAll?: boolean) => void;
-	applySession: (session: Session) => void;
+	applySession: (session: Session, action?: 'resume' | 'fork') => void;
 	handleSessionSelect: (sessionId: string) => Promise<void>;
 	handleSessionCancel: () => void;
 	deleteSession: (sessionId: string) => Promise<void>;
@@ -520,6 +520,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 				provider={currentProvider}
 				model={currentModel}
 				theme={currentTheme}
+				tune={tune}
 				updateInfo={updateInfo}
 				mcpServersStatus={mcpServersStatus}
 				lspServersStatus={lspServersStatus}
@@ -535,6 +536,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 		currentProvider,
 		currentModel,
 		currentTheme,
+		tune,
 		updateInfo,
 		mcpServersStatus,
 		lspServersStatus,
@@ -650,7 +652,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 	// the labels here without the client made replies from the old model get
 	// labelled, saved and priced as the resumed one.
 	const applySession = React.useCallback(
-		(session: Session) => {
+		(session: Session, action: 'resume' | 'fork' = 'resume') => {
 			// Sessions quit during tool confirmation can end with unanswered
 			// tool_calls; pair them before the next request hits the provider.
 			const messages = pairUnansweredToolCalls(session.messages);
@@ -664,17 +666,27 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			});
 			// Replay the persisted conversation into scrollback so the user can see
 			// what they resumed (prompts, assistant replies, tool activity) instead
-			// of an empty screen with only a success line.
-			for (const component of buildSessionHistoryComponents(
-				messages,
-				session.model,
-			)) {
-				addToChatQueue(component);
+			// of an empty screen with only a success line. A fork continues the
+			// conversation already on screen, so replaying it would just duplicate
+			// the whole transcript above the new success line.
+			if (action === 'resume') {
+				for (const component of buildSessionHistoryComponents(
+					messages,
+					session.model,
+				)) {
+					addToChatQueue(component);
+				}
 			}
 			addToChatQueue(
 				<SuccessMessage
-					key={generateKey('resume-success')}
-					message={`Resumed session: ${session.title}`}
+					key={generateKey(
+						action === 'fork' ? 'fork-success' : 'resume-success',
+					)}
+					message={
+						action === 'fork'
+							? `Forked session: ${session.title}. The original stays available in /resume.`
+							: `Resumed session: ${session.title}`
+					}
 					hideBox={true}
 				/>,
 			);
@@ -697,9 +709,9 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 	// the provider is no longer configured, handleModelSelect reports it and the
 	// current client and labels stay.
 	const resumeSession = React.useCallback(
-		async (session: Session) => {
+		async (session: Session, action: 'resume' | 'fork' = 'resume') => {
 			const messages = pairUnansweredToolCalls(session.messages);
-			applySession({...session, messages});
+			applySession({...session, messages}, action);
 			await handleModelSelect(session.provider, session.model, true, messages);
 		},
 		[applySession, handleModelSelect],

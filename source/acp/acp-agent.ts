@@ -60,7 +60,7 @@ import {
 import {type FolderTools, loadFolderTools} from '@/acp/acp-folder-tools';
 import {AcpSession} from '@/acp/acp-session';
 import {resolveTruncationPoint} from '@/acp/acp-timeline';
-import type {AcpInitContext} from '@/acp/acp-types';
+import type {AcpInitContext, AcpPendingStart} from '@/acp/acp-types';
 import {appendToolDefinitionsToPrompt} from '@/ai-sdk-client/tools/system-prompt-assembler';
 import {artifactManager} from '@/artifacts/artifact-manager';
 import {isInternalWalkthroughMessage} from '@/artifacts/walkthrough-lifecycle';
@@ -77,7 +77,10 @@ import {
 	updateLastUsed,
 } from '@/config/preferences';
 import {
+	directoryTrustReport,
 	ensureDirectoryTrust,
+	grantTrustIfUnchanged,
+	revokeSavedTrust,
 	untrustedReason,
 } from '@/config/trust/directory-trust';
 import {resolveTune} from '@/config/tune';
@@ -116,6 +119,7 @@ import {
 import type {ToolManager} from '@/tools/tool-manager';
 import {getTuneToolMode} from '@/types/config';
 import type {LLMClient} from '@/types/core';
+import {normalizeForCompare} from '@/utils/fs/path-validation';
 import {getLogger} from '@/utils/logging';
 import {appendTurnContext, stripTurnContext} from '@/utils/turn-context';
 
@@ -147,7 +151,10 @@ export class AcpAgent implements Agent {
 	private pendingTitleGeneration: Promise<void> = Promise.resolve();
 
 	private sessions = new Map<string, AcpSession>();
-	private initContext: AcpInitContext;
+	/** Unset only while `pendingStart` is: nothing reads it before the start. */
+	private initContext!: AcpInitContext;
+	private pendingStart?: AcpPendingStart;
+	private starting?: Promise<void>;
 	private conn: AgentSideConnection;
 	private appVersion: string;
 	private clientCapabilities?: ClientCapabilities;
@@ -168,11 +175,12 @@ export class AcpAgent implements Agent {
 	private sessionFolders = new Map<string, FolderTools>();
 
 	constructor(
-		initContext: AcpInitContext,
+		initContext: AcpInitContext | AcpPendingStart,
 		conn: AgentSideConnection,
 		appVersion = '0.0.0',
 	) {
-		this.initContext = initContext;
+		if ('start' in initContext) this.pendingStart = initContext;
+		else this.initContext = initContext;
 		this.conn = conn;
 		this.appVersion = appVersion;
 	}
@@ -196,7 +204,10 @@ export class AcpAgent implements Agent {
 				version: this.appVersion,
 			},
 			authMethods: [],
-			_meta: {'nanocoder/retention': sessionManager.getRetention()},
+			// Read from the folder's config, so not reported until it is trusted.
+			_meta: this.pendingStart
+				? {}
+				: {'nanocoder/retention': sessionManager.getRetention()},
 		};
 	}
 
@@ -204,7 +215,7 @@ export class AcpAgent implements Agent {
 	// so the config it reads (getAppConfig and the loaders behind it) is its own
 	// folder's, not the folder the agent was started in.
 	async newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
-		this.assertDirectoryTrusted(params.cwd);
+		await this.assertDirectoryTrusted(params.cwd);
 		const context = createSessionContext(params.cwd);
 		this.initializeWorkingDirectories(context);
 		return runInSessionContext(context, () =>
@@ -262,7 +273,7 @@ export class AcpAgent implements Agent {
 		const existing = this.sessions.get(params.sessionId);
 		const context = existing?.context ?? createSessionContext(params.cwd);
 		if (!existing) {
-			this.assertDirectoryTrusted(params.cwd);
+			await this.assertDirectoryTrusted(params.cwd);
 			this.initializeWorkingDirectories(context);
 		}
 		return runInSessionContext(context, () =>
@@ -286,7 +297,7 @@ export class AcpAgent implements Agent {
 				// Same error as resumeSession so clients can tell a missing session apart.
 				throw new Error(`Session not found on disk: ${params.sessionId}`);
 			}
-			this.assertDirectoryTrusted(params.cwd);
+			await this.assertDirectoryTrusted(params.cwd);
 			session = this.registerSession(
 				params.sessionId,
 				params.cwd,
@@ -990,7 +1001,7 @@ export class AcpAgent implements Agent {
 	async listSessions(
 		params: ListSessionsRequest,
 	): Promise<ListSessionsResponse> {
-		await sessionManager.initialize();
+		await this.openSessionStore();
 		const sessions = await sessionManager.listSessions(
 			params.cwd ? {workingDirectory: params.cwd} : undefined,
 		);
@@ -1009,7 +1020,7 @@ export class AcpAgent implements Agent {
 	async deleteSession(
 		params: DeleteSessionRequest,
 	): Promise<DeleteSessionResponse> {
-		await sessionManager.initialize();
+		await this.openSessionStore();
 		// The turn's own save to disk lands before the delete below, not after.
 		const evicted = await this.evictSession(params.sessionId, async session => {
 			await session.timeline.clear();
@@ -1039,7 +1050,7 @@ export class AcpAgent implements Agent {
 	async resumeSession(
 		params: ResumeSessionRequest,
 	): Promise<ResumeSessionResponse> {
-		await sessionManager.initialize();
+		await this.openSessionStore();
 		const saved = await sessionManager.loadSession(params.sessionId);
 		// A session is written to disk once it has something to keep, so one
 		// resumed straight after session/new exists only in memory.
@@ -1049,7 +1060,7 @@ export class AcpAgent implements Agent {
 			throw new Error(`Session not found on disk: ${params.sessionId}`);
 		}
 		// Refused before anything is retired: a live copy keeps running.
-		this.assertDirectoryTrusted(workingDirectory);
+		await this.assertDirectoryTrusted(workingDirectory);
 		const context = createSessionContext(workingDirectory);
 		this.initializeWorkingDirectories(context);
 		return runInSessionContext(context, () =>
@@ -1150,7 +1161,7 @@ export class AcpAgent implements Agent {
 				);
 			}
 
-			await sessionManager.initialize();
+			await this.openSessionStore();
 			const updated = await sessionManager.renameSession(sessionId, title);
 			if (!updated) {
 				throw new Error(`Session not found on disk: ${sessionId}`);
@@ -1168,7 +1179,7 @@ export class AcpAgent implements Agent {
 				);
 			}
 
-			await sessionManager.initialize();
+			await this.openSessionStore();
 			if (!(await sessionManager.setPinned(sessionId, pinned))) {
 				throw new Error(`Session not found on disk: ${sessionId}`);
 			}
@@ -1231,12 +1242,21 @@ export class AcpAgent implements Agent {
 			});
 			await this.saveAcpSessionToDisk(session);
 			await this.replaySessionHistory(session);
+			if (result.filesFailed.length > 0) {
+				// The conversation is truncated and the entries are gone either way,
+				// so the client must learn which paths did not land instead of
+				// reporting a clean revert.
+				logger.warn(
+					`ACP extMethod timeline/revert: ${result.filesFailed.length} file(s) could not be restored: ${result.filesFailed.join(', ')}`,
+				);
+			}
 			logger.info(
 				`ACP extMethod timeline/revert: session=${sessionId} checkpoint=${checkpointId}`,
 			);
 			return {
 				revertedTo: result.revertedTo,
 				filesRestored: result.filesRestored,
+				filesFailed: result.filesFailed,
 			};
 		}
 
@@ -1251,6 +1271,14 @@ export class AcpAgent implements Agent {
 			this.requireSession(sessionId);
 			// False, not an error, when the run already ended: that race is normal.
 			return {cancelled: cancelSubagentRun(sessionId, childRunId)};
+		}
+
+		if (
+			method === 'trust/status' ||
+			method === 'trust/grant' ||
+			method === 'trust/revoke'
+		) {
+			return this.trustMethod(method, params);
 		}
 
 		if (method === 'retryTurn') {
@@ -1312,6 +1340,8 @@ export class AcpAgent implements Agent {
 	async unstable_listProviders(
 		_params: ListProvidersRequest,
 	): Promise<ListProvidersResponse> {
+		// The provider list comes from the folder's config, so it waits for trust too.
+		await this.startOnceTrusted();
 		const config = getAppConfig();
 		const providers = (config.providers ?? []).map(p => ({
 			id: p.name,
@@ -1361,12 +1391,42 @@ export class AcpAgent implements Agent {
 	 * its project plugins load from there. The server checked only the folder
 	 * it was started in, so any other folder must be trusted on its own.
 	 */
-	private assertDirectoryTrusted(cwd: string): void {
+	private async assertDirectoryTrusted(cwd: string): Promise<void> {
+		await this.startOnceTrusted();
 		const {launchDirectory} = this.initContext;
 		if (launchDirectory === undefined) return;
 		const resolved = path.resolve(cwd);
 		if (resolved === path.resolve(launchDirectory)) return;
 		this.requireDirectoryTrust(resolved);
+	}
+
+	/**
+	 * With `--wait-for-trust` the server starts without loading its folder.
+	 * Every request that would read that folder's config - opening a session or
+	 * the saved-session store - gets the trust-required error until the folder
+	 * is trusted, then the first one loads it. A failed load is tried again.
+	 */
+	private async startOnceTrusted(): Promise<void> {
+		const pending = this.pendingStart;
+		if (!pending) return;
+		this.requireDirectoryTrust(pending.launchDirectory);
+		this.starting ??= pending.start().then(
+			context => {
+				this.initContext = context;
+				this.pendingStart = undefined;
+			},
+			error => {
+				this.starting = undefined;
+				throw error;
+			},
+		);
+		await this.starting;
+	}
+
+	/** Opens the saved-session store, whose settings come from the folder's config. */
+	private async openSessionStore(): Promise<void> {
+		await this.startOnceTrusted();
+		await sessionManager.initialize();
 	}
 
 	private requireDirectoryTrust(cwd: string, bypass = false) {
@@ -1385,6 +1445,71 @@ export class AcpAgent implements Agent {
 			`Directory ${resolved} ${untrustedReason(trust.recheck)}. Trust it by running nanocoder there once, or with "nanocoder trust --status" and "nanocoder trust --grant <fingerprint>" in that folder.`,
 			{'nanocoder/trustRequired': {cwd: resolved, status}},
 		);
+	}
+
+	/**
+	 * Directory trust for a client that stays connected: the same report,
+	 * fingerprint-checked grant and removal as `nanocoder trust`, for the folder
+	 * in `cwd`. Nothing the folder defines is loaded or run. A revoke ends the
+	 * sessions open in that folder and shuts down its MCP servers; a server
+	 * started in that folder keeps what it loaded at startup until it restarts.
+	 */
+	private async trustMethod(
+		method: 'trust/status' | 'trust/grant' | 'trust/revoke',
+		params: Record<string, unknown>,
+	): Promise<Record<string, unknown>> {
+		const {cwd, fingerprint} = params;
+		if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) {
+			throw new Error(`${method} requires an absolute string cwd`);
+		}
+		const directory = path.resolve(cwd);
+
+		if (method === 'trust/status') return directoryTrustReport(directory);
+
+		if (method === 'trust/grant') {
+			if (typeof fingerprint !== 'string') {
+				throw new Error('trust/grant requires a string fingerprint');
+			}
+			const result = grantTrustIfUnchanged(directory, fingerprint);
+			if (result === 'changed') {
+				throw new Error(
+					`Not trusted: ${directory} changed since that fingerprint was taken. Ask for trust/status again and review it.`,
+				);
+			}
+			if (result === 'not-saved') {
+				throw new Error(`Could not save trust for ${directory}.`);
+			}
+			logger.info(`ACP trust/grant: ${directory}`);
+			return directoryTrustReport(directory);
+		}
+
+		const result = revokeSavedTrust(directory);
+		if (result === 'not-saved') {
+			throw new Error(`Could not remove trust for ${directory}.`);
+		}
+		const normalized = normalizeForCompare(directory); // nosemgrep
+		const closedSessions: string[] = [];
+		for (const session of [...this.sessions.values()]) {
+			if (normalizeForCompare(session.cwd) !== normalized) continue; // nosemgrep
+			closedSessions.push(session.sessionId);
+			await this.evictSession(session.sessionId, async closing => {
+				await closing.timeline.dispose();
+			});
+		}
+		// Folder tools outlive the sessions that used them, MCP servers included.
+		for (const [root, tools] of [...this.folderTools]) {
+			if (normalizeForCompare(root) !== normalized) continue; // nosemgrep
+			this.folderTools.delete(root);
+			try {
+				await (await tools).toolManager.disconnectMCP();
+			} catch (error) {
+				logger.warn(`ACP folder MCP disconnect failed: ${String(error)}`);
+			}
+		}
+		logger.info(
+			`ACP trust/revoke: ${directory} (${closedSessions.length} sessions closed)`,
+		);
+		return {path: directory, revoked: result === 'revoked', closedSessions};
 	}
 
 	private requireSession(sessionId: string): AcpSession {

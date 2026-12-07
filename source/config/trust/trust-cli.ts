@@ -9,26 +9,18 @@
  */
 
 import path from 'node:path';
+import {loadGlobalOnlyPreferences} from '@/config/preferences';
 import {
-	loadGlobalOnlyPreferences,
-	saveGlobalOnlyPreferences,
-} from '@/config/preferences';
-import {
-	grantDirectoryTrust,
-	isDirectoryTrusted,
-	revokeDirectoryTrust,
+	directoryTrustReport,
+	grantTrustIfUnchanged,
+	revokeSavedTrust,
 	trustedDirectoryPaths,
-	trustRecheck,
 } from '@/config/trust/directory-trust';
-import {describeProjectTrust} from '@/config/trust/project-trust';
-import {normalizeForCompare} from '@/utils/fs/path-validation';
 
 interface TrustCliResult {
 	exitCode: 0 | 1;
 	output: string;
 }
-
-type TrustStatus = 'trusted' | 'not-trusted' | 'changed' | 'needs-re-approval';
 
 const TRUST_CLI_USAGE = `Usage: nanocoder trust --status [--json]
        nanocoder trust --grant <fingerprint>
@@ -92,52 +84,30 @@ export function runTrustCli(args: readonly string[]): TrustCliResult {
 }
 
 function status(cwd: string, json: boolean): TrustCliResult {
-	const preferences = loadGlobalOnlyPreferences();
-	const {fingerprint, summary} = describeProjectTrust(cwd);
-	const recheck = trustRecheck(cwd, preferences);
-	const trustStatus: TrustStatus = isDirectoryTrusted(cwd, preferences)
-		? 'trusted'
-		: recheck === 'changed'
-			? 'changed'
-			: recheck === 'upgrade'
-				? 'needs-re-approval'
-				: 'not-trusted';
-
+	const report = directoryTrustReport(cwd);
 	if (json) {
-		return {
-			exitCode: 0,
-			output: JSON.stringify(
-				{path: cwd, status: trustStatus, summary, fingerprint},
-				null,
-				2,
-			),
-		};
+		return {exitCode: 0, output: JSON.stringify(report, null, 2)};
 	}
 	return {
 		exitCode: 0,
 		output: [
 			`Directory: ${cwd}`,
-			`Status: ${trustStatus}`,
-			summary ?? 'This folder contains nothing that Nanocoder runs.',
-			`Fingerprint: ${fingerprint}`,
+			`Status: ${report.status}`,
+			report.summary ?? 'This folder contains nothing that Nanocoder runs.',
+			`Fingerprint: ${report.fingerprint}`,
 		].join('\n'),
 	};
 }
 
 function grant(cwd: string, fingerprint: string): TrustCliResult {
-	const current = describeProjectTrust(cwd).fingerprint;
-	if (current !== fingerprint) {
+	const result = grantTrustIfUnchanged(cwd, fingerprint);
+	if (result === 'changed') {
 		return {
 			exitCode: 1,
 			output: `Not trusted: ${cwd} changed since that fingerprint was taken. Run "nanocoder trust --status" and review it again.`,
 		};
 	}
-	const {trustedDirectories} = grantDirectoryTrust(
-		loadGlobalOnlyPreferences(),
-		cwd,
-		current,
-	);
-	if (!saveGlobalOnlyPreferences({trustedDirectories})) {
+	if (result === 'not-saved') {
 		return {exitCode: 1, output: `Could not save trust for ${cwd}.`};
 	}
 	return {exitCode: 0, output: `Trusted ${cwd}.`};
@@ -162,17 +132,11 @@ function list(json: boolean): TrustCliResult {
 }
 
 function revoke(target: string): TrustCliResult {
-	const preferences = loadGlobalOnlyPreferences();
-	const normalized = normalizeForCompare(target); // nosemgrep
-	if (
-		!trustedDirectoryPaths(preferences).some(
-			folder => normalizeForCompare(folder) === normalized, // nosemgrep
-		)
-	) {
+	const result = revokeSavedTrust(target);
+	if (result === 'absent') {
 		return {exitCode: 0, output: `No trust was saved for ${target}.`};
 	}
-	const {trustedDirectories} = revokeDirectoryTrust(preferences, target);
-	if (!saveGlobalOnlyPreferences({trustedDirectories})) {
+	if (result === 'not-saved') {
 		return {exitCode: 1, output: `Could not remove trust for ${target}.`};
 	}
 	return {exitCode: 0, output: `Removed trust for ${target}.`};

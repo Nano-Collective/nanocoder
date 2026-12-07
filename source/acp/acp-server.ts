@@ -1,6 +1,7 @@
 import {AgentSideConnection, ndJsonStream} from '@agentclientprotocol/sdk';
 import {AcpAgent} from '@/acp/acp-agent';
 import type {AcpInitContext} from '@/acp/acp-types';
+import {bootstrapProjectDotenv} from '@/config/project-dotenv';
 import {directoryTrustRefusal} from '@/config/trust/directory-trust';
 import {initializePlain} from '@/plain/initialize';
 import {SESSION_END_HOOK_HANDLER} from '@/services/lifecycle-hooks';
@@ -25,6 +26,13 @@ export interface RunAcpServerOptions {
 	trustDirectory?: boolean;
 	/** Starting mode of every session (`--mode`). */
 	mode?: DevelopmentMode;
+	/**
+	 * In an untrusted folder, keep serving instead of exiting with code 3
+	 * (`--wait-for-trust`). Nothing from the folder is loaded, including its
+	 * `.env`, until it is trusted; sessions are refused with the trust-required
+	 * error until then.
+	 */
+	waitForTrust?: boolean;
 }
 
 export async function runAcpServer(
@@ -39,33 +47,47 @@ export async function runAcpServer(
 		process.cwd(),
 		options.trustDirectory ?? false,
 	);
-	if (refusal) {
+	if (refusal && !options.waitForTrust) {
 		logger.error(`ACP not started: ${refusal}`);
 		process.stderr.write(`[nanocoder] ${refusal}\n`);
 		process.exit(ACP_TRUST_REFUSED_EXIT_CODE);
 	}
 
-	let initContext: AcpInitContext;
-	try {
-		initContext = {
+	const launchDirectory = process.cwd();
+	const start = async (): Promise<AcpInitContext> => {
+		// With --wait-for-trust the CLI leaves the project `.env` alone until here.
+		if (options.waitForTrust) bootstrapProjectDotenv();
+		const context = {
 			...(await initializePlain({
 				cliProvider: options.cliProvider,
 				cliModel: options.cliModel,
 			})),
 			initialMode: options.mode,
-			launchDirectory: process.cwd(),
+			launchDirectory,
 			trustDirectory: options.trustDirectory,
 		};
-	} catch (error) {
-		const msg = `ACP initialization failed: ${error instanceof Error ? error.message : String(error)}`;
-		logger.error(msg);
-		process.stderr.write(`[nanocoder] ${msg}\n`);
-		process.exit(1);
-	}
+		logger.info(
+			`ACP initialized: provider=${context.provider} model=${context.model}`,
+		);
+		return context;
+	};
 
-	logger.info(
-		`ACP initialized: provider=${initContext.provider} model=${initContext.model}`,
-	);
+	let initContext: AcpInitContext | undefined;
+	if (refusal) {
+		logger.warn(`ACP waiting for trust: ${refusal}`);
+		process.stderr.write(
+			`[nanocoder] ${refusal} Waiting for it to be trusted.\n`,
+		);
+	} else {
+		try {
+			initContext = await start();
+		} catch (error) {
+			const msg = `ACP initialization failed: ${error instanceof Error ? error.message : String(error)}`;
+			logger.error(msg);
+			process.stderr.write(`[nanocoder] ${msg}\n`);
+			process.exit(1);
+		}
+	}
 
 	// Convert Node.js streams to web streams for the SDK
 	const input = new ReadableStream<Uint8Array>({
@@ -95,7 +117,11 @@ export async function runAcpServer(
 
 	let agent: AcpAgent | undefined;
 	const conn = new AgentSideConnection((connection: AgentSideConnection) => {
-		agent = new AcpAgent(initContext, connection, options.appVersion);
+		agent = new AcpAgent(
+			initContext ?? {launchDirectory, start},
+			connection,
+			options.appVersion,
+		);
 		return agent;
 	}, stream);
 

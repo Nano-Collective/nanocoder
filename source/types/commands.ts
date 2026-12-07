@@ -127,6 +127,7 @@ export interface CommandContext {
 	/** Missing where sessions are unavailable. */
 	resumeSession?: (
 		session: import('@/session/session-manager').Session,
+		action?: 'resume' | 'fork',
 	) => void | Promise<void>;
 	/** Delete a saved session; clears the conversation if it is the live one. */
 	deleteSession?: (sessionId: string) => void | Promise<void>;

@@ -109,8 +109,9 @@ const executeReadFile = async (
 				try {
 					const cached = await getCachedFileContent(absPath);
 					const content = cached.content;
+					const totalLines = cached.totalLines;
 
-					output += `Lines: ${cached.totalLines}\n`;
+					output += `Lines: ${totalLines}\n`;
 					output += `Estimated Tokens: ~${estimateTokens(content)}\n`;
 
 					// Detect file type from extension
@@ -189,6 +190,16 @@ const executeReadFile = async (
 
 		const cached = await getCachedFileContent(absPath);
 		const content = cached.content;
+		const totalLines = cached.totalLines;
+		const effectiveLineCount = content.endsWith('\n')
+			? totalLines - 1
+			: totalLines;
+
+		if (args.start_line !== undefined && args.start_line > effectiveLineCount) {
+			throw new Error(
+				`start_line ${args.start_line} exceeds file length (${effectiveLineCount} lines)`,
+			);
+		}
 
 		if (content.length === 0) {
 			// An empty file has been seen in full; allow edits/overwrites against it.
@@ -199,7 +210,6 @@ const executeReadFile = async (
 		}
 
 		const lines = cached.lines;
-		const totalLines = cached.totalLines;
 
 		// Return a bounded preview only for very large files. Most files can be
 		// understood and edited after a single read; truly large files still have
