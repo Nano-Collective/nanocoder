@@ -108,6 +108,8 @@ export const FILE_READ_PREVIEW_LINES = 250;
 // context on every subsequent turn).
 export const FILE_MENTION_INLINE_MAX_LINES = 250;
 export const FILE_MENTION_PREVIEW_LINES = 40;
+export const MAX_DIRECTORY_ENTRIES = 200;
+export const MAX_DIRECTORY_MENTION_DEPTH = 3;
 
 export const CHARS_PER_TOKEN_ESTIMATE = 4;
 export const MAX_LINE_LENGTH_CHARS = 10_000; // Lines longer than this are likely minified/binary
