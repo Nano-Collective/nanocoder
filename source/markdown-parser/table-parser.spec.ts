@@ -1,6 +1,7 @@
 import {stripVTControlCharacters} from 'node:util';
 import test from 'ava';
 import type {Colors} from '../types/markdown-parser';
+import {parseMarkdown} from './index';
 import {parseMarkdownTable} from './table-parser';
 
 console.log(`\ntable-parser.spec.ts`);
@@ -259,4 +260,54 @@ test('parseMarkdownTable preserves generic types and angle-bracket comparisons i
 		['single', 'Foo<A>'],
 		['cmp(a, b)', 'a < b > c'],
 	]);
+});
+
+const renderPlain = (markdown: string, width = 80): string =>
+	stripVTControlCharacters(parseMarkdown(markdown, mockColors, width));
+
+test('renders a table without outer pipes', t => {
+	const output = renderPlain('Name | Size\n--- | ---:\na.ts | 12\n');
+	t.deepEqual(getRenderedCells(output), [
+		['Name', 'Size'],
+		['a.ts', '12'],
+	]);
+});
+
+test('renders an indented table and keeps its indentation', t => {
+	const output = renderPlain(
+		'- Files:\n\n  | Name | Size |\n  | --- | --- |\n  | a.ts | 12 |\n',
+		20,
+	);
+	const tableLines = output.split('\n').filter(line => /[┌│├└]/.test(line));
+	t.is(tableLines.length, 5);
+	t.true(tableLines.every(line => /^ {2}[┌│├└]/.test(line)));
+	t.true(tableLines.every(line => line.length <= 20));
+});
+
+test('applies the alignment markers of the separator row', t => {
+	const output = renderPlain(
+		'| Left | Center | Right |\n| :--- | :---: | ---: |\n| a | b | c |\n',
+	);
+	t.true(output.includes('│ a    │   b    │     c │'));
+});
+
+test('draws a small table only as wide as its content', t => {
+	const output = renderPlain('| A | B |\n|---|---|\n| 1 | 漢字 |\n', 200);
+	t.true(output.includes('│ 1 │ 漢字 │'));
+});
+
+test('leaves table-like lines inside an unrecognised code fence alone', t => {
+	const markdown = '~~~\nName | Size\n--- | ---\na.ts | 12\n~~~\n';
+	t.is(renderPlain(markdown), markdown);
+});
+
+test('does not treat a line with a pipe above a thematic break as a table', t => {
+	const markdown = 'run a | b\n---\nthen c | d\n';
+	t.is(renderPlain(markdown), markdown);
+});
+
+test('ends a table without outer pipes at a list item', t => {
+	const output = renderPlain('A | B\n--- | ---\n1 | 2\n- use x | y\n');
+	t.is(getRenderedCells(output).length, 2);
+	t.true(output.includes('• use x | y'));
 });

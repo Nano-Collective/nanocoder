@@ -3,7 +3,7 @@ import {getSyntaxTheme} from '@/config/themes';
 import {highlight} from '@/terminal/highlighter';
 import type {Colors} from '../types/markdown-parser.js';
 import {decodeHtmlEntities} from './html-entities.js';
-import {parseMarkdownTable} from './table-parser.js';
+import {renderMarkdownTables} from './table-parser.js';
 
 // Helper function to get compatible color from theme (handles both old and new naming)
 function _getColor(themeColors: Colors, colorProperty: keyof Colors): string {
@@ -101,12 +101,7 @@ function _parseMarkdownCore(
 	result = decodeHtmlEntities(result);
 
 	// Parse tables
-	result = result.replace(
-		/(?:^|\n)((?:\|.+\|[ \t]*(?:\n|(?![\s\S])))+)/gm,
-		(_match, tableText: string) => {
-			return '\n' + parseMarkdownTable(tableText, themeColors, width) + '\n';
-		},
-	);
+	result = renderMarkdownTables(result, themeColors, width);
 
 	// Convert <br> and <br/> tags to newlines (AFTER table parsing)
 	result = result.replace(/<br\s*\/?>/gi, '\n');
