@@ -208,10 +208,6 @@ test.serial('other servers are untouched by a removal', async t => {
 const WRITER_COUNT = 2;
 const ENTRIES_PER_WRITER = 40;
 
-/**
- * Child script: imports the built module before signalling readiness, waits on
- * a shared barrier, then saves a distinct batch of credentials concurrently.
- */
 const CHILD_SCRIPT = `
 import {existsSync, writeFileSync} from 'node:fs';
 const [moduleUrl, readyPath, barrierPath, prefix, countText] = process.argv.slice(2);
@@ -235,16 +231,12 @@ test.serial(
 	async t => {
 		t.timeout(120_000);
 		const repoRoot = process.cwd();
-		const builtModulePath = path.join(
+		const modulePath = path.join(
 			repoRoot,
-			'dist',
+			'source',
 			'config',
-			'mcp-oauth-credentials.js',
+			'mcp-oauth-credentials.ts',
 		);
-		if (!fs.existsSync(builtModulePath)) {
-			t.fail('Built module is missing; run `pnpm run build` before this spec');
-			return;
-		}
 
 		const fixtureDir = fs.mkdtempSync(
 			path.join(os.tmpdir(), 'nanocoder-mcp-oauth-process-'),
@@ -259,8 +251,9 @@ test.serial(
 				const child = spawn(
 					process.execPath,
 					[
+						'--import=tsx',
 						fixturePath,
-						pathToFileURL(builtModulePath).href,
+						pathToFileURL(modulePath).href,
 						readyPath,
 						barrierPath,
 						prefix,
