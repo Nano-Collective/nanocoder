@@ -42,6 +42,7 @@ interface SearchFileContentsArgs {
 	path?: string;
 	wholeWord?: boolean;
 	contextLines?: number;
+	literal?: boolean;
 }
 
 const executeSearchFileContents = async (
@@ -124,6 +125,7 @@ const executeSearchFileContents = async (
 				undefined,
 				getNestedWorkingRoots(root),
 				getContainingWorkingRoot(root),
+				args.literal,
 			);
 			truncated ||= result.truncated;
 			for (const match of result.matches) {
@@ -228,7 +230,7 @@ const executeSearchFileContents = async (
 
 const searchFileContentsCoreTool = tool({
 	description:
-		'Search for text or code inside files. Use this INSTEAD OF bash grep/rg/ag/ack commands. Supports extended regex (e.g., "foo|bar", "func(tion)?"). Returns file:line with matching content. Use to find: function definitions, variable usage, import statements, TODO comments. Case-insensitive by default (use caseSensitive=true for exact matching). Use include to filter by file type (e.g., "*.ts") and path to scope to a directory (e.g., "src/components"). Use wholeWord=true for exact word boundaries. Use contextLines to see surrounding code.',
+		'Search for text or code inside files. Use this INSTEAD OF bash grep/rg/ag/ack commands. Supports extended regex (e.g., "foo|bar", "func(tion)?") or plain-text literal search with literal=true (recommended for verbatim code with brackets/parens like "useState(" or "items[0]"). Returns file:line with matching content. Use to find: function definitions, variable usage, import statements, TODO comments. Case-insensitive by default (use caseSensitive=true for exact matching). Use include to filter by file type (e.g., "*.ts") and path to scope to a directory (e.g., "src/components"). Use wholeWord=true for exact word boundaries. Use contextLines to see surrounding code.',
 	inputSchema: jsonSchema<SearchFileContentsArgs>({
 		type: 'object',
 		properties: {
@@ -268,6 +270,11 @@ const searchFileContentsCoreTool = tool({
 				minimum: 0,
 				description:
 					'Number of lines to show before and after each match (default: 0, max: 10). Useful for understanding surrounding code context.',
+			},
+			literal: {
+				type: 'boolean',
+				description:
+					'Treat query as a literal plain-text string instead of a regular expression (default: false). Recommended when searching for verbatim code containing regex metacharacters like (, [, ., or ?.',
 			},
 		},
 		required: ['query'],
