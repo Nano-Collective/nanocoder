@@ -28,13 +28,14 @@ The token count is whatever the provider reported for that response, and the cos
 
 ### Giving the AI Context
 
-Use **`@`** followed by a filename to include file contents in your message. Nanocoder fuzzy-matches as you type and shows autocomplete suggestions — press **Tab** to select.
+Use **`@`** followed by a filename or directory to include file contents or directory structure in your message. Mentioning a directory attaches a compact tree listing (up to 4 levels deep and capped at 200 entries, respecting `.gitignore` and `.nanocoderignore`). Nanocoder fuzzy-matches as you type and shows autocomplete suggestions with directories marked by a trailing `/` — press **Tab** to select.
 
 ```
 Can you review @src/app.tsx for any issues?
+What does the structure of @src/ look like?
 ```
 
-You can also include specific line ranges:
+You can also include specific line ranges for files:
 
 ```
 What does this function do? @src/utils.ts:45-80
@@ -142,6 +143,16 @@ Before trying a risky approach, save a [checkpoint](checkpointing.md):
 
 Checkpoints save your conversation history, modified files, and model configuration.
 
+### Rewinding a Prompt
+
+When a turn goes the wrong way, `/rewind` takes you back to just before the prompt that started it. It lists this session's prompts, newest first, with how many files each one changed, and asks what to restore. Only files the agent actually edited are restored — your own uncommitted edits are left alone — and a confirmation step lists every file that will be overwritten or deleted before anything is written:
+
+- **Code and conversation**: put the files back and drop the prompt from the context.
+- **Conversation only**: forget the prompt and everything after it, leaving the files as they are.
+- **Code only**: put the files back and keep the conversation.
+
+After a restore the chosen prompt is loaded into the input, so you can edit it and send it again. Prompts and the files their tools touch are recorded as they happen, so nothing needs to be set up beforehand. Bash, agent and MCP calls cannot be attributed file by file, so a file one of them creates is left in place: rewind restores files those calls changed but does not delete files they created. Undoing a turn cannot undo what its bash commands did outside the workspace either, so the picker reminds you of that.
+
 ### Session Management
 
 Nanocoder [automatically saves your sessions](session-management.md) so you can pick up where you left off:
@@ -209,7 +220,7 @@ These are the kinds of members a skill can contain. Each page covers its primiti
 
 ### Lifecycle Hooks
 
-Where skills bring an AI to something that changed, **[lifecycle hooks](hooks.md)** run your own shell command at a fixed point in the agent loop — before or after a tool, on session start/end, on prompt submit, before compaction. No model, no tokens, and they fire every time:
+Where skills bring an AI to something that changed, **[lifecycle hooks](hooks.md)** run your own shell command at a fixed point in the agent loop — before or after a tool, on session start/end, on prompt submit, before compaction, when a turn ends, or when a subagent finishes. No model, no tokens, and they fire every time:
 
 ```json
 {"nanocoder": {"hooks": {
@@ -219,7 +230,7 @@ Where skills bring an AI to something that changed, **[lifecycle hooks](hooks.md
 }}}
 ```
 
-A `pre-tool-use` hook that exits non-zero denies the tool call and tells the model why, which makes rules like "never touch `.env`" enforceable rather than merely requested.
+A `pre-tool-use` hook that exits non-zero denies the tool call and tells the model why, which makes rules like "never touch `.env`" enforceable rather than merely requested. A `turn-end` hook runs once the model has finished, sees the files the prompt changed in `NANOCODER_FILES_CHANGED`, and can hand a failed check back to the model for one more pass.
 
 ### Plugins
 
@@ -311,6 +322,7 @@ You can also run Nanocoder itself as an MCP server with [`nanocoder mcp serve`](
 | [Tune](tune.md) | Runtime model tuning for tool profiles, parameters, and compaction |
 | [Desktop Notifications](notifications.md) | Get notified when Nanocoder needs your attention |
 | [Keyboard Shortcuts](keyboard-shortcuts.md) | Complete keyboard shortcut reference |
+| [Swarm](swarm.md) | Parallel agents in separate Git worktrees, combined into verified patches (`nanocoder swarm`) |
 | [Verify](verify.md) | Headless, read-only PR review from the command line (`nanocoder verify --pr <n>`) |
 | [Shell Completions](shell-completions.md) | Tab completion for the `nanocoder` CLI in bash, zsh and fish |
 | [Tool Output Conventions](tool-output-conventions.md) | What the file tools return to the model after reads and edits |

@@ -430,6 +430,37 @@ test('privacy: scrubs the system prompt sent as Codex instructions', async t => 
 	t.regex(instructions, /«Email_\d+»/);
 });
 
+// Codex already gets the system prompt as `instructions`; passing it as
+// `system` too would add it to the Responses input a second time.
+test('codex: sends the system prompt only as instructions', async t => {
+	const captured: {prompt?: unknown; providerOptions?: unknown} = {};
+	await handleChat({
+		model: capturingModel(captured),
+		currentModel: 'gpt-5-codex',
+		providerConfig: {
+			name: 'Codex',
+			type: 'openai',
+			sdkProvider: 'chatgpt-codex',
+			models: ['gpt-5-codex'],
+			config: {baseURL: 'https://api.test.com'},
+		},
+		messages: [
+			{role: 'system', content: 'You are a coding agent.'},
+			{role: 'user', content: 'hello'},
+		],
+		tools: {},
+		callbacks: {},
+		maxRetries: 0,
+	});
+
+	const {instructions} = (
+		captured.providerOptions as {openai: {instructions: string}}
+	).openai;
+	t.is(instructions, 'You are a coding agent.');
+	const prompt = captured.prompt as Array<{role: string}>;
+	t.false(prompt.some(message => message.role === 'system'));
+});
+
 test('privacy: scrubs tool result content', async t => {
 	const {payload, sessionMap} = await scrubbedPayload([
 		{role: 'user', content: 'who owns this?'},

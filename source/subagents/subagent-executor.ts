@@ -25,6 +25,7 @@ import {maybeAutoCommit} from '@/services/auto-commit';
 import {formatWrittenFile} from '@/services/formatters';
 import {
 	appendPostToolUseOutput,
+	runLifecycleHooks,
 	runPreToolUseGate,
 } from '@/services/lifecycle-hooks';
 import {getProjectRoot} from '@/services/session-cwd';
@@ -57,6 +58,10 @@ import {
 import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
 import {toolErrorToContent} from '@/tools/runtime/tool-validation';
 import {truncateToolResult} from '@/tools/runtime/truncate-tool-result';
+import {
+	filterToolNamesByAccess,
+	matchesAnyToolPattern,
+} from '@/tools/tool-access';
 import {SESSION_ARTIFACT_TOOLS, type ToolManager} from '@/tools/tool-manager';
 import type {
 	AISDKCoreTool,
@@ -424,6 +429,7 @@ export class SubagentExecutor {
 				}
 			};
 
+			let succeeded = false;
 			try {
 				const output = await runWithReadContentScope(
 					agentId ?? 'subagent',
@@ -449,6 +455,7 @@ export class SubagentExecutor {
 					: subagentProgress.tokenCount;
 
 				emitRun?.('completed', {tokenCount: finalTokenCount, result: output});
+				succeeded = true;
 				return {
 					subagentName: config.name,
 					output,
@@ -458,6 +465,21 @@ export class SubagentExecutor {
 				};
 			} finally {
 				await Promise.allSettled(pendingUsageWrites);
+				// `subagent-end` is observe-only, so it fires once per run that
+				// actually started, whether it finished or threw. Wrapped so a
+				// broken hook can never turn a completed subagent into a failure.
+				try {
+					await runLifecycleHooks(
+						'subagent-end',
+						{
+							subagentName: config.name,
+							subagentSuccess: succeeded,
+						},
+						childAbort.signal,
+					);
+				} catch {
+					// A lifecycle hook must never fail the delegated run.
+				}
 				if (agentId) {
 					cleanupSubagentSession(agentId);
 					clearReadContentScope(agentId);
@@ -549,7 +571,7 @@ export class SubagentExecutor {
 			// scoped to it, and listing them in `tools:` is not required.
 			available = available.filter(
 				tool =>
-					config.tools?.includes(tool) ||
+					matchesAnyToolPattern(tool, config.tools ?? []) ||
 					(config.ownerSkill !== undefined &&
 						this.toolManager.getOwnerSkill(tool) === config.ownerSkill),
 			);
@@ -557,7 +579,7 @@ export class SubagentExecutor {
 
 		if (config.disallowedTools && config.disallowedTools.length > 0) {
 			available = available.filter(
-				tool => !config.disallowedTools?.includes(tool),
+				tool => !matchesAnyToolPattern(tool, config.disallowedTools ?? []),
 			);
 		}
 
@@ -580,6 +602,11 @@ export class SubagentExecutor {
 		// (daemon-triggered) run would be offered ask_user and tools that
 		// need an approval nobody is there to give.
 		available = this.toolManager.filterToolNamesForMode(available, mode);
+
+		// The run's --allowed-tools / --disallowed-tools filter applies to
+		// subagents too: otherwise "only read tools this run" could be
+		// bypassed by delegating an edit to a subagent.
+		available = filterToolNamesByAccess(available);
 
 		// Always exclude the session-artifact tools. Subagents run with the
 		// parent's session id, so `getAllTools()` (which applies no development

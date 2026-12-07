@@ -13,6 +13,7 @@
 import {readFileSync} from 'node:fs';
 import nodeModule from 'node:module';
 import type {JsonSchemaDocument} from '@/tools/runtime/schema-validate.js';
+import {applyNoColor} from './color-env.js';
 import {
 	composePromptWithStdin,
 	parseRunPrompt,
@@ -21,6 +22,10 @@ import {
 	wantsHelp,
 	wantsVersion,
 } from './run-prompt-args.js';
+
+// Must run before chalk/Ink load (all heavy imports below are dynamic). chalk
+// ignores NO_COLOR, so translate it, and --no-color, to FORCE_COLOR=0.
+applyNoColor(process.argv.slice(2), process.env);
 
 // Enable V8 compile cache (Node 22.8+). After the first run, Node caches
 // bytecode for every module on disk so subsequent launches skip parsing
@@ -38,6 +43,9 @@ const require = nodeModule.createRequire(import.meta.url);
 async function loadProjectEnv(): Promise<void> {
 	const {bootstrapProjectDotenv} = await import('@/config/project-dotenv');
 	bootstrapProjectDotenv();
+	// A NO_COLOR from the project .env only exists now. chalk is still not
+	// loaded: every path that reads config calls this first.
+	applyNoColor(process.argv.slice(2), process.env);
 }
 
 // Resolved inline rather than through `@/utils/package-version` to keep the
@@ -283,6 +291,16 @@ Commands:
                                   on stdout and progress on stderr.
   worktree <PR-number> [options]  Start an interactive session in a new worktree for a GitHub PR.
                                   Accepts the global options below, e.g. --provider, --mode.
+  swarm "<goal>" [options]        Split a goal into tasks and run one agent per task in
+                                  separate Git worktrees. Needs a terminal, a trusted
+                                  folder and a clean tree.
+                                  --workers <1-10>     Maximum parallel agents (default 4).
+                                  --swarm-mode <mode>  review (default) saves patches only;
+                                  apply asks before applying them; yolo runs workers in
+                                  yolo mode and applies without asking.
+                                  --timeout <minutes>  Limit for planning and workers (default 30).
+                                  Also takes --provider, --model, --profile, --context-max
+                                  and --trust-directory.
   daemon <subcommand>             Manage the per-project skill daemon.
                                   Subcommands: start, stop, status, logs, install, uninstall.
                                   start [--trust <comment-only|auto-fix|full-commit>]
@@ -334,17 +352,29 @@ Options:
                       line. Necessary for large prompts: Linux caps a single
                       argument at 128 KiB and execve fails with E2BIG.
                       Use "-" to read the prompt from stdin.
+  --allowed-tools     Only offer these tools for this run (comma-separated).
+                      Accepts built-in, custom and MCP tool names plus simple *
+                      globs, e.g. --allowed-tools "read_file,search_*".
+  --disallowed-tools  Remove these tools for this run (comma-separated). Deny
+                      wins over --allowed-tools. Unknown names are an error.
   --json-schema       Validate the final run answer against a JSON Schema.
                       Takes a schema file path or inline JSON (quote it).
                       Uses the plain runtime and retries invalid answers.
+  --restricted-scope  Comma-separated paths the file editing tools may change.
+                      Shell commands are not covered. Valid with "run"; calls
+                      that need approval are refused instead of ending the run.
+  --telemetry         Print one JSON line to stderr per model step and tool call.
+                      Valid with plain "run" sessions.
   --add-dir <path>    Add a trusted working directory (repeatable).
   --add-dir-ro <path> Add a trusted read-only reference directory (repeatable).
   --trust-directory   Skip the first-run directory trust prompt for this run only.
-                      Valid with "run", "review", "daemon start", "verify", --acp and mcp serve.
+                      Valid with "run", "review", "swarm", "daemon start", "verify",
+                      --acp and mcp serve.
                       Does not modify the preferences file.
   --plain             Use a lightweight, Ink-free runtime for non-interactive runs.
                       Only valid with the "run" command. Auto-enables in CI / non-TTY.
   --no-plain          Force the Ink runtime even in CI / non-TTY environments.
+  --no-color          Disable colour in the TUI. NO_COLOR=1 does the same.
   --alt-screen        Fullscreen TUI on the alternate screen buffer with in-app
                       scrolling (mouse wheel / PgUp / PgDn). Enabled by default.
   --no-alt-screen     Disable fullscreen TUI and force inline mode (main screen,
@@ -359,7 +389,10 @@ Options:
   --output-format     Specify stdout format ('text' or 'json'). Synonym for --json.
   --acp               Run as an ACP (Agent Client Protocol) server for editor integration.
                       Communicates via JSON-RPC over stdin/stdout. Refuses an untrusted
-                      directory unless --trust-directory is passed.
+                      directory (exit code 3) unless --trust-directory is passed.
+  --wait-for-trust    With --acp, keep running in an untrusted directory instead of exiting.
+                      Loads nothing from it until it is trusted; sessions are refused
+                      with a trust-required error (-32003) until then.
   -c, --continue      Resume the most recent session for the current directory, silently.
                       Starts a fresh session if none exists.
   -r, --resume [id]   Resume a session by id or 1-based list index (e.g. "last", "2",
@@ -385,6 +418,7 @@ Examples:
   nanocoder review 42
   nanocoder worktree 42
   nanocoder worktree 42 --mode plan
+  nanocoder swarm "add unit tests for the utils folder" --workers 3
   nanocoder --continue
   nanocoder --resume last
   nanocoder --resume
@@ -623,6 +657,53 @@ async function main(): Promise<void> {
 		break;
 	}
 
+	// Handled before the `run` options below: a goal containing the word "run"
+	// must not be read as that command.
+	if (args[0] === 'swarm') {
+		const {parseSwarmArgs} = await import('./cli-args.js');
+		const swarm = parseSwarmArgs(args);
+		if ('error' in swarm) {
+			console.error(swarm.error);
+			process.exit(1);
+		}
+		await loadProjectEnv();
+		const {runSwarmCommand} = await import('@/swarm/run-swarm');
+		await runSwarmCommand({
+			config: swarm.config,
+			trustDirectory: swarm.trustDirectory,
+			cliProvider,
+			cliModel,
+			workerOptions: [
+				...(cliProfile ? ['--profile', cliProfile] : []),
+				...(contextMaxValue ? ['--context-max', contextMaxValue] : []),
+			],
+		});
+		return;
+	}
+
+	// Extract --allowed-tools / --disallowed-tools. This is a process-wide
+	// run filter: ToolManager and subagents read it, so the restriction covers
+	// prompt building, runtime tool lists and delegated work alike. Names are
+	// validated after custom, skill and MCP tools are registered, because an
+	// MCP tool name is not known until its server connects.
+	const {parseToolAccessArgs, setRunToolAccess} = await import(
+		'@/tools/tool-access'
+	);
+	const toolAccess = parseToolAccessArgs(args);
+	if ('error' in toolAccess) {
+		console.error(toolAccess.error);
+		process.exit(1);
+	}
+	if (toolAccess.allowed.length > 0 || toolAccess.disallowed.length > 0) {
+		if (args.includes('--acp')) {
+			console.error(
+				'--allowed-tools and --disallowed-tools are not supported with --acp. An ACP client restricts tools per session with nanocoder/disabledTools instead.',
+			);
+			process.exit(1);
+		}
+		setRunToolAccess(toolAccess);
+	}
+
 	// Resolve and validate active profile (fail fast on unknown profile)
 	let profileMode: CliMode | undefined;
 	const {resolveActiveProfile} = await import('@/config/profile');
@@ -690,6 +771,27 @@ async function main(): Promise<void> {
 		console.error(error instanceof Error ? error.message : String(error));
 		process.exit(1);
 	}
+
+	// --restricted-scope: the only paths the file editing tools may change.
+	const scopeIndex = args.findIndex(
+		arg =>
+			arg === '--restricted-scope' || arg.startsWith('--restricted-scope='),
+	);
+	if (scopeIndex !== -1) {
+		const value = args[scopeIndex].startsWith('--restricted-scope=')
+			? args[scopeIndex].slice('--restricted-scope='.length)
+			: args[scopeIndex + 1];
+		const scope = (value ?? '').split(',').filter(entry => entry.trim());
+		if (!isRunCommand || value?.startsWith('-') || scope.length === 0) {
+			console.error(
+				'--restricted-scope takes a comma-separated list of paths and is only valid with "run".',
+			);
+			process.exit(1);
+		}
+		const {setRestrictedScope} = await import('@/utils/restricted-scope');
+		setRestrictedScope(scope);
+	}
+	const telemetry = args.includes('--telemetry');
 
 	// --json-schema: validate the final `run` answer against a user schema.
 	// The value is a file path or inline JSON; loading it here means a typo
@@ -980,6 +1082,11 @@ async function main(): Promise<void> {
 		plainForSchema ||
 		runSessionRequested;
 
+	if (telemetry && !plainMode) {
+		console.error('--telemetry is only available for plain `run` sessions.');
+		process.exit(1);
+	}
+
 	// Non-TTY, CI, and --output-format json run the review without Ink.
 	// A TTY without JSON still opens the interactive review.
 	const reviewHeadless =
@@ -997,6 +1104,12 @@ async function main(): Promise<void> {
 
 	if (jsonSchema && acpMode) {
 		console.error('Error: --json-schema cannot be combined with --acp.');
+		process.exit(1);
+	}
+
+	const waitForTrust = args.includes('--wait-for-trust');
+	if (waitForTrust && !acpMode) {
+		console.error('Error: --wait-for-trust only applies with --acp.');
 		process.exit(1);
 	}
 
@@ -1052,7 +1165,8 @@ async function main(): Promise<void> {
 			process.exit(1);
 		}
 	} else if (acpMode) {
-		await loadProjectEnv();
+		// Waiting for trust, the server loads the `.env` itself once it is trusted.
+		if (!waitForTrust) await loadProjectEnv();
 		const {runAcpServer} = await import('@/acp/acp-server');
 		await runAcpServer({
 			cliProvider,
@@ -1060,6 +1174,7 @@ async function main(): Promise<void> {
 			appVersion: version,
 			trustDirectory: trustDirectoryRequested,
 			mode: cliMode ?? profileMode,
+			waitForTrust,
 		});
 	} else if (reviewHeadless && reviewPrompt) {
 		await loadProjectEnv();
@@ -1089,6 +1204,7 @@ async function main(): Promise<void> {
 			trustDirectory,
 			outputFormat,
 			jsonSchema,
+			telemetry,
 			continueRequested,
 			resumeArg,
 			saveSession: saveSessionRequested,

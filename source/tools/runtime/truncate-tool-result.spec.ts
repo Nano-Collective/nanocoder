@@ -26,6 +26,20 @@ test('keeps both ends of an oversized result within the cap', t => {
 	);
 });
 
+test('reports a caller-supplied total in the marker', t => {
+	const content = `HEAD\n${'middle\n'.repeat(200)}TAIL`;
+
+	const result = truncateToolResult(content, 240, {
+		totalLabel: '8123456 bytes total (3000000 omitted by the collection cap)',
+	});
+
+	t.regex(
+		result,
+		/Output truncated: 8123456 bytes total \(3000000 omitted by the collection cap\); request a narrower result/,
+	);
+	t.false(result.includes('1409 characters total'));
+});
+
 test('uses an empty result for a non-positive cap', t => {
 	t.is(truncateToolResult('content', 0), '');
 	t.is(truncateToolResult('content', -1), '');

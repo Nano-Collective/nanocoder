@@ -54,6 +54,7 @@ nanocoder -h
 | `--vscode` | | **Deprecated.** Start the legacy VS Code companion (WebSocket). It will be removed in a future release; the [VS Code extension](../features/vscode-extension.md) now runs the agent itself over ACP |
 | `--vscode-port` | | Ask for a specific VS Code server port. By default it binds an ephemeral port and publishes it to a discovery file the extension reads, so this is only needed when you want a known port (e.g. for port forwarding). If the requested port is busy, the next 10 ports are tried in turn and the one actually bound is written to the discovery file and the log |
 | `--acp` | | Run as an [ACP server](../features/acp.md) for editor integration (Zed, etc.) |
+| `--wait-for-trust` | | With `--acp`, keep running in an untrusted folder instead of exiting with code 3, and load nothing from it until it is trusted. See [Waiting for trust](../features/acp.md#waiting-for-trust) |
 | `--provider` | | Specify AI provider by its configured name (must be configured in agents.config.json). Quote names with spaces, e.g. `--provider "GitHub Copilot"` |
 | `--model` | | Specify AI model (must be available for the provider) |
 | `--plain` | | Use the lightweight, Ink-free runtime for non-interactive runs. Requires `run`; auto-enables in CI and non-TTY environments |
@@ -69,6 +70,8 @@ nanocoder -h
 | `--mouse` | | In fullscreen mode, the mouse wheel scrolls the chat viewport; select text with Shift+drag (Option+drag in iTerm2). Enabled by default. |
 | `--no-mouse` | | Disable mouse reporting in fullscreen mode: native text selection works directly, but the wheel no longer scrolls chat history. |
 | `--prompt-file <path>` | | Read the `run` prompt from a file instead of the command line. Takes precedence over a positional prompt. Pass `-` to read it from stdin (`git diff \| nanocoder run --prompt-file -`). Use it for large prompts: Linux caps a single argument at 128 KiB, and anything bigger fails to launch with `E2BIG`. Only valid with `run`. |
+| `--allowed-tools <names>` | | Offer only these tools for this run, comma-separated. Accepts built-in, custom and MCP tool names, plus `*` globs (`read_file,search_*`). Unknown names are an error listing the valid tools. See Tool Access Flags below. |
+| `--disallowed-tools <names>` | | Remove these tools for this run, comma-separated. Deny wins over `--allowed-tools`. Unknown names are an error. See Tool Access Flags below. |
 | `--continue` | `-c` | Resume the most recent [saved session](../features/session-management.md) for the current directory; starts a fresh session if none exists. Works with `run`. Mutually exclusive with `--resume`. |
 | `--resume [id]` | `-r` | Resume a [saved session](../features/session-management.md) by session ID, 1-based list index, or `last`. With no ID, opens the picker in interactive mode; `run` requires an ID. Errors if the session is not found. |
 | `--save-session` | | Save a new `run` session so a later run can resume it. Plain runs are ephemeral without this or a resume flag. |
@@ -111,6 +114,29 @@ nanocoder --mode normal run "refactor db module"
 ```
 
 If `--mode` is omitted, `run` mode starts in `auto-accept`. Interactive mode starts in the `defaultMode` set in `agents.config.json` (see [Default Development Mode](../configuration/index.md#default-development-mode)), or `normal` if none is set.
+
+**Tool Access Flags:**
+
+`--allowed-tools` and `--disallowed-tools` narrow what the model can use for one run, in every mode (including `plan`, `auto-accept` and headless `run`):
+
+```bash
+# Read-only analysis: only read and search tools are offered
+nanocoder --allowed-tools read_file,search_file_contents,list_directory run "summarize the auth module"
+
+# Everything except shell access, including delegated subagents
+nanocoder --disallowed-tools execute_bash run "fix the failing test"
+
+# Globs match a family of tools; deny wins over allow. MCP tools use their bare names.
+nanocoder --allowed-tools "read_file,github_*" --disallowed-tools "github_delete_repo" run "inspect the issues"
+```
+
+- Filtered tools are removed from the tool list the model sees, not merely blocked when called.
+- Names are built-in tools, custom tools, skill tools and MCP tool names. MCP tools are matched by the bare name their server registers (for example `github_list_issues`), not by a server prefix; `*` is a simple glob (`search_*`, `github_*`).
+- These flags only narrow which tools are offered; they never auto-approve a call. A named tool can still need approval under the active mode and permission rules.
+- An unknown name fails the run with an error listing the valid tools, so a typo cannot silently widen access.
+- The filter also applies to subagents, and to `tools` / `disallowedTools` in a subagent's frontmatter.
+- `/status`, the boot summary and the `--json` report show the active filter.
+- Not supported with `--acp`; an ACP client restricts tools per session instead.
 
 ## Project Initialization Presets
 
