@@ -901,7 +901,12 @@ test('useChatHandler - replaces the old turn and sends the retry notice to the m
 			...earlier,
 			{role: 'user', content: expectedPrompt},
 		];
-		t.deepEqual(providerMessages, retried);
+		// User messages carry a rewind id; it is local metadata, not part of
+		// what the retry replacement is asserting.
+		t.deepEqual(
+			providerMessages.map(({role, content}) => ({role, content})),
+			retried,
+		);
 		t.is(stripTurnContext(providerMessages.at(-1)?.content ?? ''), 'Check the build');
 		t.deepEqual(
 			savedMessages.map(({role, content}) => ({role, content})),

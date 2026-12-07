@@ -29,6 +29,7 @@ import {
 	resetAgentsMdWarnings,
 	resetAgentsMdTracker,
 } from './agents-md';
+import {MAX_INSTRUCTION_FILE_CHARS} from './instruction-files';
 
 const originalConfigDir = process.env.NANOCODER_CONFIG_DIR;
 
@@ -270,12 +271,19 @@ test.serial('a file over the cap is truncated with a visible note and warning', 
 		const result = appendAgentsMd('BASE PROMPT');
 		appendAgentsMd('BASE PROMPT');
 
-		t.true(result.includes('[AGENTS.md truncated:'));
-		t.true(result.includes(`100 of ${content.length} characters omitted`));
-		t.true(result.includes('a'.repeat(MAX_AGENTS_MD_FILE_CHARS)));
+		t.true(result.includes('[Instruction file truncated:'));
+		t.true(
+			result.includes(
+				`${content.length.toLocaleString()} characters total`,
+			),
+		);
+		t.true(result.includes('a'.repeat(MAX_INSTRUCTION_FILE_CHARS - 1_000)));
 		t.is(warnings.length, 1);
-		t.true(warnings[0]?.includes(`100 of ${content.length} characters omitted`) ?? false);
-		t.true(warnings[0]?.includes(join(root, 'AGENTS.md')) ?? false);
+		t.true(
+			warnings[0]?.includes(
+				`AGENTS.md was truncated at ${MAX_INSTRUCTION_FILE_CHARS.toLocaleString()} characters`,
+			) ?? false,
+		);
 	} finally {
 		setMessageQueueSink(null);
 		cleanup(root);

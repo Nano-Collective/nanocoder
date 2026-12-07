@@ -31,6 +31,7 @@ import {loadGitignore} from '@/utils/fs/gitignore-loader';
 import {isPathInside, isRealPathInside} from '@/utils/fs/path-validation';
 import {notifyWarning} from '@/utils/message-queue-core';
 import {expandAgentsMdImports} from './agents-md-imports.js';
+import {loadProjectInstructionFile} from './instruction-files.js';
 
 const AGENTS_MD_FILENAME = 'AGENTS.md';
 // Marks an already-injected block. Re-appending the base layer (or rebuilding
@@ -173,37 +174,29 @@ function pathKey(filePath: string): string {
 }
 
 /**
- * Candidate files in precedence order: user-level first, then project root,
- * then nested files shallow-to-deep so the closest file comes last and wins on
- * conflicts. Duplicate paths (a config dir inside the project) collapse to
- * their first occurrence.
+ * The stable layers in precedence order: the user-level file first, then the
+ * project-root file. The project root goes through the shared instruction-file
+ * resolver so `AGENTS.md` (or a configured fallback such as `CLAUDE.md`) is the
+ * same file the prompt builder, /status and /doctor name. Nested files are
+ * excluded; they are discovered lazily and travel in the turn context.
+ * Duplicate paths (a config dir inside the project) collapse to their first
+ * occurrence.
  */
-function getAgentsMdPaths(includeNested: boolean): string[] {
-	const root = resolve(getProjectRoot());
-	const candidates = [
-		join(getConfigPath(), AGENTS_MD_FILENAME),
-		join(root, AGENTS_MD_FILENAME),
-	];
+function stableAgentsMdFiles(): AgentsMdFile[] {
+	const files: AgentsMdFile[] = [];
+	const userPath = resolve(join(getConfigPath(), AGENTS_MD_FILENAME));
+	const userFile = readAgentsMdFile(userPath);
+	if (userFile) files.push(userFile);
 
-	if (includeNested) {
-		candidates.push(
-			...getDiscoveredAgentsMdPaths()
-				.filter(filePath => isPathInside(filePath, root))
-				.sort((a, b) => pathDepth(a) - pathDepth(b) || a.localeCompare(b)),
-		);
+	const projectFile = loadProjectInstructionFile(resolve(getProjectRoot()));
+	if (projectFile) {
+		const projectPath = resolve(projectFile.path);
+		if (!files.some(file => pathKey(file.path) === pathKey(projectPath))) {
+			files.push({path: projectPath, content: projectFile.content});
+		}
 	}
 
-	const seen = new Set<string>();
-	const paths: string[] = [];
-	for (const candidate of candidates) {
-		const absolute = resolve(candidate);
-		const key = pathKey(absolute);
-		if (seen.has(key)) continue;
-		seen.add(key);
-		paths.push(absolute);
-	}
-
-	return paths;
+	return files;
 }
 
 function nestedAgentsMdPaths(): string[] {
@@ -231,9 +224,7 @@ function agentsMdBlock(file: AgentsMdFile): string {
  */
 export function getStableAgentsMdSection(): string {
 	const blocks: string[] = [];
-	for (const filePath of getAgentsMdPaths(false)) {
-		const file = readAgentsMdFile(filePath);
-		if (!file) continue;
+	for (const file of stableAgentsMdFiles()) {
 		blocks.push(agentsMdBlock(file));
 	}
 	if (blocks.length === 0) return '';
@@ -248,12 +239,8 @@ export function getStableAgentsMdSection(): string {
  */
 export function appendAgentsMd(prompt: string): string {
 	const blocks: string[] = [];
-	for (const filePath of getAgentsMdPaths(false)) {
-		const file = readAgentsMdFile(filePath);
-		if (
-			!file ||
-			prompt.includes(`${AGENTS_MD_MARKER_PREFIX}${file.path} -->`)
-		) {
+	for (const file of stableAgentsMdFiles()) {
+		if (prompt.includes(`${AGENTS_MD_MARKER_PREFIX}${file.path} -->`)) {
 			continue;
 		}
 		blocks.push(agentsMdBlock(file));

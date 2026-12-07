@@ -15,6 +15,7 @@ import type {DevelopmentMode} from '@/types/core';
 import {getLogger} from '@/utils/logging';
 import {getStableAgentsMdSection} from './agents-md';
 import {getGitContextSection} from './git-context';
+import {shouldIncludeProjectInstructions} from './instruction-files.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -173,8 +174,7 @@ export function shouldIncludeAgentsMd(
 	}
 
 	const tune = tuneConfig ?? TUNE_DEFAULTS;
-	const nano = tune.enabled && isNanoProfile(tune.toolProfile, model);
-	return tune.includeAgentsMd ?? (nano ? false : true);
+	return shouldIncludeProjectInstructions(tune, model);
 }
 
 function generateSystemInfo(slim = false): string {
@@ -218,18 +218,26 @@ Current Working Directory: ${getProjectRoot()}
 Current Date: ${dateStr}`;
 }
 
+// The project root is the launch directory everywhere except inside an ACP
+// session's scope, where it is the `cwd` the client named for the session.
+function appendProjectInstructions(prompt: string): string {
+	const section = projectInstructionsSection();
+	return section ? `${prompt}${section}` : prompt;
+}
+
 /**
- * The stable AGENTS.md section (config dir + project root), read from disk once
- * per session under \promptLanes\.
+ * The stable project instruction section: the config-directory AGENTS.md
+ * followed by the project-root file (AGENTS.md, or the first configured
+ * fallback), read from disk once per session under `promptLanes`.
  *
- * Without the flag this is re-read on every build, so editing AGENTS.md while a
+ * Without the flag this is re-read on every build, so editing the files while a
  * session runs takes effect at whatever moment the prompt is next rebuilt. With
- * it, the session keeps the file it started with; a restart picks up the edit.
+ * it, the session keeps the files it started with; a restart picks up the edit.
  *
  * Nested AGENTS.md files are excluded here; they travel in the turn context so
  * discovery does not invalidate the system-prompt cache prefix.
  */
-function agentsMdSection(): string {
+function projectInstructionsSection(): string {
 	const projectRoot = getProjectRoot();
 	const freeze = promptLanesEnabled();
 	if (freeze) {
@@ -242,12 +250,6 @@ function agentsMdSection(): string {
 	return section;
 }
 
-function appendAgentsMd(prompt: string): string {
-	const section = agentsMdSection();
-	return section ? `${prompt}${section}` : prompt;
-}
-
-// Search/discovery tools that justify a "prefer native over bash" instruction
 // read_file alone doesn't count — the model needs search tools for the advice to be meaningful
 const NATIVE_SEARCH_TOOLS = new Set([
 	'find_files',
@@ -555,12 +557,13 @@ ${getSubagentDescriptions()}`;
 		sections.push(getGitContextSection());
 	}
 
-	// Compose and (optionally) append the stable AGENTS.md layers: the config
-	// directory file followed by the project-root file. Nested files are added
-	// at request time through the user message so this prompt stays cacheable.
+	// Compose and (optionally) append the stable project instruction layers: the
+	// config-directory file followed by the project-root file. Nested files are
+	// added at request time through the user message so this prompt stays
+	// cacheable.
 	let prompt = sections.filter(Boolean).join('\n\n');
 	if (shouldIncludeAgentsMd(tune, model, systemPromptOverride)) {
-		prompt = appendAgentsMd(prompt);
+		prompt = appendProjectInstructions(prompt);
 	}
 
 	// Append-mode user override (replace mode is handled at the top of the function).

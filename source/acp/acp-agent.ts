@@ -77,7 +77,10 @@ import {
 	updateLastUsed,
 } from '@/config/preferences';
 import {
+	directoryTrustReport,
 	ensureDirectoryTrust,
+	grantTrustIfUnchanged,
+	revokeSavedTrust,
 	untrustedReason,
 } from '@/config/trust/directory-trust';
 import {resolveTune} from '@/config/tune';
@@ -117,6 +120,7 @@ import {
 import type {ToolManager} from '@/tools/tool-manager';
 import {getTuneToolMode} from '@/types/config';
 import type {LLMClient} from '@/types/core';
+import {normalizeForCompare} from '@/utils/fs/path-validation';
 import {getLogger} from '@/utils/logging';
 import {appendTurnContext, stripTurnContext} from '@/utils/turn-context';
 
@@ -1232,12 +1236,21 @@ export class AcpAgent implements Agent {
 			});
 			await this.saveAcpSessionToDisk(session);
 			await this.replaySessionHistory(session);
+			if (result.filesFailed.length > 0) {
+				// The conversation is truncated and the entries are gone either way,
+				// so the client must learn which paths did not land instead of
+				// reporting a clean revert.
+				logger.warn(
+					`ACP extMethod timeline/revert: ${result.filesFailed.length} file(s) could not be restored: ${result.filesFailed.join(', ')}`,
+				);
+			}
 			logger.info(
 				`ACP extMethod timeline/revert: session=${sessionId} checkpoint=${checkpointId}`,
 			);
 			return {
 				revertedTo: result.revertedTo,
 				filesRestored: result.filesRestored,
+				filesFailed: result.filesFailed,
 			};
 		}
 
@@ -1252,6 +1265,14 @@ export class AcpAgent implements Agent {
 			this.requireSession(sessionId);
 			// False, not an error, when the run already ended: that race is normal.
 			return {cancelled: cancelSubagentRun(sessionId, childRunId)};
+		}
+
+		if (
+			method === 'trust/status' ||
+			method === 'trust/grant' ||
+			method === 'trust/revoke'
+		) {
+			return this.trustMethod(method, params);
 		}
 
 		if (method === 'retryTurn') {
@@ -1386,6 +1407,71 @@ export class AcpAgent implements Agent {
 			`Directory ${resolved} ${untrustedReason(trust.recheck)}. Trust it by running nanocoder there once, or with "nanocoder trust --status" and "nanocoder trust --grant <fingerprint>" in that folder.`,
 			{'nanocoder/trustRequired': {cwd: resolved, status}},
 		);
+	}
+
+	/**
+	 * Directory trust for a client that stays connected: the same report,
+	 * fingerprint-checked grant and removal as `nanocoder trust`, for the folder
+	 * in `cwd`. Nothing the folder defines is loaded or run. A revoke ends the
+	 * sessions open in that folder and shuts down its MCP servers; a server
+	 * started in that folder keeps what it loaded at startup until it restarts.
+	 */
+	private async trustMethod(
+		method: 'trust/status' | 'trust/grant' | 'trust/revoke',
+		params: Record<string, unknown>,
+	): Promise<Record<string, unknown>> {
+		const {cwd, fingerprint} = params;
+		if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) {
+			throw new Error(`${method} requires an absolute string cwd`);
+		}
+		const directory = path.resolve(cwd);
+
+		if (method === 'trust/status') return directoryTrustReport(directory);
+
+		if (method === 'trust/grant') {
+			if (typeof fingerprint !== 'string') {
+				throw new Error('trust/grant requires a string fingerprint');
+			}
+			const result = grantTrustIfUnchanged(directory, fingerprint);
+			if (result === 'changed') {
+				throw new Error(
+					`Not trusted: ${directory} changed since that fingerprint was taken. Ask for trust/status again and review it.`,
+				);
+			}
+			if (result === 'not-saved') {
+				throw new Error(`Could not save trust for ${directory}.`);
+			}
+			logger.info(`ACP trust/grant: ${directory}`);
+			return directoryTrustReport(directory);
+		}
+
+		const result = revokeSavedTrust(directory);
+		if (result === 'not-saved') {
+			throw new Error(`Could not remove trust for ${directory}.`);
+		}
+		const normalized = normalizeForCompare(directory); // nosemgrep
+		const closedSessions: string[] = [];
+		for (const session of [...this.sessions.values()]) {
+			if (normalizeForCompare(session.cwd) !== normalized) continue; // nosemgrep
+			closedSessions.push(session.sessionId);
+			await this.evictSession(session.sessionId, async closing => {
+				await closing.timeline.dispose();
+			});
+		}
+		// Folder tools outlive the sessions that used them, MCP servers included.
+		for (const [root, tools] of [...this.folderTools]) {
+			if (normalizeForCompare(root) !== normalized) continue; // nosemgrep
+			this.folderTools.delete(root);
+			try {
+				await (await tools).toolManager.disconnectMCP();
+			} catch (error) {
+				logger.warn(`ACP folder MCP disconnect failed: ${String(error)}`);
+			}
+		}
+		logger.info(
+			`ACP trust/revoke: ${directory} (${closedSessions.length} sessions closed)`,
+		);
+		return {path: directory, revoked: result === 'revoked', closedSessions};
 	}
 
 	private requireSession(sessionId: string): AcpSession {
