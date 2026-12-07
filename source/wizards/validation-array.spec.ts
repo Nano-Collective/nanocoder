@@ -1,21 +1,17 @@
 import test from 'ava';
 import type {ProviderConfig} from '../types/config';
 import type {McpServerConfig} from './templates/mcp-templates';
-import {buildConfigObject, validateConfig} from './validation';
+import {
+	buildMcpConfigObject,
+	buildProviderConfigObject,
+	validateConfig,
+} from './validation';
 
 // ============================================================================
-// Tests for Issue #95 Fix: Record to Array Conversion
+// Tests for the wizard's MCP output (.mcp.json, servers keyed by name)
 // ============================================================================
 
-test('buildConfigObject: converts MCP servers from Record to Array', t => {
-	const providers: ProviderConfig[] = [
-		{
-			name: 'ollama',
-			baseUrl: 'http://localhost:11434',
-			models: ['llama2'],
-		},
-	];
-
+test('buildMcpConfigObject: keeps every server under its key', t => {
 	const mcpServers: Record<string, McpServerConfig> = {
 		filesystem: {
 			name: 'filesystem',
@@ -32,30 +28,14 @@ test('buildConfigObject: converts MCP servers from Record to Array', t => {
 		},
 	};
 
-	const config = buildConfigObject(providers, mcpServers);
+	const config = buildMcpConfigObject(mcpServers);
 
-	// Should be an array, not an object
-	t.truthy(config.nanocoder.mcpServers);
-	t.true(Array.isArray(config.nanocoder.mcpServers));
-
-	// Should have correct length
-	t.is(config.nanocoder.mcpServers!.length, 2);
-
-	// Should contain all servers
-	const serverNames = config.nanocoder.mcpServers!.map(s => s.name);
-	t.true(serverNames.includes('filesystem'));
-	t.true(serverNames.includes('github'));
+	t.false(Array.isArray(config.mcpServers));
+	t.deepEqual(Object.keys(config.mcpServers), ['filesystem', 'github']);
+	t.is(config.mcpServers.github?.name, 'github');
 });
 
-test('buildConfigObject: preserves all server fields in array format', t => {
-	const providers: ProviderConfig[] = [
-		{
-			name: 'ollama',
-			baseUrl: 'http://localhost:11434',
-			models: ['llama2'],
-		},
-	];
-
+test('buildMcpConfigObject: preserves all server fields', t => {
 	const mcpServers: Record<string, McpServerConfig> = {
 		filesystem: {
 			name: 'filesystem',
@@ -77,14 +57,10 @@ test('buildConfigObject: preserves all server fields in array format', t => {
 		},
 	};
 
-	const config = buildConfigObject(providers, mcpServers);
+	const config = buildMcpConfigObject(mcpServers);
 
-	const filesystemServer = config.nanocoder.mcpServers!.find(
-		s => s.name === 'filesystem',
-	);
-	const remoteServer = config.nanocoder.mcpServers!.find(
-		s => s.name === 'remote-server',
-	);
+	const filesystemServer = config.mcpServers.filesystem;
+	const remoteServer = config.mcpServers['remote-server'];
 
 	// Test stdio server fields
 	t.truthy(filesystemServer);
@@ -111,15 +87,7 @@ test('buildConfigObject: preserves all server fields in array format', t => {
 	t.deepEqual(remoteServer!.alwaysAllow, ['health_check']);
 });
 
-test('buildConfigObject: sets enabled flag for wizard-generated configs', t => {
-	const providers: ProviderConfig[] = [
-		{
-			name: 'ollama',
-			baseUrl: 'http://localhost:11434',
-			models: ['llama2'],
-		},
-	];
-
+test('buildMcpConfigObject: sets enabled flag for wizard-generated configs', t => {
 	const mcpServers: Record<string, McpServerConfig> = {
 		testServer: {
 			name: 'test-server',
@@ -129,31 +97,48 @@ test('buildConfigObject: sets enabled flag for wizard-generated configs', t => {
 		},
 	};
 
-	const config = buildConfigObject(providers, mcpServers);
+	const config = buildMcpConfigObject(mcpServers);
 
-	const testServer = config.nanocoder.mcpServers!.find(
-		s => s.name === 'test-server',
-	);
-	t.truthy(testServer);
-	t.true(testServer!.enabled); // Should default to true for wizard configurations
+	t.true(config.mcpServers.testServer?.enabled); // Should default to true for wizard configurations
+	t.is(mcpServers.testServer?.enabled, undefined); // The wizard state is not mutated
 });
 
-test('buildConfigObject: handles empty MCP servers', t => {
-	const providers: ProviderConfig[] = [
-		{
-			name: 'ollama',
-			baseUrl: 'http://localhost:11434',
-			models: ['llama2'],
+test('buildMcpConfigObject: handles empty MCP servers', t => {
+	t.deepEqual(buildMcpConfigObject({}), {mcpServers: {}});
+});
+
+test('buildMcpConfigObject: keeps each transport type', t => {
+	const mcpServers: Record<string, McpServerConfig> = {
+		stdioServer: {
+			name: 'stdioServer',
+			transport: 'stdio',
+			command: 'node',
+			args: ['server.js'],
 		},
-	];
+		wsServer: {
+			name: 'wsServer',
+			transport: 'websocket',
+			url: 'ws://localhost:3000/mcp',
+		},
+		httpServer: {
+			name: 'httpServer',
+			transport: 'http',
+			url: 'https://example.com/mcp',
+		},
+	};
 
-	const config = buildConfigObject(providers, {});
+	const servers = buildMcpConfigObject(mcpServers).mcpServers;
 
-	// When no MCP servers are provided, mcpServers should be undefined
-	t.is(config.nanocoder.mcpServers, undefined);
+	t.is(servers.stdioServer?.transport, 'stdio');
+	t.is(servers.wsServer?.transport, 'websocket');
+	t.is(servers.httpServer?.transport, 'http');
 });
 
-test('buildConfigObject: maintains providers configuration', t => {
+// ============================================================================
+// Tests for the wizard's provider output (agents.config.json)
+// ============================================================================
+
+test('buildProviderConfigObject: maintains providers configuration', t => {
 	const providers: ProviderConfig[] = [
 		{
 			name: 'openai',
@@ -168,13 +153,34 @@ test('buildConfigObject: maintains providers configuration', t => {
 		},
 	];
 
-	const config = buildConfigObject(providers, {});
+	const config = buildProviderConfigObject({providers});
 
 	t.is(config.nanocoder.providers.length, 2);
 	t.is(config.nanocoder.providers[0].name, 'openai');
 	t.is(config.nanocoder.providers[0].apiKey, 'sk-test-key');
 	t.is(config.nanocoder.providers[1].name, 'ollama');
 	t.is(config.nanocoder.providers[1].baseUrl, 'http://localhost:11434');
+});
+
+test('buildProviderConfigObject: maintains backward compatibility with provider fields', t => {
+	const providers: ProviderConfig[] = [
+		{
+			name: 'anthropic',
+			apiKey: 'sk-ant-test',
+			models: ['claude-3-sonnet'],
+			organizationId: 'org-123',
+			timeout: 45000,
+		},
+	];
+
+	const config = buildProviderConfigObject({providers});
+
+	const provider = config.nanocoder.providers[0];
+	t.is(provider.name, 'anthropic');
+	t.is(provider.apiKey, 'sk-ant-test');
+	t.deepEqual(provider.models, ['claude-3-sonnet']);
+	t.is(provider.organizationId, 'org-123');
+	t.is(provider.timeout, 45000);
 });
 
 // ============================================================================
@@ -203,66 +209,4 @@ test('validateConfig: works with both old and new MCP server formats', t => {
 	const result = validateConfig(providers, mcpServersNew);
 	t.true(result.valid);
 	t.is(result.errors.length, 0);
-});
-
-test('buildConfigObject: maintains backward compatibility with provider fields', t => {
-	const providers: ProviderConfig[] = [
-		{
-			name: 'anthropic',
-			apiKey: 'sk-ant-test',
-			models: ['claude-3-sonnet'],
-			organizationId: 'org-123',
-			timeout: 45000,
-		},
-	];
-
-	const config = buildConfigObject(providers, {});
-
-	const provider = config.nanocoder.providers[0];
-	t.is(provider.name, 'anthropic');
-	t.is(provider.apiKey, 'sk-ant-test');
-	t.deepEqual(provider.models, ['claude-3-sonnet']);
-	t.is(provider.organizationId, 'org-123');
-	t.is(provider.timeout, 45000);
-});
-
-test('buildConfigObject: correctly maps all transport types', t => {
-	const providers: ProviderConfig[] = [
-		{
-			name: 'ollama',
-			baseUrl: 'http://localhost:11434',
-			models: ['llama2'],
-		},
-	];
-
-	const mcpServers: Record<string, McpServerConfig> = {
-		stdioServer: {
-			name: 'stdioServer',
-			transport: 'stdio',
-			command: 'node',
-			args: ['server.js'],
-		},
-		wsServer: {
-			name: 'wsServer',
-			transport: 'websocket',
-			url: 'ws://localhost:3000/mcp',
-		},
-		httpServer: {
-			name: 'httpServer',
-			transport: 'http',
-			url: 'https://example.com/mcp',
-		},
-	};
-
-	const config = buildConfigObject(providers, mcpServers);
-
-	const servers = config.nanocoder.mcpServers!;
-
-	const stdio = servers.find(s => s.name === 'stdioServer');
-	const ws = servers.find(s => s.name === 'wsServer');
-	const http = servers.find(s => s.name === 'httpServer');
-
-	t.is(stdio?.transport, 'stdio');
-	t.is(ws?.transport, 'websocket');
-	t.is(http?.transport, 'http');
 });
