@@ -53,6 +53,40 @@ test('ensureCleanTree rejects untracked, staged and modified files', async t => 
 	}
 });
 
+test('ensureCleanTree sees untracked files that the config hides', async t => {
+	const dir = createTestRepo(t);
+	git(dir, 'config', 'status.showUntrackedFiles', 'no');
+	mkdirSync(join(dir, 'new'));
+	writeFileSync(join(dir, 'new', 'file.txt'), 'x');
+	await t.throwsAsync(ensureCleanTree(dir), {
+		message: /Git working tree is not clean/,
+	});
+});
+
+test('removeWorktree deletes the branch a failed worktree add left behind', async t => {
+	const dir = createTestRepo(t);
+	writeFileSync(join(dir, 'blocker'), 'not a directory');
+	git(dir, 'add', 'blocker');
+	git(dir, 'commit', '-qm', 'blocker');
+	const branch = 'nanocoder-swarm-4';
+	await t.throwsAsync(createWorktree(branch, 'blocker/worker', 'HEAD', dir));
+
+	await removeWorktree('blocker/worker', branch, dir);
+	t.is(git(dir, 'branch', '--list', branch), '');
+	await t.notThrowsAsync(removeWorktree('blocker/worker', branch, dir));
+});
+
+test('removeWorktree deletes the branch when the worktree is already gone', async t => {
+	const dir = createTestRepo(t);
+	const branch = 'nanocoder-swarm-5';
+	await createWorktree(branch, 'worker-5', 'HEAD', dir);
+	rmSync(join(dir, 'worker-5'), {recursive: true, force: true});
+
+	await removeWorktree('worker-5', branch, dir);
+	t.is(git(dir, 'branch', '--list', branch), '');
+	t.is(git(dir, 'worktree', 'list').trim().split('\n').length, 1);
+});
+
 test('createWorktree and removeWorktree manage a branch and a directory', async t => {
 	const dir = createTestRepo(t);
 	const branch = 'nanocoder-swarm-1';

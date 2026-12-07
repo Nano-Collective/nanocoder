@@ -1,17 +1,18 @@
 import {randomBytes} from 'node:crypto';
 import {copyFileSync, existsSync, realpathSync} from 'node:fs';
-import {mkdir, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, rmdir, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
 import path from 'node:path';
 import type {LLMClient} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
+import {decomposeGoal, describeRepository} from './decompose';
 import {
 	createWorktree,
 	ensureCleanTree,
 	ensureSwarmExcludes,
 	removeWorktree,
 	runGit,
-} from '@/utils/git-worktree';
-import {decomposeGoal, describeRepository} from './decompose';
+} from './git-worktree';
 import {applyPatches, collectPatch} from './patches';
 import type {TaskDefinition} from './tasks';
 import type {SwarmConfig, SwarmSnapshot, WorkerState} from './types';
@@ -32,6 +33,9 @@ export interface SwarmDependencies {
 	/** Asked only in `apply` mode, once every patch has passed verification. */
 	confirmApply: () => Promise<boolean>;
 	runWorker?: typeof runWorker;
+	createWorktree?: typeof createWorktree;
+	/** Where each run's worktrees go. Defaults to the system temp directory. */
+	worktreeRoot?: string;
 }
 
 interface Worktree {
@@ -104,6 +108,8 @@ export async function runSwarm(
 	const finished = new Set<string>();
 	let baseCommit = '';
 	let runDirectory: string | undefined;
+	let worktreeDirectory: string | undefined;
+	const addWorktree = dependencies.createWorktree ?? createWorktree;
 
 	const collect = async ({task, directory}: Worktree) => {
 		const patch = await collectPatch(
@@ -137,9 +143,13 @@ export async function runSwarm(
 
 		const runId = `${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
 		runDirectory = path.join('.nanocoder', 'swarm', runId);
-		await mkdir(path.resolve(cwd, runDirectory, 'worktrees'), {
-			recursive: true,
-		});
+		await mkdir(path.resolve(cwd, runDirectory), {recursive: true});
+		// Outside the repository, so a worker path such as `../../a.ts` cannot
+		// reach the user's files.
+		const worktreeRoot = realpathSync(dependencies.worktreeRoot ?? tmpdir());
+		worktreeDirectory = await mkdtemp(
+			path.join(worktreeRoot, `nanocoder-swarm-${runId}-`),
+		);
 		await writeFile(
 			path.resolve(cwd, runDirectory, 'plan.json'),
 			`${JSON.stringify({goal: config.prompt, baseCommit, tasks}, null, 2)}\n`,
@@ -162,15 +172,11 @@ export async function runSwarm(
 			const worktree = {
 				task,
 				branch: `nanocoder-swarm-${runId}-${task.id}`,
-				directory: path.join(runDirectory, 'worktrees', task.id),
+				directory: path.join(worktreeDirectory, task.id),
 			};
-			await createWorktree(
-				worktree.branch,
-				worktree.directory,
-				baseCommit,
-				cwd,
-			);
+			// Tracked first: a failed `worktree add` can still leave its branch.
 			worktrees.push(worktree);
+			await addWorktree(worktree.branch, worktree.directory, baseCommit, cwd);
 			for (const file of LOCAL_CONFIG_FILES) {
 				const source = path.resolve(cwd, file);
 				const target = path.resolve(cwd, worktree.directory, file);
@@ -198,8 +204,7 @@ export async function runSwarm(
 							'--json',
 							'--telemetry',
 							'--trust-directory',
-							'--restricted-scope',
-							task.fileScope.map(entry => entry || '.').join(','),
+							`--restricted-scope=${task.fileScope.map(entry => entry || '.').join(',')}`,
 							...workerOptions,
 							buildWorkerPrompt(task, config.prompt),
 						],
@@ -304,6 +309,9 @@ export async function runSwarm(
 					error: snapshot.error ? `${snapshot.error}\n${message}` : message,
 				});
 			}
+		}
+		if (worktreeDirectory) {
+			await rmdir(worktreeDirectory).catch(() => undefined);
 		}
 	}
 

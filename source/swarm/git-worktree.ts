@@ -22,9 +22,20 @@ export async function runGit(args: string[], cwd: string): Promise<string> {
 	}
 }
 
+/**
+ * Untracked files are listed one by one whatever `status.showUntrackedFiles`
+ * says, so a config that hides them cannot make a dirty tree look clean.
+ */
+export async function hasChanges(cwd: string): Promise<boolean> {
+	const status = await runGit(
+		['status', '--porcelain', '--untracked-files=all'],
+		cwd,
+	);
+	return status.trim().length > 0;
+}
+
 export async function ensureCleanTree(cwd: string): Promise<void> {
-	const status = await runGit(['status', '--porcelain'], cwd);
-	if (status.trim().length > 0) {
+	if (await hasChanges(cwd)) {
 		throw new Error(
 			'Git working tree is not clean. Please commit or stash your changes before running swarm.',
 		);
@@ -57,17 +68,42 @@ export async function createWorktree(
 	);
 }
 
+async function branchExists(branchName: string, cwd: string): Promise<boolean> {
+	try {
+		await runGit(
+			['rev-parse', '--verify', '--quiet', `refs/heads/${branchName}`],
+			cwd,
+		);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Removes whatever a possibly half-finished `createWorktree` left behind. The
+ * branch is deleted even when the worktree could not be removed.
+ */
 export async function removeWorktree(
 	targetPath: string,
 	branchName: string,
 	cwd: string,
 ): Promise<void> {
 	assertSwarmBranch(branchName);
-	await runGit(
-		['worktree', 'remove', '--force', resolve(cwd, targetPath)],
-		cwd,
-	);
-	await runGit(['branch', '-D', branchName], cwd);
+	const errors: string[] = [];
+	const resolvedPath = resolve(cwd, targetPath);
+	if (existsSync(resolvedPath)) {
+		await runGit(['worktree', 'remove', '--force', resolvedPath], cwd).catch(
+			(error: Error) => errors.push(error.message),
+		);
+	}
+	await runGit(['worktree', 'prune'], cwd).catch(() => undefined);
+	if (await branchExists(branchName, cwd)) {
+		await runGit(['branch', '-D', branchName], cwd).catch((error: Error) =>
+			errors.push(error.message),
+		);
+	}
+	if (errors.length > 0) throw new Error(errors.join('\n'));
 }
 
 /**

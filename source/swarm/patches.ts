@@ -1,7 +1,7 @@
 import {readFile, writeFile} from 'node:fs/promises';
 import path from 'node:path';
-import {runGit} from '@/utils/git-worktree';
 import {isPathInScope} from '@/utils/restricted-scope';
+import {hasChanges, runGit} from './git-worktree';
 import type {TaskDefinition} from './tasks';
 import type {SwarmPatch} from './types';
 
@@ -80,7 +80,7 @@ export async function applyPatches(
 	if ((await runGit(['rev-parse', 'HEAD'], cwd)).trim() !== baseCommit) {
 		throw new Error('HEAD moved while swarm was running.');
 	}
-	if ((await runGit(['status', '--porcelain'], cwd)).trim()) {
+	if (await hasChanges(cwd)) {
 		throw new Error('The working tree changed while swarm was running.');
 	}
 

@@ -23,7 +23,7 @@ nanocoder swarm "migrate the api and ui folders to the new logger" --workers 2 -
 ## How a run works
 
 1. The model receives the goal and the list of tracked files, and returns up to `--workers` tasks, each with the files or directories it may change. A plan with overlapping scopes is rejected and requested again, up to three times.
-2. Each task gets a worktree and a temporary branch, and a headless `nanocoder run` using the same provider and model. If `agents.config.json`, `.mcp.json` or `.env` exist in the repository root but are not tracked, they are copied into each worktree.
+2. Each task gets a worktree in the system temp directory, outside the repository, and a temporary branch, and a headless `nanocoder run` using the same provider and model. If `agents.config.json`, `.mcp.json` or `.env` exist in the repository root but are not tracked, they are copied into each worktree.
 3. When all workers finish, each worker's changes are checked against its scope. One violation fails the whole run.
 4. The patches are saved, then handled according to the swarm mode.
 
@@ -51,14 +51,14 @@ Applied changes are left uncommitted. They are applied only if the working tree 
 
 The file editing tools of a worker only accept paths inside its scope.
 
-In `review` and `apply` mode, calls that would normally ask for approval, such as shell commands and deleting files, are refused and the worker continues without them. Tools listed in `alwaysAllow` still run. Workers therefore cannot run your tests in these modes.
+In `review` and `apply` mode, calls that would normally ask for approval, such as shell commands and deleting files, are refused and the worker continues without them. Tools that need no approval still run: read-only tools, MCP tools their server marks read-only, and any tool listed in `alwaysAllow`, MCP tools included. Workers therefore cannot run your tests in these modes, but an MCP tool you auto-approved can reach whatever that server can.
 
-In `yolo` mode every tool runs, including shell commands. The scope check on the finished changes catches edits to tracked or new files inside the worktree. It cannot see changes made outside the worktree, to ignored files, or through external services. Worktrees are not a sandbox: use [OS sandboxing](../configuration/index.md#os-sandbox) if you need one.
+In `yolo` mode every tool runs, including shell commands. The scope check on the finished changes catches edits to tracked or new files inside the worktree. It cannot see changes made outside the worktree, to ignored files, or through external services. Keeping worktrees outside the repository stops a relative path such as `../../file` from landing in your files, but a shell command can still use an absolute path. Worktrees are not a sandbox: use [OS sandboxing](../configuration/index.md#os-sandbox) if you need one.
 
 ## Failures and cancelling
 
 If a worker fails, the time limit is reached, or you press **Ctrl+C**, the other workers are stopped and all swarm worktrees and temporary branches are removed. Swarm never resets or cleans your working tree, so edits you make while it runs are kept. Patches from workers that had already finished are saved.
 
-Each run keeps its plan, patches, worker logs and reports under `.nanocoder/swarm/<run-id>/`. The directory is added to `.git/info/exclude`, so it does not show up in `git status`. Delete old runs whenever you like.
+Each run keeps its plan, patches, worker logs and reports under `.nanocoder/swarm/<run-id>/` in the repository. The directory is added to `.git/info/exclude`, so it does not show up in `git status`. Delete old runs whenever you like.
 
-If the swarm process is killed with `SIGKILL`, cleanup cannot run. Use `git worktree list`, then `git worktree remove --force <path>` and `git branch -D <branch>` for the `nanocoder-swarm-` entries.
+If the swarm process is killed with `SIGKILL`, cleanup cannot run. Use `git worktree list`, then `git worktree remove --force <path>` and `git branch -D <branch>` for the `nanocoder-swarm-` entries. If the temp directory was already cleared, `git worktree prune` drops the stale entries.

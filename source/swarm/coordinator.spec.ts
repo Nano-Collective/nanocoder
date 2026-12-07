@@ -3,6 +3,7 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
@@ -14,6 +15,7 @@ import test, {type ExecutionContext} from 'ava';
 import type {LLMClient, Message} from '@/types/core';
 import {ensureNanocoderGitignore} from '@/utils/fs/ensure-nanocoder-gitignore';
 import {runSwarm, type SwarmDependencies} from './coordinator';
+import {createWorktree} from './git-worktree';
 import {formatSwarmSummary} from './summary';
 import type {SwarmConfig, SwarmSnapshot} from './types';
 
@@ -440,10 +442,60 @@ test('workers get scoped arguments, the goal and ignored local config', async t 
 	t.true(calls.every(call => call.hasConfig));
 	const args = calls[0]?.args ?? [];
 	t.is(args[args.indexOf('--mode') + 1], 'auto-accept');
-	t.is(args[args.indexOf('--restricted-scope') + 1], 'src/a');
+	t.true(args.includes('--restricted-scope=src/a'));
 	t.is(args[args.indexOf('--provider') + 1], 'Local');
 	t.regex(args.at(-1) ?? '', /Overall goal: update both modules/);
 	t.is(result.workers[0]?.turns, 1);
+});
+
+test('worktrees live outside the repository and are removed afterwards', async t => {
+	const dir = createRepo(t);
+	const root = realpathSync(mkdtempSync(join(tmpdir(), 'nanocoder-swarm-root-')));
+	t.teardown(() => rmSync(root, {recursive: true, force: true}));
+	const seen: string[] = [];
+	const result = await runSwarm(
+		config(),
+		dependencies(dir, editBoth, {
+			worktreeRoot: root,
+			runWorker: async options => {
+				seen.push(options.cwd);
+				write(options.cwd, '../../escape.txt', 'x');
+				return {tokens: 1};
+			},
+		}),
+	);
+
+	t.is(result.status, 'complete', result.error);
+	t.is(seen.length, 2);
+	for (const worktree of seen) {
+		t.true(worktree.startsWith(`${root}/`));
+		t.false(worktree.startsWith(dir));
+	}
+	t.false(existsSync(join(dir, 'escape.txt')));
+	t.is(git(dir, 'status', '--porcelain', '--untracked-files=all'), '');
+	t.deepEqual(readdirSync(root), ['escape.txt']);
+	assertNoLeftovers(t, dir);
+});
+
+test('a worktree that fails halfway is cleaned up with the others', async t => {
+	const dir = createRepo(t);
+	let calls = 0;
+	const result = await runSwarm(
+		config(),
+		dependencies(dir, editBoth, {
+			createWorktree: async (branch, target, base, cwd) => {
+				calls++;
+				if (calls === 1) return createWorktree(branch, target, base, cwd);
+				git(cwd, 'branch', branch, base);
+				throw new Error('disk full');
+			},
+		}),
+	);
+
+	t.is(result.status, 'failed');
+	t.regex(result.error ?? '', /disk full/);
+	t.is(calls, 2);
+	assertNoLeftovers(t, dir);
 });
 
 test('a second run keeps the patches of the first', async t => {

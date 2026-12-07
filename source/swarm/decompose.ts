@@ -1,7 +1,7 @@
 import path from 'node:path';
 import type {LLMClient, Message} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
-import {runGit} from '@/utils/git-worktree';
+import {runGit} from './git-worktree';
 import {
 	parseTaskPlan,
 	type TaskDefinition,
