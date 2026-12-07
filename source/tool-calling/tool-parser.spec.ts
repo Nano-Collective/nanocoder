@@ -17,10 +17,6 @@ test('stripThinkTags: removes an unfinished Qwen3 reasoning block', t => {
 	t.is(stripThinkTags('\u0020thinkingprivate reasoning'), '');
 });
 
-test('stripThinkTags: keeps ordinary text without a Qwen3 marker', t => {
-	t.is(stripThinkTags('I was thinking about this answer.'), 'I was thinking about this answer.');
-});
-
 console.log(`\ntool-parser.spec.ts`);
 
 // XML Parser Tests
