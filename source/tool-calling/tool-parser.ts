@@ -12,11 +12,17 @@ import {ensureString} from '@/utils/type-helpers';
 export function stripThinkTags(content: string): string {
 	return (
 		content
-			// Strip complete  blocks
+			// Strip complete <think> blocks
 			.replace(/<think>[\s\S]*?<\/think>/gi, '')
+			// Strip complete Qwen3 fullwidth thinking blocks
+			.replace(/<｜begin▁of▁thinking｜>[\s\S]*?<｜end▁of▁thinking｜>/gi, '')
+			// Strip Qwen3 template-emitted leading thinking prefix before <｜end▁of▁thinking｜>
+			.replace(/^\s*thinking[\s\S]*?<｜end▁of▁thinking｜>/gi, '')
 			// Strip orphaned/incomplete think tags
 			.replace(/<think>[\s\S]*$/gi, '')
+			.replace(/<｜begin▁of▁thinking｜>[\s\S]*$/gi, '')
 			.replace(/<\/think>/gi, '')
+			.replace(/<｜end▁of▁thinking｜>/gi, '')
 	);
 }
 
