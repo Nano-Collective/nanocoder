@@ -247,6 +247,20 @@ function compressToolResult(msg: Message, mode: CompressionMode): Message {
 	const toolName = msg.name;
 	const content = msg.content || '';
 
+	// A framed tool result is the one thing a later approval decision reads.
+	// Compressing its body to a generic tool summary would delete the frame and
+	// silently clear the mark, so keep the frame and drop the body instead.
+	const framed = content.match(
+		/^(<external_content\b[^>]*>)\n?([\s\S]*?)\n?<\/external_content>$/,
+	);
+	if (framed) {
+		const bodyLength = framed[2]?.length ?? 0;
+		return {
+			...msg,
+			content: `${framed[1]}\n[external content omitted during compaction: ${bodyLength} characters]\n</external_content>`,
+		};
+	}
+
 	// Extract error status
 	const hasError = checkForError(content);
 
