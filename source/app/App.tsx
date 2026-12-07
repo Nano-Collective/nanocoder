@@ -1,3 +1,4 @@
+import {basename} from 'node:path';
 import {Box, Text, useApp, useInput} from 'ink';
 import Spinner from 'ink-spinner';
 import React, {useMemo} from 'react';
@@ -60,6 +61,10 @@ import {CheckpointManager} from '@/services/checkpoint-manager';
 import {setNotificationsConfig} from '@/services/notifications';
 import {getProjectRoot} from '@/services/session-cwd';
 import {getAllSubagentProgress} from '@/services/subagent-events';
+import {
+	createTerminalTitleController,
+	type TerminalTitleState,
+} from '@/terminal/terminal-title';
 import type {ThemePreset, TitleShape} from '@/types/ui';
 import {generateKey} from '@/utils/key-generator';
 import {createPinoLogger} from '@/utils/logging/pino-logger';
@@ -601,6 +606,42 @@ export default function App({
 		currentSessionId: appState.currentSessionId,
 		setCurrentSessionId: appState.setCurrentSessionId,
 	});
+
+	const terminalTitleController = useMemo(
+		() =>
+			createTerminalTitleController({
+				enabled: !nonInteractiveMode,
+			}),
+		[nonInteractiveMode],
+	);
+
+	React.useEffect(() => {
+		terminalTitleController.push();
+		getShutdownManager().register({
+			name: 'terminal-title',
+			handler: () => {
+				terminalTitleController.restore();
+			},
+		});
+		return () => {
+			terminalTitleController.restore();
+		};
+	}, [terminalTitleController]);
+
+	const terminalTitleState: TerminalTitleState =
+		pendingToolConfirmation !== null || appState.isToolConfirmationMode
+			? 'needs approval'
+			: appState.isQuestionMode
+				? 'waiting for answer'
+				: appState.isToolExecuting
+					? 'working'
+					: 'idle';
+	const terminalTitleLabel =
+		appState.sessionName?.trim() || basename(process.cwd());
+
+	React.useEffect(() => {
+		terminalTitleController.update(terminalTitleLabel, terminalTitleState);
+	}, [terminalTitleController, terminalTitleLabel, terminalTitleState]);
 
 	const {setSessionName} = appState;
 	const handleRenameSession = React.useCallback(
