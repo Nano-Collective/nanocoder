@@ -200,10 +200,15 @@ const readPageResponse = async (response: Response): Promise<Buffer> => {
 	return Buffer.concat(chunks);
 };
 
+interface FetchedResponse {
+	body: Buffer;
+	contentType: string | null;
+}
+
 const fetchPageResponse = async (
 	url: string,
 	abortSignal?: AbortSignal,
-): Promise<Buffer> => {
+): Promise<FetchedResponse> => {
 	for (let attempt = 0; attempt < MAX_FETCH_ATTEMPTS; attempt++) {
 		let response: Response;
 		try {
@@ -251,9 +256,69 @@ const fetchPageResponse = async (
 			continue;
 		}
 
-		return await readPageResponse(response);
+		return {
+			body: await readPageResponse(response),
+			contentType: response.headers.get('content-type'),
+		};
 	}
 	throw new Error('Failed to fetch URL');
+};
+
+const parseContentType = (
+	header: string | null,
+): {mediaType: string; charset?: string} => {
+	if (!header) return {mediaType: ''};
+	const [rawType, ...params] = header.split(';');
+	const mediaType = (rawType ?? '').trim().toLowerCase();
+	let charset: string | undefined;
+	for (const param of params) {
+		const eqIndex = param.indexOf('=');
+		if (eqIndex === -1) continue;
+		const key = param.slice(0, eqIndex).trim().toLowerCase();
+		if (key === 'charset') {
+			const value = param
+				.slice(eqIndex + 1)
+				.trim()
+				.replace(/^["']|["']$/g, '');
+			if (value) charset = value;
+			break;
+		}
+	}
+	return {mediaType, charset};
+};
+
+const decodeBody = (body: Buffer, charset?: string): string => {
+	if (charset) {
+		try {
+			return new TextDecoder(charset).decode(body);
+		} catch {
+			// Fall back to UTF-8 if the declared charset is unsupported.
+		}
+	}
+	return new TextDecoder('utf-8').decode(body);
+};
+
+const HTML_MEDIA_TYPES = new Set(['text/html', 'application/xhtml+xml']);
+
+const isPdfResponse = (
+	url: string,
+	mediaType: string,
+	body: Buffer,
+): boolean => {
+	if (mediaType === 'application/pdf') return true;
+	if (new URL(url).pathname.toLowerCase().endsWith('.pdf')) return true;
+	if (!mediaType || mediaType === 'application/octet-stream') {
+		return body.subarray(0, 5).toString('ascii') === '%PDF-';
+	}
+	return false;
+};
+
+const isHtmlResponse = (mediaType: string, text: string): boolean => {
+	if (HTML_MEDIA_TYPES.has(mediaType)) return true;
+	if (!mediaType || mediaType === 'application/octet-stream') {
+		return text.trimStart().startsWith('<');
+	}
+	return false;
 };
 
 /**
@@ -385,24 +450,35 @@ const executeFetchUrl = async (
 			return windowContent(cached, args);
 		}
 
-		// get-md's URL fetcher does not accept AbortSignal; fetch the bounded
-		// response here so cancelling the turn also closes its network request.
-		const {convertToMarkdown} = await import('@nanocollective/get-md');
 		// The redirect chain was validated hop by hop above. Keep redirects off
 		// for the conversion fetch as well, so a changed response cannot escape
 		// validation between the probe and conversion requests. The conversion
 		// runs guarded to protect `globalThis.process` from happy-dom overwrites.
-		const body = await fetchPageResponse(safeUrl, abortSignal);
-		const result = await withPreservedProcess(() =>
-			new URL(safeUrl).pathname.toLowerCase().endsWith('.pdf')
-				? convertToMarkdown(body, {baseUrl: safeUrl})
-				: convertToMarkdown(new TextDecoder().decode(body), {
+		const {body, contentType} = await fetchPageResponse(safeUrl, abortSignal);
+		const {mediaType, charset} = parseContentType(contentType);
+		let content: string;
+
+		if (isPdfResponse(safeUrl, mediaType, body)) {
+			const {convertToMarkdown} = await import('@nanocollective/get-md');
+			const result = await withPreservedProcess(() =>
+				convertToMarkdown(body, {baseUrl: safeUrl}),
+			);
+			content = result.markdown;
+		} else {
+			const text = decodeBody(body, charset);
+			if (isHtmlResponse(mediaType, text)) {
+				const {convertToMarkdown} = await import('@nanocollective/get-md');
+				const result = await withPreservedProcess(() =>
+					convertToMarkdown(text, {
 						inputType: 'html',
 						baseUrl: safeUrl,
 					}),
-		);
-
-		const content = result.markdown;
+				);
+				content = result.markdown;
+			} else {
+				content = text;
+			}
+		}
 
 		if (!content || content.length === 0) {
 			throw new Error('No content returned from URL');

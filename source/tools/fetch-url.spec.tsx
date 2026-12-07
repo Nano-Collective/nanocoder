@@ -1336,3 +1336,103 @@ test.serial('the cache belongs to the address the redirects reached', async t =>
 		globalThis.fetch = originalFetch;
 	}
 });
+
+test.serial(
+	'handler preserves plain text, source files, and JSON without HTML conversion',
+	async t => {
+		if (!fetchUrlTool) {
+			t.pass('Skipping test - fetch-url module not available');
+			return;
+		}
+
+		const originalFetch = globalThis.fetch;
+		const sourceCode =
+			'export async function load(): Promise<Config> {\n  return a * b_c;\n}';
+		const jsonBody = '{"name": "my_pkg", "html": "<b>x</b>"}';
+		const latin1Bytes = Uint8Array.from([0x63, 0x61, 0x66, 0xe9]); // "café" in ISO-8859-1
+
+		globalThis.fetch = async (input, init) => {
+			if ((init?.method as string | undefined) === 'HEAD') {
+				return new Response(null, {status: 200});
+			}
+			const url = String(input);
+			if (url.endsWith('/source.ts')) {
+				return new Response(sourceCode, {
+					status: 200,
+					headers: {'content-type': 'text/plain; charset=utf-8'},
+				});
+			}
+			if (url.endsWith('/package.json')) {
+				return new Response(jsonBody, {
+					status: 200,
+					headers: {'content-type': 'application/json; charset=utf-8'},
+				});
+			}
+			if (url.endsWith('/latin1.txt')) {
+				return new Response(latin1Bytes, {
+					status: 200,
+					headers: {'content-type': 'text/plain; charset="iso-8859-1"'},
+				});
+			}
+			return new Response('<html><body><h1>Hello</h1></body></html>', {
+				status: 200,
+				headers: {'content-type': 'text/html; charset=utf-8'},
+			});
+		};
+
+		try {
+			const tsResult = await callFetchUrl({
+				url: 'https://raw.example.test/source.ts',
+			});
+			t.is(tsResult, sourceCode);
+
+			const jsonResult = await callFetchUrl({
+				url: 'https://api.example.test/package.json',
+			});
+			t.is(jsonResult, jsonBody);
+
+			const latin1Result = await callFetchUrl({
+				url: 'https://raw.example.test/latin1.txt',
+			});
+			t.is(latin1Result, 'café');
+
+			const htmlResult = await callFetchUrl({
+				url: 'https://web.example.test/page',
+			});
+			t.regex(htmlResult, /Hello/);
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	},
+);
+
+test.serial(
+	'handler routes application/pdf without .pdf extension through PDF converter instead of returning UTF-8 gibberish',
+	async t => {
+		if (!fetchUrlTool) {
+			t.pass('Skipping test - fetch-url module not available');
+			return;
+		}
+
+		const originalFetch = globalThis.fetch;
+		globalThis.fetch = async (_input, init) => {
+			if ((init?.method as string | undefined) === 'HEAD') {
+				return new Response(null, {status: 200});
+			}
+			return new Response(Buffer.from('%PDF-1.4\x00\xff'), {
+				status: 200,
+				headers: {'content-type': 'application/pdf'},
+			});
+		};
+
+		try {
+			const err = await t.throwsAsync(async () => {
+				await callFetchUrl({url: 'https://arxiv.example.test/pdf/2401.00001'});
+			});
+			t.truthy(err);
+			t.notRegex(err?.message ?? '', /No content returned/);
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	},
+);
