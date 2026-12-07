@@ -60,7 +60,7 @@ import {
 import {type FolderTools, loadFolderTools} from '@/acp/acp-folder-tools';
 import {AcpSession} from '@/acp/acp-session';
 import {resolveTruncationPoint} from '@/acp/acp-timeline';
-import type {AcpInitContext} from '@/acp/acp-types';
+import type {AcpInitContext, AcpPendingStart} from '@/acp/acp-types';
 import {appendToolDefinitionsToPrompt} from '@/ai-sdk-client/tools/system-prompt-assembler';
 import {artifactManager} from '@/artifacts/artifact-manager';
 import {isInternalWalkthroughMessage} from '@/artifacts/walkthrough-lifecycle';
@@ -151,7 +151,10 @@ export class AcpAgent implements Agent {
 	private pendingTitleGeneration: Promise<void> = Promise.resolve();
 
 	private sessions = new Map<string, AcpSession>();
-	private initContext: AcpInitContext;
+	/** Unset only while `pendingStart` is: nothing reads it before the start. */
+	private initContext!: AcpInitContext;
+	private pendingStart?: AcpPendingStart;
+	private starting?: Promise<void>;
 	private conn: AgentSideConnection;
 	private appVersion: string;
 	private clientCapabilities?: ClientCapabilities;
@@ -172,11 +175,12 @@ export class AcpAgent implements Agent {
 	private sessionFolders = new Map<string, FolderTools>();
 
 	constructor(
-		initContext: AcpInitContext,
+		initContext: AcpInitContext | AcpPendingStart,
 		conn: AgentSideConnection,
 		appVersion = '0.0.0',
 	) {
-		this.initContext = initContext;
+		if ('start' in initContext) this.pendingStart = initContext;
+		else this.initContext = initContext;
 		this.conn = conn;
 		this.appVersion = appVersion;
 	}
@@ -200,7 +204,10 @@ export class AcpAgent implements Agent {
 				version: this.appVersion,
 			},
 			authMethods: [],
-			_meta: {'nanocoder/retention': sessionManager.getRetention()},
+			// Read from the folder's config, so not reported until it is trusted.
+			_meta: this.pendingStart
+				? {}
+				: {'nanocoder/retention': sessionManager.getRetention()},
 		};
 	}
 
@@ -208,7 +215,7 @@ export class AcpAgent implements Agent {
 	// so the config it reads (getAppConfig and the loaders behind it) is its own
 	// folder's, not the folder the agent was started in.
 	async newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
-		this.assertDirectoryTrusted(params.cwd);
+		await this.assertDirectoryTrusted(params.cwd);
 		const context = createSessionContext(params.cwd);
 		this.initializeWorkingDirectories(context);
 		return runInSessionContext(context, () =>
@@ -266,7 +273,7 @@ export class AcpAgent implements Agent {
 		const existing = this.sessions.get(params.sessionId);
 		const context = existing?.context ?? createSessionContext(params.cwd);
 		if (!existing) {
-			this.assertDirectoryTrusted(params.cwd);
+			await this.assertDirectoryTrusted(params.cwd);
 			this.initializeWorkingDirectories(context);
 		}
 		return runInSessionContext(context, () =>
@@ -290,7 +297,7 @@ export class AcpAgent implements Agent {
 				// Same error as resumeSession so clients can tell a missing session apart.
 				throw new Error(`Session not found on disk: ${params.sessionId}`);
 			}
-			this.assertDirectoryTrusted(params.cwd);
+			await this.assertDirectoryTrusted(params.cwd);
 			session = this.registerSession(
 				params.sessionId,
 				params.cwd,
@@ -994,7 +1001,7 @@ export class AcpAgent implements Agent {
 	async listSessions(
 		params: ListSessionsRequest,
 	): Promise<ListSessionsResponse> {
-		await sessionManager.initialize();
+		await this.openSessionStore();
 		const sessions = await sessionManager.listSessions(
 			params.cwd ? {workingDirectory: params.cwd} : undefined,
 		);
@@ -1013,7 +1020,7 @@ export class AcpAgent implements Agent {
 	async deleteSession(
 		params: DeleteSessionRequest,
 	): Promise<DeleteSessionResponse> {
-		await sessionManager.initialize();
+		await this.openSessionStore();
 		// The turn's own save to disk lands before the delete below, not after.
 		const evicted = await this.evictSession(params.sessionId, async session => {
 			await session.timeline.clear();
@@ -1043,7 +1050,7 @@ export class AcpAgent implements Agent {
 	async resumeSession(
 		params: ResumeSessionRequest,
 	): Promise<ResumeSessionResponse> {
-		await sessionManager.initialize();
+		await this.openSessionStore();
 		const saved = await sessionManager.loadSession(params.sessionId);
 		// A session is written to disk once it has something to keep, so one
 		// resumed straight after session/new exists only in memory.
@@ -1053,7 +1060,7 @@ export class AcpAgent implements Agent {
 			throw new Error(`Session not found on disk: ${params.sessionId}`);
 		}
 		// Refused before anything is retired: a live copy keeps running.
-		this.assertDirectoryTrusted(workingDirectory);
+		await this.assertDirectoryTrusted(workingDirectory);
 		const context = createSessionContext(workingDirectory);
 		this.initializeWorkingDirectories(context);
 		return runInSessionContext(context, () =>
@@ -1154,7 +1161,7 @@ export class AcpAgent implements Agent {
 				);
 			}
 
-			await sessionManager.initialize();
+			await this.openSessionStore();
 			const updated = await sessionManager.renameSession(sessionId, title);
 			if (!updated) {
 				throw new Error(`Session not found on disk: ${sessionId}`);
@@ -1172,7 +1179,7 @@ export class AcpAgent implements Agent {
 				);
 			}
 
-			await sessionManager.initialize();
+			await this.openSessionStore();
 			if (!(await sessionManager.setPinned(sessionId, pinned))) {
 				throw new Error(`Session not found on disk: ${sessionId}`);
 			}
@@ -1333,6 +1340,8 @@ export class AcpAgent implements Agent {
 	async unstable_listProviders(
 		_params: ListProvidersRequest,
 	): Promise<ListProvidersResponse> {
+		// The provider list comes from the folder's config, so it waits for trust too.
+		await this.startOnceTrusted();
 		const config = getAppConfig();
 		const providers = (config.providers ?? []).map(p => ({
 			id: p.name,
@@ -1382,12 +1391,42 @@ export class AcpAgent implements Agent {
 	 * its project plugins load from there. The server checked only the folder
 	 * it was started in, so any other folder must be trusted on its own.
 	 */
-	private assertDirectoryTrusted(cwd: string): void {
+	private async assertDirectoryTrusted(cwd: string): Promise<void> {
+		await this.startOnceTrusted();
 		const {launchDirectory} = this.initContext;
 		if (launchDirectory === undefined) return;
 		const resolved = path.resolve(cwd);
 		if (resolved === path.resolve(launchDirectory)) return;
 		this.requireDirectoryTrust(resolved);
+	}
+
+	/**
+	 * With `--wait-for-trust` the server starts without loading its folder.
+	 * Every request that would read that folder's config - opening a session or
+	 * the saved-session store - gets the trust-required error until the folder
+	 * is trusted, then the first one loads it. A failed load is tried again.
+	 */
+	private async startOnceTrusted(): Promise<void> {
+		const pending = this.pendingStart;
+		if (!pending) return;
+		this.requireDirectoryTrust(pending.launchDirectory);
+		this.starting ??= pending.start().then(
+			context => {
+				this.initContext = context;
+				this.pendingStart = undefined;
+			},
+			error => {
+				this.starting = undefined;
+				throw error;
+			},
+		);
+		await this.starting;
+	}
+
+	/** Opens the saved-session store, whose settings come from the folder's config. */
+	private async openSessionStore(): Promise<void> {
+		await this.startOnceTrusted();
+		await sessionManager.initialize();
 	}
 
 	private requireDirectoryTrust(cwd: string, bypass = false) {

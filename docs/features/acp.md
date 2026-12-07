@@ -199,6 +199,16 @@ A client that stays connected can do the same without starting a CLI process, wi
 
 A session's `cwd` is checked too. `session/new`, `session/load` and `session/resume` for a folder other than the one `nanocoder --acp` started in fail unless that folder is trusted on its own. The error has code `-32003` and `data["nanocoder/trustRequired"]` = `{cwd, status}` (status as in `trust --status`), so a client can run the two commands above in that folder and retry.
 
+### Waiting for trust
+
+By default `nanocoder --acp` exits with code `3` when the folder it starts in is not trusted, so a client has to start it once just to find that out. With `--wait-for-trust` it stays running instead, so a client that stays connected can use the requests above and then open a session without restarting it.
+
+- Until the folder is trusted, nothing it defines is loaded: no `.env`, `agents.config.json`, hooks, plugins, MCP servers or LSP servers. `initialize` and the `_nanocoder/trust/*` requests answer as usual, and `initialize` leaves out `nanocoder/retention`.
+- Requests that would read the folder's config fail with the `-32003` error above. They are opening a session, listing, resuming or deleting saved sessions, and `_nanocoder/renameSession` and `_nanocoder/pinSession`. The error's `cwd` is the folder `nanocoder --acp` started in, whatever folder the request named.
+- The first such request after the folder is trusted, by `_nanocoder/trust/grant` or by `nanocoder trust --grant` in another terminal, loads the folder's config and then runs. If loading fails, the error is returned and the next request tries again.
+
+Without the flag nothing changes, and `--wait-for-trust` is refused without `--acp`. Keep it off for clients that rely on exit code `3`, such as the VS Code extension.
+
 ## Troubleshooting
 
 **Nanocoder doesn't appear / the thread fails to start**
