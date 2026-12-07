@@ -113,13 +113,16 @@ export const exportCommand: Command = {
 		{provider, model, tokens},
 	) => {
 		const jsonFlag = args[0] === '--json';
-		const userProvided = jsonFlag ? Boolean(args[1]) : Boolean(args[0]);
-		const jsonRequested = jsonFlag || isJsonExport(args[0] || '');
-		const requestedFilename = jsonRequested
-			? jsonFlag
-				? args[1] || generateJsonExportFilename(messages)
-				: args[0]
-			: args[0] || generateExportFilename(messages);
+		// Everything after the flag is the file name. Unquoted names with spaces
+		// arrive as several arguments, so join them back into one path.
+		const requestedPath = (jsonFlag ? args.slice(1) : args).join(' ').trim();
+		const userProvided = Boolean(requestedPath);
+		const jsonRequested = jsonFlag || isJsonExport(requestedPath);
+		const requestedFilename = userProvided
+			? requestedPath
+			: jsonFlag
+				? generateJsonExportFilename(messages)
+				: generateExportFilename(messages);
 
 		// Resolve against the session cwd (which honours bash `cd`) and enforce
 		// containment within the project root (which does not shrink as `cd`

@@ -550,3 +550,35 @@ test('exportCommand renders a subdirectory export relative to the project root',
 	t.false(output.includes(`Chat exported to chat${path.sep}`));
 	t.false(output.includes('Chat exported to chat.md'));
 });
+
+test('exportCommand joins an unquoted file name with spaces back into one path', async t => {
+	fs.writeFile = originalWriteFile;
+	const filename = `my export notes ${process.pid}.md`;
+	const filepath = path.join(process.cwd(), filename);
+	t.teardown(() => fs.rm(filepath, {force: true}));
+
+	await exportCommand.handler(filename.split(' '), testMessages, testMetadata);
+
+	t.true((await fs.stat(filepath)).isFile());
+	t.false(
+		await fs
+			.stat(path.join(process.cwd(), 'my'))
+			.then(() => true)
+			.catch(() => false),
+	);
+});
+
+test('exportCommand accepts a file name with spaces after --json', async t => {
+	fs.writeFile = originalWriteFile;
+	const filename = `my json export ${process.pid}.json`;
+	const filepath = path.join(process.cwd(), filename);
+	t.teardown(() => fs.rm(filepath, {force: true}));
+
+	await exportCommand.handler(['--json', 'my', 'json', 'export', `${process.pid}.json`], testMessages, testMetadata);
+
+	t.true((await fs.stat(filepath)).isFile());
+	t.deepEqual(
+		JSON.parse(await fs.readFile(filepath, 'utf8')).messages,
+		JSON.parse(JSON.stringify(testMessages)),
+	);
+});

@@ -130,6 +130,52 @@ test('parseInput - preserves argument case and special characters', t => {
 	t.true(result.isCommand);
 	t.is(result.isBashCommand, undefined);
 	t.is(result.command, 'echo');
-	t.deepEqual(result.args, ['"Hello', 'World"', '--flag=value']);
+	t.deepEqual(result.args, ['Hello World', '--flag=value']);
 	t.is(result.fullCommand, 'echo "Hello World" --flag=value');
+});
+test('parseInput - keeps double-quoted arguments together and drops the quotes', t => {
+	const result = parseInput('/export "my notes.md"');
+
+	t.true(result.isCommand);
+	t.is(result.command, 'export');
+	t.deepEqual(result.args, ['my notes.md']);
+	t.is(result.fullCommand, 'export "my notes.md"');
+});
+
+test('parseInput - keeps single-quoted arguments together', t => {
+	const result = parseInput("/export --json 'Work Notes/chat.json'");
+
+	t.deepEqual(result.args, ['--json', 'Work Notes/chat.json']);
+});
+
+test('parseInput - treats a backslash-escaped space as part of the argument', t => {
+	const result = parseInput('/export ~/Documents/Work\\ Notes/chat.md');
+
+	t.deepEqual(result.args, ['~/Documents/Work Notes/chat.md']);
+});
+
+test('parseInput - still splits unquoted arguments on whitespace', t => {
+	const result = parseInput('/export my notes.md');
+
+	t.deepEqual(result.args, ['my', 'notes.md']);
+});
+
+test('parseInput - keeps quotes that appear inside a word', t => {
+	const result = parseInput("/model it's");
+
+	t.deepEqual(result.args, ['its']);
+	const quoted = parseInput('/echo "say \\"hi\\""');
+	t.deepEqual(quoted.args, ['say "hi"']);
+});
+
+test('parseInput - keeps the rest of the input as one argument when a quote is unterminated', t => {
+	const result = parseInput('/export "my notes.md');
+
+	t.deepEqual(result.args, ['my notes.md']);
+});
+
+test('parseInput - handles an empty quoted argument', t => {
+	const result = parseInput('/export ""');
+
+	t.deepEqual(result.args, ['']);
 });
