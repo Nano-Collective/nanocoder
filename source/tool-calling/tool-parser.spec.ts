@@ -1,5 +1,25 @@
 import test from 'ava';
-import {parseToolCalls} from './tool-parser';
+import {parseToolCalls, stripThinkTags} from './tool-parser';
+
+
+test('stripThinkTags: removes Qwen3 reasoning before its end-of-thinking token', t => {
+	t.is(
+		stripThinkTags('\u0020thinkingr<｜end▁of▁thinking｜>answer'),
+		' answer',
+	);
+	t.is(
+		stripThinkTags('prefix\n thinkingprivate reasoning<｜end▁of▁thinking｜>visible answer'),
+		'prefix\n visible answer',
+	);
+});
+
+test('stripThinkTags: removes an unfinished Qwen3 reasoning block', t => {
+	t.is(stripThinkTags('\u0020thinkingprivate reasoning'), ' ');
+});
+
+test('stripThinkTags: keeps ordinary text without a Qwen3 marker', t => {
+	t.is(stripThinkTags('I was thinking about this answer.'), 'I was thinking about this answer.');
+});
 
 console.log(`\ntool-parser.spec.ts`);
 
