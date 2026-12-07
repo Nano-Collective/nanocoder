@@ -101,9 +101,33 @@ test('detectFromPath: detects homebrew from Cellar path (macOS ARM)', t => {
 	t.is(detectFromPath(path), 'homebrew');
 });
 
-test('detectFromPath: detects homebrew from generic homebrew path', t => {
+test('detectFromPath: detects npm from the global prefix of a Homebrew Node', t => {
 	const path = '/opt/homebrew/lib/node_modules/@nanocollective/nanocoder/dist';
-	t.is(detectFromPath(path), 'homebrew');
+	t.is(detectFromPath(path), 'npm');
+});
+
+test('detectFromPath: detects npm from the global prefix of a Linuxbrew Node', t => {
+	const path =
+		'/home/linuxbrew/.linuxbrew/lib/node_modules/@nanocollective/nanocoder/dist';
+	t.is(detectFromPath(path), 'npm');
+});
+
+test('detectFromPath: detects pnpm from a pnpm 10 global install', t => {
+	const path =
+		'/Users/user/Library/pnpm/global/5/.pnpm/@nanocollective+nanocoder@1.0.0/node_modules/@nanocollective/nanocoder/dist';
+	t.is(detectFromPath(path), 'pnpm');
+});
+
+test('detectFromPath: detects pnpm from a pnpm 11 global install', t => {
+	const path =
+		'/home/user/.local/share/pnpm/store/v11/links/@nanocollective/nanocoder/1.0.0/abc123/node_modules/@nanocollective/nanocoder/dist';
+	t.is(detectFromPath(path), 'pnpm');
+});
+
+test('detectFromPath: detects bun from a bun global install', t => {
+	const path =
+		'/home/user/.bun/install/global/node_modules/@nanocollective/nanocoder/dist';
+	t.is(detectFromPath(path), 'bun');
 });
 
 test('detectFromPath: detects homebrew from Linux homebrew path', t => {

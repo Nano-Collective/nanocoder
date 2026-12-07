@@ -3,7 +3,13 @@ import {dirname, join, sep} from 'path';
 import {fileURLToPath} from 'url';
 import {notifyWarning} from '../utils/message-queue-core';
 
-export type InstallationMethod = 'npm' | 'homebrew' | 'nix' | 'unknown';
+export type InstallationMethod =
+	| 'npm'
+	| 'pnpm'
+	| 'bun'
+	| 'homebrew'
+	| 'nix'
+	| 'unknown';
 
 // Define a safe process wrapper to avoid using `any` while keeping compatibility
 type MaybeProcess = {
@@ -27,17 +33,24 @@ export function detectFromPath(modulePath: string): InstallationMethod | null {
 		return 'nix';
 	}
 
-	// Strategy 2: Check for Homebrew installation via path
-	// Homebrew puts packages under Cellar directory in standard locations
-	// Common paths: /opt/homebrew, /usr/local, /home/linuxbrew/.linuxbrew
-	if (
-		modulePath.includes(`${sep}Cellar${sep}`) ||
-		modulePath.includes(`${sep}homebrew${sep}`)
-	) {
+	// Strategy 2: Check for a Homebrew formula install. Only the formula's own
+	// Cellar directory counts: `npm i -g` with a Homebrew-installed Node also
+	// lands under the Homebrew prefix (e.g. /opt/homebrew/lib/node_modules).
+	if (modulePath.includes(`${sep}Cellar${sep}nanocoder${sep}`)) {
 		return 'homebrew';
 	}
 
-	// Strategy 3: Check for npm/pnpm/yarn installation using multiple signals
+	// Strategy 3: Check for pnpm and bun global installs, which `npm` cannot
+	// update. pnpm 11 resolves global packages into the store's `links` folder.
+	if (/[\\/]pnpm[\\/](global|store[\\/]v\d+[\\/]links)[\\/]/.test(modulePath)) {
+		return 'pnpm';
+	}
+
+	if (modulePath.includes(`${sep}.bun${sep}install${sep}global${sep}`)) {
+		return 'bun';
+	}
+
+	// Strategy 4: Check for any other node_modules based installation
 	if (isNpmBasedInstallation(modulePath)) {
 		return 'npm';
 	}
@@ -83,6 +96,8 @@ export function detectInstallationMethod(): InstallationMethod {
 	if (envOverride) {
 		const validMethods: InstallationMethod[] = [
 			'npm',
+			'pnpm',
+			'bun',
 			'homebrew',
 			'nix',
 			'unknown',

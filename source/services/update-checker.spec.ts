@@ -395,6 +395,32 @@ test('checkForUpdates: returns correct Homebrew command when installed via Homeb
 	);
 });
 
+test('checkForUpdates: returns the pnpm command when installed via pnpm', async t => {
+	globalThis.fetch = createMockFetch(200, {
+		version: '2.0.0',
+		name: '@nanocollective/nanocoder',
+	});
+
+	process.env.NANOCODER_INSTALL_METHOD = 'pnpm';
+
+	const result = await checkForUpdates();
+
+	t.is(result.updateCommand, 'pnpm add -g @nanocollective/nanocoder@latest');
+});
+
+test('checkForUpdates: returns the bun command when installed via bun', async t => {
+	globalThis.fetch = createMockFetch(200, {
+		version: '2.0.0',
+		name: '@nanocollective/nanocoder',
+	});
+
+	process.env.NANOCODER_INSTALL_METHOD = 'bun';
+
+	const result = await checkForUpdates();
+
+	t.is(result.updateCommand, 'bun add -g @nanocollective/nanocoder@latest');
+});
+
 test('checkForUpdates: returns message for Nix installations (no executable command)', async t => {
 	globalThis.fetch = createMockFetch(200, {
 		version: '2.0.0',
