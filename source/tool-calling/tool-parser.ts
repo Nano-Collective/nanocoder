@@ -17,6 +17,10 @@ export function stripThinkTags(content: string): string {
 			// Strip orphaned/incomplete think tags
 			.replace(/<think>[\s\S]*$/gi, '')
 			.replace(/<\/think>/gi, '')
+			// Qwen3 uses a plain-text opening marker and a dedicated closing token.
+			.replace(/(?:^|\s)thinking[\s\S]*?(?:<｜end▁of▁thinking｜>|$)/g, (block) =>
+				block.startsWith(' ') ? ' ' : '',
+			)
 	);
 }
 
