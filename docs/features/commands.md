@@ -140,7 +140,7 @@ These shortcuts work directly in the chat input — no `/` prefix needed.
 
 The `@` syntax triggers real-time fuzzy matching as you type. Nanocoder searches your project files and directories (respecting `.gitignore` and `.nanocoderignore`) and shows autocomplete suggestions, marking directory entries with a trailing `/`. Press **Tab** to accept a suggestion.
 
-Mentioning a directory attaches a compact tree listing of its contents up to 3 levels deep, bounded by a 200-entry limit. If a directory listing hits the cap, Nanocoder suggests using the `list_directory` tool for the full listing.
+Mentioning a directory attaches a compact tree listing of its contents up to 4 levels deep, bounded by a 200-entry limit. If a directory listing hits the cap, Nanocoder suggests using the `list_directory` tool for the full listing.
 
 You can narrow the context for files by specifying line ranges:
 
