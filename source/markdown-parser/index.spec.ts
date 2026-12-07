@@ -439,3 +439,26 @@ test('parseMarkdownParts preserves namespaced literal markers after entity decod
 	t.true(codeContent.includes('real code'));
 	t.false(`${textContent}${codeContent}`.includes('__NANOCODER_MD_2__'));
 });
+
+
+test('parseMarkdownParts recognizes info strings, trailing spaces, ~~~ fences, and CRLF', t => {
+	const variants = [
+		'```python title="main.py"\n# setup\nprint(1)\n```',
+		'```python:main.py\n# setup\nprint(1)\n```',
+		'```python   \n# setup\nprint(1)\n```',
+		'~~~python\n# setup\nprint(1)\n~~~',
+		'```python\r\n# setup\r\nprint(1)\r\n```',
+	];
+
+	for (const md of variants) {
+		const parts = parseMarkdownParts(md, mockColors);
+		t.deepEqual(
+			parts.map(p => p.type),
+			['code'],
+			`expected single code part for:\n${md}`,
+		);
+		t.true(parts[0]?.content.includes('# setup'));
+		t.false(parts[0]?.content.includes('```'));
+		t.false(parts[0]?.content.includes('~~~'));
+	}
+});

@@ -31,12 +31,11 @@ function findLastAssistantContent(messages: Message[]): string | undefined {
  */
 function extractCodeBlocks(markdown: string): string[] {
 	const blocks: string[] = [];
-	const pattern =
-		/^([ \t]*)```[a-zA-Z0-9\-+#]*[ \t]*\r?\n([\s\S]*?)^\1```[ \t]*$/gm;
+	const pattern = /^([ \t]*)(`{3,}|~{3,})[^\r\n]*\r?\n([\s\S]*?)^\1\2[ \t]*$/gm;
 	let match: RegExpExecArray | null;
 	while ((match = pattern.exec(markdown)) !== null) {
 		const indent = match[1] ?? '';
-		let code = match[2] ?? '';
+		let code = (match[3] ?? '').replace(/\r\n/g, '\n');
 		if (indent) {
 			code = code
 				.split('\n')
@@ -47,7 +46,7 @@ function extractCodeBlocks(markdown: string): string[] {
 		}
 		// The capture includes the newline before the closing fence; drop one
 		// trailing newline to match the webview's `textContent.replace(/\n$/, '')`.
-		code = code.replace(/\r?\n$/, '');
+		code = code.replace(/\n$/, '');
 		blocks.push(code);
 	}
 	return blocks;

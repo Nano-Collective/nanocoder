@@ -358,3 +358,22 @@ test.serial('copyCommand says when only the remote machine clipboard was set', a
 		}
 	}
 });
+
+
+test.serial('copyCommand code extracts blocks with info strings, ~~~ fences, and CRLF', async t => {
+	let copied = '';
+	writeImpl = async text => {
+		copied = text;
+	};
+	const messagesWithTildeAndInfo: Message[] = [
+		{
+			role: 'assistant',
+			content: '~~~python title="main.py"\r\n# setup\r\nprint(1)\r\n~~~',
+		},
+	];
+
+	const result = await copyCommand.handler(['code'], messagesWithTildeAndInfo, testMetadata);
+	const {lastFrame} = renderWithTheme(result as React.ReactElement);
+	t.is(copied, '# setup\nprint(1)');
+	t.true((lastFrame() || '').includes('Copied code block'));
+});

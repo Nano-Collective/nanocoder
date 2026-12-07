@@ -62,16 +62,18 @@ function _parseMarkdownCore(
 
 	// Extract and protect fenced code blocks BEFORE HTML processing
 	result = result.replace(
-		/^([ \t]*)```([a-zA-Z0-9\-+#]+)?\n([\s\S]*?)^\1```/gm,
-		(_match, indent: string, lang: string | undefined, code: string) => {
+		/^([ \t]*)(`{3,}|~{3,})[ \t]*([^\r\n]*)\r?\n([\s\S]*?)^\1\2[ \t]*$/gm,
+		(_match, indent: string, _fence: string, info: string, code: string) => {
+			const lang = info.trim().match(/^[a-zA-Z0-9\-+#]+/)?.[0];
+			const normalizedCode = code.replace(/\r\n/g, '\n');
 			const dedented = indent
-				? code
+				? normalizedCode
 						.split('\n')
 						.map(line =>
 							line.startsWith(indent) ? line.slice(indent.length) : line,
 						)
 						.join('\n')
-				: code;
+				: normalizedCode;
 			try {
 				// Convert tabs to 2 spaces to prevent terminal rendering at 8-space width
 				const codeStr = dedented.trim().replace(/\t/g, '  ');
