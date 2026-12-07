@@ -18,7 +18,11 @@ import {atomicWriteFile, renameWithRetry} from '@/utils/fs/atomic-write';
 import {withExclusiveLock} from '@/utils/fs/exclusive-file-lock';
 import {normalizeForCompare} from '@/utils/fs/path-validation';
 
-export interface Session {
+export interface Session extends SessionMetadata {
+	messages: Message[];
+}
+
+export interface SessionMetadata {
 	id: string;
 	title: string;
 	createdAt: string;
@@ -27,7 +31,6 @@ export interface Session {
 	provider: string;
 	model: string;
 	workingDirectory: string;
-	messages: Message[];
 	/** True once a user has explicitly renamed this session, so autosave's
 	 * auto-derived title (from the latest message) stops overwriting it. */
 	titleManuallySet?: boolean;
@@ -40,21 +43,6 @@ export interface Session {
 	/** `run` when `nanocoder run` created the session. `run --continue` and
 	 * `run --resume last|<index>` only pick such sessions, so a script never
 	 * takes over a chat the TUI may have open. The TUI clears it on save. */
-	source?: 'run';
-}
-
-export interface SessionMetadata {
-	id: string;
-	title: string;
-	createdAt: string;
-	lastAccessedAt: string;
-	messageCount: number;
-	provider: string;
-	model: string;
-	workingDirectory: string;
-	titleManuallySet?: boolean;
-	titleGenerated?: boolean;
-	pinned?: boolean;
 	source?: 'run';
 }
 
@@ -96,7 +84,7 @@ function toSessionMetadata(session: Session): SessionMetadata {
 		titleGenerated: session.titleGenerated,
 		pinned: session.pinned,
 		source: session.source,
-	};
+	} satisfies {[K in keyof Required<SessionMetadata>]: SessionMetadata[K]};
 }
 
 export class SessionManager {
