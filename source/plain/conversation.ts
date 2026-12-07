@@ -665,6 +665,14 @@ async function runPlainConversationBody(
 					// Approval can depend on the disk (a file_op move onto an
 					// existing destination), so a call that ran earlier in this
 					// batch can change it; re-check before running the rest.
+					// An earlier call in this batch can also have brought outside
+					// text in, which the batch-start mark does not know about.
+					const batchExternalContent: ExternalContentApproval = {
+						...externalContent,
+						inContext:
+							externalContent.inContext ||
+							toolResults.some(result => result.externalSource !== undefined),
+					};
 					if (
 						index > 0 &&
 						(await evaluateNeedsApproval(
@@ -672,6 +680,7 @@ async function runPlainConversationBody(
 							toolManager,
 							nonInteractiveAlwaysAllow,
 							developmentMode,
+							batchExternalContent,
 						))
 					) {
 						if (refuseUnapproved) {
@@ -687,6 +696,7 @@ async function runPlainConversationBody(
 									toolManager,
 									nonInteractiveAlwaysAllow,
 									developmentMode,
+									batchExternalContent,
 								),
 							},
 							results: toolResults,
