@@ -203,7 +203,7 @@ const executeWriteFile = async (args: {
 		await validateNotebookCreation(args.path, absPath, contentStr);
 	}
 	const fileExists = !creatingNotebook && existsSync(absPath);
-	const pathWasDeleted = hasStaleFilePath(absPath);
+	const pathWasDeleted = !fileExists && hasStaleFilePath(absPath);
 	if (!fileExists && hasSeenFile(absPath)) {
 		invalidateStaleReadState(absPath);
 		throw new Error(staleReadError(args.path, absPath));
@@ -727,7 +727,7 @@ const writeFileValidator = async (args: {
 	// file the model has already read (or previously written) is allowed. This
 	// preserves the legitimate read-then-rewrite path while blocking blind
 	// overwrites that would destroy contents the model never looked at.
-	if (fileExists && !hasSeenFile(absPath) && !stalePath) {
+	if (fileExists && !hasSeenFile(absPath)) {
 		return {
 			valid: false,
 			error: `"${args.path}" already exists and you have not read it this session. Call read_file on it first — if the file is over 300 lines, specify start_line and end_line to read its actual content, not just metadata — so you don't discard existing content, then retry. For small changes, prefer string_replace over a full overwrite.`,
@@ -770,7 +770,7 @@ const writeFileValidator = async (args: {
 		}
 	}
 
-	if (existsSync(absPath) && !hasStaleFilePath(absPath)) {
+	if (existsSync(absPath)) {
 		const snapshotMatches = await matchesCurrentReadState(absPath);
 		if (!snapshotMatches) {
 			invalidateStaleReadState(absPath);

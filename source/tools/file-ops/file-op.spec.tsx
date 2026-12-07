@@ -254,7 +254,7 @@ test.serial('file_op delete makes write_file reject recreation once before allow
 	t.true(overwrite.valid);
 });
 
-test.serial('file_op delete allows write_file to replace a recreated path immediately', async t => {
+test.serial('file_op delete requires reading a recreated path before overwriting it', async t => {
 	const absPath = join(workspace, 'greet.py');
 	const replacementPath = join(workspace, 'replacement.py');
 	setProjectRoot(workspace);
@@ -266,12 +266,27 @@ test.serial('file_op delete allows write_file to replace a recreated path immedi
 	await rename(replacementPath, absPath);
 	t.is(await readFile(absPath, 'utf-8'), originalContent);
 
+	const validation = await writeFileTool.validator!({
+		path: 'greet.py',
+		content: 'new\n',
+	});
+	t.false(validation.valid);
+	if (!validation.valid) {
+		t.regex(validation.error, /not read it this session/i);
+	}
+	await t.throwsAsync(
+		runValidatedWrite({path: 'greet.py', content: 'new\n'}),
+		{message: /not read it this session/i},
+	);
+	t.is(await readFile(absPath, 'utf-8'), originalContent);
+
+	await runReadFile('greet.py');
 	await runValidatedWrite({path: 'greet.py', content: 'new\n'});
 	t.is(await readFile(absPath, 'utf-8'), 'new\n');
 	t.false(hasStaleFilePath(absPath));
 });
 
-test.serial('file_op move allows write_file to replace a recreated source immediately', async t => {
+test.serial('file_op move requires reading a recreated source before overwriting it', async t => {
 	const sourcePath = join(workspace, 'greet.py');
 	const replacementPath = join(workspace, 'replacement.py');
 	setProjectRoot(workspace);
@@ -283,6 +298,21 @@ test.serial('file_op move allows write_file to replace a recreated source immedi
 	await rename(replacementPath, sourcePath);
 	t.is(await readFile(sourcePath, 'utf-8'), originalContent);
 
+	const validation = await writeFileTool.validator!({
+		path: 'greet.py',
+		content: 'new\n',
+	});
+	t.false(validation.valid);
+	if (!validation.valid) {
+		t.regex(validation.error, /not read it this session/i);
+	}
+	await t.throwsAsync(
+		runValidatedWrite({path: 'greet.py', content: 'new\n'}),
+		{message: /not read it this session/i},
+	);
+	t.is(await readFile(sourcePath, 'utf-8'), originalContent);
+
+	await runReadFile('greet.py');
 	await runValidatedWrite({path: 'greet.py', content: 'new\n'});
 	t.is(await readFile(sourcePath, 'utf-8'), 'new\n');
 	t.false(hasStaleFilePath(sourcePath));
