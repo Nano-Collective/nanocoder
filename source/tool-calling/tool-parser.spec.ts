@@ -657,6 +657,61 @@ test('stripThinkTags: leaves ordinary text that mentions thinking alone', t => {
 	t.is(stripThinkTags(text), text);
 });
 
+// The two strings from #2617, pinned exactly: a handled <think> block and
+// the Qwen3 fullwidth pair that used to pass through unchanged.
+test('stripThinkTags: strips the two cases from #2617', t => {
+	t.is(stripThinkTags('<think>r</think>answer'), 'answer');
+	t.is(stripThinkTags(' thinkingr<｜end▁of▁thinking｜>answer'), 'answer');
+});
+
+test('stripThinkTags: strips both closed blocks in one reply', t => {
+	t.is(
+		stripThinkTags('<think>r</think> thinkingr<｜end▁of▁thinking｜>answer'),
+		'answer',
+	);
+});
+
+// Some tokenizers emit ASCII `|` and `_` instead of U+FF5C and U+2581.
+test('stripThinkTags: strips the ASCII end_of_thinking closer', t => {
+	t.is(
+		stripThinkTags(
+			' thinkingI should check the flag first.<|end_of_thinking|>\n\nIt is a flag.',
+		),
+		'\n\nIt is a flag.',
+	);
+	t.is(
+		stripThinkTags('Half a block<|end_of_thinking|>The answer.'),
+		'Half a blockThe answer.',
+	);
+});
+
+test('stripThinkTags: leaves the word think in prose', t => {
+	const text = 'I think the answer is ready.';
+	t.is(stripThinkTags(text), text);
+});
+
+test('stripThinkTags: keeps surrounding whitespace and adds no leading newline', t => {
+	// The block is removed in place. Whitespace the model already wrote
+	// stays, and the answer does not gain a newline of its own.
+	t.is(stripThinkTags('<think>r</think>answer'), 'answer');
+	t.is(stripThinkTags('  <think>r</think>answer'), '  answer');
+	t.is(stripThinkTags('<think>r</think>\nanswer'), '\nanswer');
+	t.is(stripThinkTags(' thinkingr<|end_of_thinking|>answer'), 'answer');
+});
+
+test('stripThinkTags: keeps the answer after a closed block that says thinking', t => {
+	// ` thinking` inside a closed <think> block is not an unterminated
+	// opener. The "to end" pass runs after closed blocks, or it would eat
+	// the answer.
+	t.is(stripThinkTags('<think>I am thinking</think>answer'), 'answer');
+});
+
+test('stripThinkTags: is case-insensitive for every delimiter pair', t => {
+	t.is(stripThinkTags('<THINK>r</THINK>answer'), 'answer');
+	t.is(stripThinkTags(' THINKING r<｜END▁OF▁THINKING｜>answer'), 'answer');
+	t.is(stripThinkTags(' Thinking r<|END_OF_THINKING|>answer'), 'answer');
+});
+
 test('parseToolCalls: handles think tags with tool calls', t => {
 	const content = `<think>
 Let me analyze this request...

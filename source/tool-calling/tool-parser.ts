@@ -6,37 +6,66 @@ import {generateToolCallId} from '@/tools/runtime/tool-call-id';
 import type {ToolCall} from '@/types/index';
 import {ensureString} from '@/utils/type-helpers';
 
+type ThinkDelimiters = {
+	/** Regex source for the opener. */
+	open: string;
+	/** Regex source for the closer. */
+	close: string;
+};
+
 /**
- * The two delimiters a model's chat template puts around its reasoning.
+ * Reasoning pairs a chat template may wrap around a reply.
  *
  * `<think>` is what DeepSeek-R1 and most llama.cpp templates emit. Qwen3
- * emits ` thinking` … `<｜end▁of▁thinking｜>` instead (U+FF5C fullwidth vertical
- * bars), and a reply that uses it passed through this helper untouched, so
- * the whole reasoning block reached the answer and the title/summary were
- * generated from it (#2617).
+ * emits ` thinking` closed by `<｜end▁of▁thinking｜>` (U+FF5C fullwidth
+ * vertical bar, U+2581). Some templates emit the ASCII spelling of that
+ * closer, `<|end_of_thinking|>`, so each separator is a character class and
+ * one pattern covers both. A fullwidth-only closer works for Qwen3 and
+ * leaves the next model's reasoning in the answer (#2617).
  */
-const THINK_OPEN = '<think>| thinking';
-const THINK_CLOSE = '</think>|<｜end▁of▁thinking｜>';
+const THINK_PAIRS: readonly ThinkDelimiters[] = [
+	{open: '<think>', close: '</think>'},
+	{
+		open: ' thinking',
+		close: '<[|｜]end[_▁]of[_▁]thinking[|｜]>',
+	},
+];
+
+/**
+ * Remove one pass of `patternFor` for every pair. The callback returns a
+ * regex source. The `i` flag is applied here so every variant stays
+ * case-insensitive.
+ */
+function stripThinkPass(
+	content: string,
+	patternFor: (pair: ThinkDelimiters) => string,
+): string {
+	let stripped = content;
+	for (const pair of THINK_PAIRS) {
+		stripped = stripped.replace(new RegExp(patternFor(pair), 'gi'), '');
+	}
+	return stripped;
+}
 
 /**
  * Strip reasoning blocks from content (some models output thinking that
- * shouldn't be shown). Either delimiter pair is removed, so a reply is read
- * the same whatever template produced it.
+ * shouldn't be shown). Every pair is removed, so a reply reads the same
+ * whichever template produced it.
+ *
+ * Closed blocks go first. The unterminated pass runs to the end of the
+ * string, so running it earlier would eat the answer that follows a
+ * properly closed block. A stray closer is removed last.
  */
 export function stripThinkTags(content: string): string {
-	return (
-		content
-			// Complete blocks, whichever pair the template used.
-			.replace(
-				new RegExp(`(?:${THINK_OPEN})[\\s\\S]*?(?:${THINK_CLOSE})`, 'gi'),
-				'',
-			)
-			// An unclosed block runs to the end: unfinished reasoning must not
-			// be shown as an answer.
-			.replace(new RegExp(`(?:${THINK_OPEN})[\\s\\S]*$`, 'gi'), '')
-			// A closer with no opener still needs to go, or half a block shows.
-			.replace(new RegExp(THINK_CLOSE, 'gi'), '')
+	const closed = stripThinkPass(
+		content,
+		({open, close}) => `(?:${open})[\\s\\S]*?(?:${close})`,
 	);
+	const unterminated = stripThinkPass(
+		closed,
+		({open}) => `(?:${open})[\\s\\S]*$`,
+	);
+	return stripThinkPass(unterminated, ({close}) => `(?:${close})`);
 }
 
 /**
