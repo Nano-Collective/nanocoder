@@ -1,5 +1,5 @@
 import test from 'ava';
-import {TaskSchema, validateDisjointScopes} from './tasks';
+import {parseTaskPlan, validateDisjointScopes} from './tasks';
 
 const task = (id: string, ...fileScope: string[]) => ({
 	id,
@@ -8,7 +8,7 @@ const task = (id: string, ...fileScope: string[]) => ({
 });
 
 test('accepts relative paths and normalizes them', t => {
-	const {tasks} = TaskSchema.parse({tasks: [task('a', './src/a/**')]});
+	const tasks = parseTaskPlan({tasks: [task('a', './src/a/**')]});
 	t.deepEqual(tasks[0]?.fileScope, ['src/a']);
 });
 
@@ -26,11 +26,19 @@ test('rejects unusable plans', t => {
 		[task('../a', 'src')],
 		[task('A b', 'src')],
 		[task('a'.repeat(41), 'src')],
+		[task('a', '--help')],
+		[task('a', '-x/y')],
 		[{id: 'a', description: '  ', fileScope: ['src']}],
+		[{id: 'a', description: 'work', fileScope: [1]}],
 	];
 	for (const tasks of rejected) {
-		t.false(TaskSchema.safeParse({tasks}).success, JSON.stringify(tasks));
+		t.throws(() => parseTaskPlan({tasks}), undefined, JSON.stringify(tasks));
 	}
+});
+
+test('rejects a response without a tasks array', t => {
+	t.throws(() => parseTaskPlan(null));
+	t.throws(() => parseTaskPlan({tasks: 'a'}));
 });
 
 test('detects overlapping scopes', t => {

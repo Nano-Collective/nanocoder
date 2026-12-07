@@ -2,7 +2,11 @@ import path from 'node:path';
 import type {LLMClient, Message} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
 import {runGit} from '@/utils/git-worktree';
-import {type TaskDefinition, TaskSchema, validateDisjointScopes} from './tasks';
+import {
+	parseTaskPlan,
+	type TaskDefinition,
+	validateDisjointScopes,
+} from './tasks';
 
 const MAX_ATTEMPTS = 3;
 const MAX_LISTED_PATHS = 400;
@@ -47,7 +51,7 @@ function parseTasks(text: string, maxTasks: number): TaskDefinition[] {
 	if (start === -1 || end < start) {
 		throw new Error('The response did not contain a JSON object.');
 	}
-	const {tasks} = TaskSchema.parse(JSON.parse(text.slice(start, end + 1)));
+	const tasks = parseTaskPlan(JSON.parse(text.slice(start, end + 1)));
 	if (tasks.length > maxTasks) {
 		throw new Error(`Expected at most ${maxTasks} tasks, got ${tasks.length}.`);
 	}
