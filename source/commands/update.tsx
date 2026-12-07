@@ -9,6 +9,7 @@ import {checkForUpdates} from '@/services/update-checker';
 import {Command} from '@/types/index';
 import {formatError} from '@/utils/error-formatter';
 import {notifyError, notifyInfo} from '@/utils/message-queue-core';
+import {getPackageVersion} from '@/utils/package-version';
 
 /**
  * Determines if a command execution failed based on multiple signals.
@@ -122,6 +123,22 @@ export const updateCommand: Command = {
 							);
 							return React.createElement(ErrorMessage, {
 								message: `Update command failed. Output: ${String(result)}`,
+								hideBox: true,
+							});
+						}
+
+						// The package manager can exit 0 without updating the
+						// copy this process is running from (e.g. `npm update`
+						// on a pnpm/bun install), so do not claim success
+						// until the installed version actually moved.
+						const installedVersion = getPackageVersion();
+						if (installedVersion !== updateInfo.latestVersion) {
+							notifyError(
+								`Update command ran but the installed version is still ${installedVersion} (expected ${updateInfo.latestVersion}).`,
+								true,
+							);
+							return React.createElement(InfoMessage, {
+								message: `Update command ran, but the installed version is still ${installedVersion} (expected ${updateInfo.latestVersion}). Your package manager may have updated a different copy — try updating @nanocollective/nanocoder with your package manager manually, then restart your session.`,
 								hideBox: true,
 							});
 						}
