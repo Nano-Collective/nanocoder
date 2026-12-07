@@ -44,6 +44,7 @@ function messageIndicatesToolSupport(message: string): boolean {
 		/function.*not.*support/i,
 		/tool.*unsupported/i,
 		/function.*unsupported/i,
+		// Ollama: "registry.ollama.ai/library/<model> does not support tools"
 		/(?:not|n't) support (?:native )?(?:tools|tool calling|function calling|functions)\b/i,
 	];
 
@@ -71,8 +72,9 @@ function messageIndicatesToolSupport(message: string): boolean {
 		return true;
 	}
 
-	// Ollama reports unsupported models as "registry.ollama.ai/library/<model> does not support tools".
-	// Malformed tool payloads can also surface this JSON parsing error.
+	// Ollama-specific: it may return "invalid character 't' looking for
+	// beginning of value" or "invalid character ... after top-level value"
+	// when it cannot parse the 'tools' field in the request JSON.
 	if (
 		message.includes('invalid character') &&
 		message.includes('after top-level value')

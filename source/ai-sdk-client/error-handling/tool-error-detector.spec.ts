@@ -196,7 +196,7 @@ test('isToolSupportError requires both invalid character and top-level value pat
 	);
 });
 
-test('isToolSupportError rejects invalid provider tool messages', t => {
+test('isToolSupportError handles provider-specific tool messages', t => {
 	// Anthropic-style
 	t.true(
 		isToolSupportError(new Error('function calling not supported')),
