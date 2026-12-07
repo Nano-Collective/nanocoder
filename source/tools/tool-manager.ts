@@ -10,6 +10,11 @@ import type {MCPClient} from '@/mcp/mcp-client';
 import {MCPToolCatalog} from '@/mcp/tool-catalog';
 import {getAllToolExports} from '@/tools/index';
 import {createLoadToolSchemaTool} from '@/tools/mcp/load-tool-schema';
+import {
+	filterToolNamesByAccess,
+	getRunToolAccess,
+	matchesAnyToolPattern,
+} from '@/tools/tool-access';
 import {getToolsForProfile, resolveToolProfile} from '@/tools/tool-profiles';
 import {ToolRegistry} from '@/tools/tool-registry';
 import type {TuneConfig} from '@/types/config';
@@ -41,7 +46,7 @@ export interface ToolVisibilityOptions {
 }
 
 // Tools to exclude per development mode
-const MODE_EXCLUDED_TOOLS: Record<DevelopmentMode, string[]> = {
+export const MODE_EXCLUDED_TOOLS: Record<DevelopmentMode, string[]> = {
 	normal: ['write_plan'],
 	'auto-accept': ['write_plan'],
 	yolo: ['write_plan'],
@@ -273,8 +278,13 @@ export class ToolManager {
 		const mcpClient = this.mcpClient ?? this.parent?.mcpClient;
 		if (!mcpClient) return false;
 
-		const mcpToolEntries = mcpClient.getToolEntries();
-		const entry = mcpToolEntries.find(e => e.name === toolName);
+		// Take the entry of the server the calls route to. With a name more
+		// than one server offers, another server's entry would carry that
+		// server's approval settings.
+		const serverName = mcpClient.getToolMapping().get(toolName)?.serverName;
+		const entry = mcpClient
+			.getToolEntries(serverName)
+			.find(e => e.name === toolName);
 		if (!entry) return false;
 
 		this.registry.register({...entry, source: 'mcp'});
@@ -720,23 +730,7 @@ export class ToolManager {
 		disabledTools?: readonly string[],
 		model?: string,
 	): string[] {
-		// A scoped skill tool belongs to its bundle's subagent, which builds
-		// its own list from getAllTools({forSkill}). Every caller here is the
-		// main conversation (TUI, --plain, ACP), so leaving scoped tools in
-		// would let it run one that getAllTools() hides from it.
-		let names = this.getToolNames().filter(
-			name => !this.registry.getEntry(name)?.scoped,
-		);
-
-		if (tuneConfig?.enabled) {
-			const profile = resolveToolProfile(tuneConfig.toolProfile, model);
-			if (profile !== 'full') {
-				const profileTools = getToolsForProfile(profile);
-				if (profileTools.length > 0) {
-					names = profileTools;
-				}
-			}
-		}
+		let names = this.profileToolNames(tuneConfig, model);
 
 		// The plan artifact is a mode capability, not a general-purpose tool.
 		// Keep it available even when a slim profile filters the normal tool set.
@@ -757,16 +751,120 @@ export class ToolManager {
 			names = this.filterToolNamesForMode(names, developmentMode);
 		}
 
-		// Apply user-configured disable list (intersects with profile + mode).
-		// Defaults to global app config; callers may pass an override (mainly
-		// for tests). This is global policy every caller should observe.
+		return this.applyRunToolAccess(
+			this.applyDisabledTools(names, disabledTools),
+		);
+	}
+
+	/**
+	 * Every name this manager could offer, with no mode applied: scoped skill
+	 * tools removed, the tune profile applied, the user's disable list applied.
+	 *
+	 * This is what a request's tool schemas are built from under
+	 * `nanocoder.promptLanes`, so it must not depend on the mode — the whole
+	 * point is that Shift+Tab stops rewriting the schema array and costing the
+	 * prefill (#1574). Mode remains policy, enforced when a tool is called:
+	 * `getAvailableToolNames` is still the list every refusal path checks, so a
+	 * tool this list offers and that one does not is refused rather than run.
+	 */
+	getOfferedToolNames(
+		tuneConfig?: TuneConfig,
+		disabledTools?: readonly string[],
+		model?: string,
+	): string[] {
+		let names = this.profileToolNames(tuneConfig, model);
+		// Plan mode permits write_plan even under a slim profile, so it has to be
+		// offered too, or plan mode could never save a plan.
+		if (this.registry.hasTool('write_plan') && !names.includes('write_plan')) {
+			names = [...names, 'write_plan'];
+		}
+		return this.applyRunToolAccess(
+			this.applyDisabledTools(names, disabledTools),
+		);
+	}
+
+	/** Visible tool names narrowed to the active tune profile. */
+	private profileToolNames(tuneConfig?: TuneConfig, model?: string): string[] {
+		// A scoped skill tool belongs to its bundle's subagent, which builds
+		// its own list from getAllTools({forSkill}). Every caller here is the
+		// main conversation (TUI, --plain, ACP), so leaving scoped tools in
+		// would let it run one that getAllTools() hides from it.
+		const names = this.getToolNames().filter(
+			name => !this.registry.getEntry(name)?.scoped,
+		);
+
+		if (!tuneConfig?.enabled) return names;
+		const profile = resolveToolProfile(tuneConfig.toolProfile, model);
+		if (profile === 'full') return names;
+		const profileTools = getToolsForProfile(profile);
+		// Copied: `getToolsForProfile` hands back the shared, module-level
+		// profile array, and a caller that appends to what it is given would
+		// otherwise leak into every later lookup of that profile for the life
+		// of the process.
+		return profileTools.length > 0 ? [...profileTools] : names;
+	}
+
+	/**
+	 * Apply the user-configured disable list (intersects with profile + mode).
+	 * Defaults to global app config; callers may pass an override (mainly for
+	 * tests). This is global policy every caller should observe.
+	 */
+	private applyDisabledTools(
+		names: string[],
+		disabledTools?: readonly string[],
+	): string[] {
 		const disabled = disabledTools ?? getAppConfig().disabledTools;
-		if (disabled && disabled.length > 0) {
-			const disabledSet = new Set(disabled);
-			names = names.filter(n => !disabledSet.has(n));
+		if (!disabled || disabled.length === 0) return names;
+		const disabledSet = new Set(disabled);
+		return names.filter(n => !disabledSet.has(n));
+	}
+
+	/**
+	 * Apply this run's --allowed-tools / --disallowed-tools filter, so deny wins
+	 * over every other source of availability.
+	 *
+	 * Both list builders end here. The offered list is wider than the available
+	 * one by design under `nanocoder.promptLanes` — mode is enforced when a
+	 * tool is called, not by hiding it — but a run-level deny is the user's own
+	 * instruction for this run, so a tool it removes is never offered either.
+	 */
+	private applyRunToolAccess(names: string[]): string[] {
+		const access = getRunToolAccess();
+		if (access) {
+			names = filterToolNamesByAccess(names, access);
+			// On-demand MCP discovery exposes schemas through load_tool_schema.
+			// If the allow-list names a catalog tool, the loader has to stay
+			// reachable or that tool can never be loaded. The loader is an
+			// internal access path, so it survives an allow-list that does not
+			// name it; an explicit --disallowed-tools load_tool_schema wins.
+			if (
+				access.allowed.length > 0 &&
+				this.registry.hasTool('load_tool_schema') &&
+				!matchesAnyToolPattern('load_tool_schema', access.disallowed) &&
+				this.mcpCatalog
+					.getUnloaded()
+					.some(tool => filterToolNamesByAccess([tool.name], access).length > 0)
+			) {
+				if (!names.includes('load_tool_schema')) {
+					names = [...names, 'load_tool_schema'];
+				}
+			}
 		}
 
 		return names;
+	}
+
+	/**
+	 * Every tool name this run could offer: registered tools plus MCP tools
+	 * that are still in the on-demand catalog. Used to validate run-level tool
+	 * patterns after custom, skill and MCP tools have been registered.
+	 */
+	getKnownToolNames(): string[] {
+		const names = new Set(this.getToolNames());
+		for (const tool of this.mcpCatalog.getAll()) {
+			names.add(tool.name);
+		}
+		return [...names];
 	}
 
 	/**

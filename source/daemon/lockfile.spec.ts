@@ -60,6 +60,27 @@ test.serial('readLockfile returns null on malformed JSON', async t => {
 	}
 });
 
+test.serial('readLockfile returns null for non-positive or non-integer pids', async t => {
+	const root = await tempProject();
+	try {
+		for (const pid of [0, -1, 1.5]) {
+			await writeFile(
+				getLockfilePath(root),
+				JSON.stringify({
+					pid,
+					socketPath: 's',
+					startedAt: 1,
+					projectRoot: root,
+				}),
+				'utf-8',
+			);
+			t.is(await readLockfile(root), null, `pid ${pid}`);
+		}
+	} finally {
+		await rm(root, {recursive: true, force: true});
+	}
+});
+
 test.serial('removeLockfile deletes the file (no-op when missing)', async t => {
 	const root = await tempProject();
 	try {
@@ -126,9 +147,13 @@ test('isProcessAlive returns true for current process', t => {
 	t.true(isProcessAlive(process.pid));
 });
 
+test('isProcessAlive returns false for non-positive or non-integer pids', t => {
+	t.false(isProcessAlive(0));
+	t.false(isProcessAlive(-1));
+	t.false(isProcessAlive(1.5));
+});
+
 test('isProcessAlive returns false for a clearly-dead PID', t => {
-	// PID 0 is the kernel scheduler; passing 0 to process.kill on most
-	// platforms returns false (Linux: EINVAL/EPERM behavior varies).
 	// Use a very large PID that almost certainly isn't a real process.
 	t.false(isProcessAlive(99_999_999));
 });
