@@ -25,12 +25,19 @@ const SLASH_COMMAND_UTILS_SOURCE = readFileSync(
 	'utf8',
 );
 // chat-panel.js calls NanocoderMarkdownHighlight.configureMarkdown at load. The
-// real marked and highlight.js bundles are not loaded here, and it does nothing
-// without them, so the hook alone is enough.
+// real marked and highlight.js bundles are only loaded for panels created with
+// `realMarkdown`, since most specs inspect structure rather than rendered prose.
 const MARKDOWN_HIGHLIGHT_SOURCE = readFileSync(
 	mediaUrl('markdown-highlight.js'),
 	'utf8',
 );
+let markdownLibSources: string[] | undefined;
+const readMarkdownLibs = () => {
+	markdownLibSources ??= ['marked.min.js', 'highlight.min.js'].map(name =>
+		readFileSync(mediaUrl(name), 'utf8'),
+	);
+	return markdownLibSources;
+};
 const PANEL_SOURCE = readFileSync(mediaUrl('chat-panel.js'), 'utf8');
 
 const SHELL_IDS = [
@@ -51,6 +58,7 @@ const SHELL_IDS = [
 	'composer-settings-trigger',
 	'context-chips',
 	'context-chips-clear',
+	'pending-changes-container',
 	'history-list',
 	'history-view',
 	'icon-send',
@@ -188,6 +196,7 @@ function createElement(tagName: string): StubElement {
 		closest: () => null,
 		setAttribute: (name: string, value: string) => attributes.set(name, value),
 		getAttribute: (name: string) => attributes.get(name) ?? null,
+
 		removeAttribute: (name: string) => {
 			attributes.delete(name);
 		},
@@ -207,6 +216,7 @@ function createElement(tagName: string): StubElement {
 				fn.call(element, event);
 			}
 		},
+
 		focus: () => {},
 		click: (event: StubElement = {stopPropagation() {}}) => {
 			if (element.disabled) return;
@@ -294,7 +304,9 @@ function findById(root: StubElement, id: string): StubElement | null {
 	return null;
 }
 
-export function createPanel(options: {marked?: boolean} = {}) {
+export function createPanel(
+	options: {marked?: boolean; realMarkdown?: boolean} = {},
+) {
 	const clock = {now: 1_700_000_000_000};
 
 	class FakeDate extends Date {
@@ -399,12 +411,19 @@ export function createPanel(options: {marked?: boolean} = {}) {
 		console,
 	};
 	if (options.marked) {
-		sandbox.marked = {parse: (value: string) => `<md>${value}</md>`};
+		sandbox.marked = {
+			parse: (value: string) => `<md>${value}</md>`,
+			use: () => {},
+		};
 	}
 
 	sandbox.globalThis = sandbox;
 	createContext(sandbox);
+	if (options.realMarkdown) {
+		for (const source of readMarkdownLibs()) runInContext(source, sandbox);
+	}
 	runInContext(MENTION_UTILS_SOURCE, sandbox);
+
 	runInContext(URI_UTILS_SOURCE, sandbox);
 	runInContext(SLASH_COMMAND_UTILS_SOURCE, sandbox);
 	runInContext(MARKDOWN_HIGHLIGHT_SOURCE, sandbox);
@@ -492,6 +511,7 @@ export function createPanel(options: {marked?: boolean} = {}) {
 				child.className.includes('work-summary'),
 			);
 		},
+
 		/** Every stretch of reasoning, across all summaries. */
 		thoughts(): StubElement[] {
 			return container.querySelectorAll('.work-summary-thought');
@@ -504,5 +524,10 @@ export function createPanel(options: {marked?: boolean} = {}) {
 		footers(): StubElement[] {
 			return container.querySelectorAll('.message-footer');
 		},
+
+		pendingChangesContainer: findById(
+			root,
+			'pending-changes-container',
+		) as StubElement,
 	};
 }

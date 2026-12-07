@@ -1,3 +1,4 @@
+import {ErrorCode, McpError} from '@modelcontextprotocol/sdk/types.js';
 import test from 'ava';
 import {resolveToolApproval} from '../tools/approval-policy';
 import {ToolValidationError} from '../tools/runtime/tool-validation';
@@ -1379,6 +1380,102 @@ test('MCPClient.callTool: carries a server isError flag next to the unchanged te
 });
 
 // ============================================================================
+// Tool-call timeout (toolTimeout / resetTimeoutOnProgress)
+// ============================================================================
+
+/** A client with one server whose callTool records the request options. */
+function clientRecordingToolOptions(
+	server: Record<string, unknown>,
+	callTool: () => Promise<unknown> = async () => ({content: [{type: 'text', text: 'ok'}]}),
+) {
+	const client = new MCPClient();
+	const options: Array<Record<string, any> | undefined> = [];
+	// @ts-ignore - Accessing private properties for testing
+	client.serverTools.set('srv', [
+		{name: 'tool', description: 't', serverName: 'srv', inputSchema: {type: 'object', properties: {}}},
+	]);
+	// @ts-ignore
+	client.serverConfigs.set('srv', {name: 'srv', transport: 'stdio', ...server});
+	// @ts-ignore
+	client.clients.set('srv', {
+		callTool: async (_params: unknown, _schema: unknown, requestOptions?: Record<string, any>) => {
+			options.push(requestOptions);
+			return callTool();
+		},
+	});
+	return {client, options};
+}
+
+test('MCPClient.callTool: uses the SDK default timeout and resets it on progress by default', async t => {
+	const {client, options} = clientRecordingToolOptions({});
+
+	await client.callTool('tool', {});
+
+	t.is(options[0]?.timeout, 60_000);
+	t.true(options[0]?.resetTimeoutOnProgress);
+	t.is(typeof options[0]?.onprogress, 'function', 'the SDK only requests progress when a handler is set');
+});
+
+test('MCPClient.callTool: passes the server toolTimeout and resetTimeoutOnProgress', async t => {
+	const {client, options} = clientRecordingToolOptions({
+		toolTimeout: 300_000,
+		resetTimeoutOnProgress: false,
+	});
+
+	await client.callTool('tool', {});
+
+	t.is(options[0]?.timeout, 300_000);
+	t.false(options[0]?.resetTimeoutOnProgress);
+	t.is(options[0]?.onprogress, undefined);
+});
+
+test('MCPClient.callTool: forwards cancellation without dropping server timeout options', async t => {
+	const {client, options} = clientRecordingToolOptions({
+		toolTimeout: 300_000,
+		resetTimeoutOnProgress: false,
+	});
+	const controller = new AbortController();
+
+	await client.callTool('tool', {}, {abortSignal: controller.signal});
+
+	t.is(options[0]?.signal, controller.signal);
+	t.is(options[0]?.timeout, 300_000);
+	t.false(options[0]?.resetTimeoutOnProgress);
+});
+
+test('MCPClient.callTool: toolTimeout 0 and oversized values become the longest timer Node allows', async t => {
+	for (const toolTimeout of [0, 10_000_000_000]) {
+		const {client, options} = clientRecordingToolOptions({toolTimeout});
+
+		await client.callTool('tool', {});
+
+		t.is(options[0]?.timeout, 2_147_483_647, `toolTimeout ${toolTimeout}`);
+	}
+});
+
+test('MCPClient.callTool: a timed-out call names the limit it hit and the setting to change', async t => {
+	const {client} = clientRecordingToolOptions({toolTimeout: 5_000}, async () => {
+		throw new McpError(ErrorCode.RequestTimeout, 'Request timed out', {timeout: 5_000});
+	});
+
+	const error = await t.throwsAsync(() => client.callTool('tool', {}));
+
+	t.regex(error!.message, /Request timed out/);
+	t.regex(error!.message, /"srv" time out after 5000ms without a response or progress update/);
+	t.regex(error!.message, /"toolTimeout"/);
+});
+
+test('MCPClient.callTool: other failures keep their message without the timeout hint', async t => {
+	const {client} = clientRecordingToolOptions({}, async () => {
+		throw new Error('server exploded');
+	});
+
+	const error = await t.throwsAsync(() => client.callTool('tool', {}));
+
+	t.is(error!.message, 'MCP tool execution failed: server exploded');
+});
+
+// ============================================================================
 // Regression Tests for connectToServer lifecycle (failed tool discovery)
 // ============================================================================
 
@@ -1649,6 +1746,74 @@ const waitFor = async (condition: () => boolean, timeoutMs = 2000) => {
 		await new Promise(resolve => setTimeout(resolve, 5));
 	}
 };
+
+const makeAbortAwareMCPClient = () => {
+	const receivedSignals: (AbortSignal | undefined)[] = [];
+	const client = new MCPClient();
+	// @ts-expect-error Set up a connected server without starting a transport.
+	client.serverTools.set('test-server', [
+		{
+			name: 'slow_tool',
+			description: 'A slow tool',
+			serverName: 'test-server',
+			inputSchema: {type: 'object', properties: {}},
+		},
+	]);
+	// @ts-expect-error Set up a connected server without starting a transport.
+	client.clients.set('test-server', {
+		async callTool(
+			_params: unknown,
+			_schema: unknown,
+			options?: {signal?: AbortSignal},
+		) {
+			const signal = options?.signal;
+			receivedSignals.push(signal);
+			return await new Promise((_, reject) => {
+				signal?.addEventListener('abort', () => reject(signal.reason), {
+					once: true,
+				});
+			});
+		},
+	});
+	return {client, receivedSignals};
+};
+
+test('MCP native tools forward cancellation to the MCP request', async t => {
+	const {client, receivedSignals} = makeAbortAwareMCPClient();
+	const controller = new AbortController();
+	const nativeTool = client.getNativeToolsRegistry().slow_tool;
+	const execute = nativeTool.execute;
+	t.truthy(execute);
+	if (!execute) return;
+
+	const pending = execute({}, {
+		toolCallId: 'call',
+		messages: [],
+		abortSignal: controller.signal,
+	});
+	await waitFor(() => receivedSignals.length === 1);
+	t.is(receivedSignals[0], controller.signal);
+	controller.abort();
+
+	const error = await t.throwsAsync(() => pending, {any: true});
+	t.is(error, controller.signal.reason);
+});
+
+test('validated MCP handlers forward cancellation to the MCP request', async t => {
+	const {client, receivedSignals} = makeAbortAwareMCPClient();
+	const controller = new AbortController();
+	const handler = client.getToolEntries()[0]?.handler;
+	t.truthy(handler);
+	if (!handler) return;
+
+	const pending = handler({}, {abortSignal: controller.signal});
+	await waitFor(() => receivedSignals.length === 1);
+	t.is(receivedSignals[0], controller.signal);
+	controller.abort();
+
+	const error = await t.throwsAsync(() => pending, {any: true});
+	t.is(error, controller.signal.reason);
+});
 
 // Hands out a fresh SDK client per connect, as the real createClient() does.
 class QueueMCPClient extends MCPClient {
@@ -2695,4 +2860,74 @@ test('MCPClient.callTool: measures data URL and wrapped base64 by decoded size',
 		{type: 'audio', data: 'AAAA\nAAAA', mimeType: 'audio/wav'},
 	]);
 	t.is(out, '[image/png, 2 bytes]\n[audio/wav, 6 bytes]');
+});
+
+// ============================================================================
+// Paginated list results (nextCursor)
+// ============================================================================
+
+// Serves two pages per list method, as a server with a small page size does.
+const paginatedSdkClient = () => {
+	const page = (key: string, params?: {cursor?: string}) =>
+		params?.cursor === 'page-2'
+			? {[key]: [{name: `${key}_2`, uri: `file:///${key}_2`}]}
+			: {
+					[key]: [{name: `${key}_1`, uri: `file:///${key}_1`}],
+					nextCursor: 'page-2',
+				};
+	return {
+		async connect() {},
+		getServerCapabilities: () => ({resources: {}, prompts: {}}),
+		async listTools(params?: {cursor?: string}) {
+			return page('tools', params);
+		},
+		async listResources(params?: {cursor?: string}) {
+			return page('resources', params);
+		},
+		async listPrompts(params?: {cursor?: string}) {
+			return page('prompts', params);
+		},
+		async close() {},
+	};
+};
+
+test('MCPClient.connectToServer: follows nextCursor for tools, resources and prompts', async t => {
+	const client = new SeamMCPClient(paginatedSdkClient());
+
+	await client.connectToServer(httpServer);
+
+	t.deepEqual(
+		client.getServerTools(httpServer.name).map(tool => tool.name),
+		['tools_1', 'tools_2'],
+	);
+	t.deepEqual(
+		client.getServerResources(httpServer.name).map(r => r.name),
+		['resources_1', 'resources_2'],
+	);
+	t.deepEqual(
+		client.getServerPrompts(httpServer.name).map(p => p.name),
+		['prompts_1', 'prompts_2'],
+	);
+
+	await client.disconnect();
+});
+
+test('MCPClient.connectToServer: stops paging when a server repeats a cursor', async t => {
+	let calls = 0;
+	const client = new SeamMCPClient({
+		async connect() {},
+		getServerCapabilities: () => ({}),
+		async listTools() {
+			calls++;
+			if (calls > 5) throw new Error('paging did not stop');
+			return {tools: [{name: `tool_${calls}`}], nextCursor: 'same'};
+		},
+		async close() {},
+	});
+
+	await client.connectToServer(httpServer);
+
+	t.is(calls, 2);
+
+	await client.disconnect();
 });

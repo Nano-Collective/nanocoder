@@ -187,7 +187,7 @@
 					"type": "string",
 					"default": "auto-accept",
 					"scope": "resource",
-					"description": "The current operating mode for the Nanocoder assistant: normal, auto-accept, yolo, plan or architect"
+					"description": "The mode new chat sessions start in: normal, auto-accept, yolo, plan or architect. When not set, sessions use nanocoder.defaultMode from agents.config.json, then auto-accept. Choosing a mode in the chat panel saves it here."
 				},
 				"nanocoder.model": {
 					"type": "string",
@@ -209,6 +209,11 @@
 					"default": true,
 					"scope": "resource",
 					"description": "Show Explain Code / Generate Tests actions above functions and classes in the editor."
+				},
+				"nanocoder.terminalErrors": {
+					"type": "boolean",
+					"default": true,
+					"description": "Offer a Fix with Nanocoder action when a command fails in an integrated terminal. Needs the terminal's shell integration (terminal.integrated.shellIntegration.enabled) to report exit codes; without it nothing is offered. Nothing is sent to the agent until you take the action."
 				},
 				"nanocoder.showTokenUsage": {
 					"type": "boolean",
@@ -243,6 +248,7 @@
 	},
 	"dependencies": {
 		"@agentclientprotocol/sdk": "^1.3.0",
-		"ws": "^8.16.0"
+		"diff": "^9.0.0",
+		"ws": "^8.23.0"
 	}
 }

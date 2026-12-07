@@ -9,9 +9,19 @@ const HEAD_SHARE = 0.4;
 // about these tokens to avoid landing inside one.
 const PLACEHOLDER_PATTERN = /«[A-Za-z]+_\d+»/g;
 
-function createElisionMarker(totalLength: number): string {
-	return `\n... [Output truncated: ${totalLength} characters total; request a narrower result to inspect omitted content] ...\n`;
+function createElisionMarker(totalLabel: string): string {
+	return `\n... [Output truncated: ${totalLabel}; request a narrower result to inspect omitted content] ...\n`;
 }
+
+export type TruncateToolResultOptions = {
+	/**
+	 * Replace the marker's default `${content.length} characters total` with a
+	 * total the caller knows is real. Callers that pre-bound their output (bash
+	 * streams keep a head and tail) use this so the marker still describes the
+	 * original command output, not the retained window the cut sees.
+	 */
+	totalLabel?: string;
+};
 
 /**
  * If `index` falls strictly inside a «Category_N» placeholder token, move it
@@ -32,6 +42,36 @@ function snapOutsidePlaceholder(
 			return bias === 'before' ? start : end;
 		}
 		if (start > index) break;
+	}
+	return index;
+}
+
+function isHighSurrogate(code: number): boolean {
+	return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+	return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/**
+ * If `index` lands between a high and low surrogate pair (cutting an astral
+ * code point such as an emoji in half), step back 1 (`bias: 'before'`) or
+ * forward 1 (`bias: 'after'`) into the elided range so the pair is kept whole
+ * or dropped entirely, never leaving a lone surrogate in the output.
+ */
+export function snapOutsideSurrogate(
+	content: string,
+	index: number,
+	bias: 'before' | 'after',
+): number {
+	if (index <= 0 || index >= content.length) return index;
+	if (bias === 'before') {
+		if (isHighSurrogate(content.charCodeAt(index - 1))) {
+			return index - 1;
+		}
+	} else if (isLowSurrogate(content.charCodeAt(index))) {
+		return index + 1;
 	}
 	return index;
 }
@@ -81,29 +121,40 @@ function snapOutsideToken(
 export function truncateToolResult(
 	content: string,
 	maxLength = MAX_TOOL_RESULT_CHARS,
+	options?: TruncateToolResultOptions,
 ): string {
 	if (content.length <= maxLength) return content;
 	if (maxLength <= 0) return '';
 
-	const marker = createElisionMarker(content.length);
+	const marker = createElisionMarker(
+		options?.totalLabel ?? `${content.length} characters total`,
+	);
 	const contentBudget = maxLength - marker.length;
 	if (contentBudget <= 0) return marker.slice(0, maxLength);
 
 	const headLength = Math.floor(contentBudget * HEAD_SHARE);
 	const tailLength = contentBudget - headLength;
 
-	const headEnd = snapOutsideToken(
+	const headEnd = snapOutsideSurrogate(
 		content,
-		snapOutsidePlaceholder(content, headLength, 'before'),
-		'before',
-	);
-	const tailStart = Math.max(
-		headEnd,
 		snapOutsideToken(
 			content,
-			snapOutsidePlaceholder(content, content.length - tailLength, 'after'),
-			'after',
+			snapOutsidePlaceholder(content, headLength, 'before'),
+			'before',
 		),
+		'before',
+	);
+	const tailStart = snapOutsideSurrogate(
+		content,
+		Math.max(
+			headEnd,
+			snapOutsideToken(
+				content,
+				snapOutsidePlaceholder(content, content.length - tailLength, 'after'),
+				'after',
+			),
+		),
+		'after',
 	);
 
 	return content.slice(0, headEnd) + marker + content.slice(tailStart);

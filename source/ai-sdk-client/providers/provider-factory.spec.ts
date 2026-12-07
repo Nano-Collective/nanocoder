@@ -1,4 +1,5 @@
 import test from 'ava';
+import {createServer, type ServerResponse} from 'node:http';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -423,41 +424,21 @@ test.serial('createProvider throws when chatgpt-codex has no stored credential',
 	}
 });
 
-test.serial('createProvider creates chatgpt-codex provider with stored credential', async t => {
-	const config: AIProviderConfig = {
-		name: 'ChatGPT / Codex',
-		type: 'openai',
-		models: ['gpt-5.4'],
-		sdkProvider: 'chatgpt-codex',
-		config: {
-			baseURL: 'https://chatgpt.com/backend-api/codex',
-			apiKey: '',
-		},
-	};
-
-	const tmpDir = fs.mkdtempSync(
-		path.join(os.tmpdir(), 'nanocoder-codex-test-'),
-	);
+async function withCodexConfigDir<T>(
+	initialCredential: Record<string, unknown>,
+	fn: (credFile: string) => Promise<T>,
+): Promise<T> {
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nanocoder-codex-'));
+	const credFile = path.join(tmpDir, 'codex-credentials.json');
 	const originalConfigDir = process.env.NANOCODER_CONFIG_DIR;
 	process.env.NANOCODER_CONFIG_DIR = tmpDir;
 	try {
-		// Write a credential file
 		fs.writeFileSync(
-			path.join(tmpDir, 'codex-credentials.json'),
-			JSON.stringify({
-				'ChatGPT / Codex': {
-					accessToken: 'test-token',
-					refreshToken: 'test-refresh',
-					expiresAt: Date.now() + 3600000,
-					accountId: 'acc-1',
-				},
-			}),
+			credFile,
+			JSON.stringify({'ChatGPT / Codex': initialCredential}),
 			{encoding: 'utf-8', mode: 0o600},
 		);
-
-		const agent = new Agent();
-		const provider = await createProvider(config, agent);
-		t.truthy(provider);
+		return await fn(credFile);
 	} finally {
 		if (originalConfigDir !== undefined) {
 			process.env.NANOCODER_CONFIG_DIR = originalConfigDir;
@@ -465,6 +446,113 @@ test.serial('createProvider creates chatgpt-codex provider with stored credentia
 			delete process.env.NANOCODER_CONFIG_DIR;
 		}
 		fs.rmSync(tmpDir, {recursive: true, force: true});
+	}
+}
+
+test.serial('createProvider creates chatgpt-codex provider with stored credential', async t => {
+	await withCodexConfigDir(
+		{
+			accessToken: 'test-token',
+			refreshToken: 'test-refresh',
+			expiresAt: Date.now() + 3600000,
+			accountId: 'acc-1',
+		},
+		async () => {
+			const config: AIProviderConfig = {
+				name: 'ChatGPT / Codex',
+				type: 'openai',
+				models: ['gpt-5.4'],
+				sdkProvider: 'chatgpt-codex',
+				config: {baseURL: 'https://chatgpt.com/backend-api/codex', apiKey: ''},
+			};
+			const provider = await createProvider(config, new Agent());
+			t.truthy(provider);
+		},
+	);
+});
+
+test.serial('createProvider chatgpt-codex reloads credential from disk after invalid_grant refresh failure', async t => {
+	let capturedAuth: string | undefined;
+	const server = createServer((req, res) => {
+		capturedAuth = req.headers.authorization;
+		res.writeHead(200, {'Content-Type': 'application/json'});
+		res.end(JSON.stringify({id: 'resp_1', choices: []}));
+	});
+	await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+	const address = server.address();
+	if (!address || typeof address === 'string') {
+		throw new Error('Missing server port');
+	}
+
+	const originalFetch = globalThis.fetch;
+	const agent = new Agent();
+	try {
+		await withCodexConfigDir(
+			{
+				accessToken: 'stale-access',
+				refreshToken: 'provider-stale-rt',
+				expiresAt: Date.now() - 1000,
+				accountId: 'acc-reload',
+			},
+			async credFile => {
+				const created = await createProvider(
+					{
+						name: 'ChatGPT / Codex',
+						type: 'openai',
+						models: ['gpt-5.4'],
+						sdkProvider: 'chatgpt-codex',
+						config: {baseURL: `http://127.0.0.1:${address.port}`, apiKey: ''},
+					},
+					agent,
+				);
+
+				// Simulate another process rotating the credential on disk
+				fs.writeFileSync(
+					credFile,
+					JSON.stringify({
+						'ChatGPT / Codex': {
+							accessToken: 'fresh-disk-access',
+							refreshToken: 'provider-fresh-rt',
+							expiresAt: Date.now() + 3600000,
+							accountId: 'acc-reload',
+						},
+					}),
+					{encoding: 'utf-8', mode: 0o600},
+				);
+
+				let refreshRequests = 0;
+				globalThis.fetch = (async () => {
+					refreshRequests++;
+					return {
+						ok: false,
+						status: 400,
+						text: async () => JSON.stringify({error: 'invalid_grant'}),
+					} as Response;
+				}) as typeof fetch;
+
+				const model = (
+					created.provider as unknown as {
+						chat: (id: string) => {
+							doGenerate: (opts: unknown) => Promise<unknown>;
+						};
+					}
+				).chat('gpt-5.4');
+				try {
+					await model.doGenerate({
+						prompt: [{role: 'user', content: [{type: 'text', text: 'hello'}]}],
+					});
+				} catch {
+					// Response parsing is irrelevant; assert on outgoing auth header
+				}
+
+				t.is(refreshRequests, 1);
+				t.is(capturedAuth, 'Bearer fresh-disk-access');
+			},
+		);
+	} finally {
+		globalThis.fetch = originalFetch;
+		await agent.destroy();
+		await new Promise<void>(resolve => server.close(() => resolve()));
 	}
 });
 
@@ -499,6 +587,69 @@ test.serial('createProvider throws when github-copilot has no stored credential'
 		}
 		fs.rmSync(tmpDir, {recursive: true, force: true});
 	}
+});
+
+test('createUndiciFetch forwards a complete event before the next chunk', async t => {
+	const event = 'data: {"content":"first"}\n\n';
+	let stream: ServerResponse | undefined;
+	const server = createServer((_req, res) => {
+		stream = res;
+		res.writeHead(200, {'Content-Type': 'text/event-stream'});
+		res.write(event);
+	});
+	const agent = new Agent();
+	t.teardown(async () => {
+		stream?.end();
+		await agent.destroy();
+		await new Promise<void>(resolve => server.close(() => resolve()));
+	});
+	await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+	const address = server.address();
+	if (!address || typeof address === 'string') throw new Error('Missing port');
+	const response = await createUndiciFetch(agent)(`http://127.0.0.1:${address.port}`);
+	const reader = response.body!.getReader();
+	let received = '';
+	const firstEvent = async () => {
+		while (!received.includes('\n\n')) {
+			const {value, done} = await reader.read();
+			if (done) break;
+			received += new TextDecoder().decode(value);
+		}
+		return received;
+	};
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		const result = await Promise.race([
+			firstEvent(),
+			new Promise<string>(resolve => {timer = setTimeout(() => resolve('event stalled'), 1000);}),
+		]);
+		t.is(result, event);
+	} finally {
+		clearTimeout(timer);
+		await reader.cancel();
+	}
+});
+
+test('createUndiciFetch repairs a DONE marker delivered one character at a time', async t => {
+	const input = 'data:  [DONE]\n\n';
+	const server = createServer(async (_req, res) => {
+		res.writeHead(200, {'Content-Type': 'text/event-stream'});
+		for (const char of input) {
+			res.write(char);
+			await new Promise(resolve => setTimeout(resolve, 2));
+		}
+		res.end();
+	});
+	const agent = new Agent();
+	t.teardown(async () => {
+		await agent.destroy();
+		await new Promise<void>(resolve => server.close(() => resolve()));
+	});
+	await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+	const address = server.address();
+	if (!address || typeof address === 'string') throw new Error('Missing port');
+	const response = await createUndiciFetch(agent)(`http://127.0.0.1:${address.port}`);
+	t.is(await response.text(), 'data: [DONE]\n\n');
 });
 
 test('createUndiciFetch patches double spaces in SSE data: [DONE]', async t => {

@@ -100,6 +100,9 @@ function createCommandContext(
 		handlerMetadata: () => buildHandlerMetadata(options),
 		messages: options.messages,
 		setMessages: options.setMessages,
+		appendMessages:
+			options.appendMessages ??
+			(additions => options.setMessages([...options.messages, ...additions])),
 		provider: options.provider,
 		model: options.model,
 		client: options.client,
@@ -107,10 +110,12 @@ function createCommandContext(
 		onceThreshold,
 		addToChatQueue: options.onAddToChatQueue,
 		setLiveComponent: options.setLiveComponent,
+		setBtwPanel: options.setBtwPanel,
 		setLiveComponentCapturesInput: options.setLiveComponentCapturesInput,
 		setIsToolExecuting: options.setIsToolExecuting,
 		clearMessages: options.onClearMessages,
 		notifyCleared: () => options.onClearCounterIncrement?.(),
+		currentSessionId: options.sessionId,
 		renameSession: options.onRenameSession,
 		showStatus: options.onShowStatus,
 		enterModelSelectionMode: options.onEnterModelSelectionMode,
@@ -122,9 +127,19 @@ function createCommandContext(
 		enterCheckpointLoadMode: options.onEnterCheckpointLoadMode,
 		enterSessionSelectorMode: options.onEnterSessionSelectorMode,
 		resumeSession: options.onResumeSession,
+		deleteSession: options.onDeleteSession,
+		setSessionPinned: options.onSetSessionPinned,
 		switchModel: options.onSwitchModel,
-		submitChatMessage: (message, displayValue) =>
-			options.onHandleChatMessage(message, displayValue),
+		switchMode: options.onSwitchMode,
+		onApiCallComplete: options.onApiCallComplete,
+		submitChatMessage: (message, displayValue, submission) =>
+			options.onHandleChatMessage(
+				message,
+				displayValue,
+				submission?.images,
+				undefined,
+				submission?.replaceFrom,
+			),
 	};
 }
 

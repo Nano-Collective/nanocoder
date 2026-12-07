@@ -1,5 +1,5 @@
 import {constants, existsSync} from 'node:fs';
-import {access, readFile, writeFile} from 'node:fs/promises';
+import {access, lstat, readFile} from 'node:fs/promises';
 import {dirname, resolve} from 'node:path';
 import {Box, Text} from 'ink';
 import React from 'react';
@@ -20,6 +20,8 @@ import {
 	collapseUnchangedLines,
 	computeLineDiff,
 } from '@/tools/file-ops/inline-diff';
+import {fitContentToLineEndings} from '@/tools/file-ops/line-endings';
+import {isNotebookPath, parseNotebook} from '@/tools/file-ops/notebook';
 import {
 	validateEditableEncoding,
 	validateEditableFormat,
@@ -28,13 +30,20 @@ import {
 import {getLanguageFromExtension} from '@/tools/file-ops/programming-language-helper';
 import {
 	forgetReadContent,
+	forgetVisibilityReceipt,
 	hasSeenFile,
+	hasVisibleLines,
 	markFileSeen,
+	recordVisibilityReceipt,
 } from '@/tools/runtime/read-tracker';
 import {createFileToolApproval} from '@/tools/runtime/tool-approval';
 import type {NanocoderToolExport} from '@/types/core';
 import {jsonSchema, tool} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
+import {
+	atomicWriteUserFile,
+	publishFileNoClobber,
+} from '@/utils/fs/atomic-write';
 import {getCachedFileContent, invalidateCache} from '@/utils/fs/file-cache';
 import {estimateTokens} from '@/utils/token-calculator';
 import {truncateText} from '@/utils/truncate-text';
@@ -53,17 +62,48 @@ import {
 // never runs).
 const previousContentCache = new Map<string, string | null>();
 
+function notebookAlreadyExists(path: string): Error {
+	return new Error(
+		`Cannot create "${path}": the path already exists. Use read_file and edit_notebook to edit an existing notebook.`,
+	);
+}
+
+async function validateNotebookCreation(
+	path: string,
+	absPath: string,
+	content: string,
+): Promise<void> {
+	// lstat also sees a dangling symlink. Creation must never follow it.
+	const entry = await lstat(absPath).catch((error: NodeJS.ErrnoException) => {
+		if (error.code === 'ENOENT') return undefined;
+		throw error;
+	});
+	if (entry) throw notebookAlreadyExists(path);
+	await parseNotebook(content);
+}
+
+function requireValidNotebookPath(path: string): void {
+	const validation = validatePath(path);
+	if (!validation.valid) throw new Error(validation.error);
+}
+
 const executeWriteFile = async (args: {
 	path: string;
 	content: unknown; // Note: change type to unknown to accept non-string
 }): Promise<string> => {
-	const formatResult = validateEditableFormat(args.path);
-	if (!formatResult.valid) {
-		throw new Error(formatResult.error);
+	const creatingNotebook = isNotebookPath(args.path);
+	if (!creatingNotebook) {
+		const formatResult = validateEditableFormat(args.path);
+		if (!formatResult.valid) throw new Error(formatResult.error);
 	}
 
 	const absPath = resolve(getSafeSessionCwd(), args.path);
-	const fileExists = existsSync(absPath);
+	const contentStr = ensureString(args.content);
+	if (creatingNotebook) {
+		requireValidNotebookPath(absPath);
+		await validateNotebookCreation(args.path, absPath, contentStr);
+	}
+	const fileExists = !creatingNotebook && existsSync(absPath);
 
 	if (fileExists) {
 		let cached: Awaited<ReturnType<typeof getCachedFileContent>> | undefined;
@@ -85,9 +125,6 @@ const executeWriteFile = async (args: {
 		previousContentCache.set(absPath, null);
 	}
 
-	// Type guard: ensure content is string for write operation
-	// Storage is safe (fs.writeFile ensures string-only), but we need to convert for safety
-	const contentStr = ensureString(args.content);
 	let originalContent = '';
 	if (fileExists) {
 		const cached = previousContentCache.get(absPath);
@@ -108,14 +145,29 @@ const executeWriteFile = async (args: {
 		}
 	}
 
+	// Keep a CRLF file CRLF when the model sends LF content.
+	const content = fitContentToLineEndings(
+		fileExists ? originalContent : null,
+		contentStr,
+	);
+
 	const firewallResult = evaluateMutationEnvelope(
 		args.path,
 		originalContent,
-		contentStr,
+		content,
 	);
 	const firewallWarning = enforceFirewall(firewallResult);
 
-	await writeFile(absPath, contentStr, 'utf-8');
+	if (creatingNotebook) {
+		// Recheck the path after parsing, then publish without replacing a file
+		// that appeared after validation.
+		requireValidNotebookPath(absPath);
+		if (!publishFileNoClobber(absPath, content)) {
+			throw notebookAlreadyExists(args.path);
+		}
+	} else {
+		await atomicWriteUserFile(absPath, content);
+	}
 
 	// Invalidate cache after write
 	invalidateCache(absPath);
@@ -123,6 +175,15 @@ const executeWriteFile = async (args: {
 	// follow-up edit or rewrite is not blind.
 	markFileSeen(absPath);
 	forgetReadContent(absPath);
+	// Record full-file visibility receipt since the model just wrote all content
+	forgetVisibilityReceipt(absPath);
+	try {
+		const stats = await lstat(absPath);
+		// Full file visibility (undefined start/end means entire file)
+		recordVisibilityReceipt(absPath, stats, undefined, undefined);
+	} catch {
+		// If stat fails, fall back to file-level tracking only
+	}
 
 	// Read back to verify the write succeeded (but don't echo the content back
 	// to the model — it just sent us that exact content as the tool call
@@ -138,7 +199,7 @@ const executeWriteFile = async (args: {
 
 const writeFileCoreTool = tool({
 	description:
-		'Write content to a file (creates new file or overwrites existing file). Use this for complete file rewrites, generated code, or when most of the file needs to change. For small targeted edits, use string_replace instead.',
+		'Write content to a file (creates a new file or overwrites an existing text file). Use this for complete file rewrites or generated code. For a new Jupyter .ipynb notebook, provide complete nbformat 4 JSON. Use edit_notebook to edit existing notebooks and string_replace for small text edits.',
 	inputSchema: jsonSchema<{
 		path: string;
 		content: unknown;
@@ -194,7 +255,12 @@ const WriteFileFormatter = React.memo(
 		}
 		const {colors} = themeContext;
 		const path = args.path || args.file_path || 'unknown';
-		const newContent = ensureString(args.content);
+		// Show the content as it lands on disk, so a CRLF file is not shown
+		// as every line changed.
+		const newContent = fitContentToLineEndings(
+			previousContent,
+			ensureString(args.content),
+		);
 		const lineCount = newContent.split('\n').length;
 		const charCount = newContent.length;
 		const ext = path.split('.').pop()?.toLowerCase() ?? '';
@@ -424,7 +490,10 @@ const writeFileFormatter = async (
 
 	// Send diff to VS Code during preview phase (before execution)
 	if (result === undefined && isVSCodeConnected()) {
-		const content = args.content || '';
+		const content = fitContentToLineEndings(
+			previousContent,
+			args.content || '',
+		);
 
 		const changeId = sendFileChangeToVSCode(
 			absPath,
@@ -458,8 +527,11 @@ const writeFileValidator = async (args: {
 	const pathResult = validatePath(args.path);
 	if (!pathResult.valid) return pathResult;
 
-	const formatResult = validateEditableFormat(args.path);
-	if (!formatResult.valid) return formatResult;
+	const creatingNotebook = isNotebookPath(args.path);
+	if (!creatingNotebook) {
+		const formatResult = validateEditableFormat(args.path);
+		if (!formatResult.valid) return formatResult;
+	}
 
 	const absPath = resolve(getSafeSessionCwd(), args.path);
 
@@ -491,6 +563,19 @@ const writeFileValidator = async (args: {
 		};
 	}
 
+	if (creatingNotebook) {
+		try {
+			await validateNotebookCreation(
+				args.path,
+				absPath,
+				ensureString(args.content),
+			);
+			return {valid: true};
+		} catch (error) {
+			return {valid: false, error: formatError(error)};
+		}
+	}
+
 	// Read-before-overwrite: refuse to clobber an existing file the model has
 	// not seen this session. Creating new files is always allowed; rewriting a
 	// file the model has already read (or previously written) is allowed. This
@@ -501,6 +586,31 @@ const writeFileValidator = async (args: {
 			valid: false,
 			error: `"${args.path}" already exists and you have not read it this session. Call read_file on it first — if the file is over 300 lines, specify start_line and end_line to read its actual content, not just metadata — so you don't discard existing content, then retry. For small changes, prefer string_replace over a full overwrite.`,
 		};
+	}
+
+	// Line-level visibility check for overwrites: if the file exists and has been
+	// seen at the file level, ensure the agent has actually read the content
+	// being overwritten. This prevents partial reads followed by blind overwrites.
+	if (existsSync(absPath) && hasSeenFile(absPath)) {
+		try {
+			const stats = await lstat(absPath);
+			const cached = await getCachedFileContent(absPath);
+			const totalLines = cached.content.split('\n').length;
+
+			// Check if all lines in the existing file have been seen
+			const allLines = Array.from({length: totalLines}, (_, i) => i + 1);
+			const visibilityCheck = hasVisibleLines(absPath, stats, allLines);
+
+			if (!visibilityCheck.visible) {
+				return {
+					valid: false,
+					error: `You are overwriting "${args.path}" but haven't read all of its content. ${visibilityCheck.error} Read the entire file before overwriting, or use string_replace for targeted edits.`,
+				};
+			}
+		} catch {
+			// If visibility check fails (file deleted, etc.), fall back to file-level
+			// check which already passed. This preserves backward compatibility.
+		}
 	}
 
 	// Overwriting a legacy-encoded file: see executeWriteFile.

@@ -15,7 +15,7 @@ import {
 import {getProjectContextPreferences} from '@/config/preferences';
 import {invalidArgumentsResult} from '@/hooks/chat-handler/utils/tool-filters';
 import {
-	appendRelevantProjectContextWithCount,
+	buildProjectContextSection,
 	type MemoryFinder,
 	type ProjectContextOptions,
 } from '@/memory/project-context';
@@ -25,6 +25,7 @@ import {maybeAutoCommit} from '@/services/auto-commit';
 import {formatWrittenFile} from '@/services/formatters';
 import {
 	appendPostToolUseOutput,
+	runLifecycleHooks,
 	runPreToolUseGate,
 } from '@/services/lifecycle-hooks';
 import {getProjectRoot} from '@/services/session-cwd';
@@ -44,6 +45,7 @@ import {
 	updateSubagentSessionMessages,
 	updateSubagentSessionStreaming,
 } from '@/services/subagent-session-store';
+import {formatWorkingDirectoriesContext} from '@/services/working-directories';
 import {resolveToolApproval} from '@/tools/approval-policy';
 import {
 	clearReadContentScope,
@@ -56,6 +58,10 @@ import {
 import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
 import {toolErrorToContent} from '@/tools/runtime/tool-validation';
 import {truncateToolResult} from '@/tools/runtime/truncate-tool-result';
+import {
+	filterToolNamesByAccess,
+	matchesAnyToolPattern,
+} from '@/tools/tool-access';
 import {SESSION_ARTIFACT_TOOLS, type ToolManager} from '@/tools/tool-manager';
 import type {
 	AISDKCoreTool,
@@ -70,6 +76,7 @@ import type {
 } from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
 import {estimateTokens} from '@/utils/token-calculator';
+import {appendTurnContext} from '@/utils/turn-context';
 import {isGitPrCallAllowed, type TrustLevel} from '@/verify/trust-level';
 import {getSubagentLoader} from './subagent-loader.js';
 import type {
@@ -366,8 +373,10 @@ export class SubagentExecutor {
 				sessionDisabled,
 			);
 			const filteredTools = this.filterTools(config, mode, sessionDisabled);
-			const recalled = await appendRelevantProjectContextWithCount(
-				context.systemMessage,
+			// Recalled memories ride at the end of the task message rather than
+			// in the system prompt, keeping the subagent's system block
+			// byte-stable across its steps for KV-cache reuse (#1574).
+			const recalled = await buildProjectContextSection(
 				this.buildTaskPrompt(task),
 				this.memoryFinder,
 				{
@@ -377,8 +386,20 @@ export class SubagentExecutor {
 			);
 
 			const messages: Message[] = [
-				{role: 'system', content: recalled.systemPrompt},
-				...context.initialMessages,
+				{role: 'system', content: context.systemMessage},
+				// The task prompt is the first message, and the query the recall
+				// was made for, so the context belongs on it.
+				...context.initialMessages.map((message, index) =>
+					index === 0
+						? {
+								...message,
+								content: appendTurnContext(message.content, [
+									recalled.content,
+									formatWorkingDirectoriesContext(),
+								]),
+							}
+						: message,
+				),
 			];
 
 			// Get the client for this subagent — either a new one for a
@@ -408,6 +429,7 @@ export class SubagentExecutor {
 				}
 			};
 
+			let succeeded = false;
 			try {
 				const output = await runWithReadContentScope(
 					agentId ?? 'subagent',
@@ -433,6 +455,7 @@ export class SubagentExecutor {
 					: subagentProgress.tokenCount;
 
 				emitRun?.('completed', {tokenCount: finalTokenCount, result: output});
+				succeeded = true;
 				return {
 					subagentName: config.name,
 					output,
@@ -442,6 +465,21 @@ export class SubagentExecutor {
 				};
 			} finally {
 				await Promise.allSettled(pendingUsageWrites);
+				// `subagent-end` is observe-only, so it fires once per run that
+				// actually started, whether it finished or threw. Wrapped so a
+				// broken hook can never turn a completed subagent into a failure.
+				try {
+					await runLifecycleHooks(
+						'subagent-end',
+						{
+							subagentName: config.name,
+							subagentSuccess: succeeded,
+						},
+						childAbort.signal,
+					);
+				} catch {
+					// A lifecycle hook must never fail the delegated run.
+				}
 				if (agentId) {
 					cleanupSubagentSession(agentId);
 					clearReadContentScope(agentId);
@@ -533,7 +571,7 @@ export class SubagentExecutor {
 			// scoped to it, and listing them in `tools:` is not required.
 			available = available.filter(
 				tool =>
-					config.tools?.includes(tool) ||
+					matchesAnyToolPattern(tool, config.tools ?? []) ||
 					(config.ownerSkill !== undefined &&
 						this.toolManager.getOwnerSkill(tool) === config.ownerSkill),
 			);
@@ -541,7 +579,7 @@ export class SubagentExecutor {
 
 		if (config.disallowedTools && config.disallowedTools.length > 0) {
 			available = available.filter(
-				tool => !config.disallowedTools?.includes(tool),
+				tool => !matchesAnyToolPattern(tool, config.disallowedTools ?? []),
 			);
 		}
 
@@ -564,6 +602,11 @@ export class SubagentExecutor {
 		// (daemon-triggered) run would be offered ask_user and tools that
 		// need an approval nobody is there to give.
 		available = this.toolManager.filterToolNamesForMode(available, mode);
+
+		// The run's --allowed-tools / --disallowed-tools filter applies to
+		// subagents too: otherwise "only read tools this run" could be
+		// bypassed by delegating an edit to a subagent.
+		available = filterToolNamesByAccess(available);
 
 		// Always exclude the session-artifact tools. Subagents run with the
 		// parent's session id, so `getAllTools()` (which applies no development
@@ -848,6 +891,8 @@ export class SubagentExecutor {
 				}),
 				onModelResponse: response => {
 					if (onApiCallComplete && hasReportedUsage(response.usage)) {
+						const providerConfig = client.getProviderConfig();
+						const {baseURL} = providerConfig.config;
 						onApiCallComplete({
 							provider,
 							model,
@@ -860,6 +905,8 @@ export class SubagentExecutor {
 							...(response.usage.cacheWriteTokens !== undefined && {
 								cacheWriteTokens: response.usage.cacheWriteTokens,
 							}),
+							...(baseURL !== undefined && {baseURL}),
+							pricingOverride: providerConfig.pricing?.[model],
 							timestamp: Date.now(),
 						});
 					}

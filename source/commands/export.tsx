@@ -7,6 +7,10 @@ import {
 } from '@/commands/export-path';
 import {ErrorMessage, SuccessMessage} from '@/components/message-box';
 import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
+import {
+	assertWritablePath,
+	getWorkingRoots,
+} from '@/services/working-directories';
 import {Command, Message} from '@/types/index';
 import {formatError} from '@/utils/error-formatter';
 import {atomicWriteFile} from '@/utils/fs/atomic-write';
@@ -14,12 +18,15 @@ import {resolveFilePath} from '@/utils/fs/path-validation';
 import {writeUniqueFile} from '@/utils/fs/write-unique-file';
 import {generateExportFilename} from '@/utils/generate-export-filename';
 import {generateKey} from '@/utils/key-generator';
+import {stripTurnContext} from '@/utils/turn-context';
 
 const formatMessageContent = (message: Message) => {
 	let content = '';
 	switch (message.role) {
 		case 'user':
-			content += `## User\n${message.content}`;
+			// Per-turn context was assembled for the model, not written by the
+			// user, so an exported transcript shows the message as it was typed.
+			content += `## User\n${stripTurnContext(message.content)}`;
 			break;
 		case 'assistant':
 			content += `## Assistant\n${message.content || ''}`;
@@ -106,7 +113,12 @@ export const exportCommand: Command = {
 		const sessionCwd = getSafeSessionCwd();
 		let filepath: string;
 		try {
-			filepath = resolveFilePath(requestedFilename, sessionCwd, projectRoot);
+			filepath = resolveFilePath(
+				requestedFilename,
+				sessionCwd,
+				getWorkingRoots(),
+			);
+			assertWritablePath(filepath);
 		} catch {
 			return React.createElement(ExportError, {
 				key: generateKey('export'),

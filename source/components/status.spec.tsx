@@ -2,6 +2,10 @@ import test from 'ava';
 import React from 'react';
 import {themes} from '../config/themes';
 import {renderWithTheme} from '../test-utils/render-with-theme.js';
+import {
+	resetRunToolAccess,
+	setRunToolAccess,
+} from '../tools/tool-access';
 import Status from './status';
 
 console.log('\nstatus.spec.tsx');
@@ -867,4 +871,42 @@ test('Status shows Git line in narrow layout', t => {
 	t.regex(output!, /main/);
 
 	process.stdout.columns = originalColumns;
+});
+
+test.serial('Status names the run tool filter', t => {
+	const originalColumns = process.stdout.columns;
+	process.stdout.columns = 120;
+	setRunToolAccess({allowed: ['read_file'], disallowed: ['execute_bash']});
+
+	try {
+		const {lastFrame} = renderWithTheme(<Status {...defaultProps} />);
+		const output = lastFrame();
+		t.truthy(output);
+		t.regex(output!, /Tool access:/);
+		t.regex(output!, /only read_file/);
+		t.regex(output!, /execute_bash/);
+	} finally {
+		resetRunToolAccess();
+		process.stdout.columns = originalColumns;
+	}
+});
+
+test.serial('Status lists active roots and access modes in both terminal layouts', async t => {
+ const {mkdtempSync, rmSync} = await import('node:fs');
+ const {tmpdir} = await import('node:os');
+ const {join} = await import('node:path');
+ const {addWorkingDirectory} = await import('@/services/working-directories');
+ const {resetSessionCwd} = await import('@/services/session-cwd');
+ const extra = mkdtempSync(join(tmpdir(), 'nano-status-root-'));
+ const columns = process.stdout.columns;
+ t.teardown(() => {process.stdout.columns = columns; resetSessionCwd(); rmSync(extra, {recursive: true, force: true});});
+ addWorkingDirectory({path: extra, mode: 'read-only'}, true);
+ for (const width of [50, 120]) {
+  process.stdout.columns = width;
+  const {lastFrame, unmount} = renderWithTheme(<Status {...defaultProps} />);
+  t.true(lastFrame()?.includes('Primary directory'));
+  t.is(lastFrame()?.match(/Additional directory/g)?.length, 1);
+  t.true(lastFrame()?.includes('read-only'));
+  unmount();
+ }
 });

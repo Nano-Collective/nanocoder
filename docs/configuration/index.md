@@ -20,7 +20,7 @@ To enable autocompletion and inline validation, add the `$schema` key at the top
 }
 ```
 
-The schema only describes keys the loader actually reads from `agents.config.json`. Settings read from `nanocoder-preferences.json` (`notifications`, `sessions`, `paste`, `ui` such as `maxFps`, `ciWatch` and `voice`) are deliberately not advertised on this schema, and neither are MCP servers, which live in `.mcp.json` (see [MCP Configuration](mcp-configuration.md)).
+The schema only describes keys the loader actually reads from `agents.config.json`. Settings read from `nanocoder-preferences.json` (`notifications`, `sessions`, `paste`, `ui` such as `maxFps`, `ciWatch` and `voice`) are deliberately not advertised on this schema. MCP servers are described by this schema only inside named profiles; standalone MCP servers live in `.mcp.json` (see [MCP Configuration](mcp-configuration.md)).
 
 You can also wire it up without the `$schema` key:
 
@@ -47,7 +47,7 @@ How the layers combine depends on the setting:
 - **Providers** are merged by name. Providers from the global file, the project file and the `NANOCODER_PROVIDERS` environment variable are all loaded; when two layers define a provider with the same name (case-insensitive), the higher-priority layer's entry replaces it (environment variable, then project, then global).
 - **Every `nanocoder.*` block** (`autoCompact`, `hooks`, `retries`, `modeProviders` and so on) is resolved block by block: the project file's block wins as a whole if it exists, otherwise the global file's block is used. See the note under [Inspecting the Effective Configuration](#inspecting-the-effective-configuration).
   A top-level `providers` array outside the `nanocoder` key is still accepted as a legacy form. It is used only when the file has no `nanocoder.providers` array.
-- **MCP servers** are not read from `agents.config.json` at all. They come from `.mcp.json` files and `NANOCODER_MCPSERVERS`; see [MCP Configuration](mcp-configuration.md).
+- **MCP servers** are merged by name from `.mcp.json` files, the active named profile, and environment overrides. Within `agents.config.json`, declare them only under `nanocoder.profiles.<name>.mcpServers`; see [MCP Configuration](mcp-configuration.md).
 
 > **Note:** `NANOCODER_CONFIG_DIR` replaces the platform-specific user-level directory above. It does not turn off the project layer for `agents.config.json` or `.mcp.json`: a project file in the working directory still applies. It does skip the project-level `nanocoder-preferences.json` for top-level preferences (see [Preferences](preferences.md) for the exceptions).
 
@@ -110,13 +110,14 @@ Names are matched case-insensitively. A key that is skipped is reported in a war
 | Variable | Description |
 |----------|-------------|
 | `NANOCODER_CONFIG_DIR` | Override the user-level configuration directory. Project-level `agents.config.json` and `.mcp.json` still apply; the project-level `nanocoder-preferences.json` is skipped for top-level preferences |
-| `NANOCODER_CONTEXT_LIMIT` | Default context limit (tokens) used when no session override or provider `contextWindow`/`contextWindows` applies. It is checked before models.dev metadata (see [Context Limit Resolution Order](#context-limit-resolution-order)). Enables auto-compact and `/usage` to work correctly. The `--context-max` CLI flag takes priority |
+| `NANOCODER_CONTEXT_LIMIT` | Default context limit (tokens) used when no session override or provider `contextWindow`/`contextWindows` applies. Accepts positive integer or decimal strings, plus k/K or m/M suffixes. It is checked before models.dev metadata (see [Context Limit Resolution Order](#context-limit-resolution-order)). Enables auto-compact and `/usage` to work correctly. The `--context-max` CLI flag takes priority |
 | `NANOCODER_DATA_DIR` | Override the application data directory for internal data like usage statistics |
 | `NANOCODER_INSTALL_METHOD` | Override installation detection (`npm`, `homebrew`, `nix`, `unknown`) |
 | `NANOCODER_NO_UPDATE_CHECK` | Set to `1` to disable automatic update checks at startup. Running `/update` still performs an explicit check |
+| `NANOCODER_PROFILE` | Default profile name to activate (overridden by `--profile`; overrides `nanocoder.defaultProfile`). See [Named Configuration Profiles](#named-configuration-profiles) |
 | `NANOCODER_DEFAULT_SHUTDOWN_TIMEOUT` | Graceful shutdown timeout in milliseconds (default: 5000) |
 | `NANOCODER_MAX_TURNS` | Maximum LLM turns for headless runs (`--plain`, ACP, and subagents unless `subagentMaxTurns` is set). Overrides `nanocoder.headless.maxTurns`; default 200. See [Headless](#headless) |
-| `NANOCODER_TRUST_DIRECTORY` | Set to `1` to trust the working directory and save it to `trustedDirectories` for later runs. Honoured by the interactive TUI, `run` (Ink and `--plain`), `nanocoder daemon start`, `nanocoder verify` and `--acp`. Must come from your shell: a project `.env` cannot set it. See [Directory trust](../getting-started/index.md#directory-trust) |
+| `NANOCODER_TRUST_DIRECTORY` | Set to `1` to trust the working directory and save it to `trustedDirectories` for later runs. Honoured by the interactive TUI, `run` (Ink and `--plain`), headless `nanocoder review`, `nanocoder daemon start`, `nanocoder verify` and `--acp`. Must come from your shell: a project `.env` cannot set it. See [Directory trust](../getting-started/index.md#directory-trust) |
 | `NANOCODER_SKILLS_INDEX` | URL or local path of the skills index used by `nanocoder skills add` (same as `--index`). See [Skills](../features/skills.md) |
 | `NANOCODER_DOCTOR_PROBE` | Set to `0` to stop `/doctor` from probing local provider ports |
 
@@ -149,6 +150,8 @@ You can reference environment variables in your configuration files using substi
 
 **Syntax:** `$VAR_NAME`, `${VAR_NAME}`, or `${VAR_NAME:-default}` (use `$$` to escape a literal `$`, e.g. `pa$$WORD`)
 
+As in the shell, `${VAR_NAME:-default}` uses the default when the variable is unset or set to an empty value. `$VAR_NAME` and `${VAR_NAME}` substitute an empty value as is.
+
 Substitution is applied recursively to all string fields in provider and MCP server configurations — any string value can reference environment variables, not just specific fields.
 
 Variable names must be uppercase (letters, digits and underscores, not starting with a digit). A lowercase reference such as `$myVar` or `${api_key}` is not substituted and is left in the value as literal text.
@@ -168,9 +171,126 @@ Nanocoder resolves a model's context limit in this order:
 
 This lets you persist context limits for unknown or local models without reapplying `/context-max` every session.
 
+String-valued context-limit overrides (`/context-max`, `--context-max`, `?context-max=`, and `NANOCODER_CONTEXT_LIMIT`) accept positive integers or decimal values with a `k`/`K` (1,000) or `m`/`M` (1,000,000) suffix. Bare positive decimal strings remain supported and are rounded to whole tokens for compatibility. Values must remain within JavaScript's safe integer range so token counts are not silently changed. The `contextWindows` and `contextWindow` fields in `agents.config.json` remain numeric JSON values and do not accept suffix strings.
+
 ## Application Settings
 
 Beyond providers and MCP servers, `agents.config.json` supports application-level settings under the `nanocoder` key.
+
+### Language servers
+
+Nanocoder discovers installed language servers by scanning `PATH` when the LSP manager starts. Discovery is asynchronous and enabled by default. If you install a server while Nanocoder is running, restart it to discover the new server; each new discovery pass takes a fresh `PATH` snapshot. To turn auto-discovery off while still using explicitly configured servers, set `nanocoder.lsp.autoDiscover` to `false`:
+
+```json
+{
+  "nanocoder": {
+    "lsp": {
+      "autoDiscover": false
+    },
+    "lspServers": [
+      {
+        "name": "typescript-language-server",
+        "command": "typescript-language-server",
+        "args": ["--stdio"],
+        "languages": ["ts", "tsx", "js", "jsx"]
+      }
+    ]
+  }
+}
+```
+
+Project-level configuration takes precedence over the user-level setting. With auto-discovery disabled, `/lsp` reports that state; any entries in `lspServers` are still started.
+
+The `NANOCODER_LSP=off` environment variable also disables automatic discovery for that process, overriding the config value.
+
+### Named Configuration Profiles
+
+Named configuration profiles bundle complete setups — including provider, model, mode, tool configuration, hooks, formatters, and security settings — under a name in `agents.config.json`. This allows switching easily between tasks such as fast local edits, heavy refactoring, or read-only code review.
+
+#### Defining Profiles
+
+Profiles are defined in the `nanocoder.profiles` object within `agents.config.json` (at user or project level):
+
+```json
+{
+  "nanocoder": {
+    "defaultProfile": "fast",
+    "profiles": {
+      "fast": {
+        "provider": "ollama",
+        "model": "qwen2.5-coder:7b",
+        "mode": "auto-accept"
+      },
+      "deep": {
+        "provider": "anthropic",
+        "model": "claude-3-7-sonnet-20250219",
+        "mode": "normal",
+        "retries": {"maxEmptyTurns": 3}
+      },
+      "review": {
+        "provider": "openrouter",
+        "model": "deepseek/deepseek-r1",
+        "mode": "plan",
+        "disabledTools": ["write_file", "string_replace", "diff_edit", "execute_bash"]
+      }
+    }
+  }
+}
+```
+
+Each profile can specify:
+- `provider` (string): AI provider name (from configured providers)
+- `model` (string): Model ID for the provider
+- `mode` (string): Starting development mode (`normal`, `auto-accept`, `yolo`, `plan`, `architect`)
+- Any `nanocoder.*` settings: `autoCompact`, `hooks`, `formatters`, `alwaysAllow`, `disabledTools`, `sandbox`, `firewall`, `retries`, `tune`, `systemPrompt`, etc.
+- Profile-specific `providers` array, merged into the available providers when the profile is active
+- Profile-specific `mcpServers` object keyed by server name, with the same server fields as [`.mcp.json`](mcp-configuration.md#named-profiles). Only servers in the active profile are loaded from `agents.config.json`.
+
+To set a context window in a profile, use `contextWindow` or `contextWindows` on an entry in the profile's `providers` array. See [Context Limit Resolution Order](#context-limit-resolution-order).
+
+#### Profile Selection Precedence
+
+Nanocoder resolves the active profile in this order:
+
+1. `--profile <name>` CLI flag (or `--profile=<name>`)
+2. `NANOCODER_PROFILE` environment variable
+3. `nanocoder.defaultProfile` in `agents.config.json` (project layer wins over global)
+4. No profile active (base configuration)
+
+Specifying an unknown profile name at startup fails fast with an error listing available profiles. If the selected profile disappears while a session is running, reloading the configuration falls back to the base settings.
+
+#### Using Profiles
+
+Run with a profile from the command line:
+
+```bash
+# Interactive session with the "fast" profile
+nanocoder --profile fast
+
+# Non-interactive run with the "review" profile
+nanocoder run --profile review "review src/auth.ts for edge cases"
+
+# Using the fused syntax
+nanocoder --profile=deep
+```
+
+Within the interactive TUI, use the `/profile` slash command:
+
+```bash
+/profile           # List configured profiles and see which one is active
+/profile fast      # Switch to the "fast" profile (applies mode, model, and reloads config)
+/profile --clear   # Clear active profile and revert to base configuration
+```
+
+#### Inspecting Effective Configuration
+
+Profile overrides layer on top of project and global configurations. You can inspect how profile settings merge using the `config` CLI command:
+
+```bash
+nanocoder config show           # Displays active profile and its origin in header
+nanocoder config diff           # Shows profile overrides in effect
+nanocoder config list           # Lists all configuration keys across layers
+```
 
 ### Auto-Compact
 
@@ -303,6 +423,83 @@ Set `nanocoder.autoCommit` to `true` (boolean; any other value is treated as off
 
 This produces one commit per edit. Squash them before opening a PR if you prefer a tidier history (`git rebase -i`, or `git reset --soft <base>` and commit again).
 
+### Git Snapshot
+
+When the project folder is a git repository, the system prompt includes a short snapshot of it taken when the session starts: the current branch (or detached HEAD) and default branch, the upstream with ahead/behind counts, a `git status` summary with up to 10 changed paths, and the last 5 commit subjects. The model then knows about uncommitted work without spending a turn on `git status` and `git log`. The block is labelled as a session-start snapshot, so the model re-checks before acting on it.
+
+Only local, read-only git commands run (no fetch), each with a short timeout; a slow or failing `git status` on a very large repository is left out of the block rather than delaying the session. Outside a repository, or without git installed, nothing is added. The snapshot is taken once per session, so the prompt stays the same across turns. It is never added under the `nano` tool profile.
+
+Set `nanocoder.gitContext` to `false` to turn it off (default `true`):
+
+```json
+{
+  "nanocoder": {
+    "gitContext": false
+  }
+}
+```
+
+### Prompt Lanes
+
+Local inference is bottlenecked by prefill. A backend such as llama.cpp, vLLM or Ollama reuses its KV cache only for the longest byte-identical *prefix* of a request, and a request is laid out `[system prompt][tool schemas][history]` — so changing one byte near the top of the system prompt costs a full re-prefill of the whole context, not just the part that changed.
+
+Two things do that mid-session by default:
+
+- **Re-read inputs.** `AGENTS.md` (with its `@path` imports), a `nanocoder.systemPrompt` file and the date in the system information block are sampled again on every prompt rebuild.
+- **Mode switching.** The mode's task-approach section sits near the top of the prompt, and each mode offers a different tool list. One Shift+Tab therefore invalidates the system prompt, every tool schema and all of history.
+
+Set `nanocoder.promptLanes` to `true` and both stop (default `false`):
+
+```json
+{
+  "nanocoder": {
+    "promptLanes": true
+  }
+}
+```
+
+With it on:
+
+- `AGENTS.md`, a `systemPrompt` file and the date are read **once per session**. Editing `AGENTS.md` while a session runs no longer takes effect until you restart, `/clear`, or `/init` — the last two drop the cached prefix anyway, so both re-read the files. (Without the flag the edit takes effect at whatever moment the prompt happens to rebuild, which is not predictable either.)
+- **The date is frozen too.** A session running past UTC midnight keeps reporting the day it started, rather than rewriting the system block for a fact that does not affect the work in progress.
+- The system prompt no longer mentions the mode. The active mode and its guidance travel at the end of each message instead, where they only add to the cached prefix.
+- **The tool list stops changing with the mode.** Every mode is offered the same tools, so plan mode now lists `write_file`, `execute_bash` and the rest.
+
+That last point is why the flag is off by default. The mode is still enforced — calling a tool the mode does not permit is refused before any approval prompt, exactly as before, so nothing new can run and plan mode still cannot write. But a small local model may spend a turn discovering that a listed tool is refused. The per-message block tells it the list is not the permission, which is usually enough.
+
+Switching model still rebuilds everything, which costs nothing: a different model has a different cache.
+
+Two things still rewrite the prefix with the flag on:
+
+- **An active plan.** While a plan is open, the plan block is appended to the system prompt and changes as tasks are checked off, so each turn re-prefills. Moving it out of the system prompt is a separate change.
+- **Compaction.** Auto-compaction rewrites the stretch of history it summarises, which breaks the prefix by design — that is what reclaims the context. The active mode is re-stated afterwards so the rest of the turn still knows which mode it is in.
+
+### Completion Evidence
+
+Models sometimes edit code and say "fixed" without ever running the tests. Set `nanocoder.verify.required` and a turn that edited files is not accepted as finished until each required command has run through `execute_bash` and exited `0` **after the last edit**. Off by default.
+
+```json
+{
+  "nanocoder": {
+    "verify": {
+      "required": ["pnpm test", "pnpm run lint"]
+    }
+  }
+}
+```
+
+`required` is a list of commands, or `"auto"` to require the `test`, `typecheck` and `lint` scripts that exist in the project's `package.json` (the package manager is read from the lockfile; other ecosystems list their commands explicitly). Anything else is ignored with a warning, which leaves the feature off.
+
+- **How it works.** The agent loop keeps a ledger for each task (each user message) with every `execute_bash` command, its exit code and a timestamp. When the model tries to finish after editing, any required command without a fresh exit-`0` run is sent back to it ("You must run each command below and fix any failure before finishing").
+- **Stale evidence does not count.** A passing run followed by another edit has to be repeated.
+- **A command matches as whole words, at the start of a command:** `pnpm test` is satisfied by `pnpm test -- --watch=false`, `CI=1 pnpm test` or `cd app && pnpm test`, but not by `pnpm test:all` or by text that only mentions it (`echo pnpm test`).
+- **The exit code has to be real.** A run containing a pipe, `;`, a newline, `||` or a background `&` outside quotes (such as `pnpm test | tail`) does not count, because those can report `0` whatever the tests did.
+- **No endless loops.** A task is sent back at most twice, after which the model may finish and the result is marked unverified.
+- The final response ends with a line such as `Verification: ✓ pnpm test (exit 0) · ✗ pnpm run lint (last run exited 1)`. It is shown after a turn in the interactive UI, appended to the answer in `nanocoder run` (including `--json`), and sent as a final message over ACP.
+- Works the same in the interactive UI, `nanocoder run` / `--plain`, and the VS Code extension. A task that edits nothing is never held up.
+- **Not covered:** edits made by [subagents](../features/subagents.md), and runs triggered by the daemon (file watches and schedules), which go through the subagent executor.
+- `required` lives in the same `nanocoder.verify` block as the CI-watch settings (`trustLevel`, `pollIntervalMs`, `maxPollIntervalMs`), so you can set them together.
+
 ### Retry Limits
 
 Caps on how many times the conversation loop auto-retries a failing pattern without user intervention, so a stuck model cannot silently drain tokens. They apply to every agent loop: the interactive TUI, the `--plain` runtime used by `nanocoder run "..."` in CI and non-TTY environments, the ACP loop used by editor clients, and delegated [subagent](../features/subagents.md) runs. Outside the TUI they act within the [Headless](#headless) turn ceiling. These are agent-loop limits — the per-provider `maxRetries` setting is unrelated and governs network request retries (see [Providers](providers/index.md)).
@@ -324,14 +521,14 @@ Caps on how many times the conversation loop auto-retries a failing pattern with
 |--------|------|---------|-------------|
 | `maxRepeatedToolCalls` | number | `3` | Pause threshold for consecutive identical tool calls (minimum 2). The check fires when the same call (or set of calls) is emitted for the Nth consecutive turn, before that call runs - so the default of 3 executes the repeated call twice and pauses on the third emission. In an interactive session you are asked whether to continue - useful when the repetition is legitimate, such as polling a long-running job - or stop. `--plain` and other non-interactive runs stop with a clear error. Calls to unknown tools, and calls whose arguments aren't valid JSON (for example cut off at the output-token limit), count toward the streak too, so a model stuck on a bad call hits the same cap. Such calls aren't run. |
 | `maxEmptyTurns` | number | `2` | Consecutive empty assistant turns that are auto-nudged before giving up (minimum 0). The interactive loop additionally compacts the context and retries once before stopping; `--plain`, ACP and subagent runs stop directly after the nudges. |
-| `maxMalformedRetries` | number | `2` | Malformed self-correction retries allowed for text-parsed tool calls before the loop gives up (minimum 0). Applies to the XML fallback path in every loop. The interactive loop also parses tool-call text from native-tool models that emit it instead of native calls, so the cap covers that case there; `--plain`, ACP and subagent runs only parse text on the XML fallback path. |
+| `maxMalformedRetries` | number | `2` | Malformed self-correction retries allowed for text-parsed tool calls before the loop gives up (minimum 0). Applies to the XML fallback path in every loop. The interactive loop also parses tool-call text from native-tool models that emit it instead of native calls, so the cap covers that case there; `--plain`, ACP and subagent runs only parse text on the XML fallback path. Also caps how many times a failing [`turn-end`](../features/hooks.md#lifecycle-points) hook may hand its output back to the model in one prompt. |
 | `maxTruncatedTurns` | number | `2` | Consecutive turns cut off at the provider's output-token limit that are asked to continue before the loop accepts what it has (minimum 0). `--plain`, ACP and subagent runs. A truncated turn carries no tool calls, so without this the loop reads the fragment as a finished answer - see the note below. |
 
 Choosing "Continue" at the repeated-tool-call prompt runs the paused call and re-checks after `maxRepeatedToolCalls` further identical calls, so a genuinely stuck model is re-prompted rather than left looping.
 
 `maxTruncatedTurns` covers a quieter failure. When a provider stops generating because the response hit its output-token limit, what comes back is a fragment - and a fragment with no tool calls is indistinguishable from a model that finished talking. The `--plain` loop used to accept it and exit `0`, which meant a run whose entire deliverable was a tool call (write this file, open this PR) could report success having produced nothing. It now asks the model to continue from where it was cut off, up to this many times, and only then returns what it has. Tasks that spend their whole output budget narrating before acting are the ones that hit it.
 
-Setting `maxEmptyTurns` or `maxMalformedRetries` to `0` disables the nudge entirely, so the first empty or malformed turn ends the run - the fail-fast behaviour `--plain` had before these limits existed, worth setting when a silent or malformed-output model should cost one model call rather than three. The interactive loop still runs its single compact-and-retry after an empty turn even at `0`.
+Setting `maxEmptyTurns` or `maxMalformedRetries` to `0` disables the nudge entirely, so the first empty or malformed turn ends the run - the fail-fast behaviour `--plain` had before these limits existed, worth setting when a silent or malformed-output model should cost one model call rather than three. The interactive loop still runs its single compact-and-retry after an empty turn even at `0`. For a failing `turn-end` hook, `maxMalformedRetries: 0` means its output is still shown and logged, but the turn ends without a continuation.
 
 > **Warning - CI polling patterns:** in `--plain` runs (`nanocoder run "..."` in CI and non-TTY environments) there is no prompt to answer, so `maxRepeatedToolCalls` is a hard stop. A workflow whose model legitimately repeats the identical command - polling a deploy, re-running the same check while waiting on an external state change - aborts with exit code `1` once the cap is hit, by default on the third consecutive identical call. Raise `nanocoder.retries.maxRepeatedToolCalls` in that project's `agents.config.json` before relying on such a polling pattern.
 
@@ -381,6 +578,8 @@ Set the initial development mode for all new interactive sessions. Without this 
 
 The `--mode` CLI flag always takes precedence over this config value. Non-interactive runs (`nanocoder run ...`) always default to `auto-accept` regardless of this setting.
 
+Editor sessions over [ACP](../features/acp.md), including the VS Code sidebar chat, also start in `defaultMode`, falling back to `auto-accept` when it is not set. In VS Code, a `nanocoder.mode` value set in your VS Code settings takes precedence.
+
 ### Mode Providers
 
 Use a different provider and model per development mode, for example a fast, cheap model for plan mode. When you switch into a mode listed here (or start in one), Nanocoder switches to its provider and model; switching into a mode that is not listed restores your normal provider and model.
@@ -396,7 +595,7 @@ Use a different provider and model per development mode, for example a fast, che
 }
 ```
 
-Keys are mode names (`normal`, `auto-accept`, `yolo`, `plan`, `architect`). Each entry needs a `provider` that matches a configured provider name (case-insensitive) and a `model`; if that provider has a non-empty `models` list, the model must be in it. Invalid entries are skipped with an error in the log. A `--provider` or `--model` CLI flag takes priority at startup.
+Keys are mode names (`normal`, `auto-accept`, `yolo`, `plan`, `architect`). Each entry needs a `provider` that matches a configured provider name (case-insensitive) and a `model`; the provider must also have a `models` list, otherwise the entry is skipped with an error (and if that list is non-empty, the model must be in it). Invalid entries are skipped with an error in the log. A `--provider` or `--model` CLI flag takes priority at startup.
 
 ### Model Tuning
 
@@ -434,7 +633,7 @@ An [ACP](../features/acp.md) client can add to this list for a single session, w
 
 ### Lifecycle Hooks
 
-Run your own shell commands at fixed points in the agent loop — before/after a tool, on session start/end, on prompt submit, before compaction. Hooks cost no tokens and fire every time, and a `pre-tool-use` hook that exits non-zero denies the tool call.
+Run your own shell commands at fixed points in the agent loop - before/after a tool, on session start/end, on prompt submit, before compaction, when a turn ends, or when a subagent finishes. Hooks cost no tokens and fire every time, and a `pre-tool-use` hook that exits non-zero denies the tool call. A failing `turn-end` hook hands its output back to the model as a new turn so it can fix what the hook found, capped by [`maxMalformedRetries`](#retry-limits).
 
 ```json
 {

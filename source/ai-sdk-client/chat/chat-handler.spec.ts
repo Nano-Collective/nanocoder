@@ -398,6 +398,69 @@ async function scrubbedPayload(
 	return {payload: JSON.stringify(captured.prompt), sessionMap};
 }
 
+// Codex sends the system prompt as the `instructions` provider option, built
+// beside the prompt that goes through the scrubber.
+test('privacy: scrubs the system prompt sent as Codex instructions', async t => {
+	const captured: {prompt?: unknown; providerOptions?: unknown} = {};
+	await handleChat({
+		model: capturingModel(captured),
+		currentModel: 'gpt-5-codex',
+		providerConfig: {
+			name: 'Codex',
+			type: 'openai',
+			sdkProvider: 'chatgpt-codex',
+			models: ['gpt-5-codex'],
+			config: {baseURL: 'https://api.test.com'},
+		},
+		messages: [
+			{role: 'system', content: 'Internal contact: bob.secret@example.com'},
+			{role: 'user', content: 'hello'},
+		],
+		tools: {},
+		callbacks: {},
+		maxRetries: 0,
+		privacyEnabled: true,
+		privacySessionMapRef: {current: {}},
+	});
+
+	const {instructions} = (
+		captured.providerOptions as {openai: {instructions: string}}
+	).openai;
+	t.false(instructions.includes('bob.secret@example.com'));
+	t.regex(instructions, /«Email_\d+»/);
+});
+
+// Codex already gets the system prompt as `instructions`; passing it as
+// `system` too would add it to the Responses input a second time.
+test('codex: sends the system prompt only as instructions', async t => {
+	const captured: {prompt?: unknown; providerOptions?: unknown} = {};
+	await handleChat({
+		model: capturingModel(captured),
+		currentModel: 'gpt-5-codex',
+		providerConfig: {
+			name: 'Codex',
+			type: 'openai',
+			sdkProvider: 'chatgpt-codex',
+			models: ['gpt-5-codex'],
+			config: {baseURL: 'https://api.test.com'},
+		},
+		messages: [
+			{role: 'system', content: 'You are a coding agent.'},
+			{role: 'user', content: 'hello'},
+		],
+		tools: {},
+		callbacks: {},
+		maxRetries: 0,
+	});
+
+	const {instructions} = (
+		captured.providerOptions as {openai: {instructions: string}}
+	).openai;
+	t.is(instructions, 'You are a coding agent.');
+	const prompt = captured.prompt as Array<{role: string}>;
+	t.false(prompt.some(message => message.role === 'system'));
+});
+
 test('privacy: scrubs tool result content', async t => {
 	const {payload, sessionMap} = await scrubbedPayload([
 		{role: 'user', content: 'who owns this?'},
@@ -766,6 +829,103 @@ async function streamRouting(parts: Record<string, unknown>[]): Promise<{
 	};
 }
 
+test.serial('a backlog of stream chunks does not hold the event loop', async t => {
+	// Every part is queued before reading starts, the way a fast server or a
+	// busy moment leaves chunks buffered: nothing in the loop has to wait.
+	const deltas = Array.from({length: 5_000}, () => ({
+		type: 'text-delta',
+		id: '0',
+		delta: 'tok ',
+	}));
+	// The clock moves 1ms per read, so "time" is work done rather than wall
+	// time and the result does not depend on how fast the host is. The
+	// setImmediate chain samples it each time the event loop gets a turn and
+	// keeps only the longest gap: it runs for as long as the test does, so
+	// storing every sample would grow with wall time.
+	const realNow = Date.now;
+	let clock = 0;
+	Date.now = () => ++clock;
+	let lastTurn: number | undefined;
+	let longestHold = 0;
+	const recordTurn = () => {
+		if (lastTurn !== undefined) {
+			longestHold = Math.max(longestHold, clock - lastTurn);
+		}
+		lastTurn = clock;
+	};
+	let sampling = true;
+	const sample = () => {
+		recordTurn();
+		if (sampling) setImmediate(sample);
+	};
+	setImmediate(sample);
+	let routed: Awaited<ReturnType<typeof streamRouting>>;
+	try {
+		routed = await streamRouting([
+			{type: 'text-start', id: '0'},
+			...deltas,
+			{type: 'text-end', id: '0'},
+		]);
+	} finally {
+		sampling = false;
+		Date.now = realNow;
+	}
+	recordTurn();
+
+	t.is(routed.content.length, deltas.length * 'tok '.length);
+	t.is(routed.text.join(''), routed.content);
+	t.true(
+		longestHold < 100,
+		`the stream loop held the event loop for ${longestHold} clock reads`,
+	);
+});
+
+test('a stream that fails mid-reply hands over its buffered text before the error', async t => {
+	const events: string[] = [];
+	let pulls = 0;
+	const model = {
+		specificationVersion: 'v3',
+		provider: 'test-provider',
+		modelId: 'test-model',
+		doStream: async () => ({
+			stream: new ReadableStream({
+				start(controller) {
+					controller.enqueue({type: 'stream-start', warnings: []});
+					controller.enqueue({type: 'text-start', id: '0'});
+					controller.enqueue({type: 'text-delta', id: '0', delta: 'partial '});
+					controller.enqueue({type: 'text-delta', id: '0', delta: 'answer'});
+				},
+				// The connection drops once the text above has been read, while
+				// it is still waiting in an unsent frame.
+				pull(controller) {
+					if (++pulls > 1) controller.error(new Error('connection reset'));
+				},
+			}),
+		}),
+	} as unknown as LanguageModel;
+
+	await t.throwsAsync(
+		handleChat({
+			model,
+			currentModel: 'test-model',
+			providerConfig: {
+				name: 'TestProvider',
+				type: 'openai',
+				models: ['test-model'],
+				config: {baseURL: 'https://api.test.com'},
+			},
+			messages: [{role: 'user', content: 'test'}],
+			tools: {},
+			callbacks: {onToken: token => events.push(`token:${token}`)},
+			maxRetries: 0,
+		}).finally(() => events.push('failed')),
+	);
+	// Longer than a frame, so a frame left pending would have fired by now.
+	await new Promise(resolve => setTimeout(resolve, 100));
+
+	t.deepEqual(events, ['token:partial answer', 'failed']);
+});
+
 test('streams reasoning and text to their own callbacks', async t => {
 	const routed = await streamRouting([
 		{type: 'reasoning-start', id: 'r0'},
@@ -868,13 +1028,17 @@ test('alternating deltas with no start markers keep their own callbacks', async 
 	t.deepEqual(routed.text, ['Answer', ' continues']);
 });
 
-function capturingModel(captured: {prompt?: unknown}): LanguageModel {
+function capturingModel(captured: {
+	prompt?: unknown;
+	providerOptions?: unknown;
+}): LanguageModel {
 	return {
 		specificationVersion: 'v3',
 		provider: 'anthropic',
 		modelId: 'claude-sonnet-4-5',
-		doStream: async (options: {prompt: unknown}) => {
+		doStream: async (options: {prompt: unknown; providerOptions?: unknown}) => {
 			captured.prompt = options.prompt;
+			captured.providerOptions = options.providerOptions;
 			return {
 				stream: new ReadableStream({
 					start(controller) {

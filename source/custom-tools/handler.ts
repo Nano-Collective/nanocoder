@@ -10,27 +10,31 @@ import {
 } from '@/custom-tools/template';
 import {truncateToolResult} from '@/tools/runtime/truncate-tool-result';
 import type {CustomToolMetadata} from '@/types/custom-tools';
-import type {ToolHandler} from '@/types/index';
+import type {ToolExecutionContext, ToolHandler} from '@/types/index';
 import {isRealPathInside} from '@/utils/fs/path-validation';
 import {signalProcessTree} from '@/utils/process-tree';
 import {isWindowsCmd, shellArgs} from '@/utils/shell-args';
 import {
+	commandOutputTotalLabel,
 	makeStreamCollector,
-	STDERR_TRUNCATION_NOTICE,
-	STDOUT_TRUNCATION_NOTICE,
+	stderrTruncationNotice,
+	stdoutTruncationNotice,
 } from '@/utils/stream-collector';
 
 /**
  * Build a `ToolHandler` that renders the script body and runs it under the
- * configured shell. Captures stdout + stderr, applies the timeout, and
- * returns the trimmed/truncated combined output.
+ * configured shell. Captures stdout + stderr, applies the timeout, honours
+ * the call's `abortSignal`, and returns the trimmed/truncated combined output.
  */
 export function buildHandler(
 	metadata: CustomToolMetadata,
 	body: string,
 	projectRoot: string,
 ): ToolHandler {
-	return async (args: Record<string, unknown>): Promise<string> => {
+	return async (
+		args: Record<string, unknown>,
+		options?: ToolExecutionContext,
+	): Promise<string> => {
 		const shell = pickShell(metadata.shell);
 		// The loader already rejects these bodies; check again here so a body
 		// that reached the handler another way still never runs unquoted values.
@@ -57,6 +61,7 @@ export function buildHandler(
 			env,
 			shell,
 			timeoutMs: metadata.timeoutMs,
+			abortSignal: options?.abortSignal,
 		});
 	};
 }
@@ -84,6 +89,8 @@ export interface RunOptions {
 	env: NodeJS.ProcessEnv;
 	shell: string;
 	timeoutMs: number;
+	/** Cancels the run: the process tree is stopped and the call rejects. */
+	abortSignal?: AbortSignal;
 }
 
 /**
@@ -94,13 +101,21 @@ export interface RunOptions {
  * the LLM can reason about it, but is NOT treated as a tool failure — many
  * CLIs (`pnpm audit`, `git diff --exit-code`, `grep`, test runners) exit
  * non-zero as part of normal operation. Throws are reserved for genuine tool
- * failures: spawn errors (command not found) and timeouts.
+ * failures: spawn errors (command not found), timeouts, and cancellation
+ * through `options.abortSignal`.
  */
 export function runScript(
 	script: string,
 	options: RunOptions,
 ): Promise<string> {
 	return new Promise((resolvePromise, rejectPromise) => {
+		const {abortSignal} = options;
+		// A call cancelled before it starts never spawns anything.
+		if (abortSignal?.aborted) {
+			rejectPromise(new Error('Custom tool was cancelled'));
+			return;
+		}
+
 		// On Unix the child leads its own process group (detached) so the whole
 		// subtree can be signalled together; a tool that backgrounds a long-lived
 		// child must not be able to outlive the shell's timeout.
@@ -119,7 +134,9 @@ export function runScript(
 		let stderr = '';
 		let settled = false;
 
-		const timer = setTimeout(() => {
+		// Shared by the timeout and the abort path: stop the whole tree and
+		// settle right away with the given error.
+		const terminate = (reason: Error) => {
 			// Drop our end of the pipes first so a detached grandchild that
 			// inherited them cannot keep them readable, then signal the whole
 			// process group.
@@ -145,29 +162,39 @@ export function runScript(
 			// Settle now rather than waiting for `exit`/`close`: neither is
 			// guaranteed to be prompt while a descendant holds an inherited
 			// pipe, and the captured output is discarded on this path anyway.
-			settle(() =>
-				rejectPromise(
-					new Error(`Custom tool timed out after ${options.timeoutMs}ms`),
-				),
+			settle(() => rejectPromise(reason));
+		};
+
+		const timer = setTimeout(() => {
+			terminate(
+				new Error(`Custom tool timed out after ${options.timeoutMs}ms`),
 			);
 		}, options.timeoutMs);
 
+		const onAbort = () => {
+			terminate(new Error('Custom tool was cancelled'));
+		};
+		abortSignal?.addEventListener('abort', onAbort, {once: true});
+
 		// Guard every completion path: an `error`/`close` arriving after the
-		// timeout already settled must not settle the promise a second time.
+		// timeout or the abort already settled must not settle the promise a
+		// second time. The abort listener goes with the call, so a long-lived
+		// signal does not keep a reference to every finished run.
 		const settle = (finish: () => void) => {
 			if (settled) return;
 			settled = true;
 			clearTimeout(timer);
+			abortSignal?.removeEventListener('abort', onAbort);
 			finish();
 		};
 
 		// Per-stream byte budgets, shared with the built-in bash executor.
 		const stdoutCollector = makeStreamCollector(text => {
 			stdout += text;
-		}, STDOUT_TRUNCATION_NOTICE);
+		}, stdoutTruncationNotice);
 		const stderrCollector = makeStreamCollector(text => {
 			stderr += text;
-		}, STDERR_TRUNCATION_NOTICE);
+		}, stderrTruncationNotice);
 		child.stdout?.on('data', stdoutCollector.collect);
 		child.stderr?.on('data', stderrCollector.collect);
 
@@ -183,10 +210,17 @@ export function runScript(
 				// across a chunk boundary before the output is formatted.
 				stdoutCollector.flush();
 				stderrCollector.flush();
+				const totalBytes =
+					stdoutCollector.totalBytes + stderrCollector.totalBytes;
+				const omittedBytes =
+					stdoutCollector.omittedBytes + stderrCollector.omittedBytes;
 				resolvePromise(
 					truncateToolResult(
 						formatScriptOutput(code, stdout, stderr),
 						TRUNCATION_OUTPUT_LIMIT,
+						{
+							totalLabel: commandOutputTotalLabel(totalBytes, omittedBytes),
+						},
 					),
 				);
 			});
@@ -206,8 +240,9 @@ function formatScriptOutput(
 	stderr: string,
 ): string {
 	const exitCode = code ?? 0;
-	// Any cap notice is already inline at the end of its own stream (see
-	// makeStreamCollector), so it survives the tail-keeping truncation below.
+	// The stream collector already keeps each stream's ending and marks what it
+	// dropped (see makeStreamCollector), so this cut's tail lands on the real end
+	// of the output rather than on the front of it.
 	const out = stdout.trimEnd();
 	const err = stderr.trimEnd();
 	const prefix = `EXIT_CODE: ${exitCode}\n`;
@@ -272,14 +307,15 @@ const PROCESS_ENV_REF =
 
 /**
  * Expand `$VAR`, `${VAR}`, and `${VAR:-default}` references using values
- * from `process.env`. Unknown vars without a default expand to "".
+ * from `process.env`. Unknown vars without a default expand to "". As in the
+ * shell, the default also applies when the var is set but empty.
  */
 export function expandVars(value: string): string {
 	return value.replace(PROCESS_ENV_REF, (_match, braced, def, bare) => {
 		const name = braced ?? bare;
 		const v = process.env[name];
-		if (v !== undefined) return v;
-		return def ?? '';
+		if (def !== undefined && !v) return def;
+		return v ?? '';
 	});
 }
 

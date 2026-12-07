@@ -8,6 +8,7 @@ import {
 	loadPreferences,
 	updateLastUsed,
 } from '@/config/preferences';
+import {getActiveProfile} from '@/config/profile';
 import {validateProjectConfigSecurity} from '@/config/validation';
 import {CustomCommandLoader} from '@/custom-commands/loader';
 import {resolveStartupProvider} from '@/hooks/startup-provider';
@@ -25,7 +26,7 @@ import {
 } from '@/subagents/subagent-executor';
 import {getSubagentLoader} from '@/subagents/subagent-loader';
 import {setAgentToolExecutor, setAvailableAgentNames} from '@/tools/agent-tool';
-import {ToolManager} from '@/tools/tool-manager';
+import {describeSkippedMCPTools, ToolManager} from '@/tools/tool-manager';
 import type {DevelopmentMode, LLMClient, MCPInitResult} from '@/types/index';
 
 export interface PlainInitResult {
@@ -41,6 +42,8 @@ export interface PlainInitOptions {
 	cliModel?: string;
 	/** The run's mode, so its subagents are offered what the main agent is. */
 	developmentMode?: DevelopmentMode;
+	/** Avoid changing the user's last-provider/model preference for a scoped run. */
+	persistSelection?: boolean;
 }
 
 /**
@@ -61,6 +64,7 @@ export async function initializePlain(
 	setCommandLoaderGetter(() => customCommandLoader);
 	commandRegistry.registerLazy(lazyCommands);
 
+	const activeProfile = getActiveProfile();
 	// Same rule as the TUI: a saved provider that has since been renamed or
 	// removed falls back to the first configured one instead of failing the
 	// run; an explicit --provider stays strict.
@@ -69,13 +73,14 @@ export async function initializePlain(
 		undefined,
 		preferences.lastProvider,
 		loadAllProviderConfigs().map(p => p.name),
+		activeProfile?.provider,
 	);
 	if (staleName) {
 		writeStatus(
 			`Saved provider '${staleName}' is not in agents.config.json — falling back to the first configured provider.`,
 		);
 	}
-	const preferredModel = options.cliModel;
+	const preferredModel = options.cliModel || activeProfile?.model;
 
 	let client: LLMClient;
 	let actualProvider: string;
@@ -120,7 +125,9 @@ export async function initializePlain(
 		}
 	}
 
-	updateLastUsed(actualProvider, finalModel);
+	if (options.persistSelection !== false) {
+		updateLastUsed(actualProvider, finalModel);
+	}
 	setAutoCommitClient(client);
 
 	const subagentExecutor = new SubagentExecutor(
@@ -199,12 +206,16 @@ async function initializeMCP(toolManager: ToolManager): Promise<void> {
 	};
 
 	try {
-		await toolManager.initializeMCP(
+		const results = await toolManager.initializeMCP(
 			config.mcpServers,
 			onProgress,
 			undefined,
 			config.tune,
 		);
+		for (const result of results) {
+			const warning = describeSkippedMCPTools(result);
+			if (warning) writeStatus(warning);
+		}
 	} catch (error) {
 		writeStatus(`MCP initialization error: ${String(error)}`);
 	}
