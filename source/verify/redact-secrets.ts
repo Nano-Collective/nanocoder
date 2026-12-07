@@ -32,9 +32,25 @@ const SECRET_PATTERNS: readonly RegExp[] = [
 	// JWTs: base64url header and payload that both decode to a JSON object
 	// (`{"` encodes as `eyJ`), plus a signature.
 	/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+	// Bearer tokens in Authorization headers or prose.
+	/\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*/gi,
+	// npm access tokens.
+	/\bnpm_[A-Za-z0-9]{20,}\b/g,
+	// Hugging Face access tokens.
+	/\bhf_[A-Za-z0-9]{20,}\b/g,
+	// AWS secret access keys following aws_secret_access_key.
+	/(?<=\baws_secret_access_key\s*[=:]\s*)[A-Za-z0-9/+=]{30,}/gi,
+	// Azure Storage AccountKey values.
+	/(?<=\bAccountKey\s*=\s*)[A-Za-z0-9+/=]{20,}/g,
+	// Passwords embedded in URLs (scheme://user:password@host).
+	/(?<=[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^:\s/@]+:)[^@\s/]+(?=@)/g,
+	// Twilio API keys (SK + 32 hex characters).
+	/\bSK[0-9a-fA-F]{32}\b/g,
+	// SendGrid API keys.
+	/\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b/g,
 ];
 
-const SECRET_ENV_NAME = /TOKEN|KEY|SECRET|PASSWORD/i;
+const SECRET_ENV_NAME = /TOKEN|KEY|SECRET|PASSWORD|PASS|PWD|CREDENTIAL|AUTH/i;
 const MIN_ENV_SECRET_LENGTH = 8;
 
 /**

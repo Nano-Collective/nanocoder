@@ -104,3 +104,63 @@ test('redacts extra literal values, longest first with env values', t => {
 test('ignores extra literal values shorter than 8 characters', t => {
 	t.is(redactSecrets('the abc test', EMPTY_ENV, ['abc', '']), 'the abc test');
 });
+
+
+test('redacts Bearer, npm, Hugging Face, AWS, Azure, URL password, Twilio, SendGrid, and PASS/PWD/CREDENTIAL/AUTH env vars', t => {
+	const cases: Array<[string, string]> = [
+		[
+			'Authorization: Bearer abcdef0123456789abcdef0123456789',
+			'abcdef0123456789abcdef0123456789',
+		],
+		[
+			'token npm_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8',
+			'npm_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8',
+		],
+		[
+			'token hf_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789',
+			'hf_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789',
+		],
+		[
+			'aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+			'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+		],
+		[
+			'AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==',
+			'Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==',
+		],
+		[
+			'DATABASE_URL=postgres://admin:S3cretPassw0rd@db.internal:5432/app',
+			'S3cretPassw0rd',
+		],
+		[
+			'git clone https://deploy:ghx-S3cretToken99@example.com/org/repo.git',
+			'ghx-S3cretToken99',
+		],
+		[
+			'key SK0123456789abcdef0123456789abcdef',
+			'SK0123456789abcdef0123456789abcdef',
+		],
+		[
+			'SG.abcdefghijklmnopqrstuv.abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG',
+			'SG.abcdefghijklmnopqrstuv.abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG',
+		],
+	];
+
+	for (const [input, secret] of cases) {
+		const out = redactSecrets(input, EMPTY_ENV);
+		t.false(out.includes(secret), `expected ${secret} to be redacted in ${out}`);
+		t.true(out.includes('[REDACTED]'), `expected [REDACTED] in ${out}`);
+	}
+
+	const env = {
+		DB_PASS: 'hunter2hunter2',
+		PROXY_PWD: 'myproxypwd1',
+		APP_CREDENTIAL: 'cred-value-1',
+		BASIC_AUTH: 'auth-value-1',
+	};
+	const envOut = redactSecrets(
+		'connecting with hunter2hunter2 myproxypwd1 cred-value-1 auth-value-1',
+		env,
+	);
+	t.is(envOut, 'connecting with [REDACTED] [REDACTED] [REDACTED] [REDACTED]');
+});
