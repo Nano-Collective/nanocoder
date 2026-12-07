@@ -50,6 +50,7 @@ Type `/` in the chat input to see available commands. All commands start with `/
 | `/resume` | Resume a previous chat session (aliases: `/sessions`, `/history`). Also available at launch via the `--resume`/`--continue` CLI flags. See [Session Management](session-management.md) |
 | `/retry` | Re-run your last prompt and replace its previous attempt in conversation history. Use `/retry --model <id>` or `/retry --provider <name> --model <id>` to switch models first. Both flags also accept `=` (`--model=<id>` and `--provider=<name>`). Invalid arguments stop the retry. |
 | `/rename` | Rename the current session. Name must be non-empty and 100 characters or less. See [Session Management](session-management.md) |
+| `/fork` | Copy the current conversation into a new session and continue there. `/fork <title>` sets the fork's title; the original stays available in `/resume`. See [Session Management](session-management.md#forking-a-session) |
 | `/explorer` | Interactive file browser to navigate, preview, and select files for context |
 | `/tune` | Configure runtime model behaviour — tool profiles, compaction, native tools, model parameters (see [Tune](tune.md)) |
 | `/ide` | Connect to an IDE for live integration (e.g., VS Code diff previews) |
@@ -303,6 +304,7 @@ The emitted object looks like:
 - `filesChanged` - deduplicated list of file paths touched by file-mutating tools (`write_file`, `string_replace`, `diff_edit`, `edit_notebook`, `lsp_format_document`, `file_op`)
 - `usage` — provider-reported token counts summed across every turn of the run. Omitted entirely when the provider reports no token telemetry (common with local models), so an absent block means "unknown", never "zero". When a provider reports input and output counts but no total, `totalTokens` is derived as their sum.
 - `warnings` — array containing configuration, hook, formatter, plugin, and runtime error/warning messages (the same diagnostic messages streamed to stderr)
+- `toolAccess` — present when `--allowed-tools` or `--disallowed-tools` narrowed the run, with the `allowed` and `disallowed` patterns as given
 
 A few more fields appear conditionally: `message` (the error text, when `kind` is `"error"`), and, when `kind` is `"tool-approval-required"`, `toolNames` (the tools awaiting approval) and `autoAcceptWouldRun` (whether `--mode auto-accept` would have run every blocked call; when false, only `--mode yolo` or `alwaysAllow` unblocks it).
 

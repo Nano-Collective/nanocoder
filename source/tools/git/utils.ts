@@ -786,6 +786,7 @@ export async function getCommits(
 	options: CommitSelection & {
 		count?: number;
 		file?: string;
+		follow?: boolean;
 		author?: string;
 		since?: string;
 		grep?: string;
@@ -807,6 +808,7 @@ export async function getCommits(
 		if (options.author) args.push(`--author=${options.author}`);
 		if (options.since) args.push(`--since=${options.since}`);
 		if (options.grep) args.push(`--grep=${options.grep}`);
+		if (options.follow && options.file) args.push('--follow');
 		// Always close the revisions with `--`: a branch that shares its name
 		// with a file or folder (a `docs` branch next to `docs/`) is otherwise
 		// rejected as ambiguous, which would surface here as "no commits".
