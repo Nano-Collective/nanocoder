@@ -87,6 +87,23 @@ test('execute includes args variable with all arguments', t => {
 	t.true(result.includes('hello world'));
 });
 
+test('execute keeps a {{date}} typed in the arguments as written', t => {
+	const command = createTestCommand({content: 'Explain: {{args}}'});
+
+	const result = executor.execute(command, ['what', 'does', '{{date}}', 'do']);
+	t.true(result.includes('Explain: what does {{date}} do'));
+});
+
+test('execute keeps a {{branch}} given as a parameter value as written', t => {
+	const command = createTestCommand({
+		content: 'Topic: {{topic}}',
+		metadata: {parameters: ['topic']},
+	});
+
+	const result = executor.execute(command, ['{{branch}}']);
+	t.true(result.includes('Topic: {{branch}}'));
+});
+
 test('execute includes args variable without declared parameters', t => {
 	const command = createTestCommand({
 		content: 'All args: {{args}}',

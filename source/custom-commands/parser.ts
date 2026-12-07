@@ -286,15 +286,14 @@ export function parseCommandParameterSpec(spec: string): {
 	return {name: spec.slice(0, eq).trim(), defaultValue: spec.slice(eq + 1)};
 }
 
-/** Escape a string so it matches literally inside a RegExp. */
-function escapeRegExp(value: string): string {
-	return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 /**
  * Replace template variables in command content.
  *
- * Two things here are deliberate and easy to undo by accident.
+ * Three things here are deliberate and easy to undo by accident.
+ *
+ * It is one pass over the template. Replacing one key at a time rescanned
+ * what the earlier keys had put in, so a `{{date}}` typed as an argument
+ * reached the model as today's date. A value goes in as written.
  *
  * The replacement is passed as a FUNCTION, not a string. `String.prototype
  * .replace` treats a string replacement as a substitution template, so `$&`
@@ -305,7 +304,7 @@ function escapeRegExp(value: string): string {
  * class of bug as #1057 in `string_replace`; `custom-tools/template.ts`
  * already uses a replacer function for the identical reason.
  *
- * The key is escaped before it goes into the pattern. A parameter name is
+ * The key is looked up, never put into a pattern. A parameter name is
  * author-supplied frontmatter, so it can contain a regex metacharacter -
  * `a(b` used to throw `Invalid regular expression` and take the command
  * down with it.
@@ -314,13 +313,7 @@ export function substituteTemplateVariables(
 	content: string,
 	variables: Record<string, string>,
 ): string {
-	let result = content;
-
-	// Replace {{variable}} patterns
-	for (const [key, value] of Object.entries(variables)) {
-		const pattern = new RegExp(`\\{\\{\\s*${escapeRegExp(key)}\\s*\\}\\}`, 'g');
-		result = result.replace(pattern, () => value);
-	}
-
-	return result;
+	return content.replace(/\{\{\s*([^{}]*?)\s*\}\}/g, (match, key: string) =>
+		Object.hasOwn(variables, key) ? (variables[key] ?? match) : match,
+	);
 }

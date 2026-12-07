@@ -568,6 +568,15 @@ test('substituteTemplateVariables handles variable with spaces', t => {
 	t.is(result, 'Value: test');
 });
 
+test('substituteTemplateVariables puts a value in as written, even one that names a variable', t => {
+	const result = substituteTemplateVariables('{{args}} ({{date}})', {
+		args: 'what does {{date}} do',
+		date: '2026-12-07',
+	});
+
+	t.is(result, 'what does {{date}} do (2026-12-07)');
+});
+
 test('substituteTemplateVariables handles missing variables', t => {
 	const content = 'Hello {{name}} and {{missing}}';
 	const result = substituteTemplateVariables(content, {name: 'World'});
