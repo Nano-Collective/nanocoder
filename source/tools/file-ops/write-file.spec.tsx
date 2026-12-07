@@ -18,6 +18,7 @@ import React from 'react';
 import {themes} from '../../config/themes.js';
 import {resolveToolApproval} from '../approval-policy.js';
 import {ThemeContext} from '../../hooks/useTheme.js';
+import {readFileTool} from '../read-file.js';
 import {writeFileTool} from './write-file.js';
 import {clearReadTracker, markFileSeenAndVisible} from '../runtime/read-tracker.js';
 import {setRenameForTests} from '../../utils/fs/atomic-write.js';
@@ -144,6 +145,27 @@ test('write_file: overwrite existing file', async t => {
 	const content = await readFile(filePath, 'utf-8');
 	t.is(content, 'New content\n');
 	t.true(result.includes('File overwritten successfully'));
+});
+
+test('write_file: overwrites a trailing-newline file after a full read', async t => {
+	const filePath = await createTestFile(
+		'trailing-newline.txt',
+		'line-1\nline-2\n',
+	);
+
+	const readResult = await readFileTool.tool.execute!(
+		{path: filePath},
+		{toolCallId: 'test', messages: []},
+	);
+	t.is(readResult, 'line-1\nline-2\n');
+
+	const writeResult = await executeWriteFile({
+		path: filePath,
+		content: 'replacement\n',
+	});
+
+	t.true(writeResult.includes('File overwritten successfully'));
+	t.is(await readFile(filePath, 'utf-8'), 'replacement\n');
 });
 
 test('write_file: write empty file', async t => {

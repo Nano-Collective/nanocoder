@@ -47,6 +47,7 @@ import type {
 	ToolResult,
 } from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
+import {getRestrictedScope} from '@/utils/restricted-scope';
 
 export interface ToolCallLog {
 	name: string;
@@ -209,6 +210,10 @@ async function runPlainConversationBody(
 		jsonSchema,
 		enforceWalkthrough = false,
 	} = options;
+
+	// A run limited to some paths is unattended work inside a larger job, so a
+	// call it cannot approve is refused and the model carries on without it.
+	const refuseUnapproved = getRestrictedScope() !== undefined;
 
 	const isJson = outputFormat === 'json';
 	// With a schema, stdout belongs to the validated document. Status lines
@@ -590,6 +595,7 @@ async function runPlainConversationBody(
 			},
 			executeTools: async toolCalls => {
 				const toolsNeedingApproval: ToolCall[] = [];
+				const toolsToExecute: ToolCall[] = [];
 				const deniedToolResults = new Map<string, ToolResult>();
 				for (const toolCall of toolCalls) {
 					// Approval (including the yolo bypass and command permissions)
@@ -605,6 +611,9 @@ async function runPlainConversationBody(
 							toolCall.id,
 							deniedToolResult(toolCall, permission),
 						);
+						// Keep the call in batch order so its refusal result lands
+						// where the model expects it.
+						toolsToExecute.push(toolCall);
 					} else if (permission.decision === 'ask') {
 						if (!isJson && developmentMode === 'architect') {
 							const warning = getFileMutationCheckpointWarning(
@@ -614,12 +623,14 @@ async function runPlainConversationBody(
 							if (warning) writeError(warning);
 						}
 						toolsNeedingApproval.push(toolCall);
+					} else {
+						toolsToExecute.push(toolCall);
 					}
 				}
 
 				// Plain mode has no interactive prompt, so a call that needs
 				// approval ends the run before anything executes.
-				if (toolsNeedingApproval.length > 0) {
+				if (toolsNeedingApproval.length > 0 && !refuseUnapproved) {
 					return {
 						kind: 'stop',
 						payload: {
@@ -635,8 +646,24 @@ async function runPlainConversationBody(
 				}
 
 				const toolResults: ToolResult[] = [];
-				let executedCalls = 0;
-				for (const toolCall of toolCalls) {
+				const refuse = (toolCall: ToolCall) => {
+					const content = `⚒ ${toolCall.function.name} needs approval, which this run cannot give. Finish the task without it.`;
+					toolResults.push({
+						tool_call_id: toolCall.id,
+						role: 'tool',
+						name: toolCall.function.name,
+						content,
+						isError: true,
+					});
+					toolCallsLog.push({
+						name: toolCall.function.name,
+						arguments: toolCall.function.arguments || {},
+						result: null,
+						error: content,
+					});
+				};
+				for (const toolCall of toolsNeedingApproval) refuse(toolCall);
+				for (const [index, toolCall] of toolsToExecute.entries()) {
 					// A denied call is a refusal, not a reason to stop: its error
 					// goes back to the model alongside the results of any allowed
 					// calls, so it can pick another command. Every tool call still
@@ -647,7 +674,7 @@ async function runPlainConversationBody(
 					// batch can change it; re-check before running the rest. The
 					// re-check goes through the same resolver so a deny rule still
 					// applies to the later calls in a batch.
-					if (!denied && executedCalls > 0) {
+					if (!denied && index > 0) {
 						const permission = await evaluateToolPermission(
 							toolCall,
 							toolManager,
@@ -657,6 +684,10 @@ async function runPlainConversationBody(
 						if (permission.decision === 'deny') {
 							denied = deniedToolResult(toolCall, permission);
 						} else if (permission.decision === 'ask') {
+							if (refuseUnapproved) {
+								refuse(toolCall);
+								continue;
+							}
 							return {
 								kind: 'stop',
 								payload: {
@@ -685,7 +716,6 @@ async function runPlainConversationBody(
 						}
 						continue;
 					}
-					executedCalls++;
 					options.onProgress?.({
 						type: 'tool',
 						name: toolCall.function.name,

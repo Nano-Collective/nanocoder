@@ -29,8 +29,12 @@ import type {
 	ToolEntry,
 	ToolHandler,
 } from "@/types/core";
+import { setRestrictedScope } from "@/utils/restricted-scope";
 import "@/tools/file-ops/write-file";
-import { runPlainConversation } from "./conversation.js";
+import {
+	type PlainConversationProgress,
+	runPlainConversation,
+} from "./conversation.js";
 
 // Suppress ANSI in test output so tokens streamed to stdout stay readable.
 process.env.NO_COLOR = "1";
@@ -3643,3 +3647,64 @@ test.serial(
 		}
 	},
 );
+
+test.serial("a scoped run refuses unapproved calls and carries on", async (t) => {
+	setRestrictedScope(["src"]);
+	t.teardown(() => setRestrictedScope(undefined));
+
+	const call = (id: string, name: string): ToolCall => ({
+		id,
+		function: { name, arguments: {} },
+	});
+	const client = makeFakeClient({
+		responses: [
+			{
+				choices: [
+					{
+						message: {
+							role: "assistant",
+							content: "",
+							tool_calls: [call("1", "risky_tool"), call("2", "safe_tool")],
+						},
+					},
+				],
+			},
+			{ choices: [{ message: { role: "assistant", content: "all done" } }] },
+		],
+	});
+	const ran: string[] = [];
+	const progress: PlainConversationProgress[] = [];
+	setToolRegistryGetter(() => ({
+		risky_tool: (async () => {
+			ran.push("risky_tool");
+			return "no";
+		}) as ToolHandler,
+		safe_tool: (async () => {
+			ran.push("safe_tool");
+			return "yes";
+		}) as ToolHandler,
+	}));
+
+	const outcome = await runPlainConversation({
+		client,
+		toolManager: makeFakeToolManager({
+			knownTools: new Set(["risky_tool", "safe_tool"]),
+			needsApprovalByName: { risky_tool: true },
+		}),
+		systemMessage: SYSTEM,
+		initialMessages: [USER],
+		developmentMode: "auto-accept",
+		nonInteractiveAlwaysAllow: [],
+		abortSignal: new AbortController().signal,
+		onProgress: event => progress.push(event),
+	});
+
+	t.is(outcome.kind, "success");
+	t.deepEqual(ran, ["safe_tool"]);
+	t.regex(outcome.toolCalls[0]?.error ?? "", /needs approval/);
+	t.deepEqual(progress, [
+		{ type: "model", step: 1 },
+		{ type: "tool", name: "safe_tool" },
+		{ type: "model", step: 2 },
+	]);
+});

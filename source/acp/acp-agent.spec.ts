@@ -22,6 +22,7 @@ import type {AcpInitContext} from '@/acp/acp-types';
 import {clearAppConfig, getAppConfig} from '@/config';
 import {loadPreferences, savePreferences} from '@/config/preferences';
 import {grantDirectoryTrust} from '@/config/trust/directory-trust';
+import {describeProjectTrust} from '@/config/trust/project-trust';
 import {
 	setToolRegistryGetter,
 	setToolManagerGetter,
@@ -2436,6 +2437,46 @@ test('AcpAgent.extMethod - timeline/revert truncates messages and restores files
 	}
 });
 
+test('AcpAgent.extMethod - timeline/revert reports files it could not restore', async t => {
+	const {agent} = createAgent();
+	const cwd = createTimelineWorkspace('revert-failed');
+	try {
+		// A directory at the target path makes the restore write fail.
+		mkdirSync(join(cwd, 'a.ts'), {recursive: true});
+
+		const created = await agent.newSession({cwd, mcpServers: []});
+		const session = (agent as any).sessions.get(created.sessionId);
+		session.messages = [
+			{role: 'user', content: 'edit a.ts'},
+			{
+				role: 'assistant',
+				content: '',
+				tool_calls: [{id: 'call-1', function: {name: 'write_file'}}],
+			},
+			{role: 'tool', content: 'wrote', name: 'write_file'},
+		];
+		const entry = await session.timeline.capture({
+			toolCallId: 'call-1',
+			toolName: 'write_file',
+			title: 'write_file: a.ts',
+			truncateToMessageIndex: 1,
+			files: new Map([['a.ts', 'before']]),
+		});
+
+		const result = await agent.extMethod('timeline/revert', {
+			sessionId: created.sessionId,
+			checkpointId: entry.id,
+		});
+
+		// A partial failure must reach the client, not be reported as a clean
+		// revert just because the conversation was truncated.
+		t.deepEqual(result.filesRestored, []);
+		t.deepEqual(result.filesFailed, ['a.ts']);
+	} finally {
+		rmSync(cwd, {recursive: true, force: true});
+	}
+});
+
 test('AcpAgent.extMethod - timeline/revert truncates by tool call, not a stale index', async t => {
 	const {agent} = createAgent();
 	const cwd = createTimelineWorkspace('reindex');
@@ -3840,6 +3881,109 @@ test.serial('AcpAgent - a session in a trusted folder starts', async t => {
 		rmSync(launch, {recursive: true, force: true});
 		rmSync(other, {recursive: true, force: true});
 	}
+});
+
+test.serial('AcpAgent.extMethod - trust/status reports a folder, and trust/grant saves only the fingerprint it was shown', async t => {
+	const launch = freshDir('launch');
+	const other = freshDir('review');
+	mkdirSync(join(other, '.nanocoder', 'plugins'), {recursive: true});
+	writeFileSync(join(other, '.nanocoder', 'plugins', 'a.mjs'), 'export {};');
+	const before = loadPreferences();
+	const agent = trustAgent(launch);
+	const ask = (method: string, params: Record<string, unknown>) =>
+		agent.extMethod(`_nanocoder/trust/${method}`, params) as Promise<any>;
+	try {
+		const shown = await ask('status', {cwd: other});
+		t.like(shown, {
+			path: other,
+			status: 'not-trusted',
+			fingerprint: describeProjectTrust(other).fingerprint,
+		});
+		t.regex(shown.summary, /1 plugin/);
+
+		// A file lands while the user is deciding: the grant is refused.
+		writeFileSync(join(other, '.nanocoder', 'plugins', 'b.mjs'), 'export {};');
+		const error = await t.throwsAsync(
+			ask('grant', {cwd: other, fingerprint: shown.fingerprint}),
+		);
+		t.regex(error!.message, /changed since that fingerprint/);
+		t.is((await ask('status', {cwd: other})).status, 'not-trusted');
+		await t.throwsAsync(agent.newSession({cwd: other}), {
+			instanceOf: RequestError,
+		});
+
+		const reviewed = await ask('status', {cwd: other});
+		t.like(await ask('grant', {cwd: other, fingerprint: reviewed.fingerprint}), {
+			path: other,
+			status: 'trusted',
+		});
+		await t.notThrowsAsync(agent.newSession({cwd: other}));
+	} finally {
+		await agent.endAllSessions();
+		savePreferences(before);
+		rmSync(launch, {recursive: true, force: true});
+		rmSync(other, {recursive: true, force: true});
+	}
+});
+
+test.serial('AcpAgent.extMethod - trust/revoke removes the entry, ends the sessions in that folder and leaves the others', async t => {
+	const launch = freshDir('launch');
+	const other = freshDir('revoked');
+	const before = loadPreferences();
+	const agent = trustAgent(launch);
+	const ask = (method: string, params: Record<string, unknown>) =>
+		agent.extMethod(`_nanocoder/trust/${method}`, params) as Promise<any>;
+	try {
+		savePreferences(grantDirectoryTrust(loadPreferences(), other));
+		const inOther = await agent.newSession({cwd: other});
+		const inLaunch = await agent.newSession({cwd: launch});
+		t.true((agent as any).folderTools.has(other));
+
+		t.deepEqual(await ask('revoke', {cwd: other}), {
+			path: other,
+			revoked: true,
+			closedSessions: [inOther.sessionId],
+		});
+		t.false((agent as any).sessions.has(inOther.sessionId));
+		t.true((agent as any).sessions.has(inLaunch.sessionId));
+		t.false((agent as any).folderTools.has(other));
+		t.is((await ask('status', {cwd: other})).status, 'not-trusted');
+		const error = await t.throwsAsync(agent.newSession({cwd: other}));
+		t.is((error as any).code, ACP_TRUST_REQUIRED_ERROR_CODE);
+
+		t.deepEqual(await ask('revoke', {cwd: other}), {
+			path: other,
+			revoked: false,
+			closedSessions: [],
+		});
+	} finally {
+		await agent.endAllSessions();
+		savePreferences(before);
+		rmSync(launch, {recursive: true, force: true});
+		rmSync(other, {recursive: true, force: true});
+	}
+});
+
+test('AcpAgent.extMethod - the trust methods validate their params', async t => {
+	const {agent} = createAgent();
+	for (const [method, params] of [
+		['status', {}],
+		['status', {cwd: 42}],
+		['status', {cwd: 'relative/folder'}],
+		['revoke', {cwd: 'relative/folder'}],
+		['grant', {cwd: tmpdir()}],
+		['grant', {cwd: tmpdir(), fingerprint: 7}],
+	] as const) {
+		const error = await t.throwsAsync(
+			agent.extMethod(`_nanocoder/trust/${method}`, params),
+		);
+		t.regex(error!.message, /requires/, `${method} ${JSON.stringify(params)}`);
+	}
+	// Added after the prefix, so there is no bare alias.
+	const bare = await t.throwsAsync(
+		agent.extMethod('trust/status', {cwd: tmpdir()}),
+	);
+	t.is((bare as {code?: number}).code, -32601);
 });
 
 test.serial('AcpAgent - load and resume refuse a saved session whose folder is not trusted', async t => {

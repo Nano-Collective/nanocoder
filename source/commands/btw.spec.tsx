@@ -225,3 +225,31 @@ test('btw run uses pinned panel so main turn liveComponent clears do not dismiss
 	t.is(btwPanel, null);
 	t.false(capturesInput);
 });
+
+test('runBtwRequest strips <think> blocks from the answer', async t => {
+	const client = {
+		chat: async () => ({
+			choices: [
+				{
+					message: {
+						role: 'assistant',
+						content: '<think>reasoning here</think>\nIt is a flag.',
+					},
+				},
+			],
+		}),
+		getProviderConfig: () => ({config: {}}),
+	} as unknown as LLMClient;
+
+	const result = await runBtwRequest({
+		client,
+		messages: [{role: 'user', content: 'refactor this'}],
+		question: 'what does this flag do?',
+		provider: 'test-provider',
+		model: 'test-model',
+		signal: new AbortController().signal,
+		onToken: () => {},
+	});
+
+	t.is(result.answer, 'It is a flag.');
+});
