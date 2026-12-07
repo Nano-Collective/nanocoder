@@ -115,6 +115,7 @@ function createCommandContext(
 		setIsToolExecuting: options.setIsToolExecuting,
 		clearMessages: options.onClearMessages,
 		notifyCleared: () => options.onClearCounterIncrement?.(),
+		currentSessionId: options.sessionId,
 		renameSession: options.onRenameSession,
 		showStatus: options.onShowStatus,
 		enterModelSelectionMode: options.onEnterModelSelectionMode,
@@ -126,11 +127,19 @@ function createCommandContext(
 		enterCheckpointLoadMode: options.onEnterCheckpointLoadMode,
 		enterSessionSelectorMode: options.onEnterSessionSelectorMode,
 		resumeSession: options.onResumeSession,
+		deleteSession: options.onDeleteSession,
+		setSessionPinned: options.onSetSessionPinned,
 		switchModel: options.onSwitchModel,
 		switchMode: options.onSwitchMode,
 		onApiCallComplete: options.onApiCallComplete,
-		submitChatMessage: (message, displayValue) =>
-			options.onHandleChatMessage(message, displayValue),
+		submitChatMessage: (message, displayValue, submission) =>
+			options.onHandleChatMessage(
+				message,
+				displayValue,
+				submission?.images,
+				undefined,
+				submission?.replaceFrom,
+			),
 	};
 }
 

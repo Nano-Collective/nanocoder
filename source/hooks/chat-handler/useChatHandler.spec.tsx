@@ -10,6 +10,7 @@ import {
 } from '@/config/preferences';
 import {setToolRegistryGetter} from '@/message-handler';
 import {getLastBuiltPrompt} from '@/conversation/prompt-builder';
+import {appendTurnContext, stripTurnContext} from '@/utils/turn-context';
 import {getBaseSystemPrompt, useChatHandler} from './useChatHandler';
 import type {UseChatHandlerProps, ChatHandlerReturn} from './types';
 import type {LLMClient, Message} from '../../types/core';
@@ -842,6 +843,80 @@ test('useChatHandler - handleChatMessage splices historyMessages ahead of the ne
 	);
 });
 
+test('useChatHandler - replaces the old turn and sends the retry notice to the model', async t => {
+	const earlier: Message[] = [
+		{role: 'user', content: 'Earlier request'},
+		{role: 'assistant', content: 'Earlier response'},
+	];
+	const messages: Message[] = [
+		...earlier,
+		{role: 'user', content: 'Check the build'},
+		{
+			role: 'assistant',
+			content: '',
+			tool_calls: [
+				{id: 'old', function: {name: 'read_file', arguments: {path: 'build.log'}}},
+			],
+		},
+		{role: 'tool', name: 'read_file', tool_call_id: 'old', content: 'Old result'},
+		{role: 'assistant', content: 'Old response'},
+	];
+	const client = createMockClient();
+	const chat = client.chat;
+	let providerMessages: Message[] = [];
+	client.chat = async (request, ...args) => {
+		providerMessages = request.filter(message => message.role !== 'system');
+		return chat(request, ...args);
+	};
+	let hookResult: ChatHandlerReturn | null = null;
+	let savedMessages: Message[] = [];
+	const app = render(
+		<TestHookComponent
+			{...createMockProps({
+				client,
+				toolManager: createMockToolManager(),
+				messages,
+				setMessages: updated => {
+					savedMessages = updated;
+				},
+			})}
+			onResult={result => {
+				hookResult = result;
+			}}
+		/>,
+	);
+	try {
+		await waitForCondition(() => hookResult !== null);
+		await hookResult!.handleChatMessage(
+			'Check the build',
+			undefined,
+			undefined,
+			undefined,
+			2,
+		);
+		const expectedPrompt = appendTurnContext('Check the build', [
+			'[Retry: Any file edits from the previous attempt are still on disk. Reread files before editing and check which changes have already been applied.]',
+		]);
+		const retried: Message[] = [
+			...earlier,
+			{role: 'user', content: expectedPrompt},
+		];
+		// User messages carry a rewind id; it is local metadata, not part of
+		// what the retry replacement is asserting.
+		t.deepEqual(
+			providerMessages.map(({role, content}) => ({role, content})),
+			retried,
+		);
+		t.is(stripTurnContext(providerMessages.at(-1)?.content ?? ''), 'Check the build');
+		t.deepEqual(
+			savedMessages.map(({role, content}) => ({role, content})),
+			[...retried, {role: 'assistant', content: 'ok'}],
+		);
+	} finally {
+		app.unmount();
+	}
+});
+
 // The signal must be scoped to plan mode — a normal-mode turn completing must
 // NOT surface the plan review bar (this is the fix for the mode-inference race).
 test('useChatHandler - does NOT fire onPlanTurnComplete for a normal-mode turn', async t => {
@@ -921,6 +996,25 @@ test('getBaseSystemPrompt - headless mode ignores cached prompt', t => {
 
 	t.not(result, 'cached-prompt');
 	t.true(result.includes('Current Date:'));
+});
+
+test('getBaseSystemPrompt - an MCP-only session gets the external content guidance', t => {
+	// Without the manager the prompt builder cannot see that any tool reaches
+	// outside the machine, and an MCP-only session would get no guidance at all.
+	const toolManager = {
+		getAvailableToolNames: () => ['list_issues'],
+		getMCPToolInfo: (name: string) => ({isMCPTool: name === 'list_issues'}),
+	} as unknown as NonNullable<UseChatHandlerProps['toolManager']>;
+
+	const result = getBaseSystemPrompt(
+		'normal',
+		null,
+		toolManager,
+		undefined,
+		false,
+	);
+
+	t.true(result.includes('EXTERNAL CONTENT'));
 });
 
 test('getBaseSystemPrompt - normal mode reuses cached prompt', t => {

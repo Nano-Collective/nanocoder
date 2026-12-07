@@ -48,8 +48,9 @@ Type `/` in the chat input to see available commands. All commands start with `/
 | `/repomap` | Show a PageRank-ordered map of the codebase - the most-referenced files and the symbols they define. Use `/repomap --tokens <n>` to widen the map beyond its default 1024-token budget |
 | `/skills` | List and inspect loaded skills. Subcommands: `show <name>`, `create <name>` (scaffold a bundle with AI assistance), `check <name>` (validate a bundle), `promote <name>` (copy a project skill to your personal config) and `demote <name>` (copy a personal skill into the project); `promote`/`demote` accept `--force` and `--move`. `/skills schedule` is a read-only view of the cron subscriptions skills declare (see [Skills → Event subscriptions](skills.md#event-subscriptions)) |
 | `/resume` | Resume a previous chat session (aliases: `/sessions`, `/history`). Also available at launch via the `--resume`/`--continue` CLI flags. See [Session Management](session-management.md) |
-| `/retry` | Re-run the last user turn. Use `/retry --model <id>` or `/retry --provider <name> --model <id>` to switch models first (`--model=<id>` and `--provider=<name>` work too; any other argument is an error and nothing is re-sent) |
+| `/retry` | Re-run your last prompt and replace its previous attempt in conversation history. Use `/retry --model <id>` or `/retry --provider <name> --model <id>` to switch models first. Both flags also accept `=` (`--model=<id>` and `--provider=<name>`). Invalid arguments stop the retry. |
 | `/rename` | Rename the current session. Name must be non-empty and 100 characters or less. See [Session Management](session-management.md) |
+| `/fork` | Copy the current conversation into a new session and continue there. `/fork <title>` sets the fork's title; the original stays available in `/resume`. See [Session Management](session-management.md#forking-a-session) |
 | `/explorer` | Interactive file browser to navigate, preview, and select files for context |
 | `/tune` | Configure runtime model behaviour — tool profiles, compaction, native tools, model parameters (see [Tune](tune.md)) |
 | `/ide` | Connect to an IDE for live integration (e.g., VS Code diff previews) |
@@ -60,6 +61,8 @@ Type `/` in the chat input to see available commands. All commands start with `/
 | `/voice` | Configure [Voice Mode](voice-mode.md) (`/voice [on\|off\|hands-free\|ptt\|stt <local\|cloud>\|tts <local\|cloud>\|status\|mode <push-to-talk\|hands-free>]`) |
 
 `/tip`, `/privacy` and `/credits` work as listed but are left out of the `/help` overview; `/help <command>` still shows their details.
+
+After you approve a plan, `/retry` reruns the implementation. Any `!cmd` output after the retried prompt is dropped from conversation history. File edits from the previous attempt remain on disk.
 
 ### Renamed Commands
 
@@ -129,19 +132,22 @@ These shortcuts work directly in the chat input — no `/` prefix needed.
 | Syntax | Description |
 |--------|-------------|
 | `!command` | Execute bash commands directly without leaving Nanocoder (output becomes context for the LLM) |
-| `@file` | Include file contents in messages via fuzzy search — press Tab to select from suggestions |
+| `@file` / `@dir/` | Include file contents or directory structure in messages via fuzzy search — press Tab to select from suggestions |
 | `@file:10-20` | Include specific line range from a file (line 10 to 20) |
 | `@file:10` | Include a single line from a file |
 
-### File Mentions
+### File and Directory Mentions
 
-The `@` syntax triggers real-time fuzzy matching as you type. Nanocoder searches your project files (respecting `.gitignore`) and shows autocomplete suggestions. Press **Tab** to accept a suggestion.
+The `@` syntax triggers real-time fuzzy matching as you type. Nanocoder searches your project files and directories (respecting `.gitignore` and `.nanocoderignore`) and shows autocomplete suggestions, marking directory entries with a trailing `/`. Press **Tab** to accept a suggestion.
 
-You can narrow the context by specifying line ranges:
+Mentioning a directory attaches a compact tree listing of its contents up to 4 levels deep, bounded by a 200-entry limit. If a directory listing hits the cap, Nanocoder suggests using the `list_directory` tool for the full listing.
+
+You can narrow the context for files by specifying line ranges:
 
 ```
 What does this function do? @src/utils.ts:45-80
 Explain the error on @src/app.tsx:23
+What does the layout of @src/ look like?
 ```
 
 ### Shell Commands
@@ -295,9 +301,10 @@ The emitted object looks like:
 - `reasoning` — accumulated reasoning/thinking content, or `null` if the model didn't emit any
 - `toolCalls` — every tool call made during the run, each with its arguments and either a `result` or an `error` (never both)
 - `steps` — how many times the model was called during the run, including retried turns. One step can make zero or several tool calls, so this is not the same as the length of `toolCalls`. `0` when the run stopped before calling the model
-- `filesChanged` - deduplicated list of file paths touched by file-mutating tools (`write_file`, `string_replace`, `diff_edit`, `lsp_format_document`)
+- `filesChanged` - deduplicated list of file paths touched by file-mutating tools (`write_file`, `string_replace`, `diff_edit`, `edit_notebook`, `lsp_format_document`, `file_op`)
 - `usage` — provider-reported token counts summed across every turn of the run. Omitted entirely when the provider reports no token telemetry (common with local models), so an absent block means "unknown", never "zero". When a provider reports input and output counts but no total, `totalTokens` is derived as their sum.
 - `warnings` — array containing configuration, hook, formatter, plugin, and runtime error/warning messages (the same diagnostic messages streamed to stderr)
+- `toolAccess` — present when `--allowed-tools` or `--disallowed-tools` narrowed the run, with the `allowed` and `disallowed` patterns as given
 
 A few more fields appear conditionally: `message` (the error text, when `kind` is `"error"`), and, when `kind` is `"tool-approval-required"`, `toolNames` (the tools awaiting approval) and `autoAcceptWouldRun` (whether `--mode auto-accept` would have run every blocked call; when false, only `--mode yolo` or `alwaysAllow` unblocks it).
 

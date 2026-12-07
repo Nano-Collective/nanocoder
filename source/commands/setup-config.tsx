@@ -14,6 +14,7 @@ import {
 	openInEditor as launchEditor,
 } from '@/utils/editor';
 import {formatError} from '@/utils/error-formatter';
+import {atomicWritePrivateJson} from '@/utils/fs/atomic-write';
 
 interface ConfigOption {
 	label: string;
@@ -83,7 +84,9 @@ function ensureFileExists(filePath: string): void {
 	}
 	if (!existsSync(filePath)) {
 		if (filePath.endsWith('.json')) {
-			writeFileSync(filePath, '{}\n', 'utf-8');
+			// agents.config.json / .mcp.json can hold plaintext API keys, so a
+			// file created here must be owner-only like the wizard's writes.
+			atomicWritePrivateJson(filePath, {});
 		} else {
 			writeFileSync(filePath, '', 'utf-8');
 		}

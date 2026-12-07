@@ -116,12 +116,7 @@ export function loadGitignore(
 	return ig;
 }
 
-/**
- * Loads only the .nanocoderignore rules into their own matcher. Walkers keep
- * this apart from their git matcher (defaults + .gitignore files) and check it
- * first, so nested .gitignore rules found later can never override it.
- * Returns an empty matcher when there is no .nanocoderignore.
- */
+/** Only the .nanocoderignore rules, so walkers can layer them after nested .gitignore files. */
 export function loadNanocoderIgnore(
 	workspaceRoot: string,
 ): ReturnType<typeof ignore> {
@@ -189,29 +184,32 @@ export function prefixGitignoreLine(
  * @param ig - The ignore instance to extend
  * @param absoluteDir - Absolute path of the directory to read
  * @param dirPrefix - The same directory, root-relative, with forward slashes
+ * @returns Whether any patterns were added
  */
 export async function addNestedGitignore(
 	ig: ReturnType<typeof ignore>,
 	absoluteDir: string,
 	dirPrefix: string,
-): Promise<void> {
+): Promise<boolean> {
 	if (dirPrefix === '') {
-		return;
+		return false;
 	}
 	const content = await readFile(
 		join(absoluteDir, '.gitignore'),
 		'utf-8',
 	).catch(() => undefined);
 	if (content === undefined) {
-		return;
+		return false;
 	}
 	const patterns = content
 		.split('\n')
 		.map(line => prefixGitignoreLine(line, dirPrefix))
 		.filter((line): line is string => line !== undefined);
-	if (patterns.length > 0) {
-		ig.add(patterns);
+	if (patterns.length === 0) {
+		return false;
 	}
+	ig.add(patterns);
+	return true;
 }
 
 /**

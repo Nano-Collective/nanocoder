@@ -150,6 +150,7 @@ export function createUpdatePlanNodeTool(
 			return {valid: true};
 		},
 		approval: false,
+		escalateWithExternalContent: false,
 	};
 }
 

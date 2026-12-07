@@ -1,3 +1,4 @@
+import {Text} from 'ink';
 import React from 'react';
 import type {ToolExecutionOutcome} from '@/agent-loop/turn-engine';
 import type {ConversationStateManager} from '@/app/utils/conversation-state';
@@ -7,6 +8,7 @@ import {
 } from '@/artifacts/walkthrough-lifecycle';
 import {ErrorMessage, InfoMessage} from '@/components/message-box';
 import {getAppConfig} from '@/config/index';
+import {isUntrustedContentEscalationEnabled} from '@/config/untrusted-content';
 import {
 	TOOL_APPROVAL_REQUIRED_KIND,
 	TOOL_APPROVAL_REQUIRED_PREFIX,
@@ -15,8 +17,16 @@ import {consultPluginPermission} from '@/plugins/host';
 import {CheckpointManager} from '@/services/checkpoint-manager';
 import {recordToolOutcome} from '@/services/completion-ledger';
 import {runPreToolUseGate} from '@/services/lifecycle-hooks';
-import {getProjectRoot} from '@/services/session-cwd';
-import {resolveToolApproval} from '@/tools/approval-policy';
+import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
+import {
+	type ExternalContentApproval,
+	escalationExplainsApproval,
+	resolveToolApproval,
+} from '@/tools/approval-policy';
+import {
+	type ExternalContentPresence,
+	formatExternalContentReason,
+} from '@/tools/runtime/external-content';
 import {isFileMutationTool} from '@/tools/runtime/tool-approval';
 import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
 import {
@@ -24,6 +34,7 @@ import {
 	createCancellationResults,
 } from '@/tools/runtime/tool-cancellation';
 import {signalToolConfirm} from '@/tools/runtime/tool-confirm-queue';
+import {precheckToolCall} from '@/tools/runtime/tool-validation';
 import {loadTasks} from '@/tools/tasks/storage';
 import type {Task} from '@/tools/tasks/types';
 import type {ToolManager} from '@/tools/tool-manager';
@@ -113,6 +124,10 @@ export interface ToolTurnContext {
 	currentModel: string;
 	sessionId?: string;
 	workingDirectory?: string;
+	/** Set by the interactive loop: enables per-tool timeline capture. */
+	timelineTurnId?: string;
+	/** History length when this turn's tools started. */
+	timelineMessageIndex?: number;
 	onToolExecuted?: (toolName: string) => void;
 	walkthroughLifecycle: WalkthroughLifecycle;
 	/** History as the turn started, for the architect checkpoint. */
@@ -125,6 +140,44 @@ export interface ToolTurnContext {
 	flushAll: () => Promise<void>;
 	/** A task tool updated the live task list this turn. */
 	markLiveTaskUpdates: () => void;
+	/** Text from outside the workspace the model can read this turn. */
+	externalContent?: ExternalContentPresence;
+}
+
+/** Sentinel: the turn aborted while the precheck was still running. */
+const PRECHECK_ABORTED = Symbol('precheck-aborted');
+
+/**
+ * Schema-check and validate a call, but stop waiting as soon as `signal`
+ * aborts. The validator itself is not cancelled. A result that lands
+ * afterwards is ignored, so it cannot open a dialog or record a second
+ * tool result.
+ */
+async function precheckOrAbort(
+	toolManager: ToolManager | null,
+	toolCall: ToolCall,
+	signal: AbortSignal,
+): Promise<string | null | typeof PRECHECK_ABORTED> {
+	if (signal.aborted) return PRECHECK_ABORTED;
+
+	let onAbort: (() => void) | undefined;
+	const aborted = new Promise<typeof PRECHECK_ABORTED>(resolve => {
+		onAbort = () => resolve(PRECHECK_ABORTED);
+		signal.addEventListener('abort', onAbort, {once: true});
+	});
+
+	try {
+		const result = await Promise.race([
+			precheckToolCall(toolManager, toolCall),
+			aborted,
+		]);
+		// Abort wins even when the validator resolved in the same turn: the
+		// call is not going to run, and the late string must not be recorded.
+		if (result === PRECHECK_ABORTED || signal.aborted) return PRECHECK_ABORTED;
+		return result;
+	} finally {
+		if (onAbort) signal.removeEventListener('abort', onAbort);
+	}
 }
 
 /**
@@ -156,6 +209,8 @@ export async function runToolTurn(
 		currentModel,
 		sessionId,
 		workingDirectory,
+		timelineTurnId,
+		timelineMessageIndex,
 		onToolExecuted,
 		walkthroughLifecycle,
 		turnStartMessages,
@@ -163,7 +218,15 @@ export async function runToolTurn(
 		notOfferedReason,
 		flushAll,
 		markLiveTaskUpdates,
+		externalContent: externalContentPresence = {inContext: false},
 	} = context;
+
+	// The switch is read once per turn rather than per call: it is a config
+	// value, and every tool this turn is judged against the same answer.
+	const externalContent: ExternalContentApproval = {
+		inContext: externalContentPresence.inContext,
+		escalate: isUntrustedContentEscalationEnabled(),
+	};
 
 	// The SDK never auto-executes tools (execute is stripped). We evaluate
 	// needsApproval ourselves, then run every tool through one routine that
@@ -171,6 +234,10 @@ export async function runToolTurn(
 	// suspend on a confirmation prompt before executing. No second code path.
 	const autoTools: ToolCall[] = [];
 	const confirmTools: ToolCall[] = [];
+	// Why a call is being confirmed, when reading external content is the
+	// reason. Filled during classification, read when the prompt is raised, so
+	// the prompt cannot name a reason the decision did not use.
+	const escalationReasons = new Map<string, string>();
 	// Results for tools a pre-tool-use hook refused. They skip execution
 	// entirely but still need a result to pair with their tool call.
 	const blockedResults: ToolResult[] = [];
@@ -213,19 +280,22 @@ export async function runToolTurn(
 		}
 
 		const toolEntry = toolManager?.getToolEntry(toolCall.function.name);
+		const currentMode = developmentModeRef?.current ?? developmentMode;
+		const approvalContext = {
+			// Prefer the live ref so a mode switch made while this turn's
+			// tools are still executing takes effect on the next call.
+			mode: currentMode,
+			// The top-level alwaysAllow list applies in interactive
+			// sessions too; plan mode stays safe because a call to a tool
+			// its mode excludes is refused before it gets here.
+			alwaysAllow: getAppConfig().alwaysAllow ?? [],
+			externalContent,
+		};
 		const needsApproval = await resolveToolApproval(
 			toolCall.function.name,
 			toolEntry,
 			toolCall.function.arguments,
-			{
-				// Prefer the live ref so a mode switch made while this turn's
-				// tools are still executing takes effect on the next call.
-				mode: developmentModeRef?.current ?? developmentMode,
-				// The top-level alwaysAllow list applies in interactive
-				// sessions too; plan mode stays safe because a call to a tool
-				// its mode excludes is refused before it gets here.
-				alwaysAllow: getAppConfig().alwaysAllow ?? [],
-			},
+			approvalContext,
 		);
 
 		if (needsApproval) {
@@ -236,6 +306,19 @@ export async function runToolTurn(
 			if (vote.decision === 'deny') {
 				refuseToolCall(toolCall, vote.reason);
 				continue;
+			}
+			if (
+				await escalationExplainsApproval(
+					toolCall.function.name,
+					toolEntry,
+					toolCall.function.arguments,
+					approvalContext,
+				)
+			) {
+				escalationReasons.set(
+					toolCall.id,
+					formatExternalContentReason(externalContentPresence),
+				);
 			}
 			confirmTools.push(toolCall);
 		} else {
@@ -289,44 +372,58 @@ export async function runToolTurn(
 		developmentModeRef?.current === 'architect' ||
 		developmentMode === 'architect';
 
-	if (inArchitectMode && architectCheckpointState) {
-		const mutationPaths = getArchitectMutationPaths(autoTools);
+	/**
+	 * Record what a set of file mutations is about to touch, before they run.
+	 *
+	 * Called at turn start for the auto-approved batch, and again when an
+	 * escalated mutation is approved: architect used to waive every file edit,
+	 * so the batch was the whole set and the checkpoint could be built once. A
+	 * taint-escalated write is approved later than that, and without this second
+	 * call it would run outside the checkpoint - breaking "one keypress undoes
+	 * the whole turn" exactly where the risk is highest.
+	 */
+	const checkpointMutations = async (paths: string[]): Promise<void> => {
+		if (paths.length === 0 || !architectCheckpointState) return;
+		// A failure here must not take the turn down with it: the tools below
+		// have not run yet, so the user would lose the whole turn over a
+		// checkpoint they never asked for. Warn and carry on unprotected rather
+		// than abort - the review gate reads `created` and simply will not offer
+		// revert.
+		try {
+			const sessionCwd = getSafeSessionCwd();
+			const checkpointManager = new CheckpointManager(getProjectRoot());
 
-		if (mutationPaths.length > 0) {
-			// A failure here must not take the turn down with it: the tools
-			// below have not run yet, so the user would lose the whole turn
-			// over a checkpoint they never asked for. Warn and carry on
-			// unprotected rather than abort - the review gate reads
-			// `created` and simply will not offer revert.
-			try {
-				const checkpointManager = new CheckpointManager(getProjectRoot());
+			if (!architectCheckpointState.created) {
+				const checkpointMetadata = await checkpointManager.saveCheckpoint(
+					`architect-${new Date().toISOString().replace(/[:.]/g, '-')}`,
+					turnStartMessages,
+					currentProvider,
+					currentModel,
+					paths,
+					sessionCwd,
+				);
 
-				if (!architectCheckpointState.created) {
-					const checkpointMetadata = await checkpointManager.saveCheckpoint(
-						`architect-${new Date().toISOString().replace(/[:.]/g, '-')}`,
-						turnStartMessages,
-						currentProvider,
-						currentModel,
-						mutationPaths,
-					);
-
-					architectCheckpointState.created = true;
-					architectCheckpointState.name = checkpointMetadata.name;
-				} else if (architectCheckpointState.name) {
-					await checkpointManager.extendCheckpoint(
-						architectCheckpointState.name,
-						mutationPaths,
-					);
-				}
-			} catch (error) {
-				notifyWarning('Could not checkpoint architect turn', true, {
-					context: {
-						error: formatError(error),
-						paths: mutationPaths.join(', '),
-					},
-				});
+				architectCheckpointState.created = true;
+				architectCheckpointState.name = checkpointMetadata.name;
+			} else if (architectCheckpointState.name) {
+				await checkpointManager.extendCheckpoint(
+					architectCheckpointState.name,
+					paths,
+					sessionCwd,
+				);
 			}
+		} catch (error) {
+			notifyWarning('Could not checkpoint architect turn', true, {
+				context: {
+					error: formatError(error),
+					paths: paths.join(', '),
+				},
+			});
 		}
+	};
+
+	if (inArchitectMode) {
+		await checkpointMutations(getArchitectMutationPaths(autoTools));
 	}
 
 	// 1) Auto-approved tools execute as a batch (parallelizes consecutive
@@ -341,7 +438,13 @@ export async function runToolTurn(
 				...displayOptions,
 				setLiveComponent,
 				signal: signal,
-				executionContext: {sessionId, workingDirectory},
+				executionContext: {
+					sessionId,
+					workingDirectory,
+					externalContentTouched: externalContentPresence.inContext,
+					turnId: timelineTurnId,
+					timelineMessageIndex,
+				},
 				beforeExecute: async toolCall => {
 					// A mode switch since this batch was classified can hide the
 					// tool; alwaysAllow must not run it under the new mode.
@@ -356,6 +459,7 @@ export async function runToolTurn(
 						{
 							mode: developmentModeRef?.current ?? developmentMode,
 							alwaysAllow: getAppConfig().alwaysAllow ?? [],
+							externalContent,
 						},
 					);
 					if (!needsApproval) return true;
@@ -367,6 +471,25 @@ export async function runToolTurn(
 					);
 					if (vote.decision === 'deny') {
 						return stopBatchAt(toolCall, vote.reason);
+					}
+					// The decision changed since classification (a mode switch),
+					// so record the reason here too; the prompt reads this map.
+					if (
+						await escalationExplainsApproval(
+							toolCall.function.name,
+							toolManager?.getToolEntry(toolCall.function.name),
+							toolCall.function.arguments,
+							{
+								mode: developmentModeRef?.current ?? developmentMode,
+								alwaysAllow: getAppConfig().alwaysAllow ?? [],
+								externalContent,
+							},
+						)
+					) {
+						escalationReasons.set(
+							toolCall.id,
+							formatExternalContentReason(externalContentPresence),
+						);
 					}
 					batchStoppedByGate = true;
 					confirmTools.unshift(...autoTools.slice(autoTools.indexOf(toolCall)));
@@ -425,20 +548,51 @@ export async function runToolTurn(
 	// 3) Interactive confirmation: gate each remaining tool, execute on
 	//    approval. A decline cancels the rest and returns control to the user.
 	if (confirmTools.length > 0) {
-		// Flush accumulated auto-exec output before the prompt, and stop the
-		// thinking spinner so the confirmation UI renders cleanly.
+		// Flush accumulated auto-exec output before any prompt. Stay
+		// generating through the precheck so a slow validator does not look
+		// like a finished turn. Idle only once a dialog is about to show.
 		await flushAll();
-		setIsGenerating(false);
 		const {processToolUse} = await import('@/message-handler');
 		const processToolWithContext = (toolCall: ToolCall) =>
 			processToolUse(toolCall, {
 				abortSignal: signal,
 				sessionId,
 				workingDirectory,
+				externalContentTouched: externalContentPresence.inContext,
+				turnId: timelineTurnId,
+				timelineMessageIndex,
 			});
+
+		// Decline, abort during the prompt, and abort during the precheck
+		// all end here. This call and every one after it get the cancellation
+		// results, and the model is not asked again.
+		const stopDeclined = (fromIndex: number) => {
+			// Close any VS Code diff previews the formatter opened for the
+			// declined tools (the approve path self-closes post-execution).
+			closeAllDiffsInVSCode();
+			turnResults.push(
+				...createCancellationResults(confirmTools.slice(fromIndex)),
+			);
+			addToChatQueue(
+				<InfoMessage
+					key={generateKey('tool-cancelled')}
+					message="Tool execution cancelled by user."
+					hideBox={true}
+				/>,
+			);
+			// A precheck abort never reached the dialog, so the spinner is
+			// still up. A declined turn does not clear it on the way out.
+			setIsGenerating(false);
+			return {
+				kind: 'stop' as const,
+				payload: 'declined' as const,
+				results: turnResults,
+			};
+		};
 
 		for (let i = 0; i < confirmTools.length; i++) {
 			const toolCall = confirmTools[i];
+			if (signal.aborted) return stopDeclined(i);
 			// Don't ask about a tool a mode switch has since hidden.
 			const notOffered = notOfferedReason(toolCall);
 			if (notOffered) {
@@ -446,43 +600,79 @@ export async function runToolTurn(
 				turnResults.push(blockedResults[blockedResults.length - 1]);
 				continue;
 			}
+			// Reject a call that cannot run before asking. Checked here, after
+			// the auto batch, so a read_file earlier in this turn still counts.
+			// Subagent approvals (tool-approval-queue.ts) do not use this loop.
+			// A previous dialog idled the spinner; checking the next call is
+			// still this turn, so keep it busy until that dialog is next.
+			setIsGenerating(true);
+			const validationError = await precheckOrAbort(
+				toolManager,
+				toolCall,
+				signal,
+			);
+			if (validationError === PRECHECK_ABORTED) return stopDeclined(i);
+			if (validationError) {
+				turnResults.push({
+					tool_call_id: toolCall.id,
+					role: 'tool',
+					name: toolCall.function.name,
+					content: validationError,
+					isError: true,
+				});
+				addToChatQueue(
+					<Text key={generateKey('tool-rejected')} dimColor>
+						{`${toolCall.function.name} rejected: ${validationError.split('\n')[0]}`}
+					</Text>,
+				);
+				continue;
+			}
+			// The dialog replaces the spinner. Idle only once this call can
+			// run. The not-offered check is repeated after the idle
+			// transition: that is when a mode switch made as the prompt comes
+			// up becomes visible, and that switch must still skip the dialog.
+			setIsGenerating(false);
+			const hiddenNow = notOfferedReason(toolCall);
+			if (hiddenNow) {
+				refuseToolCall(toolCall, hiddenNow);
+				turnResults.push(blockedResults[blockedResults.length - 1]);
+				continue;
+			}
 			// Escape answers the prompt directly, but a turn aborted any
 			// other way must also release it - otherwise the loop stays
 			// parked here and the confirmation for a dead turn stays on
 			// screen. An abort settles this as "declined".
-			const approved = await signalToolConfirm({toolCall}, signal);
+			const approved = await signalToolConfirm(
+				{toolCall, reason: escalationReasons.get(toolCall.id)},
+				signal,
+			);
 
 			// Approved, but the turn was cancelled while the prompt was up:
 			// treat it like a decline rather than running the tool.
-			if (!approved || signal.aborted) {
-				// Close any VS Code diff previews the formatter opened for the
-				// declined tools (the approve path self-closes post-execution).
-				closeAllDiffsInVSCode();
-				// Record cancellation results for this tool and every remaining
-				// one (keeps tool_call/result pairing intact), then stop without
-				// re-prompting the model.
-				turnResults.push(...createCancellationResults(confirmTools.slice(i)));
-				addToChatQueue(
-					<InfoMessage
-						key={generateKey('tool-cancelled')}
-						message="Tool execution cancelled by user."
-						hideBox={true}
-					/>,
-				);
-				return {kind: 'stop', payload: 'declined', results: turnResults};
-			}
+			if (!approved || signal.aborted) return stopDeclined(i);
 
 			// Approved: execute + display through the same primitives the auto
 			// batch uses. isGenerating is true so the live area renders and the
 			// global Escape handler stays armed during execution.
 			setIsGenerating(true);
+			// A file mutation the taint rule escalated is approved here, after
+			// the turn-start checkpoint was written, so extend it now - before
+			// the write lands and escapes the undo.
+			if (inArchitectMode && isFileMutationTool(toolCall.function.name)) {
+				await checkpointMutations(getArchitectMutationPaths([toolCall]));
+			}
 			const execution = await executeApprovedTool(
 				toolCall,
 				toolManager,
 				processToolWithContext,
 				setLiveComponent,
 				signal,
-				sessionId,
+				{
+					sessionId,
+					workingDirectory,
+					turnId: timelineTurnId,
+					timelineMessageIndex,
+				},
 			);
 			turnResults.push(execution.result);
 			recordToolOutcome(

@@ -2,6 +2,7 @@ import type {
 	ApiCallRecord,
 	ApiUsageSnapshot,
 	DevelopmentMode,
+	ImageAttachment,
 	Message,
 } from '@/types/core';
 
@@ -98,6 +99,9 @@ export interface CommandContext {
 	/** Give the live component the keyboard instead of the chat composer. */
 	setLiveComponentCapturesInput: (value: boolean) => void;
 	setIsToolExecuting: (value: boolean) => void;
+	/** The live session id, where the app has one. Session actions use it to
+	 * distinguish the current conversation from other saved sessions. */
+	currentSessionId?: string | null;
 	/** Clear the transcript, the model context and per-conversation caches. */
 	clearMessages: () => Promise<void>;
 	/** Tell the app a conversation was cleared (remounts the transcript). */
@@ -123,6 +127,14 @@ export interface CommandContext {
 	/** Missing where sessions are unavailable. */
 	resumeSession?: (
 		session: import('@/session/session-manager').Session,
+		action?: 'resume' | 'fork',
+	) => void | Promise<void>;
+	/** Delete a saved session; clears the conversation if it is the live one. */
+	deleteSession?: (sessionId: string) => void | Promise<void>;
+	/** Mark or unmark a saved session as exempt from retention. */
+	setSessionPinned?: (
+		sessionId: string,
+		pinned: boolean,
 	) => void | Promise<void>;
 	/** Missing where model switching is unavailable. */
 	switchModel?: (provider: string, model: string) => Promise<boolean>;
@@ -131,7 +143,11 @@ export interface CommandContext {
 	/** Record an out-of-band API call so /usage and stats stay honest. */
 	onApiCallComplete?: (record: ApiCallRecord) => void;
 	/** Send a prompt to the model as a new chat turn. */
-	submitChatMessage: (message: string, displayValue?: string) => Promise<void>;
+	submitChatMessage: (
+		message: string,
+		displayValue?: string,
+		options?: {images?: ImageAttachment[]; replaceFrom?: number},
+	) => Promise<void>;
 }
 
 /**
