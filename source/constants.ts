@@ -72,6 +72,10 @@ export const MAX_SESSION_NAME_LENGTH = 100;
  * shared with the builder so the two cannot drift.
  */
 export const BASH_OUTPUT_PREFIX = 'Bash command output:';
+export const ARCHITECT_REVERT_NOTICE_PREFIX =
+	'[The changes from your previous turn were reverted and are no longer on disk.';
+export const COMPACTION_RETRY_NOTICE =
+	'Context has been compacted. Please continue with the task.';
 
 // === LIMITS ===
 export const MAX_CHECKPOINT_FILES = 50;
@@ -107,6 +111,7 @@ export const FILE_MENTION_PREVIEW_LINES = 40;
 
 export const CHARS_PER_TOKEN_ESTIMATE = 4;
 export const MAX_LINE_LENGTH_CHARS = 10_000; // Lines longer than this are likely minified/binary
+export const BINARY_DETECTION_CHUNK_CHARS = 8_000; // A NUL byte in this leading chunk marks a file as binary (git scans the first 8,000 bytes; this scans decoded characters)
 export const EMPTY_CONTENT_MARKER = '[file is empty]';
 
 // === TERMINAL AND UI ===
@@ -172,7 +177,14 @@ export const DELAY_COMMAND_COMPLETE_MS = 100;
 export const INTERVAL_BASH_PROGRESS_MS = 500;
 export const BASH_OUTPUT_PREVIEW_LENGTH = 150;
 export const TIMEOUT_BASH_DEFAULT_MS = 120_000;
+// Per-stream budget. Foreground commands keep this much from the start plus a
+// separate tail window, so a flood still ends with its useful summary; background
+// jobs keep this much of the latest output instead, read via `bash_output`.
 export const BASH_MAX_OUTPUT_BYTES = 5 * 1024 * 1024;
+// Tail window kept alongside the head cap for foreground commands. Comfortably
+// larger than the most any consumer of the collected output asks for
+// (MAX_TOOL_RESULT_CHARS), so a command's ending survives the later cut.
+export const BASH_MAX_OUTPUT_TAIL_BYTES = 256 * 1024;
 // How long execute_bash waits for a background job's first output before
 // returning the job id. Long enough for a server to print its startup banner,
 // short enough that the model is not blocked.
@@ -180,6 +192,10 @@ export const BASH_BACKGROUND_START_DELAY_MS = 1000;
 // Completed background jobs are kept so their last output can still be read.
 // Past this many, the oldest completed jobs are dropped.
 export const BASH_BACKGROUND_MAX_RETAINED_JOBS = 20;
+// How much of a job's retained stdout/stderr `/jobs <id>` shows. The tail is
+// bounded independently of the model's `bash_output` cursor so inspection
+// cannot flood the TUI or consume output the model still needs.
+export const BASH_JOB_PEEK_OUTPUT_LIMIT = 2000;
 
 // === FILE SCANNER ===
 export const MAX_FILES_TO_SCAN = 1000;

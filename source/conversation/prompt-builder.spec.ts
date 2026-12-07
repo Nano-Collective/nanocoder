@@ -1,6 +1,7 @@
 import test from 'ava';
 import {
 	existsSync,
+	mkdirSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
@@ -15,6 +16,7 @@ import {
 	createSessionContext,
 	runInSessionContext,
 } from '@/services/session-context';
+import {setMessageQueueSink} from '@/utils/message-queue-core';
 import {
 	buildSystemPrompt,
 	getLastBuiltPrompt,
@@ -88,6 +90,63 @@ test('buildSystemPrompt - always includes system information', t => {
 	t.true(result.includes('SYSTEM INFORMATION'));
 	t.true(result.includes('Operating System:'));
 	t.true(result.includes('Current Date:'));
+});
+
+function withPlatformAndEnv(
+	platform: NodeJS.Platform,
+	env: Record<string, string | undefined>,
+	fn: () => void,
+) {
+	const originalPlatform = process.platform;
+	const originalEnv: Record<string, string | undefined> = {};
+	for (const key of Object.keys(env)) originalEnv[key] = process.env[key];
+	Object.defineProperty(process, 'platform', {value: platform, configurable: true});
+	for (const [key, value] of Object.entries(env)) {
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	}
+	try {
+		fn();
+	} finally {
+		Object.defineProperty(process, 'platform', {
+			value: originalPlatform,
+			configurable: true,
+		});
+		for (const [key, value] of Object.entries(originalEnv)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	}
+}
+
+test.serial('buildSystemPrompt - reports ComSpec as the shell on Windows even when SHELL is set', t => {
+	withPlatformAndEnv(
+		'win32',
+		{SHELL: '/usr/bin/bash', ComSpec: 'C:\\Windows\\system32\\cmd.exe'},
+		() => {
+			const result = buildSystemPrompt('normal', undefined, ALL_TOOLS);
+			t.true(result.includes('Default Shell: C:\\Windows\\system32\\cmd.exe'));
+			t.false(result.includes('Default Shell: /usr/bin/bash'));
+		},
+	);
+});
+
+test.serial('buildSystemPrompt - falls back to cmd.exe on Windows without ComSpec', t => {
+	withPlatformAndEnv(
+		'win32',
+		{SHELL: '/usr/bin/bash', ComSpec: undefined, COMSPEC: undefined},
+		() => {
+			const result = buildSystemPrompt('normal', undefined, ALL_TOOLS);
+			t.true(result.includes('Default Shell: cmd.exe'));
+		},
+	);
+});
+
+test.serial('buildSystemPrompt - uses SHELL on non-Windows platforms', t => {
+	withPlatformAndEnv('linux', {SHELL: '/usr/bin/fish'}, () => {
+		const result = buildSystemPrompt('normal', undefined, ALL_TOOLS);
+		t.true(result.includes('Default Shell: /usr/bin/fish'));
+	});
 });
 
 // ============================================================================
@@ -504,6 +563,116 @@ test('buildSystemPrompt - appends the session project AGENTS.md inside a session
 			buildSystemPrompt('normal', tune, NANO_TOOLS),
 		);
 		t.true(result.includes('SESSION PROJECT GUIDANCE'));
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
+// ============================================================================
+// buildSystemPrompt — @path imports in project instruction files
+// ============================================================================
+
+test('buildSystemPrompt - inlines @path imports from AGENTS.md', t => {
+	const dir = mkdtempSync(join(tmpdir(), 'nc-prompt-imports-'));
+	try {
+		mkdirSync(join(dir, 'docs'), {recursive: true});
+		writeFileSync(join(dir, 'docs', 'testing.md'), 'IMPORTED GUIDANCE');
+		writeFileSync(join(dir, 'AGENTS.md'), '# Rules\n@docs/testing.md');
+		const tune: TuneConfig = {...TUNE_NANO, includeAgentsMd: true};
+		const result = runInSessionContext(createSessionContext(dir), () =>
+			buildSystemPrompt('normal', tune, NANO_TOOLS),
+		);
+		t.true(result.includes('IMPORTED GUIDANCE'));
+		t.false(result.includes('@docs/testing.md'));
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
+// ============================================================================
+// buildSystemPrompt — project instruction file fallbacks (#2265)
+// ============================================================================
+
+test('buildSystemPrompt - falls back to CLAUDE.md when AGENTS.md is absent', t => {
+	const dir = mkdtempSync(join(tmpdir(), 'nc-prompt-fallback-'));
+	try {
+		writeFileSync(join(dir, 'CLAUDE.md'), 'CLAUDE PROJECT RULES');
+		const result = runInSessionContext(createSessionContext(dir), () =>
+			buildSystemPrompt('normal', {...TUNE_NANO, includeAgentsMd: true}, NANO_TOOLS),
+		);
+		t.true(result.includes('CLAUDE PROJECT RULES'));
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
+test.serial(
+	'buildSystemPrompt - reports an unresolved AGENTS.md import once',
+	t => {
+		const dir = mkdtempSync(join(tmpdir(), 'nc-prompt-imports-'));
+		const warnings: string[] = [];
+		setMessageQueueSink((type, message) => {
+			if (type === 'warning') warnings.push(message);
+		});
+		try {
+			writeFileSync(join(dir, 'AGENTS.md'), '# Rules\n@docs/missing.md');
+			const tune: TuneConfig = {...TUNE_NANO, includeAgentsMd: true};
+			runInSessionContext(createSessionContext(dir), () => {
+				buildSystemPrompt('normal', tune, NANO_TOOLS);
+				buildSystemPrompt('normal', tune, NANO_TOOLS);
+			});
+			t.is(warnings.length, 1);
+			t.true(warnings[0]?.includes('@docs/missing.md') ?? false);
+		} finally {
+			setMessageQueueSink(null);
+			rmSync(dir, {recursive: true, force: true});
+		}
+	},
+);
+
+test('buildSystemPrompt - AGENTS.md still wins over fallback files', t => {
+	const dir = mkdtempSync(join(tmpdir(), 'nc-prompt-precedence-'));
+	try {
+		writeFileSync(join(dir, 'AGENTS.md'), 'AGENTS PROJECT RULES');
+		writeFileSync(join(dir, 'CLAUDE.md'), 'CLAUDE PROJECT RULES');
+		const result = runInSessionContext(createSessionContext(dir), () =>
+			buildSystemPrompt('normal', {...TUNE_NANO, includeAgentsMd: true}, NANO_TOOLS),
+		);
+		t.true(result.includes('AGENTS PROJECT RULES'));
+		t.false(result.includes('CLAUDE PROJECT RULES'));
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
+test('buildSystemPrompt - includeAgentsMd=false disables fallback files too', t => {
+	const dir = mkdtempSync(join(tmpdir(), 'nc-prompt-disabled-'));
+	try {
+		writeFileSync(join(dir, 'CLAUDE.md'), 'CLAUDE PROJECT RULES');
+		const result = runInSessionContext(createSessionContext(dir), () =>
+			buildSystemPrompt('normal', {...TUNE_NANO, includeAgentsMd: false}, NANO_TOOLS),
+		);
+		t.false(result.includes('CLAUDE PROJECT RULES'));
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
+test('buildSystemPrompt - inlines @path imports from a fallback file', t => {
+	const dir = mkdtempSync(join(tmpdir(), 'nc-prompt-fallback-imports-'));
+	try {
+		mkdirSync(join(dir, 'docs'), {recursive: true});
+		writeFileSync(join(dir, 'docs', 'testing.md'), 'FALLBACK IMPORTED GUIDANCE');
+		writeFileSync(join(dir, 'CLAUDE.md'), '# Rules\n@docs/testing.md');
+		const result = runInSessionContext(createSessionContext(dir), () =>
+			buildSystemPrompt(
+				'normal',
+				{...TUNE_NANO, includeAgentsMd: true},
+				NANO_TOOLS,
+			),
+		);
+		t.true(result.includes('FALLBACK IMPORTED GUIDANCE'));
+		t.false(result.includes('@docs/testing.md'));
 	} finally {
 		rmSync(dir, {recursive: true, force: true});
 	}

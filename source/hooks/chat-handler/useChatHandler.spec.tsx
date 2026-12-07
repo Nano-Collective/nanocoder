@@ -10,6 +10,7 @@ import {
 } from '@/config/preferences';
 import {setToolRegistryGetter} from '@/message-handler';
 import {getLastBuiltPrompt} from '@/conversation/prompt-builder';
+import {appendTurnContext, stripTurnContext} from '@/utils/turn-context';
 import {getBaseSystemPrompt, useChatHandler} from './useChatHandler';
 import type {UseChatHandlerProps, ChatHandlerReturn} from './types';
 import type {LLMClient, Message} from '../../types/core';
@@ -52,6 +53,7 @@ const createMockClient = (): LLMClient => ({
 	setModel: () => {},
 	getContextSize: () => 0,
 	getAvailableModels: async () => [],
+	getProviderConfig: () => ({config: {}}),
 	chat: async (_messages, _tools, callbacks) => {
 		callbacks.onFinish?.();
 		return {
@@ -490,6 +492,7 @@ test('useChatHandler - offers review after write_plan succeeds', async t => {
 	let callCount = 0;
 	const client: LLMClient = {
 		...createMockClient(),
+		getProviderConfig: () => ({config: {}}),
 		chat: async (_messages, _tools, callbacks) => {
 			callbacks.onFinish?.();
 			callCount++;
@@ -577,6 +580,7 @@ test('useChatHandler - offers review after Architect mutation succeeds', async t
 
         const client: LLMClient = {
                 ...createMockClient(),
+                getProviderConfig: () => ({config: {}}),
                 chat: async (_messages, _tools, callbacks) => {
                         callbacks.onFinish?.();
                         callCount++;
@@ -689,6 +693,7 @@ test('useChatHandler - persists a prose plan when write_plan was omitted', async
 	let hookResult: ChatHandlerReturn | null = null;
 	const client: LLMClient = {
 		...createMockClient(),
+		getProviderConfig: () => ({config: {}}),
 		chat: async (_messages, _tools, callbacks) => {
 			callbacks.onFinish?.();
 			return {
@@ -838,6 +843,75 @@ test('useChatHandler - handleChatMessage splices historyMessages ahead of the ne
 	);
 });
 
+test('useChatHandler - replaces the old turn and sends the retry notice to the model', async t => {
+	const earlier: Message[] = [
+		{role: 'user', content: 'Earlier request'},
+		{role: 'assistant', content: 'Earlier response'},
+	];
+	const messages: Message[] = [
+		...earlier,
+		{role: 'user', content: 'Check the build'},
+		{
+			role: 'assistant',
+			content: '',
+			tool_calls: [
+				{id: 'old', function: {name: 'read_file', arguments: {path: 'build.log'}}},
+			],
+		},
+		{role: 'tool', name: 'read_file', tool_call_id: 'old', content: 'Old result'},
+		{role: 'assistant', content: 'Old response'},
+	];
+	const client = createMockClient();
+	const chat = client.chat;
+	let providerMessages: Message[] = [];
+	client.chat = async (request, ...args) => {
+		providerMessages = request.filter(message => message.role !== 'system');
+		return chat(request, ...args);
+	};
+	let hookResult: ChatHandlerReturn | null = null;
+	let savedMessages: Message[] = [];
+	const app = render(
+		<TestHookComponent
+			{...createMockProps({
+				client,
+				toolManager: createMockToolManager(),
+				messages,
+				setMessages: updated => {
+					savedMessages = updated;
+				},
+			})}
+			onResult={result => {
+				hookResult = result;
+			}}
+		/>,
+	);
+	try {
+		await waitForCondition(() => hookResult !== null);
+		await hookResult!.handleChatMessage(
+			'Check the build',
+			undefined,
+			undefined,
+			undefined,
+			2,
+		);
+		const expectedPrompt = appendTurnContext('Check the build', [
+			'[Retry: Any file edits from the previous attempt are still on disk. Reread files before editing and check which changes have already been applied.]',
+		]);
+		const retried: Message[] = [
+			...earlier,
+			{role: 'user', content: expectedPrompt},
+		];
+		t.deepEqual(providerMessages, retried);
+		t.is(stripTurnContext(providerMessages.at(-1)?.content ?? ''), 'Check the build');
+		t.deepEqual(
+			savedMessages.map(({role, content}) => ({role, content})),
+			[...retried, {role: 'assistant', content: 'ok'}],
+		);
+	} finally {
+		app.unmount();
+	}
+});
+
 // The signal must be scoped to plan mode — a normal-mode turn completing must
 // NOT surface the plan review bar (this is the fix for the mode-inference race).
 test('useChatHandler - does NOT fire onPlanTurnComplete for a normal-mode turn', async t => {
@@ -978,6 +1052,7 @@ test('useChatHandler - injects project context from memory finder', async t => {
 	const queuedComponents: React.ReactNode[] = [];
 	const client: LLMClient = {
 		...createMockClient(),
+		getProviderConfig: () => ({config: {}}),
 		chat: async (messages, _tools, callbacks) => {
 			sentMessages = messages;
 			callbacks.onFinish?.();
@@ -1055,6 +1130,7 @@ test('useChatHandler - sends a byte-identical system prompt across turns', async
 	const sentUserMessages: string[] = [];
 	const client: LLMClient = {
 		...createMockClient(),
+		getProviderConfig: () => ({config: {}}),
 		chat: async (messages, _tools, callbacks) => {
 			sentSystemPrompts.push(String(messages[0]?.content ?? ''));
 			sentUserMessages.push(String(messages.at(-1)?.content ?? ''));
@@ -1140,6 +1216,7 @@ test('useChatHandler - Escape during a plan turn stops the plan review', async t
 	const cancel = createCancellableProps();
 	const client: LLMClient = {
 		...createMockClient(),
+		getProviderConfig: () => ({config: {}}),
 		chat: async (_messages, _tools, callbacks) => {
 			// The user presses Escape while the reply streams; the provider
 			// still returns what it had.
@@ -1198,6 +1275,7 @@ test('useChatHandler - Escape during memory recall stops the model call', async 
 	const cancel = createCancellableProps();
 	const client: LLMClient = {
 		...createMockClient(),
+		getProviderConfig: () => ({config: {}}),
 		chat: async (_messages, _tools, callbacks, signal) => {
 			chatSignal = signal;
 			callbacks.onFinish?.();
@@ -1247,6 +1325,7 @@ test('useChatHandler - sends per-turn skills to the model in the user message', 
 	const matchedAgainst: string[] = [];
 	const client: LLMClient = {
 		...createMockClient(),
+		getProviderConfig: () => ({config: {}}),
 		chat: async (messages, _tools, callbacks) => {
 			sentMessages = messages;
 			callbacks.onFinish?.();
@@ -1306,6 +1385,7 @@ test('useChatHandler - a turn with no skills and no memories is sent verbatim', 
 	let sentMessages: Message[] = [];
 	const client: LLMClient = {
 		...createMockClient(),
+		getProviderConfig: () => ({config: {}}),
 		chat: async (messages, _tools, callbacks) => {
 			sentMessages = messages;
 			callbacks.onFinish?.();

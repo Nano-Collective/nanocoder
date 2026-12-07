@@ -4,7 +4,10 @@ import {mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'nod
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {BASH_BACKGROUND_MAX_RETAINED_JOBS} from '@/constants';
+import {
+	BASH_BACKGROUND_MAX_RETAINED_JOBS,
+	BASH_JOB_PEEK_OUTPUT_LIMIT,
+} from '@/constants';
 import { BashExecutor } from './bash-executor';
 import {resetSessionCwd, setSessionCwd} from './session-cwd';
 
@@ -447,17 +450,18 @@ test('signal abort resolves with the cancel error', async t => {
 	t.true(result.isComplete, 'Command should be marked complete');
 });
 
-test('output cap trips and appends the truncation marker exactly once', async t => {
+test('a flood past the cap and the tail window appends the notice exactly once', async t => {
 	// Dynamically import the limit so we test against the actual cap
-	const { BASH_MAX_OUTPUT_BYTES } = await import('../constants.js');
+	const { BASH_MAX_OUTPUT_BYTES, BASH_MAX_OUTPUT_TAIL_BYTES } = await import('../constants.js');
 	const executor = createExecutor();
 
-	// We'll write more than BASH_MAX_OUTPUT_BYTES using python to avoid
-	// large bash allocations. This will emit slightly over the limit.
-	const { promise } = executor.execute(`python3 -c "print('A' * (${BASH_MAX_OUTPUT_BYTES} + 1000))"`);
+	// Past the head cap and the tail window, so the middle really is dropped.
+	// `python` keeps the write off the shell's own command line.
+	const total = BASH_MAX_OUTPUT_BYTES + BASH_MAX_OUTPUT_TAIL_BYTES + 1000;
+	const { promise } = executor.execute(`python3 -c "print('A' * ${total})"`);
 	const result = await promise;
 
-	const truncationMarker = '... [Output truncated to prevent memory exhaustion]';
+	const truncationMarker = '... [Output truncated: ';
 
 	t.true(
 		result.fullOutput.includes(truncationMarker),
@@ -469,20 +473,47 @@ test('output cap trips and appends the truncation marker exactly once', async t 
 	t.is(matches, 1, 'The truncation marker should be appended exactly once');
 
 	t.true(
-		result.fullOutput.length < BASH_MAX_OUTPUT_BYTES + 10000,
+		result.fullOutput.length < BASH_MAX_OUTPUT_BYTES + BASH_MAX_OUTPUT_TAIL_BYTES + 10000,
 		`fullOutput length ${result.fullOutput.length} is capped properly`,
+	);
+	t.true(
+		result.fullOutput.trimEnd().endsWith('A'.repeat(1000)),
+		'the bytes after the cap are kept as the tail',
 	);
 });
 
-const STDOUT_TRUNCATION_MARKER = '... [Output truncated to prevent memory exhaustion]';
-const STDERR_TRUNCATION_MARKER = '... [Stderr truncated to prevent memory exhaustion]';
-
-test('flooding stderr past the cap does not truncate stdout - each stream has its own independent budget', async t => {
-	const { BASH_MAX_OUTPUT_BYTES } = await import('../constants.js');
+test('output past the cap keeps its ending, where the summary is', async t => {
+	const { BASH_MAX_OUTPUT_BYTES, BASH_MAX_OUTPUT_TAIL_BYTES } = await import('../constants.js');
 	const executor = createExecutor();
 
+	// Past the cap and the tail window so the middle is dropped, then the line a
+	// build or test run ends with.
+	const lines = Math.ceil(
+		(BASH_MAX_OUTPUT_BYTES + BASH_MAX_OUTPUT_TAIL_BYTES) / 9,
+	) + 100;
 	const { promise } = executor.execute(
-		`python3 -c "import sys; sys.stderr.write('E' * (${BASH_MAX_OUTPUT_BYTES} + 1000)); sys.stderr.flush(); sys.stdout.write('important stdout data')"`,
+		`python3 -c "import sys; sys.stdout.write('progress\\n' * ${lines}); print('SUMMARY: 1 failed')"`,
+	);
+	const result = await promise;
+
+	t.true(
+		result.fullOutput.includes('SUMMARY: 1 failed'),
+		'the summary at the end of the output must survive the cap (#2237)',
+	);
+	t.true(result.fullOutput.trimEnd().endsWith('SUMMARY: 1 failed'));
+	t.regex(result.fullOutput, /bytes omitted of \d+ total to prevent memory exhaustion/);
+});
+
+const STDOUT_TRUNCATION_MARKER = '... [Output truncated: ';
+const STDERR_TRUNCATION_MARKER = '... [Stderr truncated: ';
+
+test('flooding stderr past the cap does not truncate stdout - each stream has its own independent budget', async t => {
+	const { BASH_MAX_OUTPUT_BYTES, BASH_MAX_OUTPUT_TAIL_BYTES } = await import('../constants.js');
+	const executor = createExecutor();
+
+	const flood = BASH_MAX_OUTPUT_BYTES + BASH_MAX_OUTPUT_TAIL_BYTES + 1000;
+	const { promise } = executor.execute(
+		`python3 -c "import sys; sys.stderr.write('E' * ${flood}); sys.stderr.flush(); sys.stdout.write('important stdout data')"`,
 	);
 	const result = await promise;
 
@@ -501,11 +532,12 @@ test('flooding stderr past the cap does not truncate stdout - each stream has it
 });
 
 test('flooding stdout past the cap does not truncate stderr - each stream has its own independent budget', async t => {
-	const { BASH_MAX_OUTPUT_BYTES } = await import('../constants.js');
+	const { BASH_MAX_OUTPUT_BYTES, BASH_MAX_OUTPUT_TAIL_BYTES } = await import('../constants.js');
 	const executor = createExecutor();
 
+	const flood = BASH_MAX_OUTPUT_BYTES + BASH_MAX_OUTPUT_TAIL_BYTES + 1000;
 	const { promise } = executor.execute(
-		`python3 -c "import sys; sys.stdout.write('O' * (${BASH_MAX_OUTPUT_BYTES} + 1000)); sys.stdout.flush(); sys.stderr.write('important stderr data')"`,
+		`python3 -c "import sys; sys.stdout.write('O' * ${flood}); sys.stdout.flush(); sys.stderr.write('important stderr data')"`,
 	);
 	const result = await promise;
 
@@ -552,20 +584,20 @@ test('a trailing incomplete multi-byte sequence is flushed at stream end, not dr
 	t.true(result.fullOutput.startsWith('ab'));
 });
 
-test('truncation cut landing mid-character does not leak a replacement char after the marker', async t => {
+test('a cap landing inside a character keeps the whole character', async t => {
 	const { BASH_MAX_OUTPUT_BYTES } = await import('../constants.js');
 	const executor = createExecutor();
 	const padLen = BASH_MAX_OUTPUT_BYTES - 1;
 
-	// pads to one byte short of the cap, cutting the char that follows
+	// pads to one byte short of the cap, so the character that follows cannot fit
 	const { promise } = executor.execute(
 		`python3 -c "import sys; o = sys.stdout.buffer; o.write(b'A' * ${padLen}); o.write('\\u2014'.encode('utf-8')); o.flush()"`,
 	);
 	const result = await promise;
 
 	t.true(
-		result.fullOutput.endsWith(STDOUT_TRUNCATION_MARKER),
-		'output should end with the truncation marker, not a stray decoded byte',
+		result.fullOutput.endsWith('—'),
+		'the character is kept whole past the cap instead of being cut',
 	);
 	t.false(
 		result.fullOutput.includes('�'),
@@ -586,6 +618,33 @@ test('cancel while a decoder is holding a partial character does not throw and l
 	t.is(result.error, 'Cancelled by user');
 	t.is(typeof result.fullOutput, 'string');
 	t.is(typeof result.stderr, 'string');
+});
+
+test('a timeout past the cap still reports the omitted bytes and the ending', async t => {
+	const { BASH_MAX_OUTPUT_BYTES, BASH_MAX_OUTPUT_TAIL_BYTES } = await import('../constants.js');
+	const executor = createExecutor();
+
+	// A runaway flood is the command most likely to time out. It used to return
+	// exactly the first 5 MB: no notice, no tail, no ending (#2257 review).
+	const total = BASH_MAX_OUTPUT_BYTES + BASH_MAX_OUTPUT_TAIL_BYTES + 1000;
+	const { promise } = executor.execute(
+		`node -e "process.stdout.write('A'.repeat(${total}));process.stdout.write('THE_END');setInterval(()=>{},1000)"`,
+		{timeoutMs: 1000},
+	);
+	const result = await promise;
+
+	t.regex(result.error ?? '', /timed out/, 'the run was stopped by the timeout');
+	t.true(result.fullOutput.includes('THE_END'), 'the ending survives a timed-out flood');
+	t.true(
+		(result.totalBytes ?? 0) > BASH_MAX_OUTPUT_BYTES,
+		'the state still knows the true output size after cancellation',
+	);
+	t.true((result.omittedBytes ?? 0) > 0, 'the flood really dropped bytes');
+	t.regex(result.fullOutput, /Output truncated: \d+ bytes omitted of \d+ total/);
+	t.true(
+		result.fullOutput.indexOf('THE_END') > result.fullOutput.indexOf('bytes omitted'),
+		'the notice sits before the retained tail',
+	);
 });
 
 test('cancel() on a detached process kills a spawned child (process-group assertion)', async t => {
@@ -1057,6 +1116,92 @@ test('isBackgroundJob reports whether an execution is a background job', async t
 	await executor.killJob(executionId);
 });
 
+test('listJobs reports running and stopped jobs with their timing', async t => {
+	const executor = createExecutor();
+	const startedBefore = Date.now();
+	const {executionId} = executor.execute(LONG_RUNNING_NODE, {background: true});
+
+	const running = executor.listJobs();
+	t.is(running.length, 1);
+	t.is(running[0].jobId, executionId);
+	t.is(running[0].command, LONG_RUNNING_NODE);
+	t.false(running[0].isComplete);
+	t.true(running[0].startedAt >= startedBefore);
+	t.is(running[0].endedAt, null);
+
+	await executor.killJob(executionId);
+	const stopped = executor.listJobs();
+	t.true(stopped[0].isComplete);
+	t.truthy(stopped[0].endedAt);
+	t.true(stopped[0].endedAt! >= running[0].startedAt);
+});
+
+test('peekJobOutput shows retained output without moving the bash_output cursor', async t => {
+	const executor = createExecutor();
+	const {executionId} = executor.execute(CHATTY_NODE, {background: true});
+
+	// The process writes its first tick asynchronously, so wait for it before
+	// checking which of two readers gets that text.
+	const deadline = Date.now() + 2000;
+	while (
+		!executor.getState(executionId)?.fullOutput.includes('tick 0') &&
+		Date.now() < deadline
+	) {
+		await new Promise(resolve => setTimeout(resolve, 25));
+	}
+	t.true(executor.getState(executionId)?.fullOutput.includes('tick 0'));
+
+	const peeked = executor.peekJobOutput(executionId)!;
+	t.true(peeked.output.includes('tick 0'), 'peeking shows retained output');
+
+	const next = executor.readJobOutput(executionId)!;
+	t.true(next.output.includes('tick 0'), 'bash_output still receives that text');
+
+	const following = executor.readJobOutput(executionId)!;
+	t.false(following.output.includes('tick 0'), 'peeking must not advance the cursor');
+
+	await executor.killJob(executionId);
+	const afterKill = executor.peekJobOutput(executionId)!;
+	t.true(afterKill.isComplete, 'peeking reports the live job status');
+	t.true(
+		afterKill.output.includes('tick 0'),
+		'output already read by bash_output remains available to /jobs',
+	);
+	t.false(
+		executor.readJobOutput(executionId)!.output.includes('tick 0'),
+		'peeking must not put consumed text back into the bash_output cursor',
+	);
+});
+
+test('peekJobOutput bounds the retained tail without consuming bash_output', async t => {
+	const executor = createExecutor();
+	const dir = mkdtempSync(join(tmpdir(), 'nc-bg-peek-'));
+	const script = join(dir, 'flood.js');
+	writeFileSync(
+		script,
+		"console.log('OLD'.repeat(1000)); console.log('NEW_MARKER');\n",
+	);
+	const {executionId, promise} = executor.execute(`node ${script}`, {
+		background: true,
+	});
+	await promise;
+
+	const peeked = executor.peekJobOutput(executionId)!;
+	t.is(peeked.output.length, BASH_JOB_PEEK_OUTPUT_LIMIT);
+	t.true(peeked.outputTruncated, 'the tail must say the log was longer');
+	t.true(
+		peeked.output.trimEnd().endsWith('NEW_MARKER'),
+		'the tail must be the latest text',
+	);
+	t.false(peeked.output.includes('OLD'.repeat(1000)));
+
+	const read = executor.readJobOutput(executionId)!;
+	t.true(read.output.includes('OLD'.repeat(1000)), 'bash_output still sees it all');
+	t.true(read.output.includes('NEW_MARKER'));
+
+	rmSync(dir, {recursive: true, force: true});
+});
+
 test('stopSessionJobs kills only the jobs owned by that session', async t => {
 	const executor = createExecutor();
 	const owned = executor.execute(LONG_RUNNING_NODE, {
@@ -1252,4 +1397,32 @@ test('exit code is reported when the shell exits without a close', async t => {
 	const result = await executor.execute('sleep 5 & exit 3').promise;
 	t.is(result.exitCode, 3);
 	await executor.stopAll();
+});
+
+// ============================================================================
+// /jobs support: count for the status badge and frozen runtime
+// ============================================================================
+
+test('getRunningJobCount ignores foreground commands and completed jobs', async t => {
+	const executor = createExecutor();
+	await executor.execute('echo foreground').promise;
+	t.is(executor.getRunningJobCount(), 0);
+
+	const {executionId} = executor.execute(LONG_RUNNING_NODE, {background: true});
+	t.truthy(await childPidOf(executor, executionId));
+	t.is(executor.getRunningJobCount(), 1);
+
+	await executor.killJob(executionId);
+	t.is(executor.getRunningJobCount(), 0);
+});
+
+test('a completed job keeps the runtime it had when it stopped', async t => {
+	const executor = createExecutor();
+	const {executionId} = executor.execute(LONG_RUNNING_NODE, {background: true});
+	t.truthy(await childPidOf(executor, executionId));
+
+	await executor.killJob(executionId);
+	const frozen = executor.listJobs()[0]!.runtimeMs;
+	await new Promise(resolve => setTimeout(resolve, 50));
+	t.is(executor.listJobs()[0]!.runtimeMs, frozen);
 });

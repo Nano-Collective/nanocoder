@@ -1,3 +1,5 @@
+import {createFileToolApproval} from '../tools/runtime/tool-approval';
+import {resolve} from 'node:path';
 import test, {type ExecutionContext} from 'ava';
 import React from 'react';
 import {setToolManagerGetter} from '../message-handler';
@@ -94,6 +96,14 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 400) {
 function waitForPrompt(lastFrame: () => string | undefined) {
 	return waitUntil(() => /Yes, execute this tool/.test(lastFrame() ?? ''));
 }
+
+// Under React 19.3 + Ink 8, a component's passive effects — where useInput
+// subscribes to the stdin emitter — flush only after the frame that mounts it
+// has been committed. A key written into that window reaches handlers that
+// were already subscribed but not the freshly mounted selector, where it
+// vanishes. Tests that answer the prompt therefore yield here once the prompt
+// frame is visible, before writing to it.
+const yieldToInputSubscription = () => sleep(50);
 
 function deferred<T>() {
 	let resolve: (value: T) => void = () => {};
@@ -208,6 +218,7 @@ test('pressing Enter on the "No" option declines the tool', async t => {
 		{path: 'a.txt'},
 	);
 	await waitForPrompt(lastFrame);
+	await yieldToInputSubscription();
 
 	// Move the highlight down to "No, cancel execution" and select it. Let the
 	// highlight re-render before pressing Enter so the selection actually lands
@@ -221,6 +232,25 @@ test('pressing Enter on the "No" option declines the tool', async t => {
 		record.confirmations,
 		[false],
 		'selecting "No" must decline the tool',
+	);
+});
+
+test('Down and Enter arriving in one input chunk decline the tool instead of executing it', async t => {
+	const {stdin, lastFrame, record} = mountConfirmation(
+		t,
+		{},
+		{path: 'a.txt'},
+	);
+	await waitForPrompt(lastFrame);
+	await yieldToInputSubscription();
+
+	stdin.write('\u001B[B\r');
+
+	await waitUntil(() => record.confirmations.length > 0);
+	t.deepEqual(
+		record.confirmations,
+		[false],
+		'chunked Down+Enter must select "No, cancel execution" and not approve the tool',
 	);
 });
 
@@ -259,6 +289,7 @@ test('a second answer from the same instance is ignored', async t => {
 	// Approve, then press Escape before the app would have unmounted this
 	// instance. The queue resolves its head on every answer, so a second answer
 	// here would settle the next queued request without ever showing it.
+	await yieldToInputSubscription();
 	stdin.write('\r');
 	await waitUntil(() => record.confirmations.length > 0);
 	stdin.write('\u001B');
@@ -301,6 +332,7 @@ test('the guard resets when a new request reuses the instance', async t => {
 	});
 
 	await waitForPrompt(app.lastFrame);
+	await yieldToInputSubscription();
 	app.stdin.write('\r');
 	await waitUntil(() => record.confirmations.length > 0);
 
@@ -375,6 +407,7 @@ test('Enter is ignored while the validator is still running', async t => {
 		'an early Enter must not be replayed once the prompt appears',
 	);
 
+	await yieldToInputSubscription();
 	stdin.write('\r');
 	await waitUntil(() => record.confirmations.length > 0);
 	t.deepEqual(record.confirmations, [true]);
@@ -475,4 +508,14 @@ test('a formatter crash does not cancel the next request in a reused instance', 
 	);
 	t.regex(frame, /healthy preview/);
 	t.false(/cancelled due to formatter/.test(frame));
+});
+
+
+test.serial('approval warns that external mutations are outside checkpoint coverage', async t => {
+	createFileToolApproval('write_file');
+	const app = mountConfirmation(t, {}, {path: resolve(process.cwd(), '../outside.txt')}, 'write_file');
+	await waitForPrompt(app.lastFrame);
+	t.regex(app.lastFrame() ?? '', /Undo and checkpoints/);
+	t.regex(app.lastFrame() ?? '', /will not cover those files/);
+	t.deepEqual(app.record.confirmations, []);
 });

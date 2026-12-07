@@ -14,7 +14,9 @@ import {
 	isValidSessionMetadata,
 } from '@/session/session-validation';
 import type {Message} from '@/types/core';
+import {atomicWriteFile, renameWithRetry} from '@/utils/fs/atomic-write';
 import {withExclusiveLock} from '@/utils/fs/exclusive-file-lock';
+import {normalizeForCompare} from '@/utils/fs/path-validation';
 
 export interface Session {
 	id: string;
@@ -35,6 +37,13 @@ export interface Session {
 	/** Set by a client that still references this session. Retention (age and
 	 * count limits) leaves it alone; an explicit delete still removes it. */
 	pinned?: boolean;
+	/** `run` when `nanocoder run` created the session. `run --continue` and
+	 * `run --resume last|<index>` only pick such sessions, so a script never
+	 * takes over a chat the TUI may have open. The TUI clears it on save. */
+	source?: 'run';
+	/** Session this one was forked from, if any. Survives the parent being
+	 * deleted so the history list can still say where the fork came from. */
+	parentId?: string;
 }
 
 export interface SessionMetadata {
@@ -49,102 +58,32 @@ export interface SessionMetadata {
 	titleManuallySet?: boolean;
 	titleGenerated?: boolean;
 	pinned?: boolean;
+	source?: 'run';
+	parentId?: string;
 }
 
-/**
- * Rename budget for transient sharing violations: one initial attempt plus five
- * retries. Windows refuses to replace a file another process has open, and the
- * holder — usually the index reader in a second Nanocoder process — normally
- * lets go within milliseconds, so a short bounded wait beats failing the save.
- */
-const RENAME_MAX_RETRIES = 5;
-const RENAME_BASE_DELAY_MS = 10;
-const RENAME_MAX_DELAY_MS = 160;
-const RENAME_JITTER_MS = 10;
-const RETRYABLE_RENAME_CODES: ReadonlySet<string> = new Set([
-	'EPERM',
-	'EBUSY',
-	'EACCES',
-]);
+/** Distinguishes a missing session file from a corrupt one and from a transient read failure. */
+export type SessionReadResult =
+	| {ok: true; session: Session}
+	| {ok: false; reason: 'missing'}
+	| {ok: false; reason: 'corrupt'; filePath: string; error: unknown}
+	| {ok: false; reason: 'unreadable'; filePath: string; error: unknown};
 
-type RenameFn = (from: string, to: string) => Promise<void>;
-
-const defaultRename: RenameFn = (from, to) => fs.rename(from, to);
-
-let renameImpl: RenameFn = defaultRename;
-
-/**
- * Test seam: replace the rename primitive so the retry path can be exercised
- * deterministically. Call with no arguments to restore the default.
- * @internal
- */
-export function setRenameForTests(impl?: RenameFn): void {
-	renameImpl = impl ?? defaultRename;
-}
-
-function isRetryableRenameError(error: unknown): boolean {
-	const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
-	return typeof code === 'string' && RETRYABLE_RENAME_CODES.has(code);
-}
-
-/** Exponential backoff with jitter, so concurrent writers don't retry in step. */
-function renameBackoffMs(attempt: number): number {
-	const base = Math.min(
-		RENAME_BASE_DELAY_MS * 2 ** attempt,
-		RENAME_MAX_DELAY_MS,
-	);
-	return base + Math.floor(Math.random() * RENAME_JITTER_MS);
-}
-
-/**
- * Rename `from` onto `to`, retrying a bounded number of times when the
- * filesystem reports a transient sharing violation.
- *
- * POSIX never blocks a rename because a file is open, so this only fires on
- * Windows (and on network mounts that return EBUSY). Platform is deliberately
- * not checked: a genuine permission error costs one bounded backoff
- * (~360 ms) before the original error is rethrown unchanged, and gating on
- * `process.platform` would make the retry path untestable on Linux CI.
- */
-async function renameWithRetry(from: string, to: string): Promise<void> {
-	for (let attempt = 0; ; attempt++) {
-		try {
-			await renameImpl(from, to);
-			return;
-		} catch (error) {
-			if (attempt >= RENAME_MAX_RETRIES || !isRetryableRenameError(error)) {
-				throw error;
-			}
-			await new Promise<void>(resolve => {
-				setTimeout(resolve, renameBackoffMs(attempt));
-			});
-		}
-	}
-}
-
-/** Write data to a temp file then atomically rename into place. */
-async function atomicWriteFile(
-	filePath: string,
-	data: string,
-	mode: number,
-): Promise<void> {
-	const tmpPath = `${filePath}.${crypto.randomUUID()}.tmp`;
-	try {
-		await fs.writeFile(tmpPath, data, {mode});
-		await renameWithRetry(tmpPath, filePath);
-	} catch (error) {
-		// Clean up temp file on failure
-		try {
-			await fs.unlink(tmpPath);
-		} catch (_cleanupError) {
-			// Ignore cleanup errors
-		}
-		throw error;
-	}
+export function formatCorruptSessionMessage(filePath: string): string {
+	return `Session file is unreadable: ${filePath}`;
 }
 
 function isEnoent(error: unknown): boolean {
 	return error instanceof Error && 'code' in error && error.code === 'ENOENT';
+}
+
+async function pathExists(filePath: string): Promise<boolean> {
+	try {
+		await fs.access(filePath);
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 function toSessionMetadata(session: Session): SessionMetadata {
@@ -160,6 +99,8 @@ function toSessionMetadata(session: Session): SessionMetadata {
 		titleManuallySet: session.titleManuallySet,
 		titleGenerated: session.titleGenerated,
 		pinned: session.pinned,
+		source: session.source,
+		parentId: session.parentId,
 	};
 }
 
@@ -228,8 +169,8 @@ export class SessionManager {
 			const sessions = await this.readIndex();
 			// Autosave recreates the live session under its own id when the file
 			// cannot be read. The index entry is then all that is left of the
-			// pin, the creation time and a title the user or the titler chose,
-			// so keep them instead of resetting them.
+			// pin, the creation time, a title the user or the titler chose and
+			// the fork's parent, so keep them instead of resetting them.
 			// A value the caller passes still wins.
 			const existing = sessions.find(s => s.id === sessionId);
 			const keepExistingTitle =
@@ -255,6 +196,8 @@ export class SessionManager {
 					? existing.titleGenerated
 					: sessionData.titleGenerated,
 				pinned: sessionData.pinned ?? existing?.pinned,
+				source: sessionData.source,
+				parentId: sessionData.parentId ?? existing?.parentId,
 			};
 
 			await this.writeSessionLocked(created, sessions);
@@ -285,16 +228,21 @@ export class SessionManager {
 		const sessionFilePath = path.join(this.sessionsDir, `${session.id}.json`);
 
 		// Write session file atomically
-		await atomicWriteFile(
-			sessionFilePath,
-			JSON.stringify(session, null, 2),
-			0o600,
+		await atomicWriteFile(sessionFilePath, JSON.stringify(session, null, 2), {
+			mode: 0o600,
+		});
+
+		await this.writeIndexEntryLocked(toSessionMetadata(session), sessions);
+	}
+
+	/** Replace or add one session's index entry. Caller holds the index lock. */
+	private async writeIndexEntryLocked(
+		sessionMetadata: SessionMetadata,
+		sessions: SessionMetadata[],
+	): Promise<void> {
+		const existingSessionIndex = sessions.findIndex(
+			s => s.id === sessionMetadata.id,
 		);
-
-		// Update index
-		const existingSessionIndex = sessions.findIndex(s => s.id === session.id);
-
-		const sessionMetadata = toSessionMetadata(session);
 
 		if (existingSessionIndex >= 0) {
 			sessions[existingSessionIndex] = sessionMetadata;
@@ -305,7 +253,7 @@ export class SessionManager {
 		await atomicWriteFile(
 			this.sessionsIndexPath,
 			JSON.stringify(sessions, null, 2),
-			0o600,
+			{mode: 0o600},
 		);
 	}
 
@@ -358,7 +306,7 @@ export class SessionManager {
 				await atomicWriteFile(
 					this.sessionsIndexPath,
 					JSON.stringify(metadata, null, 2),
-					0o600,
+					{mode: 0o600},
 				);
 			}
 
@@ -407,7 +355,7 @@ export class SessionManager {
 		await atomicWriteFile(
 			this.sessionsIndexPath,
 			JSON.stringify([...kept, ...recovered], null, 2),
-			0o600,
+			{mode: 0o600},
 		);
 	}
 
@@ -488,9 +436,11 @@ export class SessionManager {
 	}): Promise<SessionMetadata[]> {
 		const sessions = await this.readIndex();
 		if (options?.workingDirectory) {
-			const normalized = path.normalize(options.workingDirectory);
+			const normalized = normalizeForCompare(options.workingDirectory);
 			return sessions.filter(
-				s => path.normalize(s.workingDirectory) === normalized,
+				s =>
+					s.workingDirectory !== '' &&
+					normalizeForCompare(s.workingDirectory) === normalized,
 			);
 		}
 		return sessions;
@@ -498,30 +448,77 @@ export class SessionManager {
 
 	/** Read a session from disk without updating lastAccessedAt (no write). */
 	async readSession(sessionId: string): Promise<Session | null> {
-		if (!isValidSessionId(sessionId)) return null;
+		const result = await this.readSessionResult(sessionId);
+		return result.ok ? result.session : null;
+	}
+
+	/**
+	 * Like readSession, but lets callers tell a missing file apart from one that
+	 * exists but cannot be read. Anything that may overwrite the file needs the
+	 * difference so it can preserve the original first. A file that exists but
+	 * is unreadable right now (EACCES, EMFILE, a sharing violation) is reported
+	 * as 'unreadable', not 'corrupt', so a transient error never triggers a
+	 * quarantine of otherwise healthy bytes.
+	 */
+	async readSessionResult(sessionId: string): Promise<SessionReadResult> {
+		if (!isValidSessionId(sessionId)) return {ok: false, reason: 'missing'};
+
+		const filePath = path.join(this.sessionsDir, `${sessionId}.json`);
+		let data: string;
+		try {
+			data = await fs.readFile(filePath, 'utf-8');
+		} catch (error) {
+			if (isEnoent(error)) return {ok: false, reason: 'missing'};
+			return {ok: false, reason: 'unreadable', filePath, error};
+		}
 
 		try {
-			const sessionFilePath = path.join(this.sessionsDir, `${sessionId}.json`);
-			const data = await fs.readFile(sessionFilePath, 'utf-8');
 			const parsed: unknown = JSON.parse(data);
-			if (!isValidSession(parsed)) return null;
-			return parsed;
-		} catch (_error) {
-			return null;
+			if (!isValidSession(parsed)) {
+				return {
+					ok: false,
+					reason: 'corrupt',
+					filePath,
+					error: new Error('Session file has invalid content'),
+				};
+			}
+			return {ok: true, session: parsed};
+		} catch (error) {
+			return {ok: false, reason: 'corrupt', filePath, error};
 		}
 	}
 
-	async loadSession(sessionId: string): Promise<Session | null> {
-		const session = await this.readSession(sessionId);
-		if (!session) return null;
+	/**
+	 * One session's index entry, read without touching its session file. Null
+	 * when the index has no entry for it. The entry holds every Session field
+	 * except the messages, so a caller that already has the messages in memory
+	 * can save without parsing what may be a very large file.
+	 */
+	async getSessionMetadata(sessionId: string): Promise<SessionMetadata | null> {
+		if (!isValidSessionId(sessionId)) return null;
+		const sessions = await this.readIndex();
+		return sessions.find(s => s.id === sessionId) ?? null;
+	}
 
-		// Update last accessed time
+	async loadSession(sessionId: string): Promise<Session | null> {
+		const result = await this.readSessionResult(sessionId);
+		if (!result.ok) return null;
+
 		const updatedSession = {
-			...session,
+			...result.session,
 			lastAccessedAt: new Date().toISOString(),
 		};
 
-		await this.saveSession(updatedSession);
+		// Record the access in the index only. Rewriting the whole session file
+		// for one timestamp made resuming a large session slow; the file picks up
+		// the new time on its next save. Until then, an index rebuilt from the
+		// session files (rebuildIndex) falls back to the file's older time.
+		await this.withIndexLock(async () =>
+			this.writeIndexEntryLocked(
+				toSessionMetadata(updatedSession),
+				await this.readIndex(),
+			),
+		);
 		return updatedSession;
 	}
 
@@ -571,6 +568,40 @@ export class SessionManager {
 		return updatedSession;
 	}
 
+	/**
+	 * Copy a session's conversation into a new session that can diverge from
+	 * the original. The original is left untouched and stays in /resume; the
+	 * fork records `parentId` so the history list can show where it came from.
+	 *
+	 * The copied title is marked manually set: autosave derives titles from the
+	 * first user message, which the fork shares with its parent, so without the
+	 * flag the "(fork)" suffix would be overwritten on the next save.
+	 */
+	async forkSession(
+		sessionId: string,
+		options: {title?: string} = {},
+	): Promise<Session | null> {
+		const source = await this.readSession(sessionId);
+		if (!source) return null;
+
+		const requestedTitle = options.title?.trim();
+		const title = requestedTitle || `${source.title} (fork)`;
+
+		return this.createSession({
+			title:
+				title.length > MAX_SESSION_NAME_LENGTH
+					? title.slice(0, MAX_SESSION_NAME_LENGTH)
+					: title,
+			messageCount: source.messages.length,
+			provider: source.provider,
+			model: source.model,
+			workingDirectory: source.workingDirectory,
+			messages: structuredClone(source.messages),
+			titleManuallySet: true,
+			parentId: source.id,
+		});
+	}
+
 	async deleteSession(sessionId: string): Promise<void> {
 		if (!isValidSessionId(sessionId)) {
 			throw new Error(`Invalid session ID: ${sessionId}`);
@@ -594,7 +625,7 @@ export class SessionManager {
 			await atomicWriteFile(
 				this.sessionsIndexPath,
 				JSON.stringify(filteredSessions, null, 2),
-				0o600,
+				{mode: 0o600},
 			);
 		});
 
@@ -603,6 +634,40 @@ export class SessionManager {
 
 	getSessionDirectory(): string {
 		return this.sessionsDir;
+	}
+
+	/**
+	 * Move a corrupt session file aside before anything can overwrite it.
+	 * Returns the backup path, or null when nothing was moved. A second
+	 * corruption gets a timestamped name so it cannot destroy an earlier copy.
+	 */
+	async quarantineCorruptSession(sessionId: string): Promise<string | null> {
+		if (!isValidSessionId(sessionId)) return null;
+
+		const filePath = path.join(this.sessionsDir, `${sessionId}.json`);
+		if (!(await pathExists(filePath))) return null;
+
+		const backupPath = await this.nextCorruptBackupPath(filePath);
+		try {
+			await renameWithRetry(filePath, backupPath);
+			return backupPath;
+		} catch {
+			return null;
+		}
+	}
+
+	private async nextCorruptBackupPath(filePath: string): Promise<string> {
+		const base = `${filePath}.corrupt`;
+		if (!(await pathExists(base))) return base;
+
+		const stamp = new Date().toISOString().replace(/[:.]/gu, '-');
+		let candidate = `${base}-${stamp}`;
+		let counter = 1;
+		while (await pathExists(candidate)) {
+			candidate = `${base}-${stamp}-${counter}`;
+			counter++;
+		}
+		return candidate;
 	}
 
 	/**
@@ -669,7 +734,7 @@ export class SessionManager {
 			await atomicWriteFile(
 				this.sessionsIndexPath,
 				JSON.stringify(remaining, null, 2),
-				0o600,
+				{mode: 0o600},
 			);
 
 			// Then delete files — only ignore ENOENT
@@ -710,7 +775,7 @@ export class SessionManager {
 			await atomicWriteFile(
 				this.sessionsIndexPath,
 				JSON.stringify(remaining, null, 2),
-				0o600,
+				{mode: 0o600},
 			);
 
 			// Then delete files — only ignore ENOENT

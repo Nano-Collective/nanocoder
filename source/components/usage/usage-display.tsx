@@ -11,9 +11,11 @@ import type {CostBreakdown, TokenBreakdown} from '@/types/usage.js';
 import {formatTokenCount, getUsageStatusColor} from '@/usage/calculator.js';
 import {ProgressBar} from './progress-bar.js';
 
-function formatCost(cost: number): string {
+function formatCost(cost: number, partial = false): string {
 	if (!Number.isFinite(cost)) return '—';
-	return cost >= 1 ? `$${cost.toFixed(2)}` : `$${cost.toFixed(4)}`;
+	const amount = cost >= 1 ? `$${cost.toFixed(2)}` : `$${cost.toFixed(4)}`;
+	// The total leaves out calls whose model has no known price
+	return partial ? `${amount} (excludes unpriced calls)` : amount;
 }
 
 interface UsageDisplayProps {
@@ -45,7 +47,13 @@ export function UsageDisplay({
 	// Calculate percentages
 	const percentUsed = contextLimit ? (currentTokens / contextLimit) * 100 : 0;
 	const statusColor = getUsageStatusColor(percentUsed);
-	const availableTokens = contextLimit ? contextLimit - currentTokens : 0;
+	const availableTokens = contextLimit ? contextLimit - currentTokens : null;
+	const availableLabel =
+		availableTokens === null
+			? 'unknown (set one with /context-max)'
+			: availableTokens < 0
+				? `0 tokens (over by ${formatTokenCount(Math.abs(availableTokens))})`
+				: `${formatTokenCount(availableTokens)} tokens`;
 
 	// Get the actual color from theme
 	const progressColor =
@@ -54,6 +62,12 @@ export function UsageDisplay({
 			: statusColor === 'warning'
 				? colors.warning
 				: colors.error;
+	const availableColor =
+		availableTokens === null
+			? colors.secondary
+			: availableTokens <= 0
+				? colors.error
+				: progressColor;
 
 	// Calculate category percentages for breakdown bars
 	const systemPercent = currentTokens
@@ -106,23 +120,33 @@ export function UsageDisplay({
 					Overall Usage
 				</Text>
 			</Box>
-			<Box marginBottom={0}>
-				<ProgressBar
-					percent={percentUsed}
-					width={mainProgressWidth}
-					color={progressColor}
-				/>
-				<Text color={colors.text} bold>
-					{' '}
-					{Math.round(percentUsed)}%
-				</Text>
-			</Box>
-			<Box marginBottom={1}>
-				<Text color={colors.secondary}>
-					{formatTokenCount(currentTokens)} /{' '}
-					{contextLimit ? formatTokenCount(contextLimit) : 'Unknown'} tokens
-				</Text>
-			</Box>
+			{contextLimit ? (
+				<>
+					<Box marginBottom={0}>
+						<ProgressBar
+							percent={percentUsed}
+							width={mainProgressWidth}
+							color={progressColor}
+						/>
+						<Text color={colors.text} bold>
+							{' '}
+							{Math.round(percentUsed)}%
+						</Text>
+					</Box>
+					<Box marginBottom={1}>
+						<Text color={colors.secondary}>
+							{formatTokenCount(currentTokens)} /{' '}
+							{formatTokenCount(contextLimit)} tokens
+						</Text>
+					</Box>
+				</>
+			) : (
+				<Box marginBottom={1}>
+					<Text color={colors.secondary}>
+						{formatTokenCount(currentTokens)} / Unknown tokens
+					</Text>
+				</Box>
+			)}
 
 			{/* Category Breakdown */}
 			<Box marginTop={1} marginBottom={1}>
@@ -234,10 +258,7 @@ export function UsageDisplay({
 			{/* Available Tokens */}
 			<Box marginTop={1} marginBottom={1}>
 				<Text color={colors.secondary}>
-					Available:{' '}
-					<Text color={colors.success}>
-						{formatTokenCount(availableTokens)} tokens
-					</Text>
+					Available: <Text color={availableColor}>{availableLabel}</Text>
 				</Text>
 			</Box>
 
@@ -276,20 +297,21 @@ export function UsageDisplay({
 				<>
 					<Box marginTop={1} marginBottom={1}>
 						<Text color={colors.primary} bold>
-							Estimated Cost
+							Cost
 						</Text>
 					</Box>
 					<Box>
 						<Text color={colors.secondary}>
-							Current Context:{' '}
+							Current Context ({cost.currentContextSource ?? 'estimated'}):{' '}
 							<Text color={colors.text}>{formatCost(cost.currentContext)}</Text>
 						</Text>
 					</Box>
 					<Box>
 						<Text color={colors.secondary}>
-							Cumulative Session:{' '}
+							Cumulative Session ({cost.cumulativeSessionSource ?? 'estimated'}
+							):{' '}
 							<Text color={colors.text}>
-								{formatCost(cost.cumulativeSession)}
+								{formatCost(cost.cumulativeSession, cost.sessionPartial)}
 							</Text>
 						</Text>
 					</Box>
@@ -301,7 +323,10 @@ export function UsageDisplay({
 							{Object.entries(cost.perProvider).map(([prov, val]) => (
 								<Box key={prov} marginLeft={2}>
 									<Text color={colors.secondary}>
-										{prov}: <Text color={colors.text}>{formatCost(val)}</Text>
+										{prov}:{' '}
+										<Text color={colors.text}>
+											{formatCost(val, cost.partialProviders?.includes(prov))}
+										</Text>
 									</Text>
 								</Box>
 							))}

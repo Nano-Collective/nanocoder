@@ -13,10 +13,9 @@ import {join} from 'node:path';
 import test from 'ava';
 import type {AgentSideConnection} from '@agentclientprotocol/sdk';
 import {AcpSession} from '@/acp/acp-session';
-import {
-	runAcpConversation,
-	settleUnansweredToolCalls,
-} from '@/acp/acp-conversation';
+import {runAcpConversation} from '@/acp/acp-conversation';
+import {clearAppConfig, reloadAppConfig} from '@/config/index';
+import {settleUnansweredToolCalls} from '@/conversation/settle-tool-calls';
 import {MCPClient} from '@/mcp/mcp-client';
 import {
 	getSessionCwd,
@@ -1898,31 +1897,6 @@ test('runAcpConversation - a throw part way through a batch keeps the assistant 
 	);
 });
 
-test('settleUnansweredToolCalls - answers only the calls with no result yet', t => {
-	const messages: Message[] = [
-		{role: 'user', content: 'go'},
-		{
-			role: 'assistant',
-			content: '',
-			tool_calls: [
-				createMockToolCall('read_file', {}, 'done'),
-				createMockToolCall('read_file', {}, 'open'),
-			],
-		},
-		{role: 'tool', tool_call_id: 'done', name: 'read_file', content: 'ok'},
-	];
-	const settled = settleUnansweredToolCalls(messages);
-	t.is(settled.length, 4);
-	t.is(settled[3].tool_call_id, 'open');
-	t.regex(String(settled[3].content), /^Error:/);
-	// Nothing to do once every call has a result.
-	t.is(settleUnansweredToolCalls(settled), settled);
-	t.is(
-		settleUnansweredToolCalls([{role: 'user', content: 'hi'}]).length,
-		1,
-	);
-});
-
 // ============================================================================
 // Retry guards (nanocoder.retries)
 // ============================================================================
@@ -1939,6 +1913,7 @@ const scriptedClient = (responses: any[]) => {
 			);
 		},
 		getCurrentModel: () => 'test-model',
+		getProviderConfig: () => ({config: {}}),
 	} as unknown as LLMClient;
 	return {client, sent};
 };
@@ -2209,6 +2184,7 @@ test('runAcpConversation - accumulates provider-reported usage across the turn o
 	let callCount = 0;
 	const client = {
 		getCurrentModel: () => 'test-model',
+		getProviderConfig: () => ({config: {}}),
 		chat: async () => {
 			callCount++;
 			if (callCount === 1) {
@@ -2254,6 +2230,7 @@ test('runAcpConversation - a total-only provider still reports usage on the Prom
 	const session = createMockSession(conn);
 	const client = {
 		getCurrentModel: () => 'test-model',
+		getProviderConfig: () => ({config: {}}),
 		chat: async () => ({
 			choices: [{message: {content: 'Hello'}}],
 			usage: {totalTokens: 1500},
@@ -2286,6 +2263,7 @@ test('runAcpConversation - an input-only provider does not fabricate output toke
 	const session = createMockSession(conn);
 	const client = {
 		getCurrentModel: () => 'test-model',
+		getProviderConfig: () => ({config: {}}),
 		chat: async () => ({
 			choices: [{message: {content: 'Hello'}}],
 			usage: {inputTokens: 800},
@@ -2313,6 +2291,7 @@ test('runAcpConversation - omits usage from the PromptResponse when the provider
 	const session = createMockSession(conn);
 	const client = {
 		getCurrentModel: () => 'test-model',
+		getProviderConfig: () => ({config: {}}),
 		chat: async () => ({
 			choices: [{message: {content: 'Hello'}}],
 		}),
@@ -2648,6 +2627,7 @@ test.serial('runAcpConversation - auto-commit writes its message with the sessio
 				: {choices: [{message: {content: 'done'}}]};
 		},
 		getCurrentModel: () => 'test-model',
+		getProviderConfig: () => ({config: {}}),
 	} as unknown as LLMClient;
 
 	await runAcpConversation({
@@ -3605,6 +3585,23 @@ test.serial('runAcpConversation - concurrent sessions keep their own working dir
 // mode while the model is "answering", which is after that request's tool list
 // was built and before its calls are approved - the window the bug lived in.
 
+/** Read `nanocoder.*` from `dir` for the duration of one test. */
+const useProjectConfig = (
+	t: any,
+	dir: string,
+	nanocoder: Record<string, unknown>,
+) => {
+	const previous = process.env.NANOCODER_CONFIG_DIR;
+	writeFileSync(join(dir, 'agents.config.json'), JSON.stringify({nanocoder}));
+	process.env.NANOCODER_CONFIG_DIR = dir;
+	reloadAppConfig();
+	t.teardown(() => {
+		if (previous === undefined) delete process.env.NANOCODER_CONFIG_DIR;
+		else process.env.NANOCODER_CONFIG_DIR = previous;
+		clearAppConfig();
+	});
+};
+
 const runModeSwitchTurn = async (
 	t: any,
 	devMode: DevelopmentMode,
@@ -3612,8 +3609,12 @@ const runModeSwitchTurn = async (
 	answer: 'allow' | 'deny' = 'deny',
 	onUpdate?: (update: any, session: AcpSession) => void,
 	alwaysAllow: string[] = [],
+	// `nanocoder.promptLanes`: the request then offers the same tools in every
+	// mode, so a set_mode mid-turn no longer rewrites the schema array (#1574).
+	promptLanes = false,
 ) => {
 	const cwd = createCwdProject(t, 'MODE');
+	if (promptLanes) useProjectConfig(t, cwd, {promptLanes: true});
 	const permissionRequests: any[] = [];
 	const offered: string[][] = [];
 	let session: AcpSession;
@@ -3632,6 +3633,8 @@ const runModeSwitchTurn = async (
 		...createMockToolManager(),
 		getAvailableToolNames: (_tune: unknown, mode: DevelopmentMode) =>
 			mode === 'plan' ? ['read_file'] : ['read_file', 'write_file'],
+		// Mode-independent, as the real one is.
+		getOfferedToolNames: () => ['read_file', 'write_file'],
 		// What each model request is actually offered.
 		getFilteredTools: (names: string[]) => {
 			offered.push(names);
@@ -3709,6 +3712,33 @@ test.serial('runAcpConversation - the next model request offers the tools of the
 	]);
 
 	t.deepEqual(offered.slice(0, 2), [['read_file', 'write_file'], ['read_file']]);
+});
+
+test.serial('runAcpConversation - promptLanes keeps the offered tools the same across a set_mode', async t => {
+	const {offered, session} = await runModeSwitchTurn(
+		t,
+		'yolo',
+		[
+			{
+				toolCalls: [
+					createMockToolCall('read_file', {path: 'marker.txt'}, 'call-1'),
+				],
+				switchTo: 'plan',
+			},
+		],
+		'deny',
+		undefined,
+		[],
+		true,
+	);
+
+	// Two requests, one schema array: the switch costs the cached prefix
+	// nothing. The mode itself still changed, and still governs every call.
+	t.deepEqual(offered.slice(0, 2), [
+		['read_file', 'write_file'],
+		['read_file', 'write_file'],
+	]);
+	t.is(session.developmentMode, 'plan');
 });
 
 test.serial('runAcpConversation - a call the model already returned is refused once the mode no longer offers it', async t => {

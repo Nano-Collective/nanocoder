@@ -1,11 +1,10 @@
 import {randomUUID} from 'node:crypto';
 import path from 'node:path';
-import {appendToolDefinitionsToPrompt} from '@/ai-sdk-client/tools/system-prompt-assembler';
 import {
 	type ArtifactManager,
 	artifactManager,
 } from '@/artifacts/artifact-manager';
-import {getAppConfig} from '@/config/index';
+import {getAppConfig, loadAdditionalDirectoriesConfig} from '@/config/index';
 import {
 	loadPreferences,
 	resolveProjectContextPreferences,
@@ -22,9 +21,10 @@ import {
 } from '@/constants';
 import {applyTuneCompaction} from '@/conversation/compaction/auto-compact';
 import {
-	buildSystemPrompt,
+	modeTurnContext,
 	setLastBuiltPrompt,
 } from '@/conversation/prompt-builder';
+import {settleUnansweredToolCalls} from '@/conversation/settle-tool-calls';
 import {buildProjectContextSection} from '@/memory/project-context';
 import {SemanticMemoryManager} from '@/memory/semantic-memory-manager';
 import {
@@ -32,6 +32,12 @@ import {
 	runPlainConversation,
 } from '@/plain/conversation';
 import {initializePlain} from '@/plain/initialize';
+import {
+	composePlainSystemPrompt,
+	isToolCallingDisabled,
+	summarizeFileMutations,
+} from '@/plain/runtime-helpers';
+import {schemaInstruction} from '@/plain/structured-output';
 import {
 	color,
 	writeBoot,
@@ -48,11 +54,28 @@ import {
 	SESSION_END_HOOK_HANDLER,
 	takePendingHookContext,
 } from '@/services/lifecycle-hooks';
-import {fileMutationPaths} from '@/tools/file-ops/file-mutating-tools';
+import {
+	addWorkingDirectory,
+	formatWorkingDirectoriesContext,
+	getCliDirectories,
+} from '@/services/working-directories';
+import {resolveSession} from '@/session/resolve-session';
+import {
+	type Session,
+	SessionManager,
+	sessionManager,
+} from '@/session/session-manager';
+import {deriveTitleFromFirstMessage} from '@/session/title-generator';
+import type {JsonSchemaDocument} from '@/tools/runtime/schema-validate';
+import {
+	formatToolAccessSummary,
+	getRunToolAccess,
+	validateRunToolAccess,
+} from '@/tools/tool-access';
 import {getTuneToolMode} from '@/types/config';
 import type {DevelopmentMode, Message} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
-import {setMessageQueueSink} from '@/utils/message-queue-core';
+import {notifyWarning, setMessageQueueSink} from '@/utils/message-queue-core';
 import {getShutdownManager} from '@/utils/shutdown';
 import {appendTurnContext} from '@/utils/turn-context';
 
@@ -63,6 +86,17 @@ export interface RunPlainShellOptions {
 	cliModel?: string;
 	trustDirectory: boolean;
 	outputFormat: 'text' | 'json';
+	continueRequested?: boolean;
+	resumeArg?: string;
+	saveSession?: boolean;
+	/**
+	 * Validate the final answer against this schema. The validated object is
+	 * printed alone on stdout in text mode, or reported under `structured` in
+	 * `--output-format json` mode.
+	 */
+	jsonSchema?: JsonSchemaDocument;
+	/** Report model turns and tool calls as JSON lines on stderr. */
+	telemetry?: boolean;
 	/**
 	 * Injectable seams for testing. Each defaults to the real implementation,
 	 * so production call sites never need to pass this. Mirrors the pattern
@@ -82,6 +116,8 @@ export interface RunPlainShellDeps {
 	savePreferences: typeof savePreferences;
 	buildProjectContextSection: typeof buildProjectContextSection;
 	appendActivePlanContext: typeof appendActivePlanContext;
+	sessionManager: SessionManager;
+	resolveSession: typeof resolveSession;
 	artifacts: Pick<
 		ArtifactManager,
 		| 'cleanupStaleEphemeralSessions'
@@ -98,6 +134,8 @@ const defaultDeps: RunPlainShellDeps = {
 	savePreferences,
 	buildProjectContextSection,
 	appendActivePlanContext,
+	sessionManager,
+	resolveSession,
 	artifacts: artifactManager,
 };
 
@@ -122,11 +160,17 @@ export async function runPlainShell(
 		cliModel,
 		trustDirectory,
 		outputFormat,
+		jsonSchema,
+		telemetry,
+		continueRequested,
+		resumeArg,
+		saveSession,
 	} = options;
 
 	const deps: RunPlainShellDeps = {...defaultDeps, ...options.deps};
 
 	const isJson = outputFormat === 'json';
+	const isStructured = jsonSchema !== undefined;
 	const collectedWarnings: string[] = [];
 	setMessageQueueSink((type, message) => {
 		if (type === 'error') {
@@ -174,6 +218,17 @@ export async function runPlainShell(
 
 	let init;
 	try {
+		for (const directory of [
+			...loadAdditionalDirectoriesConfig(),
+			...getCliDirectories(),
+		]) {
+			addWorkingDirectory(directory, trustDirectory, (directory, bypass) =>
+				ensureDirectoryTrust(directory, bypass, {
+					loadPreferences: deps.loadPreferences,
+					savePreferences: deps.savePreferences,
+				}),
+			);
+		}
 		init = await deps.initializePlain({cliProvider, cliModel, developmentMode});
 	} catch (error) {
 		const formattedErr = formatError(error);
@@ -199,8 +254,40 @@ export async function runPlainShell(
 
 	const {client, toolManager, provider, model} = init;
 
+	// The run filter is installed by cli.tsx before this shell starts. Every
+	// tool is registered by now (built-in, custom, skill and MCP), so a name
+	// that matches nothing is a typo — fail instead of silently widening
+	// access, especially for a --disallowed-tools typo.
+	const toolAccessError = validateRunToolAccess(
+		toolManager.getKnownToolNames(),
+	);
+	if (toolAccessError) {
+		if (isJson) {
+			emitJsonReport({
+				kind: 'error',
+				exitCode: 1,
+				finalText: '',
+				reasoning: null,
+				toolCalls: [],
+				steps: 0,
+				filesChanged: [],
+				message: toolAccessError,
+				warnings: collectedWarnings,
+			});
+		} else {
+			writeError(toolAccessError);
+		}
+		setMessageQueueSink(null);
+		await deps.getShutdownManager().gracefulShutdown(1);
+		return;
+	}
+
 	// Traditional status writes go to stderr via plain/writer, leaving stdout clean
 	writeBoot(provider, model, developmentMode);
+	const runToolAccess = getRunToolAccess();
+	if (runToolAccess) {
+		writeStatus(`Tools: ${formatToolAccessSummary(runToolAccess)}`);
+	}
 
 	const tune = resolveTune(
 		getAppConfig(),
@@ -219,25 +306,16 @@ export async function runPlainShell(
 		undefined,
 		model,
 	);
-	const basePrompt = buildSystemPrompt(
+	const toolPrompt = composePlainSystemPrompt({
 		developmentMode,
 		tune,
-		availableNames,
-		toolsDisabled,
-		getAppConfig().systemPrompt,
-		model,
-		undefined,
-		toolManager,
-	);
-	const toolsForPrompt = toolsDisabled
-		? toolManager.getFilteredTools(availableNames)
-		: {};
-	const toolPrompt = appendToolDefinitionsToPrompt(
-		basePrompt,
+		availableToolNames: availableNames,
 		toolsDisabled,
 		fallbackToolFormat,
-		toolsForPrompt,
-	);
+		systemPromptOverride: getAppConfig().systemPrompt,
+		model,
+		toolManager,
+	});
 
 	// Recalled memories ride in the user message, not the system prompt, so
 	// the system block stays byte-stable for local KV-cache reuse (#1574).
@@ -248,7 +326,10 @@ export async function runPlainShell(
 	);
 	// The plan block is still appended per turn (it is persisted state that
 	// changes between turns); the recalled memories above are not.
-	const systemContent = await deps.appendActivePlanContext(toolPrompt);
+	const planAwarePrompt = await deps.appendActivePlanContext(toolPrompt);
+	const systemContent = jsonSchema
+		? `${planAwarePrompt}\n\n${schemaInstruction(jsonSchema)}`
+		: planAwarePrompt;
 	if (projectContext.memoryCount > 0) {
 		writeStatus(
 			`Recalling ${projectContext.memoryCount} project memor${projectContext.memoryCount === 1 ? 'y' : 'ies'}...`,
@@ -298,14 +379,71 @@ export async function runPlainShell(
 	const hookContext = [await takePendingHookContext(), promptGate.output]
 		.filter(Boolean)
 		.join('\n\n');
+	let resumedSession: Session | undefined;
+	const persistSession = Boolean(continueRequested || resumeArg || saveSession);
+	if (persistSession) {
+		try {
+			await deps.sessionManager.initialize();
+			if (continueRequested || resumeArg) {
+				const resolved = await deps.resolveSession(
+					continueRequested ? 'last' : resumeArg,
+					process.cwd(),
+					// "last" and an index only see sessions a run saved, never a
+					// TUI chat that may be open (and autosaving) right now.
+					{manager: deps.sessionManager, source: 'run'},
+				);
+				if (resolved.ok) resumedSession = resolved.session;
+				else if (!continueRequested) throw new Error(resolved.message);
+				// A raw id can name a session from another project. This run reads,
+				// edits and trusts the current directory, so the session moves here.
+				if (
+					resumedSession &&
+					path.resolve(resumedSession.workingDirectory) !==
+						path.resolve(process.cwd())
+				) {
+					notifyWarning(
+						`Session ${resumedSession.id} was saved in ${resumedSession.workingDirectory}. This run works in ${process.cwd()}, and the session now belongs to this directory.`,
+					);
+				}
+			}
+		} catch (error) {
+			const message = formatError(error);
+			if (isJson)
+				emitJsonReport({
+					kind: 'error',
+					exitCode: 1,
+					finalText: '',
+					reasoning: null,
+					toolCalls: [],
+					steps: 0,
+					filesChanged: [],
+					message,
+					warnings: collectedWarnings,
+				});
+			else writeError(message);
+			setMessageQueueSink(null);
+			await deps.getShutdownManager().gracefulShutdown(1);
+			return;
+		}
+	}
 	const initialMessages: Message[] = [
+		// A session the TUI saved mid-batch can end on unanswered calls too.
+		...settleUnansweredToolCalls(resumedSession?.messages ?? []),
 		{
 			role: 'user',
 			content: appendTurnContext(
 				hookContext
 					? `<hook-context>\n${hookContext}\n</hook-context>\n\n${prompt}`
 					: prompt,
-				[projectContext.content],
+				[
+					// Under `promptLanes` the system prompt carries no mode, so the
+					// guidance has to arrive here instead. A plain run never
+					// changes mode, so this costs it nothing either way — it is
+					// here so the flag means one thing on every surface (#1574).
+					modeTurnContext(developmentMode, tune, availableNames, model),
+					projectContext.content,
+					formatWorkingDirectoriesContext(),
+				],
 			),
 		},
 	];
@@ -313,9 +451,9 @@ export async function runPlainShell(
 	const abortController = new AbortController();
 	const sigint = () => abortController.abort();
 	process.on('SIGINT', sigint);
-	const sessionId = randomUUID();
+	const sessionId = resumedSession?.id ?? randomUUID();
 	await deps.artifacts.cleanupStaleEphemeralSessions();
-	await deps.artifacts.markEphemeralSession(sessionId);
+	if (!persistSession) await deps.artifacts.markEphemeralSession(sessionId);
 
 	const shutdownManager = deps.getShutdownManager();
 	shutdownManager.register({
@@ -331,7 +469,7 @@ export async function runPlainShell(
 		| undefined;
 	let cleaned = false;
 	const cleanupArtifacts = async () => {
-		if (cleaned) return;
+		if (cleaned || persistSession) return;
 		await deps.artifacts.deleteSessionArtifacts(sessionId);
 		cleaned = true;
 		shutdownManager.unregister(cleanupHandlerName);
@@ -357,14 +495,16 @@ export async function runPlainShell(
 			await cleanupArtifacts();
 		},
 	});
-	const finish = async (code: number) => {
+	const finish = async (code: number, options?: {newline?: boolean}) => {
 		markReported();
-		await shutdown(code, deps);
+		await shutdown(code, deps, options);
 	};
 
 	const nonInteractiveAlwaysAllow = getAppConfig().alwaysAllow ?? [];
 
-	if (!isJson) {
+	// A schema run owns stdout: the validated document is printed after the
+	// conversation, so the usual leading blank line would be noise in a pipe.
+	if (!isJson && !isStructured) {
 		writeLine();
 	}
 
@@ -383,6 +523,10 @@ export async function runPlainShell(
 			outputFormat,
 			sessionId,
 			workingDirectory: process.cwd(),
+			jsonSchema,
+			onProgress: telemetry
+				? event => process.stderr.write(`${JSON.stringify(event)}\n`)
+				: undefined,
 		});
 		outcome = await conversationPromise;
 	} catch (error) {
@@ -402,21 +546,63 @@ export async function runPlainShell(
 		await cleanupArtifacts();
 	}
 
+	// Set only once the session is on disk: an ephemeral run, or one whose
+	// save failed, has no id a later --resume could load.
+	let savedSessionId: string | undefined;
+	if (persistSession) {
+		try {
+			// A run stopped for approval, an abort or a repeated-call guard has
+			// already stored the model's tool calls without their results. Answer
+			// them so the next --continue/--resume sends a history providers accept.
+			const messages = settleUnansweredToolCalls(
+				outcome.messages ?? initialMessages,
+			);
+			const title =
+				resumedSession?.title ??
+				deriveTitleFromFirstMessage(prompt) ??
+				'Untitled session';
+			if (resumedSession) {
+				await deps.sessionManager.saveSession({
+					...resumedSession,
+					messages,
+					messageCount: messages.length,
+					provider,
+					model,
+					workingDirectory: process.cwd(),
+					lastAccessedAt: new Date().toISOString(),
+				});
+			} else {
+				await deps.sessionManager.createSession({
+					id: sessionId,
+					title,
+					messageCount: messages.length,
+					provider,
+					model,
+					workingDirectory: process.cwd(),
+					messages,
+					source: 'run',
+				});
+			}
+			savedSessionId = sessionId;
+		} catch (error) {
+			outcome = {
+				kind: 'error',
+				message: `Failed to save session: ${formatError(error)}`,
+				finalText: outcome.finalText,
+				reasoning: outcome.reasoning,
+				toolCalls: outcome.toolCalls,
+				steps: outcome.steps,
+			};
+		}
+	}
+
 	if (isJson) {
 		const exitCode =
 			outcome.kind === 'success' ? 0 : outcome.kind === 'error' ? 1 : 2;
 
-		const filesChangedSet = new Set<string>();
+		const filesChanged = summarizeFileMutations(outcome.toolCalls || []);
 
 		const formattedToolCalls = (outcome.toolCalls || []).map(tc => {
-			// A failed or refused call changed nothing. The paths are reported as
-			// the model gave them and the tool accepted them, `../x` included:
-			// the tool's own path checks already decided they were allowed.
-			if (tc.error === null) {
-				for (const filePath of fileMutationPaths(tc.name, tc.arguments)) {
-					filesChangedSet.add(filePath);
-				}
-			}
 			return {
 				name: tc.name,
 				arguments: tc.arguments || {},
@@ -427,14 +613,25 @@ export async function runPlainShell(
 
 		// Build report with validated fields
 		const report = {
+			...(savedSessionId && {sessionId: savedSessionId}),
 			kind: outcome.kind,
 			exitCode,
 			finalText: outcome.finalText || '',
 			reasoning: outcome.reasoning || null,
 			toolCalls: formattedToolCalls,
 			steps: outcome.steps,
-			filesChanged: Array.from(filesChangedSet),
+			filesChanged,
 			warnings: collectedWarnings,
+			...(runToolAccess && {
+				toolAccess: {
+					allowed: [...runToolAccess.allowed],
+					disallowed: [...runToolAccess.disallowed],
+				},
+			}),
+			...(outcome.kind === 'success' &&
+				outcome.structured !== undefined && {
+					structured: outcome.structured,
+				}),
 			...(outcome.usage && {
 				usage: outcome.usage,
 			}),
@@ -457,6 +654,13 @@ export async function runPlainShell(
 
 	switch (outcome.kind) {
 		case 'success':
+			if (outcome.structured !== undefined) {
+				// The document alone on stdout, so `... | jq` works without
+				// stripping a banner or a trailing status line.
+				writeLine(JSON.stringify(outcome.structured, null, 2));
+				await finish(0, {newline: false});
+				return;
+			}
 			await finish(0);
 			return;
 		case TOOL_APPROVAL_REQUIRED_KIND:
@@ -497,13 +701,6 @@ function formatToolApprovalRequired(
 	);
 }
 
-function isToolCallingDisabled(provider: string, model: string): boolean {
-	const config = getAppConfig();
-	const providerConfig = config.providers?.find(p => p.name === provider);
-	if (!providerConfig) return false;
-	return providerConfig.disableToolModels?.includes(model) ?? false;
-}
-
 function emitJsonReport(report: unknown): void {
 	try {
 		// Validate report structure before serialization
@@ -520,10 +717,19 @@ function emitJsonReport(report: unknown): void {
 	}
 }
 
-async function shutdown(code: number, deps: RunPlainShellDeps): Promise<void> {
+async function shutdown(
+	code: number,
+	deps: RunPlainShellDeps,
+	options: {newline?: boolean} = {},
+): Promise<void> {
 	setMessageQueueSink(null);
 	if (code === 0) {
-		writeLine();
+		// A structured answer already ended with its own newline, so the usual
+		// blank separator would put a second one between the document and the
+		// next command's output.
+		if (options.newline !== false) {
+			writeLine();
+		}
 		writeStatus(color('green', 'done'));
 	}
 	await deps.getShutdownManager().gracefulShutdown(code);

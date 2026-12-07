@@ -7,7 +7,9 @@ import {
 	readdirSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	unlinkSync,
+	writeFileSync,
 } from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -16,17 +18,20 @@ import {platform} from 'node:process';
 import {getAppConfig} from '@/config/index';
 import {
 	BASH_BACKGROUND_MAX_RETAINED_JOBS,
+	BASH_JOB_PEEK_OUTPUT_LIMIT,
 	BASH_OUTPUT_PREVIEW_LENGTH,
 	INTERVAL_BASH_PROGRESS_MS,
 	TIMEOUT_BASH_DEFAULT_MS,
 } from '@/constants';
 import {signalProcessTree} from '@/utils/process-tree';
-import {shellArgs} from '@/utils/shell-args';
+import {isWindowsCmd, shellArgs} from '@/utils/shell-args';
 import {getShutdownManager} from '@/utils/shutdown';
 import {
 	makeStreamCollector,
 	STDERR_TRUNCATION_NOTICE,
 	STDOUT_TRUNCATION_NOTICE,
+	stderrTruncationNotice,
+	stdoutTruncationNotice,
 } from '@/utils/stream-collector';
 import {bashChildEnv} from './bash-env.js';
 import {
@@ -51,6 +56,45 @@ const isWindows = platform === 'win32';
  */
 function formatTimeoutSeconds(ms: number): number {
 	return Number((ms / 1000).toFixed(3));
+}
+
+/** Best-effort removal of a scratch file created for one execution. */
+function removeIfExists(file: string | undefined): void {
+	if (!file) return;
+	try {
+		if (existsSync(file)) unlinkSync(file);
+	} catch {
+		// best-effort cleanup
+	}
+}
+
+/** Only a real, existing directory is safe to pin as the session cwd. */
+function isDirectory(dir: string): boolean {
+	try {
+		return existsSync(dir) && statSync(dir).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * cmd.exe stops at a newline and expands `%VAR%` once for the whole command
+ * line, so the POSIX `pwd && exit $?` epilogue cannot be appended inline. A
+ * fixed batch file invoked with `call` runs in the same shell: it sees the
+ * command's real ERRORLEVEL, records the final directory, and returns that
+ * same exit code. The user's command itself stays byte-for-byte intact.
+ *
+ * `cd` runs through `cmd /u` so the redirect is UTF-16LE. A plain `cd > file`
+ * writes in the console's OEM code page, which mangles non-ASCII directories
+ * (e.g. C:\Users\José) before Node reads the capture file.
+ */
+function writeWindowsCwdEpilogue(executionId: string): string {
+	const file = join(tmpdir(), `nanocoder-cwd-epilogue-${executionId}.cmd`);
+	writeFileSync(
+		file,
+		'@echo off\r\nset __nc_ec=%ERRORLEVEL%\r\ncmd /d /u /c cd > "%NC_CWD_FILE%"\r\nexit /b %__nc_ec%\r\n',
+	);
+	return file;
 }
 
 /**
@@ -158,6 +202,14 @@ export interface BashExecutionState {
 	isComplete: boolean;
 	exitCode: number | null;
 	error: string | null;
+	/**
+	 * Bytes written to stdout and stderr before the per-stream caps trimmed
+	 * anything. Set on flush so the final tool-result cut can report the real
+	 * size instead of the size of the retained head-and-tail window.
+	 */
+	totalBytes?: number;
+	/** Bytes dropped by those caps. */
+	omittedBytes?: number;
 }
 
 /**
@@ -175,6 +227,32 @@ export interface BashJobOutput {
 	error: string | null;
 }
 
+/**
+ * A bounded tail of a job's retained log for TUI inspection. Unlike
+ * `BashJobOutput`, this is not tied to the `bash_output` cursor: text the model
+ * already read is still available, and the status is always current.
+ */
+export interface BashJobRecentOutput extends BashJobOutput {
+	/** True when stdout was longer than the returned tail. */
+	outputTruncated: boolean;
+	/** True when stderr was longer than the returned tail. */
+	stderrTruncated: boolean;
+}
+
+/** One row of `/jobs` — enough to identify a job without a model turn. */
+export interface BashJobInfo {
+	jobId: string;
+	command: string;
+	isComplete: boolean;
+	exitCode: number | null;
+	error: string | null;
+	startedAt: number;
+	/** Set when the job completes, so its runtime stops growing. */
+	endedAt: number | null;
+	/** Milliseconds the job ran; frozen once it completes. */
+	runtimeMs: number;
+}
+
 interface BackgroundJob {
 	state: BashExecutionState;
 	/** Absent when the spawn was refused before a process existed. */
@@ -184,6 +262,10 @@ interface BackgroundJob {
 	readStdout: number;
 	readStderr: number;
 	sessionId?: string;
+	/** Wall-clock start, used for the `/jobs` runtime column. */
+	startedAt: number;
+	/** Set when the job completes so its runtime stops growing. */
+	endedAt?: number;
 }
 
 interface ExecutionEntry {
@@ -191,10 +273,13 @@ interface ExecutionEntry {
 	process: ChildProcess;
 	intervalId: NodeJS.Timeout;
 	resolve: (state: BashExecutionState) => void;
+	/** Releases the stream collectors before a cancel resolves the result. */
+	flushStreams: () => void;
 	timeoutId?: NodeJS.Timeout;
 	signal?: AbortSignal;
 	abortListener?: () => void;
 	cwdCaptureFile?: string;
+	windowsCwdEpilogue?: string;
 	jailTmp?: string;
 	cleanupJailTmp?: () => void;
 	releaseProtected?: () => void;
@@ -262,16 +347,39 @@ export class BashExecutor extends EventEmitter {
 		if (sandbox && !isWindows) {
 			jailTmp = resolveJailRoot(mkdtempSync(join(tmpdir(), 'nc-sbx-')));
 		}
-		const cwdCaptureFile = isWindows
-			? undefined
-			: join(jailTmp ?? tmpdir(), `nanocoder-cwd-${executionId}`);
+
+		// The Windows shell is cmd.exe unless a non-standard ComSpec is set.
+		// Only cmd can run the batch epilogue; other shells keep the old
+		// behaviour (no capture) rather than breaking their command syntax.
+		const windowsShell = isWindows
+			? process.env.ComSpec || 'cmd.exe'
+			: undefined;
+		const captureCwd = windowsShell === undefined || isWindowsCmd(windowsShell);
+		let windowsCwdEpilogue = '';
+		if (windowsShell && captureCwd) {
+			try {
+				windowsCwdEpilogue = writeWindowsCwdEpilogue(executionId);
+			} catch {
+				// Best-effort: without the wrapper the cwd stays where it was.
+			}
+		}
+		const cwdCaptureFile =
+			captureCwd && (!isWindows || windowsCwdEpilogue)
+				? join(jailTmp ?? tmpdir(), `nanocoder-cwd-${executionId}`)
+				: undefined;
+		// On Windows the epilogue is appended with `& call`, which leaves the
+		// user's command byte-for-byte intact. A command with an unbalanced
+		// quote (e.g. `echo "abc`) swallows that tail and echoes the temp path;
+		// rare and harmless, so we don't parse the command to prevent it.
 		const spawnCommand =
 			cwdCaptureFile === undefined
 				? command
-				: // Blank line before the epilogue: a command ending in a trailing
-					// backslash would otherwise line-continue into `__nc_ec=$?`.
-					// Capture path is $NC_CWD_FILE so positional args stay empty.
-					`${command}\n\n__nc_ec=$?\ncommand pwd -P > "$NC_CWD_FILE" 2>/dev/null\nexit $__nc_ec`;
+				: isWindows
+					? `${command} & call "${windowsCwdEpilogue}"`
+					: // Blank line before the epilogue: a command ending in a trailing
+						// backslash would otherwise line-continue into `__nc_ec=$?`.
+						// Capture path is $NC_CWD_FILE so positional args stay empty.
+						`${command}\n\n__nc_ec=$?\ncommand pwd -P > "$NC_CWD_FILE" 2>/dev/null\nexit $__nc_ec`;
 		const childEnv = {
 			...bashChildEnv(process.env, getAppConfig(), sandbox),
 			...(cwdCaptureFile ? {NC_CWD_FILE: cwdCaptureFile} : {}),
@@ -323,7 +431,9 @@ export class BashExecutor extends EventEmitter {
 						readStdout: 0,
 						readStderr: 0,
 						sessionId: options?.sessionId,
+						startedAt: Date.now(),
 					});
+					this.markJobFinished(executionId);
 					this.pruneJobs();
 				}
 				this.emit('start', {...state});
@@ -331,11 +441,11 @@ export class BashExecutor extends EventEmitter {
 				return {executionId, promise: Promise.resolve({...state})};
 			}
 			proc = spawnPlanned(planned, {cwd, env: childEnv});
-		} else if (cwdCaptureFile === undefined) {
+		} else if (isWindows) {
 			// cmd.exe parses the command line itself; without verbatim arguments
 			// Node escapes each inner `"` as `\"`, which cmd does not understand.
-			const shell = process.env.ComSpec || 'cmd.exe';
-			proc = spawn(shell, shellArgs(shell, command), {
+			const shell = windowsShell ?? 'cmd.exe';
+			proc = spawn(shell, shellArgs(shell, spawnCommand), {
 				cwd,
 				env: childEnv,
 				windowsVerbatimArguments: true,
@@ -360,22 +470,34 @@ export class BashExecutor extends EventEmitter {
 			if (!cwdCaptureFile) return;
 			try {
 				if (existsSync(cwdCaptureFile)) {
-					const captured = readFileSync(cwdCaptureFile, 'utf8').trim();
-					// Concurrent bash runs race here; last close wins, which is fine
-					// since the session cwd is a single shared value either way.
-					if (captured) setSessionCwd(captured);
+					const captured = readFileSync(
+						cwdCaptureFile,
+						isWindows ? 'utf16le' : 'utf8',
+					)
+						.trim()
+						.replace(/^\uFEFF/, '');
+					// A garbled or since-deleted path must never move the session
+					// cwd: file tools resolve relative paths against it as-is.
+					// A background job finishes at an arbitrary later point, so
+					// applying its cwd then would move the session under whatever
+					// ran after the job started.
+					if (captured && isDirectory(captured) && !background) {
+						// Concurrent bash runs race here; last close wins, which is
+						// fine since the session cwd is one shared value either way.
+						setSessionCwd(captured);
+					}
 				}
 			} catch {
 				// Non-fatal: leave the session cwd where it was.
 			} finally {
-				try {
-					if (existsSync(cwdCaptureFile)) unlinkSync(cwdCaptureFile);
-				} catch {
-					// best-effort cleanup
-				}
+				removeIfExists(cwdCaptureFile);
+				removeIfExists(windowsCwdEpilogue);
 			}
 		};
 
+		// Background jobs keep a rolling latest window so `bash_output` can read
+		// increments from a long-running server; foreground commands keep the
+		// head plus the tail so the summary printed last survives the cap.
 		const backgroundKeepLatest = background
 			? {
 					keepLatest: true,
@@ -400,26 +522,30 @@ export class BashExecutor extends EventEmitter {
 			text => {
 				state.fullOutput += text;
 			},
-			STDOUT_TRUNCATION_NOTICE,
+			background ? STDOUT_TRUNCATION_NOTICE : stdoutTruncationNotice,
 			backgroundKeepLatest,
 		);
 		const stderrCollector = makeStreamCollector(
 			text => {
 				state.stderr += text;
 			},
-			STDERR_TRUNCATION_NOTICE,
+			background ? STDERR_TRUNCATION_NOTICE : stderrTruncationNotice,
 			backgroundKeepLatestStderr,
 		);
 
 		// Both streams are finished (or past their drain grace period) when the
-		// command completes, so release whatever the decoders were holding back
-		// mid-character. `cancel()`
-		// resolves and unregisters the execution before either handler gets
-		// here, so a cancelled run never flushes: its pending partial character
-		// is dropped along with the rest of the output it never produced.
+		// command completes, so release whatever the collectors were holding
+		// back: a dangling multi-byte character, or the omitted-byte notice and
+		// rolling tail of a stream that passed the cap. `cancel()` flushes too,
+		// so a timed-out or cancelled flood still reports where it ended rather
+		// than returning a bare head with no notice.
 		const flushStreams = () => {
 			stdoutCollector.flush();
 			stderrCollector.flush();
+			state.totalBytes =
+				stdoutCollector.totalBytes + stderrCollector.totalBytes;
+			state.omittedBytes =
+				stdoutCollector.omittedBytes + stderrCollector.omittedBytes;
 			state.outputPreview = state.fullOutput.slice(-BASH_OUTPUT_PREVIEW_LENGTH);
 		};
 
@@ -455,10 +581,12 @@ export class BashExecutor extends EventEmitter {
 				process: proc,
 				intervalId,
 				resolve,
+				flushStreams,
 				// A background job is meant to outlive the turn that started it,
 				// so the turn's AbortSignal must not tear it down.
 				signal: background ? undefined : options?.signal,
 				cwdCaptureFile,
+				windowsCwdEpilogue,
 				jailTmp,
 				cleanupJailTmp,
 				releaseProtected,
@@ -521,6 +649,7 @@ export class BashExecutor extends EventEmitter {
 				this.trackLeftovers(proc, releaseProtected);
 				state.isComplete = true;
 				state.exitCode = code;
+				this.markJobFinished(executionId);
 				this.emit('complete', {...state});
 				this.executions.delete(executionId);
 				this.pruneJobs();
@@ -569,6 +698,7 @@ export class BashExecutor extends EventEmitter {
 				this.trackLeftovers(proc, releaseProtected);
 				state.isComplete = true;
 				state.error = error.message;
+				this.markJobFinished(executionId);
 				this.emit('complete', {...state});
 				this.executions.delete(executionId);
 				this.pruneJobs();
@@ -584,6 +714,7 @@ export class BashExecutor extends EventEmitter {
 				readStdout: 0,
 				readStderr: 0,
 				sessionId: options?.sessionId,
+				startedAt: Date.now(),
 			});
 			this.pruneJobs();
 		}
@@ -604,6 +735,11 @@ export class BashExecutor extends EventEmitter {
 			execution.signal.removeEventListener('abort', execution.abortListener);
 		}
 
+		// A flood is exactly the kind of command that times out. Release the
+		// collectors first so the result still carries the omitted-byte notice
+		// and the command's ending, not just the first 5 MB of output.
+		execution.flushStreams();
+
 		// Destroy stdio streams to prevent them from keeping the event loop alive
 		execution.process.stdout?.destroy();
 		execution.process.stderr?.destroy();
@@ -615,20 +751,14 @@ export class BashExecutor extends EventEmitter {
 		// as stopped before then lets nanocoder move on, or exit, around it.
 		this.executions.delete(executionId);
 		void this.stop(execution.process).then(() => {
-			// Drop the cwd temp file; a killed command must not move the session cwd.
-			if (execution.cwdCaptureFile) {
-				try {
-					if (existsSync(execution.cwdCaptureFile)) {
-						unlinkSync(execution.cwdCaptureFile);
-					}
-				} catch {
-					// best-effort cleanup
-				}
-			}
+			// Drop the cwd temp files; a killed command must not move the session cwd.
+			removeIfExists(execution.cwdCaptureFile);
+			removeIfExists(execution.windowsCwdEpilogue);
 			execution.cleanupJailTmp?.();
 			execution.releaseProtected?.();
 			execution.state.isComplete = true;
 			execution.state.error = reason;
+			this.markJobFinished(executionId);
 			this.emit('complete', {...execution.state});
 
 			// Resolve the promise with the cancelled state
@@ -636,6 +766,12 @@ export class BashExecutor extends EventEmitter {
 			this.pruneJobs();
 		});
 		return true;
+	}
+
+	/** Freeze a job's runtime at the moment it completes. */
+	private markJobFinished(executionId: string): void {
+		const job = this.jobs.get(executionId);
+		if (job && job.endedAt === undefined) job.endedAt = Date.now();
 	}
 
 	/**
@@ -660,6 +796,58 @@ export class BashExecutor extends EventEmitter {
 			exitCode: state.exitCode,
 			error: state.error,
 		};
+	}
+
+	/**
+	 * A bounded tail of the job's retained log plus its live status. This is
+	 * independent of `readJobOutput()`'s cursor: startup output already handed
+	 * to the model is still visible in `/jobs <id>`, new output appears as the
+	 * job writes it, and peeking never consumes what the model has not read.
+	 */
+	peekJobOutput(jobId: string): BashJobRecentOutput | undefined {
+		const job = this.jobs.get(jobId);
+		if (!job) return undefined;
+		const {state} = job;
+		return {
+			jobId,
+			command: state.command,
+			output: state.fullOutput.slice(-BASH_JOB_PEEK_OUTPUT_LIMIT),
+			stderr: state.stderr.slice(-BASH_JOB_PEEK_OUTPUT_LIMIT),
+			outputTruncated: state.fullOutput.length > BASH_JOB_PEEK_OUTPUT_LIMIT,
+			stderrTruncated: state.stderr.length > BASH_JOB_PEEK_OUTPUT_LIMIT,
+			isComplete: state.isComplete,
+			exitCode: state.exitCode,
+			error: state.error,
+		};
+	}
+
+	/** Snapshot of every retained background job, running ones first. */
+	listJobs(): BashJobInfo[] {
+		return [...this.jobs.entries()]
+			.map(([jobId, job]) => ({
+				jobId,
+				command: job.state.command,
+				isComplete: job.state.isComplete,
+				exitCode: job.state.exitCode,
+				error: job.state.error,
+				startedAt: job.startedAt,
+				endedAt: job.endedAt ?? null,
+				runtimeMs: (job.endedAt ?? Date.now()) - job.startedAt,
+			}))
+			.sort(
+				(a, b) =>
+					Number(a.isComplete) - Number(b.isComplete) ||
+					a.startedAt - b.startedAt,
+			);
+	}
+
+	/** How many background jobs are still running (for the status bar). */
+	getRunningJobCount(): number {
+		let count = 0;
+		for (const job of this.jobs.values()) {
+			if (!job.state.isComplete) count++;
+		}
+		return count;
 	}
 
 	/**
@@ -738,7 +926,11 @@ export class BashExecutor extends EventEmitter {
 		for (const proc of procs) {
 			if (isGroupAlive(proc)) signalGroups(proc, 'SIGKILL');
 		}
-		for (const entry of this.executions.values()) entry.releaseProtected?.();
+		for (const entry of this.executions.values()) {
+			entry.releaseProtected?.();
+			removeIfExists(entry.cwdCaptureFile);
+			removeIfExists(entry.windowsCwdEpilogue);
+		}
 		for (const cleanup of this.leftoverCleanups.values()) cleanup();
 		this.leftoverCleanups.clear();
 	}
