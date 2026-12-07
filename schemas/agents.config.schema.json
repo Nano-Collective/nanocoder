@@ -267,6 +267,10 @@
 					"type": "object",
 					"additionalProperties": false
 				},
+				"permissions": {
+					"$ref": "#/definitions/PermissionsConfig",
+					"description": "Command-level allow/deny rules for tool approval."
+				},
 				"profiles": {
 					"$ref": "#/definitions/DiskProfilesConfig",
 					"description": "Named configuration profiles that bundle provider, model, mode, and section overrides."
@@ -466,6 +470,10 @@
 					},
 					"type": "object",
 					"additionalProperties": false
+				},
+				"permissions": {
+					"$ref": "#/definitions/PermissionsConfig",
+					"description": "Command-level allow/deny rules for tool approval."
 				},
 				"promptLanes": {
 					"description": "Hold the system prompt and the tool schemas byte-identical for a whole\nsession, so a local backend keeps its KV cache (#1574). AGENTS.md, the\nsystem information block and a `systemPrompt` file are read once per\nsession instead of per turn, and switching mode no longer rewrites the\nprompt or the tool list — the mode travels with each message and is\nenforced when a tool runs. Off by default: a masked mode offers tools it\nwill refuse.",
@@ -998,6 +1006,27 @@
 				"toolProfile": {
 					"enum": ["auto", "full", "minimal", "nano"],
 					"type": "string"
+				}
+			},
+			"type": "object",
+			"additionalProperties": false
+		},
+		"PermissionsConfig": {
+			"description": "Command-level allow/deny rules for tool approval.\n\nEach entry is either a tool name (`execute_bash`) or, for tools with a\ncommand argument, a `tool(pattern)` rule (`execute_bash(git status)`).\n`*` in a pattern matches any sequence of characters, and the pattern has to\nmatch the whole command text. Allow rules only skip the prompt when every\nsimple command in a line matches; deny rules match the whole line and each\nsimple command, and also look past common wrappers and `sh -c` strings.\nDeny wins over allow and applies in every development mode.",
+			"properties": {
+				"allow": {
+					"description": "Rules that skip the approval prompt when they match.",
+					"items": {
+						"type": "string"
+					},
+					"type": "array"
+				},
+				"deny": {
+					"description": "Rules that deny the tool call when they match.",
+					"items": {
+						"type": "string"
+					},
+					"type": "array"
 				}
 			},
 			"type": "object",

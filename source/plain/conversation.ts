@@ -30,7 +30,8 @@ import {
 } from '@/services/lifecycle-hooks';
 import {
 	getFileMutationCheckpointWarning,
-	resolveToolApproval,
+	resolveToolPermission,
+	type ToolPermissionResult,
 } from '@/tools/approval-policy';
 import {fileMutationPaths} from '@/tools/file-ops/file-mutating-tools';
 import type {JsonSchemaDocument} from '@/tools/runtime/schema-validate';
@@ -595,15 +596,25 @@ async function runPlainConversationBody(
 			executeTools: async toolCalls => {
 				const toolsNeedingApproval: ToolCall[] = [];
 				const toolsToExecute: ToolCall[] = [];
+				const deniedToolResults = new Map<string, ToolResult>();
 				for (const toolCall of toolCalls) {
-					// Approval (including the yolo bypass) is resolved centrally.
-					const needsApproval = await evaluateNeedsApproval(
+					// Approval (including the yolo bypass and command permissions)
+					// is resolved centrally.
+					const permission = await evaluateToolPermission(
 						toolCall,
 						toolManager,
 						nonInteractiveAlwaysAllow,
 						developmentMode,
 					);
-					if (needsApproval) {
+					if (permission.decision === 'deny') {
+						deniedToolResults.set(
+							toolCall.id,
+							deniedToolResult(toolCall, permission),
+						);
+						// Keep the call in batch order so its refusal result lands
+						// where the model expects it.
+						toolsToExecute.push(toolCall);
+					} else if (permission.decision === 'ask') {
 						if (!isJson && developmentMode === 'architect') {
 							const warning = getFileMutationCheckpointWarning(
 								toolCall.function.name,
@@ -653,35 +664,57 @@ async function runPlainConversationBody(
 				};
 				for (const toolCall of toolsNeedingApproval) refuse(toolCall);
 				for (const [index, toolCall] of toolsToExecute.entries()) {
+					// A denied call is a refusal, not a reason to stop: its error
+					// goes back to the model alongside the results of any allowed
+					// calls, so it can pick another command. Every tool call still
+					// gets exactly one result.
+					let denied = deniedToolResults.get(toolCall.id);
 					// Approval can depend on the disk (a file_op move onto an
 					// existing destination), so a call that ran earlier in this
-					// batch can change it; re-check before running the rest.
-					if (
-						index > 0 &&
-						(await evaluateNeedsApproval(
+					// batch can change it; re-check before running the rest. The
+					// re-check goes through the same resolver so a deny rule still
+					// applies to the later calls in a batch.
+					if (!denied && index > 0) {
+						const permission = await evaluateToolPermission(
 							toolCall,
 							toolManager,
 							nonInteractiveAlwaysAllow,
 							developmentMode,
-						))
-					) {
-						if (refuseUnapproved) {
-							refuse(toolCall);
-							continue;
+						);
+						if (permission.decision === 'deny') {
+							denied = deniedToolResult(toolCall, permission);
+						} else if (permission.decision === 'ask') {
+							if (refuseUnapproved) {
+								refuse(toolCall);
+								continue;
+							}
+							return {
+								kind: 'stop',
+								payload: {
+									toolNames: [toolCall.function.name],
+									autoAcceptWouldRun: await evaluateAutoAcceptWouldRun(
+										[toolCall],
+										toolManager,
+										nonInteractiveAlwaysAllow,
+										developmentMode,
+									),
+								},
+								results: toolResults,
+							};
 						}
-						return {
-							kind: 'stop',
-							payload: {
-								toolNames: [toolCall.function.name],
-								autoAcceptWouldRun: await evaluateAutoAcceptWouldRun(
-									[toolCall],
-									toolManager,
-									nonInteractiveAlwaysAllow,
-									developmentMode,
-								),
-							},
-							results: toolResults,
-						};
+					}
+					if (denied) {
+						toolResults.push(denied);
+						toolCallsLog.push({
+							name: toolCall.function.name,
+							arguments: toolCall.function.arguments || {},
+							result: null,
+							error: String(denied.content),
+						});
+						if (!isJson) {
+							writeError(String(denied.content));
+						}
+						continue;
 					}
 					options.onProgress?.({
 						type: 'tool',
@@ -819,18 +852,35 @@ async function runPlainConversationBody(
 	}
 }
 
-async function evaluateNeedsApproval(
+function deniedToolResult(
+	toolCall: ToolCall,
+	permission: ToolPermissionResult,
+): ToolResult {
+	return {
+		tool_call_id: toolCall.id,
+		role: 'tool',
+		name: toolCall.function.name,
+		content: `Error: ${permission.reason ?? 'Denied by nanocoder.permissions.'}`,
+		isError: true,
+	};
+}
+
+async function evaluateToolPermission(
 	toolCall: ToolCall,
 	toolManager: ToolManager,
 	nonInteractiveAlwaysAllow: string[],
 	mode: DevelopmentMode,
-): Promise<boolean> {
+): Promise<ToolPermissionResult> {
 	const toolEntry = toolManager.getToolEntry(toolCall.function.name);
-	return resolveToolApproval(
+	return resolveToolPermission(
 		toolCall.function.name,
 		toolEntry,
 		toolCall.function.arguments,
-		{mode, alwaysAllow: nonInteractiveAlwaysAllow},
+		{
+			mode,
+			alwaysAllow: nonInteractiveAlwaysAllow,
+			permissions: getAppConfig().permissions,
+		},
 	);
 }
 
@@ -845,13 +895,13 @@ async function evaluateAutoAcceptWouldRun(
 ): Promise<boolean> {
 	if (mode === 'auto-accept') return false;
 	for (const toolCall of blockedToolCalls) {
-		const needsApproval = await evaluateNeedsApproval(
+		const permission = await evaluateToolPermission(
 			toolCall,
 			toolManager,
 			nonInteractiveAlwaysAllow,
 			'auto-accept',
 		);
-		if (needsApproval) return false;
+		if (permission.decision !== 'allow') return false;
 	}
 	return true;
 }
