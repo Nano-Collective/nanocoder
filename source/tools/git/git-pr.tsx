@@ -73,7 +73,7 @@ async function getCreatePreview(
 	base: string,
 ): Promise<{commits: CommitInfo[]; branch: string}> {
 	const branch = await getCurrentBranch();
-	const commits = await getCommits({range: `${base}..HEAD`});
+	const commits = await getCommits({range: `${base}..HEAD`}).catch(() => []);
 	return {commits, branch};
 }
 

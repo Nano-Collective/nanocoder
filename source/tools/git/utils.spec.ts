@@ -874,3 +874,38 @@ test.serial('isRebaseInProgress returns true while paused and false after rebase
 		rmSync(repoDir, {recursive: true, force: true});
 	}
 });
+
+
+test('getCommits rejects with git error on unknown branch instead of returning empty', async t => {
+	const dir = mkdtempSync(join(tmpdir(), 'nanocoder-git-log-err-'));
+	try {
+		execFileSync('git', ['init', '-b', 'main'], {cwd: dir});
+		execFileSync(
+			'git',
+			[
+				'-c',
+				'user.name=Test',
+				'-c',
+				'user.email=test@example.com',
+				'-c',
+				'commit.gpgsign=false',
+				'commit',
+				'--allow-empty',
+				'-q',
+				'-m',
+				'first commit',
+			],
+			{cwd: dir},
+		);
+
+		await t.throwsAsync(
+			() =>
+				runInSessionContext(createSessionContext(dir), () =>
+					getCommits({branch: 'mian'}),
+				),
+			{message: /bad revision|unknown revision|ambiguous argument/i},
+		);
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
