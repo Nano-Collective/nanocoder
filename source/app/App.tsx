@@ -619,7 +619,8 @@ export default function App({
 		terminalTitleController.push();
 		getShutdownManager().register({
 			name: 'terminal-title',
-			handler: () => {
+			priority: 100,
+			handler: async () => {
 				terminalTitleController.restore();
 			},
 		});
