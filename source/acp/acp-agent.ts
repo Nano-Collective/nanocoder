@@ -1235,12 +1235,21 @@ export class AcpAgent implements Agent {
 			});
 			await this.saveAcpSessionToDisk(session);
 			await this.replaySessionHistory(session);
+			if (result.filesFailed.length > 0) {
+				// The conversation is truncated and the entries are gone either way,
+				// so the client must learn which paths did not land instead of
+				// reporting a clean revert.
+				logger.warn(
+					`ACP extMethod timeline/revert: ${result.filesFailed.length} file(s) could not be restored: ${result.filesFailed.join(', ')}`,
+				);
+			}
 			logger.info(
 				`ACP extMethod timeline/revert: session=${sessionId} checkpoint=${checkpointId}`,
 			);
 			return {
 				revertedTo: result.revertedTo,
 				filesRestored: result.filesRestored,
+				filesFailed: result.filesFailed,
 			};
 		}
 

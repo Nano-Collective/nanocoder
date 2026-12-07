@@ -2437,6 +2437,46 @@ test('AcpAgent.extMethod - timeline/revert truncates messages and restores files
 	}
 });
 
+test('AcpAgent.extMethod - timeline/revert reports files it could not restore', async t => {
+	const {agent} = createAgent();
+	const cwd = createTimelineWorkspace('revert-failed');
+	try {
+		// A directory at the target path makes the restore write fail.
+		mkdirSync(join(cwd, 'a.ts'), {recursive: true});
+
+		const created = await agent.newSession({cwd, mcpServers: []});
+		const session = (agent as any).sessions.get(created.sessionId);
+		session.messages = [
+			{role: 'user', content: 'edit a.ts'},
+			{
+				role: 'assistant',
+				content: '',
+				tool_calls: [{id: 'call-1', function: {name: 'write_file'}}],
+			},
+			{role: 'tool', content: 'wrote', name: 'write_file'},
+		];
+		const entry = await session.timeline.capture({
+			toolCallId: 'call-1',
+			toolName: 'write_file',
+			title: 'write_file: a.ts',
+			truncateToMessageIndex: 1,
+			files: new Map([['a.ts', 'before']]),
+		});
+
+		const result = await agent.extMethod('timeline/revert', {
+			sessionId: created.sessionId,
+			checkpointId: entry.id,
+		});
+
+		// A partial failure must reach the client, not be reported as a clean
+		// revert just because the conversation was truncated.
+		t.deepEqual(result.filesRestored, []);
+		t.deepEqual(result.filesFailed, ['a.ts']);
+	} finally {
+		rmSync(cwd, {recursive: true, force: true});
+	}
+});
+
 test('AcpAgent.extMethod - timeline/revert truncates by tool call, not a stale index', async t => {
 	const {agent} = createAgent();
 	const cwd = createTimelineWorkspace('reindex');
