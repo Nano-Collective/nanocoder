@@ -71,14 +71,20 @@ test('detectFromEnv: detects npm via npm_config_global', t => {
 	t.is(detectFromEnv(), 'npm');
 });
 
-test('detectFromEnv: detects pnpm via PNPM_HOME', t => {
+test('detectFromEnv: guesses npm when only PNPM_HOME is set', t => {
+	// PNPM_HOME is set in the shell profile of anyone who has pnpm,
+	// however nanocoder was installed, so it is not evidence of a pnpm
+	// install; npm is the safer guess. A real pnpm install is caught by
+	// the path check before env is consulted.
 	process.env.PNPM_HOME = '/home/user/.local/share/pnpm';
-	t.is(detectFromEnv(), 'pnpm');
+	t.is(detectFromEnv(), 'npm');
 });
 
-test('detectFromEnv: detects bun via BUN_INSTALL', t => {
+test('detectFromEnv: guesses npm when only BUN_INSTALL is set', t => {
+	// Same as PNPM_HOME above: BUN_INSTALL says bun is installed, not
+	// that nanocoder was installed with it.
 	process.env.BUN_INSTALL = '/home/user/.bun';
-	t.is(detectFromEnv(), 'bun');
+	t.is(detectFromEnv(), 'npm');
 });
 
 test('detectFromEnv: detects npm via npm_execpath', t => {

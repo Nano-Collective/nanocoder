@@ -70,15 +70,12 @@ export function detectFromPath(modulePath: string): InstallationMethod | null {
  * @returns The detected installation method or null if not detected from env
  */
 export function detectFromEnv(): InstallationMethod | null {
-	// pnpm sets PNPM_HOME for its global installs; it used to collapse to
-	// 'npm' here, which sent pnpm installs down the npm update path.
-	if (safeProcess.env?.PNPM_HOME) {
-		return 'pnpm';
-	}
-
-	// Bun sets BUN_INSTALL for its global installs.
-	if (safeProcess.env?.BUN_INSTALL) {
-		return 'bun';
+	// PNPM_HOME and BUN_INSTALL are set in the shell profile of anyone who
+	// has those tools, however nanocoder was installed, so they say nothing
+	// about this install. npm is the safer guess when the path says nothing
+	// (a real pnpm/bun install is caught by the path check first).
+	if (safeProcess.env?.PNPM_HOME || safeProcess.env?.BUN_INSTALL) {
+		return 'npm';
 	}
 
 	// Check npm-specific env vars first (more specific to npm context)
