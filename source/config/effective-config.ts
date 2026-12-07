@@ -682,7 +682,7 @@ function resolveBlockEntries(
 					layer =>
 						layer.file === spec.file &&
 						!spec.layers?.includes(layer.layer) &&
-						hasAt(layer.data, spec.path),
+						getAt(layer.data, spec.path) !== undefined,
 				);
 
 	const envRaw = spec.env ? process.env[spec.env.variable] : undefined;
