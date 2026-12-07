@@ -190,12 +190,19 @@ const runMidTurnSwitch = async (
 	flipAt: 'response' | 'executed' | 'prompt',
 	mode: 'yolo' | 'auto-accept',
 	operations: Array<{operation: 'copy' | 'delete'; path: string; destination?: string}>,
+	// Under `nanocoder.promptLanes` the request offers the same tools in every
+	// mode, so the switch no longer narrows what the model was shown. The mode
+	// is then carried only by `getAvailableToolNames`, which is what every
+	// refusal path reads — if that split were wrong, these runs would execute
+	// the call instead of refusing it (#1574).
+	promptLanes = false,
 ) => {
 	const cwd = mkdtempSync(join(tmpdir(), 'mode-switch-'));
 	const configDir = process.env.NANOCODER_CONFIG_DIR;
 	process.env.NANOCODER_CONFIG_DIR = cwd;
 	writeFileSync(join(cwd, 'agents.config.json'), JSON.stringify({nanocoder: {
 		alwaysAllow: mode === 'yolo' ? ['file_op'] : [],
+		promptLanes,
 	}}));
 	setProjectRoot(cwd);
 	setSessionCwd(cwd);
@@ -227,6 +234,8 @@ const runMidTurnSwitch = async (
 				...createMockToolManager({tools: ['file_op']}),
 				getAvailableToolNames: (_tune: unknown, current: string) =>
 					current === 'plan' ? ['read_file'] : ['file_op'],
+				// Mode-independent, as the real one is.
+				getOfferedToolNames: () => ['file_op', 'read_file'],
 				getToolEntry: (name: string) => registry.getEntry(name),
 				getToolFormatter: () => undefined,
 			},
@@ -274,6 +283,49 @@ test.serial('a switch to plan before a confirmation prompt means the tool is not
 	const run = await runMidTurnSwitch('prompt', 'auto-accept', [
 		{operation: 'delete', path: 'first.txt'},
 	]);
+	t.is(run.prompts, 0);
+	t.true(run.exists('first.txt'));
+	rmSync(run.cwd, {recursive: true, force: true});
+});
+
+// The same three runs with promptLanes on. The request now offers file_op in
+// plan mode too, so nothing but the enforcement list stands between a yolo
+// alwaysAllow and a write in plan mode. These are the tests that fail if
+// `offeredNames` is ever allowed to stand in for `availableNames`.
+
+test.serial('promptLanes: a switch to plan still refuses a call alwaysAllow would skip the prompt for', async t => {
+	const run = await runMidTurnSwitch(
+		'response',
+		'yolo',
+		[{operation: 'copy', path: 'first.txt', destination: 'target.txt'}],
+		true,
+	);
+	t.false(run.exists('target.txt'));
+	rmSync(run.cwd, {recursive: true, force: true});
+});
+
+test.serial('promptLanes: a switch to plan between two tools of a batch still stops the second one', async t => {
+	const run = await runMidTurnSwitch(
+		'executed',
+		'yolo',
+		[
+			{operation: 'copy', path: 'first.txt', destination: 'one.txt'},
+			{operation: 'copy', path: 'second.txt', destination: 'two.txt'},
+		],
+		true,
+	);
+	t.true(run.exists('one.txt'), 'the call before the switch ran');
+	t.false(run.exists('two.txt'), 'the call after the switch did not');
+	rmSync(run.cwd, {recursive: true, force: true});
+});
+
+test.serial('promptLanes: a switch to plan still means the tool is not asked about', async t => {
+	const run = await runMidTurnSwitch(
+		'prompt',
+		'auto-accept',
+		[{operation: 'delete', path: 'first.txt'}],
+		true,
+	);
 	t.is(run.prompts, 0);
 	t.true(run.exists('first.txt'));
 	rmSync(run.cwd, {recursive: true, force: true});
@@ -2447,9 +2499,10 @@ test.serial('processAssistantResponse - final messages are compacted when no too
 });
 
 test.serial('processAssistantResponse - confirmation gate operates on compacted messages after auto-compact', async t => {
-	// Context limit high enough that first turn compresses but second turn doesn't
-	// re-trigger (prevents infinite LLM summarization loop).
-	setSessionContextLimit(200);
+	// Context limit high enough that fixed overhead (system prompt + mock tool
+	// definition) stays under the 50% threshold and the second turn does not
+	// re-trigger compaction.
+	setSessionContextLimit(600);
 
 	const oldVerboseContent = 'old verbose context sentence. '.repeat(60);
 	// Multiple old messages so some are outside keepRecent=2 window.
@@ -2506,9 +2559,10 @@ test.serial('processAssistantResponse - confirmation gate operates on compacted 
 });
 
 test.serial('processAssistantResponse - tool execution result appends to compacted messages (not original)', async t => {
-	// Context limit high enough that first turn compresses but subsequent turns don't
-	// re-trigger (prevents infinite LLM summarization loop during recursion).
-	setSessionContextLimit(200);
+	// Context limit high enough that fixed overhead (system prompt + mock tool
+	// definition) stays under the 50% threshold and subsequent turns do not
+	// re-trigger compaction.
+	setSessionContextLimit(600);
 
 	const oldVerboseContent = 'old verbose context sentence. '.repeat(60);
 	// Multiple old messages so some are outside keepRecent=2 window.
@@ -4365,4 +4419,341 @@ test.serial('processAssistantResponse - records api call usage when auto-compact
 	t.is(records.length, 1, 'the billed call that triggered compaction is still recorded');
 	t.is(records[0]?.totalTokens, 1100);
 	t.is(lastUsages.at(-1), null, 'lastApiUsage snapshot is cleared after compaction');
+});
+
+test.serial('an interrupt keeps the text already streamed in history', async t => {
+	const snapshots: Message[][] = [];
+	const controller = new AbortController();
+	const queued: string[] = [];
+
+	await processAssistantResponse(
+		createDefaultParams({
+			client: {
+				chat: async (
+					_messages: Message[],
+					_tools: unknown,
+					callbacks: {onToken?: (token: string) => void},
+				) => {
+					callbacks.onToken?.('Hello ');
+					callbacks.onToken?.('world');
+					controller.abort();
+					throw new Error('The operation was aborted');
+				},
+			} as never,
+			messages: [{role: 'user', content: 'Hi'}] as Message[],
+			abortController: controller,
+			setMessages: (next: Message[]) => {
+				snapshots.push(next);
+			},
+			addToChatQueue: (node: never) => {
+				queued.push(JSON.stringify(node));
+			},
+		}) as never,
+	).catch(() => {});
+
+	const last = snapshots.at(-1) ?? [];
+	t.is(last.at(-1)?.role, 'assistant', 'the partial reply is kept');
+	t.is(last.at(-1)?.content, 'Hello world');
+	t.true(
+		queued.some(entry => entry.includes('Hello world')),
+		'the partial reply is shown too',
+	);
+});
+
+test.serial('a cancel after the reply was recorded keeps its text once and the result right after the call', async t => {
+	const controller = new AbortController();
+	const snapshots: Message[][] = [];
+	const queued: string[] = [];
+	const ran: string[] = [];
+	setToolRegistryGetter(() => ({
+		write_tool: async () => {
+			ran.push('write_tool');
+			return 'written';
+		},
+	}));
+
+	const params = createDefaultParams({
+		client: {
+			getProviderConfig: () => ({config: {}}),
+			chat: async (
+				_messages: Message[],
+				_tools: unknown,
+				callbacks: {onToken?: (token: string) => void},
+			): Promise<LLMChatResponse> => {
+				callbacks.onToken?.('Checking ');
+				callbacks.onToken?.('the build');
+				// Escape lands after the provider returned but before the tool
+				// runs: the turn is recorded, then the loop unwinds.
+				controller.abort();
+				return {
+					choices: [
+						{
+							message: {
+								role: 'assistant',
+								content: 'Checking the build',
+								tool_calls: [
+									{id: 'call_write', function: {name: 'write_tool', arguments: '{}'}},
+								],
+							},
+						},
+					],
+					toolsDisabled: false,
+				};
+			},
+		} as never,
+		toolManager: createMockToolManager({
+			tools: ['write_tool'],
+			needsApproval: false,
+		}),
+		developmentMode: 'yolo' as const,
+		abortController: controller,
+		setMessages: (msgs: Message[]) => snapshots.push(msgs),
+		addToChatQueue: (node: never) => queued.push(JSON.stringify(node)),
+	});
+
+	try {
+		await t.throwsAsync(processAssistantResponse(params), {
+			message: 'Operation was cancelled',
+		});
+	} finally {
+		setToolRegistryGetter(() => ({}));
+	}
+
+	t.deepEqual(ran, [], 'the cancelled tool must not run');
+	const latest = snapshots.at(-1) ?? [];
+	const assistantIndex = latest.findIndex(
+		m => m.role === 'assistant' && m.content === 'Checking the build',
+	);
+	t.true(assistantIndex >= 0, 'the reply is in history');
+	t.is(
+		latest.filter(
+			m => m.role === 'assistant' && String(m.content).includes('Checking the build'),
+		).length,
+		1,
+		'the text is kept once',
+	);
+	const next = latest[assistantIndex + 1];
+	t.is(next?.role, 'tool', 'the cancellation result follows its call');
+	t.is(next?.tool_call_id, 'call_write');
+	t.is(
+		queued.filter(entry => entry.includes('Checking the build')).length,
+		1,
+		'the text is shown once',
+	);
+});
+
+// ============================================================================
+// turn-end lifecycle hook
+//
+// The hook lives in the frontend's onFinalAnswer adapter, not the shared turn
+// engine, so ACP and subagents keep their own hook surfaces. It reports the
+// files the whole prompt changed and a failure reopens the turn under the same
+// cap as the other self-correction retries.
+// ============================================================================
+
+test.serial('a passing turn-end hook sees the files the prompt changed', async t => {
+	const leave = enterHookFixture();
+	const queued: any[] = [];
+	let chatCalls = 0;
+
+	try {
+		withLoopHooks({
+			'turn-end': [
+				{
+					command: hookNode(
+						"console.log(JSON.stringify([process.env.NANOCODER_MESSAGE_COUNT,process.env.NANOCODER_FILES_CHANGED_JSON]))",
+					),
+				},
+			],
+		});
+
+		setSessionCwd(HOOK_GATE_DIR);
+		writeFileSync(join(HOOK_GATE_DIR, 'source.txt'), 'first file');
+		const registry = ToolRegistry.fromToolExports([fileOpTool]);
+		setToolRegistryGetter(() => registry.getHandlers());
+
+		const client = createMockClient({content: '', toolCalls: []});
+		client.chat = async () => {
+			chatCalls++;
+			if (chatCalls === 1) {
+				return {
+					choices: [
+						{
+							message: {
+								role: 'assistant',
+								content: '',
+								tool_calls: [
+									{
+										id: 'copy-1',
+										function: {
+											name: 'file_op',
+											arguments: {
+												operation: 'copy',
+												path: 'source.txt',
+												destination: 'target.txt',
+											},
+										},
+									},
+								],
+							},
+						},
+					],
+					toolsDisabled: false,
+				} as never;
+			}
+			return {
+				choices: [{message: {role: 'assistant', content: 'done'}}],
+				toolsDisabled: false,
+			} as never;
+		};
+
+		await processAssistantResponse(
+			createDefaultParams({
+				client,
+				toolManager: {
+					...createMockToolManager({
+						tools: ['file_op'],
+						needsApproval: false,
+					}),
+					getToolEntry: (name: string) => registry.getEntry(name),
+					getToolFormatter: () => undefined,
+				} as never,
+				developmentMode: 'auto-accept' as const,
+				addToChatQueue: (component: any) => queued.push(component),
+			}) as never,
+		);
+	} finally {
+		setToolRegistryGetter(() => ({}));
+		resetSessionCwd();
+		leave();
+	}
+
+	t.is(chatCalls, 2, 'a passing hook must not spend an extra model turn');
+	t.is(
+		readFileSync(join(HOOK_GATE_DIR, 'target.txt'), 'utf8'),
+		'first file',
+		'the tool copied the file before turn-end fired',
+	);
+
+	const hookMessage = queued.find(
+		(component: any) =>
+			typeof component.props?.message === 'string' &&
+			component.props.message.startsWith('['),
+	);
+	t.truthy(hookMessage, 'the hook output should be shown to the user');
+	const [messageCount, filesChanged] = JSON.parse(hookMessage.props.message);
+	t.true(Number(messageCount) > 0);
+	t.deepEqual(
+		JSON.parse(filesChanged),
+		['target.txt'],
+		'copy reports its destination, not its source',
+	);
+});
+
+test.serial('a failing turn-end hook is fed back to the model and capped', async t => {
+	const leave = enterHookFixture();
+	const queued: any[] = [];
+	const setMessagesCalls: Message[][] = [];
+	let chatCalls = 0;
+	let completions = 0;
+
+	try {
+		withLoopHooks({
+			'turn-end': [
+				{
+					name: 'tests',
+					command: hookNode(
+						"console.log('2 tests failed');process.exit(1)",
+					),
+				},
+			],
+		});
+
+		const client = createMockClient({content: '', toolCalls: []});
+		client.chat = async () => {
+			chatCalls++;
+			return {
+				choices: [
+					{message: {role: 'assistant', content: `attempt ${chatCalls}`}},
+				],
+				toolsDisabled: false,
+			} as never;
+		};
+
+		await withRetryLimits({maxMalformedRetries: 1}, async () => {
+			await processAssistantResponse(
+				createDefaultParams({
+					client,
+					toolManager: createMockToolManager({tools: []}) as never,
+					addToChatQueue: (component: any) => queued.push(component),
+					setMessages: (messages: Message[]) => setMessagesCalls.push(messages),
+					onConversationComplete: () => {
+						completions++;
+					},
+				}) as never,
+			);
+		});
+	} finally {
+		leave();
+	}
+
+	t.is(chatCalls, 2, 'one continuation, then the retry cap stops the loop');
+	const feedbackSnapshots = setMessagesCalls.filter(snapshot =>
+		snapshot.some(
+			message =>
+				message.role === 'user' &&
+				String(message.content).includes('<hook-output event="turn-end"'),
+		),
+	);
+	t.true(feedbackSnapshots.length > 0, 'the failure should reach the model');
+	const feedback = feedbackSnapshots[0].filter(
+		message =>
+			message.role === 'user' &&
+			String(message.content).includes('<hook-output event="turn-end"'),
+	);
+	t.is(feedback.length, 1, 'exactly one feedback turn per failure');
+	t.true(String(feedback[0].content).includes('2 tests failed'));
+	t.true(
+		queuedMessages(queued).some(message => message.includes('turn-end hook failed')),
+		'exhausting the cap should surface a stop message',
+	);
+	t.is(completions, 1, 'the give-up path must not complete the conversation twice');
+});
+
+test.serial('Escape during a turn-end hook starts no continuation', async t => {
+	const leave = enterHookFixture();
+	let chatCalls = 0;
+
+	try {
+		withLoopHooks({
+			'turn-end': [{command: hookNode('setTimeout(() => {}, 10000)')}],
+		});
+		const client = createMockClient({content: 'done'});
+		client.chat = async () => {
+			chatCalls++;
+			return {
+				choices: [{message: {role: 'assistant', content: 'done'}}],
+				toolsDisabled: false,
+			} as never;
+		};
+		const controller = new AbortController();
+		const abortTimer = setTimeout(() => controller.abort(), 50);
+		const started = Date.now();
+		try {
+			await processAssistantResponse(
+				createDefaultParams({
+					client,
+					toolManager: createMockToolManager({tools: []}) as never,
+					abortController: controller as never,
+				}) as never,
+			);
+			t.true(Date.now() - started < 3_000, 'Escape must not wait out the hook');
+		} finally {
+			clearTimeout(abortTimer);
+		}
+	} finally {
+		leave();
+	}
+
+	t.is(chatCalls, 1, 'a cancelled turn must not get another model round');
 });

@@ -6,6 +6,7 @@ import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
 import {useTerminalWidth} from '@/hooks/useTerminalWidth';
 import {useTheme} from '@/hooks/useTheme';
 import {getToolManager} from '@/message-handler';
+import {getFileMutationCheckpointWarning} from '@/tools/approval-policy';
 import {
 	getToolJsonSchema,
 	validateArgsAgainstSchema,
@@ -103,6 +104,7 @@ export default function ToolConfirmation({
 					// Leave as {} — the schema/validator will surface the real problem.
 				}
 
+				// runToolTurn prechecks interactive calls; subagents still use this.
 				// 1. Schema type-check — the same check the executed handler runs, so a
 				// wrong-typed argument shows red here and is fed back to the model.
 				const schema = getToolJsonSchema(
@@ -209,6 +211,11 @@ export default function ToolConfirmation({
 		}
 	}, [hasFormatterError, hasValidationError, onConfirm, answerOnce]);
 
+	const checkpointWarning = getFileMutationCheckpointWarning(
+		toolCall.function.name,
+		toolCall.function.arguments,
+	);
+
 	const options: ConfirmationOption[] = [
 		{label: '✓ Yes, execute this tool', value: true},
 		{label: '✗ No, cancel execution', value: false},
@@ -231,6 +238,12 @@ export default function ToolConfirmation({
 				{isChecking && !isLoadingPreview && (
 					<Box marginBottom={1}>
 						<Text color={colors.secondary}>Checking tool call...</Text>
+					</Box>
+				)}
+
+				{checkpointWarning && (
+					<Box marginBottom={1}>
+						<Text color={colors.warning}>{checkpointWarning}</Text>
 					</Box>
 				)}
 

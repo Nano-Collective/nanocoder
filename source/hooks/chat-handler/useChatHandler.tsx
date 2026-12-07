@@ -13,6 +13,7 @@ import {
 import {MessageBuilder} from '@/conversation/message-builder';
 import {
 	buildSystemPrompt,
+	modeTurnContext,
 	setLastBuiltPrompt,
 } from '@/conversation/prompt-builder';
 import {CommandIntegration} from '@/custom-commands/command-integration';
@@ -20,8 +21,10 @@ import {buildProjectContextSection} from '@/memory/project-context';
 import {SemanticMemoryManager} from '@/memory/semantic-memory-manager';
 import {processToolUse} from '@/message-handler';
 import {appendActivePlanContext} from '@/plans/context';
+import {formatWorkingDirectoriesContext} from '@/services/working-directories';
+import {bumpReadContentGeneration} from '@/tools/runtime/read-tracker';
 import {getTuneToolMode} from '@/types/config';
-import type {ImageAttachment, Message} from '@/types/core';
+import type {DevelopmentMode, ImageAttachment, Message} from '@/types/core';
 import {generateKey} from '@/utils/key-generator';
 import {getLogger} from '@/utils/logging';
 import {appendTurnContext} from '@/utils/turn-context';
@@ -29,6 +32,29 @@ import {processAssistantResponse} from './conversation/conversation-loop';
 import {createResetStreamingState} from './state/streaming-state';
 import type {ChatHandlerReturn, UseChatHandlerProps} from './types';
 import {displayError as displayErrorHelper} from './utils/message-helpers';
+
+/**
+ * The tool names the system prompt's tool-gated sections are built from.
+ *
+ * Under `nanocoder.promptLanes` this is the mode-independent offered set, so
+ * switching mode cannot add or drop a section and rewrite the prompt (#1574).
+ * Without the flag it is the mode's own list, exactly as before.
+ */
+function promptToolNames(
+	toolManager: NonNullable<UseChatHandlerProps['toolManager']>,
+	tune: UseChatHandlerProps['tune'],
+	developmentMode: DevelopmentMode,
+	model?: string,
+): string[] {
+	return getAppConfig().promptLanes === true
+		? toolManager.getOfferedToolNames(tune, undefined, model)
+		: toolManager.getAvailableToolNames(
+				tune,
+				developmentMode,
+				undefined,
+				model,
+			);
+}
 
 export function getBaseSystemPrompt(
 	developmentMode: UseChatHandlerProps['developmentMode'],
@@ -43,29 +69,20 @@ export function getBaseSystemPrompt(
 		return buildSystemPrompt(
 			developmentMode,
 			tune,
-			toolManager.getAvailableToolNames(
-				tune,
-				developmentMode,
-				undefined,
-				model,
-			),
+			promptToolNames(toolManager, tune, developmentMode, model),
 			toolsDisabled,
 			systemPromptOverride,
 			model,
 		);
 	}
 
+	const mode = developmentMode ?? 'normal';
 	return (
 		cachedBasePrompt ??
 		buildSystemPrompt(
-			developmentMode ?? 'normal',
+			mode,
 			tune,
-			toolManager.getAvailableToolNames(
-				tune,
-				developmentMode ?? 'normal',
-				undefined,
-				model,
-			),
+			promptToolNames(toolManager, tune, mode, model),
 			toolsDisabled,
 			systemPromptOverride,
 			model,
@@ -159,10 +176,10 @@ export function useChatHandler({
 	// biome-ignore lint/correctness/useExhaustiveDependencies: subagentsReady and preferencesVersion aren't read in the callback, but flipping either must invalidate the memo — subagentsReady so buildSystemPrompt re-reads the module-level subagent cache populated by setAvailableSubagents, preferencesVersion so it re-reads getProfessionalTone().
 	const cachedBasePrompt = React.useMemo(() => {
 		if (!toolManager) return null;
-		const availableNames = toolManager.getAvailableToolNames(
+		const availableNames = promptToolNames(
+			toolManager,
 			tune,
 			developmentMode,
-			undefined,
 			currentModel,
 		);
 		const basePrompt = buildSystemPrompt(
@@ -361,6 +378,7 @@ export function useChatHandler({
 		displayValue?: string,
 		images?: ImageAttachment[],
 		historyMessages?: Message[],
+		replaceFrom?: number,
 	) => {
 		if (!client || !toolManager) {
 			// handleMessageSubmit marks a turn as incomplete before reaching this
@@ -438,8 +456,26 @@ export function useChatHandler({
 			{...getProjectContextPreferences(), ...projectContextOptions},
 		);
 		const messageWithContext = appendTurnContext(message, [
+			// Under `promptLanes` the mode's guidance rides here instead of in
+			// the system prompt, so Shift+Tab adds to the cached prefix rather
+			// than rewriting it (#1574). Empty without the flag.
+			modeTurnContext(
+				developmentMode ?? 'normal',
+				tune,
+				toolManager?.getAvailableToolNames(
+					tune,
+					developmentMode ?? 'normal',
+					undefined,
+					currentModel,
+				),
+				currentModel,
+			),
+			formatWorkingDirectoriesContext(),
 			skillsSection,
 			projectContext.content,
+			replaceFrom === undefined
+				? undefined
+				: '[Retry: Any file edits from the previous attempt are still on disk. Reread files before editing and check which changes have already been applied.]',
 		]);
 
 		if (projectContext.memoryCount > 0) {
@@ -455,13 +491,17 @@ export function useChatHandler({
 		// caller-supplied historyMessages (e.g. the preceding turns of a
 		// multi-message MCP prompt) are spliced in first, preserving their
 		// original roles, so a few-shot prompt keeps its turn structure
-		// instead of being flattened into this one user message.
-		const builder = new MessageBuilder(messages);
+		// instead of being flattened into this one user message. A retry replaces
+		// the discarded tail in the same update that adds the replacement prompt.
+		const builder = new MessageBuilder(
+			replaceFrom === undefined ? messages : messages.slice(0, replaceFrom),
+		);
 		for (const historyMessage of historyMessages ?? []) {
 			builder.addMessage(historyMessage);
 		}
 		builder.addUserMessage(messageWithContext, images);
 		const updatedMessages = builder.build();
+		if (replaceFrom !== undefined) bumpReadContentGeneration();
 		setMessages(updatedMessages);
 
 		// Initialize conversation state if this is a new conversation

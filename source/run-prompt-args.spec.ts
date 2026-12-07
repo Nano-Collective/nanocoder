@@ -96,6 +96,14 @@ test('--json-schema values are stripped from the run prompt', t => {
 	);
 });
 
+test('session flags and resume id are stripped from the run prompt', t => {
+	t.is(parseRunPrompt(['run', '--save-session', 'first step']), 'first step');
+	t.is(parseRunPrompt(['run', '--continue', 'next step']), 'next step');
+	t.is(parseRunPrompt(['run', '-c', 'next step']), 'next step');
+	t.is(parseRunPrompt(['run', '--resume', 'last', 'next step']), 'next step');
+	t.is(parseRunPrompt(['run', '-r', 'abc123', 'next step']), 'next step');
+});
+
 test('readStdinText joins chunks', async t => {
 	t.is(await readStdinText(Readable.from(['abc', 'def']), MAX), 'abcdef');
 });

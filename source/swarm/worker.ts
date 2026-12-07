@@ -30,10 +30,11 @@ export function buildWorkerPrompt(task: TaskDefinition, goal: string): string {
 function parseEvent(line: string): WorkerEvent | undefined {
 	if (!line.startsWith('{')) return undefined;
 	try {
-		const event = JSON.parse(line) as {type?: unknown; tool?: unknown};
-		if (event.type === 'turn') return {type: 'turn'};
-		if (event.type === 'tool' && typeof event.tool === 'string') {
-			return {type: 'tool', tool: event.tool};
+		// The plain runtime's progress events, written by `run --telemetry`.
+		const event = JSON.parse(line) as {type?: unknown; name?: unknown};
+		if (event.type === 'model') return {type: 'turn'};
+		if (event.type === 'tool' && typeof event.name === 'string') {
+			return {type: 'tool', tool: event.name};
 		}
 	} catch {}
 	return undefined;

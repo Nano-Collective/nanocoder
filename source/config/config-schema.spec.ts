@@ -116,7 +116,7 @@ test('all documented nanocoder fields are accepted together', t => {
 // ---------------------------------------------------------------------------
 
 test('defaultMode accepts every valid mode', t => {
-	for (const mode of ['normal', 'auto-accept', 'yolo', 'plan']) {
+	for (const mode of ['normal', 'auto-accept', 'yolo', 'plan', 'architect']) {
 		assertValid(t, `defaultMode ${mode}`, {nanocoder: {defaultMode: mode}});
 	}
 });
@@ -183,6 +183,40 @@ test('provider accepts headers/timeout/orgId used by the loader', t => {
 					apiKey: '${API_KEY}',
 				},
 			],
+		},
+	});
+});
+
+test('provider accepts per-model pricing overrides and validates their shape', t => {
+	assertValid(t, 'provider pricing', {
+		nanocoder: {
+			providers: [{
+				name: 'gateway',
+				models: ['team-model'],
+				pricing: {
+					'team-model': {
+						input: 1.2,
+						output: 4,
+						cacheRead: 0.12,
+						cacheWrite: 1.5,
+						currency: 'USD',
+					},
+				},
+			}],
+		},
+	});
+	assertInvalid(t, 'provider pricing missing output', {
+		nanocoder: {
+			providers: [{name: 'gateway', models: ['team-model'], pricing: {
+				'team-model': {input: 1},
+			}}],
+		},
+	});
+	assertInvalid(t, 'provider pricing unsupported currency', {
+		nanocoder: {
+			providers: [{name: 'gateway', models: ['team-model'], pricing: {
+				'team-model': {input: 1, output: 2, currency: 'EUR'},
+			}}],
 		},
 	});
 });
@@ -274,13 +308,82 @@ test('lsp auto-discovery setting is optional and boolean', t => {
 });
 
 // ---------------------------------------------------------------------------
-// mcpServers belong in .mcp.json, not agents.config.json
+// mcpServers: profile-only within agents.config.json
 // ---------------------------------------------------------------------------
 
-test('mcpServers is rejected in agents.config.json (the loader never reads it)', t => {
-	assertInvalid(t, 'mcpServers in agents.config.json', {
-		nanocoder: {mcpServers: [{name: 'm', transport: 'stdio'}]},
+const withProfileServers = (mcpServers: unknown) => ({
+	nanocoder: {profiles: {review: {mcpServers}}},
+});
+
+test('mcpServers is rejected outside a profile in agents.config.json', t => {
+	assertInvalid(t, 'mcpServers at nanocoder level', {
+		nanocoder: {mcpServers: {local: {command: 'node'}}},
 	});
+});
+
+test('profile mcpServers accepts .mcp.json-style server definitions keyed by name', t => {
+	assertValid(t, 'named profile with MCP servers', {
+		nanocoder: {
+			defaultProfile: 'review',
+			profiles: {
+				review: {
+					mode: 'architect',
+					retries: {maxEmptyTurns: 3},
+					mcpServers: {
+						local: {command: 'node', args: ['server.js']},
+						worker: {transport: 'stdio', command: 'node'},
+						docs: {
+							transport: 'http',
+							url: 'https://example.com/mcp',
+							headers: {Authorization: '$DOCS_TOKEN'},
+						},
+						stream: {transport: 'websocket', url: 'wss://example.com/mcp'},
+					},
+				},
+			},
+		},
+	});
+});
+
+for (const [label, server] of Object.entries({
+	'default stdio without command': {},
+	'default stdio with only a URL': {url: 'https://example.com/mcp'},
+	'explicit stdio without command': {transport: 'stdio'},
+	'http with a command but no URL': {transport: 'http', command: 'node'},
+	'websocket without URL': {transport: 'websocket'},
+	'default stdio with empty command': {command: ''},
+	'explicit stdio with empty command': {transport: 'stdio', command: ''},
+	'http with empty URL': {transport: 'http', url: ''},
+	'websocket with empty URL': {transport: 'websocket', url: ''},
+})) {
+	test(`profile mcpServers rejects ${label}`, t => {
+		assertInvalid(t, label, withProfileServers({example: server}));
+	});
+}
+
+test('profile mcpServers rejects arrays and runtime-only server fields', t => {
+	assertInvalid(
+		t,
+		'array',
+		withProfileServers([{name: 'local', command: 'node'}]),
+	);
+	assertInvalid(
+		t,
+		'invalid transport',
+		withProfileServers({local: {transport: 'sse', command: 'node'}}),
+	);
+	for (const [key, value] of Object.entries({
+		name: 'local',
+		source: 'profile',
+		rawEnv: {},
+		rawHeaders: {},
+	})) {
+		assertInvalid(
+			t,
+			`runtime-only field ${key}`,
+			withProfileServers({local: {command: 'node', [key]: value}}),
+		);
+	}
 });
 
 // ---------------------------------------------------------------------------
@@ -373,6 +476,8 @@ test('hooks event list matches HOOK_EVENTS', t => {
 		'pre-tool-use',
 		'session-end',
 		'session-start',
+		'subagent-end',
+		'turn-end',
 		'user-prompt-submit',
 	]);
 });
@@ -516,8 +621,8 @@ test('DiskNanocoderConfig exposes every on-disk key', t => {
 			`DiskNanocoderConfig should expose "${key}" (added to the on-disk type but missing from the schema?)`,
 		);
 	}
-	// Preferences-only keys must NOT be advertised on the agents.config.json schema.
-	for (const absent of ['notifications', 'sessions', 'paste', 'mcpServers']) {
+	// Preferences-only keys are outside the agents.config.json schema.
+	for (const absent of ['notifications', 'sessions', 'paste']) {
 		t.false(
 			props.includes(absent),
 			`"${absent}" lives in nanocoder-preferences.json and should not appear in the agents.config.json schema`,
@@ -630,4 +735,10 @@ test('MCPServerConfig is not in the agents.config.json schema', t => {
 test('RecordStringString maps to additionalProperties of type string', t => {
 	const def = schema.definitions.RecordStringString;
 	t.deepEqual(def.additionalProperties, {type: 'string'});
+});
+
+test('additional directories accept paths and read-only modes and reject malformed entries', t => {
+ assertValid(t, 'additional directories', {nanocoder: {additionalDirectories: ['../lib', {path: '../docs', mode: 'read-only'}]}});
+ assertInvalid(t, 'unknown directory mode', {nanocoder: {additionalDirectories: [{path: '../docs', mode: 'write'}]}});
+ assertInvalid(t, 'missing directory path', {nanocoder: {additionalDirectories: [{mode: 'read-only'}]}});
 });

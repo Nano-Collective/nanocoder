@@ -1,6 +1,7 @@
 import {readFile, stat} from 'node:fs/promises';
 import {extname, resolve} from 'node:path';
 import {BINARY_FILE_EXTENSIONS, MAX_FILE_TAG_SIZE_BYTES} from '@/constants.js';
+import {getProjectRoot} from '@/services/session-cwd';
 import {formatError} from '@/utils/error-formatter';
 import {estimateTokens} from '@/utils/token-calculator';
 
@@ -27,7 +28,7 @@ export async function loadFileContent(
 	lineRange?: {start: number; end?: number},
 ): Promise<FileContentResult> {
 	try {
-		const absPath = resolve(filePath);
+		const absPath = resolve(getProjectRoot(), filePath);
 
 		// Check if file exists and get stats
 		const fileStats = await stat(absPath);
@@ -123,6 +124,9 @@ export async function loadFileContent(
 
 		// Split into lines
 		const allLines = content.split('\n');
+		if (content.endsWith('\n')) {
+			allLines.pop();
+		}
 		const totalLines = allLines.length;
 
 		// Extract line range if specified
@@ -148,7 +152,11 @@ export async function loadFileContent(
 		}
 
 		// Format with path header (no line numbers)
-		const formattedContent = formatFileContent(selectedLines, filePath);
+		const formattedContent = formatFileContent(
+			selectedLines,
+			filePath,
+			actualLineRange,
+		);
 
 		// Calculate metadata
 		const size = content.length;
@@ -167,8 +175,8 @@ export async function loadFileContent(
 			},
 		};
 	} catch (error) {
-		// File doesn't exist or other error
-		const absPath = resolve(filePath);
+		// Preserve metadata when the explicitly mentioned file cannot be loaded.
+		const absPath = resolve(getProjectRoot(), filePath);
 		return {
 			success: false,
 			error: formatError(error),
@@ -187,8 +195,16 @@ export async function loadFileContent(
 /**
  * Format file content with path header (no line numbers for clean content-based editing)
  */
-function formatFileContent(lines: string[], filePath: string): string {
-	return `Path: ${filePath}\n\n${lines.join('\n')}`;
+function formatFileContent(
+	lines: string[],
+	filePath: string,
+	actualLineRange?: {start: number; end?: number},
+): string {
+	const rangeText = actualLineRange
+		? ` (lines ${actualLineRange.start}-${actualLineRange.end ?? actualLineRange.start})`
+		: '';
+
+	return `Path: ${filePath}${rangeText}\n\n${lines.join('\n')}`;
 }
 
 function formatBytes(bytes: number): string {

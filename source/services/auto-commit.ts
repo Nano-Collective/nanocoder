@@ -4,6 +4,7 @@ import {dirname, isAbsolute, relative, resolve} from 'node:path';
 import {getAppConfig} from '@/config/index';
 import {getToolFileArg} from '@/services/lifecycle-hooks';
 import {getSafeSessionCwd} from '@/services/session-cwd';
+import {stripThinkTags} from '@/tool-calling/index';
 import {COMMIT_SYSTEM_PROMPT} from '@/tools/git/commit-prompt';
 import {execGit, truncateDiff} from '@/tools/git/utils';
 import type {LLMClient, Message} from '@/types/core';
@@ -323,7 +324,7 @@ async function generateMessage(
 /** Strip the code fence a model sometimes wraps the message in despite the prompt. */
 export function cleanMessage(raw: string | undefined): string {
 	if (!raw) return '';
-	return raw
+	return stripThinkTags(raw)
 		.trim()
 		.replace(/^```[\w-]*\s*\n?/, '')
 		.replace(/\n?```$/, '')

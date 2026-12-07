@@ -1,11 +1,16 @@
 import {realpathSync} from 'node:fs';
 import path, {extname} from 'node:path';
 import {getProjectRoot, getSessionCwd} from '@/services/session-cwd';
+import {
+	assertWritablePath,
+	getWorkingRoots,
+} from '@/services/working-directories';
 import {formatError} from '@/utils/error-formatter';
 import {isDerivedContentPath} from '@/utils/fs/derived-content';
 import type {CachedFile} from '@/utils/fs/file-cache';
 import {isValidFilePath, resolveFilePath} from '@/utils/fs/path-validation';
 import {getRestrictedScope, isPathInScope} from '@/utils/restricted-scope';
+import {isNotebookPath} from './notebook';
 
 type ValidationResult = {valid: true} | {valid: false; error: string};
 
@@ -52,15 +57,17 @@ function realPathOfExisting(absPath: string): string {
 
 /**
  * Checks the path both as written and with symlinks followed, so a link inside
- * the scope cannot be used to write outside it.
+ * the scope cannot be used to write outside it. Scope entries are relative to
+ * the project root, so a path in an `--add-dir` directory is always outside.
  */
 function restrictedScopeError(
 	absPath: string,
 	original: string,
-	root: string,
 ): string | undefined {
 	const scope = getRestrictedScope();
 	if (!scope) return undefined;
+
+	const root = getProjectRoot();
 
 	const allowed =
 		isPathInScope(path.relative(root, absPath), scope) &&
@@ -80,7 +87,7 @@ function restrictedScopeError(
  */
 export function validatePath(path: string): ValidationResult {
 	const cwd = getSessionCwd();
-	const root = getProjectRoot();
+	const root = getWorkingRoots();
 	if (!isValidFilePath(path, root)) {
 		return {
 			valid: false,
@@ -91,6 +98,7 @@ export function validatePath(path: string): ValidationResult {
 	let resolved: string;
 	try {
 		resolved = resolveFilePath(path, cwd, root);
+		assertWritablePath(path);
 	} catch (error) {
 		const errorMessage = formatError(error);
 		return {
@@ -106,7 +114,7 @@ export function validatePath(path: string): ValidationResult {
 		};
 	}
 
-	const scopeError = restrictedScopeError(resolved, path, root);
+	const scopeError = restrictedScopeError(resolved, path);
 	if (scopeError) return {valid: false, error: scopeError};
 
 	return {valid: true};
@@ -120,6 +128,12 @@ export function validatePath(path: string): ValidationResult {
  * path that has never been read.
  */
 export function validateEditableFormat(path: string): ValidationResult {
+	if (isNotebookPath(path)) {
+		return {
+			valid: false,
+			error: `Cannot edit "${path}" as plain text. Use read_file and edit_notebook to make cell edits in an existing .ipynb notebook.`,
+		};
+	}
 	if (!isDerivedContentPath(path)) return {valid: true};
 
 	return {
@@ -164,7 +178,7 @@ export function validatePathPair(
 	isMove: boolean = false,
 ): ValidationResult {
 	const cwd = getSessionCwd();
-	const root = getProjectRoot();
+	const root = getWorkingRoots();
 	if (!isValidFilePath(source, root)) {
 		return {
 			valid: false,
@@ -183,6 +197,8 @@ export function validatePathPair(
 	try {
 		resolveFilePath(source, cwd, root);
 		resolvedDestination = resolveFilePath(destination, cwd, root);
+		assertWritablePath(destination);
+		if (isMove) assertWritablePath(source);
 	} catch (error) {
 		const errorMessage = formatError(error);
 		return {
@@ -208,9 +224,9 @@ export function validatePathPair(
 	}
 
 	const scopeError =
-		restrictedScopeError(resolvedDestination, destination, root) ??
+		restrictedScopeError(resolvedDestination, destination) ??
 		(isMove
-			? restrictedScopeError(resolveFilePath(source, cwd, root), source, root)
+			? restrictedScopeError(resolveFilePath(source, cwd, root), source)
 			: undefined);
 	if (scopeError) return {valid: false, error: scopeError};
 

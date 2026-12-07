@@ -5,7 +5,7 @@ import {
 	rmSync,
 	writeFileSync,
 } from 'node:fs';
-import {tmpdir} from 'node:os';
+import {homedir, tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
 import {render} from 'ink-testing-library';
@@ -559,6 +559,7 @@ for (const command of [
 // through. These are the variants from the issue, plus the spellings the old
 // regex happened to catch (`/*/*`, `/.*`, `/?`) which the parser still has to
 // refuse.
+const testHome = homedir().replace(/\\/g, '/');
 for (const command of [
 	'rm -rf /',
 	'rm -fr /',
@@ -581,6 +582,51 @@ for (const command of [
 	'rm -rf ~',
 	'rm -rf ~/',
 	'rm -rf ~/*',
+	// `~/..` is the directory that holds every user's home, not a project
+	// directory, and `..` can be stacked past it. The `$HOME` spellings and
+	// the real home path are the same directory written another way.
+	'rm -rf ~/..',
+	'rm -rf ~/../..',
+	// `~user` is another account's home. `..` past it is the same shared
+	// parent as `~/..`, and the bare form is that account's home.
+	'rm -rf ~root',
+	'rm -rf ~root/',
+	'rm -rf ~root/..',
+	'rm -rf ~root/project/..',
+	'rm -rf $HOME/..',
+	'rm -rf ${HOME}/..',
+	'rm -rf "$HOME/.."',
+	'rm -rf $HOME/../..',
+	// A relative target after a `cd` is resolved against that directory, so
+	// reaching the home parent, the home or the root through `cd` is caught
+	// too (#2323).
+	'cd ~ && rm -rf ..',
+	'cd ~; rm -rf ..',
+	'cd && rm -rf ..',
+	'cd $HOME && rm -rf ../*',
+	'cd "$HOME" && rm -fr ./..',
+	'cd ~/project && rm -rf ..',
+	'cd ~/project && rm -rf ../..',
+	'cd -P ~ && rm -rf ..',
+	'pushd ~ && rm -rf ..',
+	'cd ~ && cd project && rm -rf ../..',
+	`cd "${testHome}" && rm -rf ..`,
+	'cd /tmp && rm -rf ..',
+	'cd / && rm -rf *',
+	'cd /home && rm -rf *',
+	// The real home directory and its parent, not just the `~`/`$HOME`
+	// spellings, so this asserts the `os.homedir()` derivation itself.
+	`rm -rf "${testHome}"`,
+	`rm -rf "${testHome}/.."`,
+	'rm -rf /home/user/..',
+	'rm -rf /home/user/../..',
+	'rm -rf /Users/alice/..',
+	// The parents themselves hold every account, so naming them directly is
+	// just as destructive.
+	'rm -rf /home',
+	'rm -rf /home/*',
+	'rm -rf /Users',
+	'rm -rf /Users/*',
 	'rm -rf $HOME',
 	'rm -rf "$HOME"',
 	'rm -rf "${HOME}/"',
@@ -600,12 +646,18 @@ for (const command of [
 // The guard blocks the target, not every mention of `rm`: ordinary cleanups,
 // plain deletes, and recursive deletes below the home directory stay allowed.
 for (const command of [
+	'rm -rf /tmp',
 	'rm -rf /tmp/nanocoder-build',
 	'rm -rf /tmp/*',
 	'rm -rf ./dist',
 	'rm -rf node_modules',
+	'rm -rf ~/project',
 	'rm -rf ~/project/node_modules',
+	`rm -rf "${testHome}/project"`,
+	'rm -rf $HOME/project',
 	'rm -rf $HOME/project/.cache',
+	'rm -rf /home/user/project',
+	'rm -rf /Users/alice/project',
 	'rm -rf "/tmp/build dir"',
 	'rm -rf .',
 	'rm -rf ./',
@@ -614,6 +666,14 @@ for (const command of [
 	'rm -r /tmp/foo',
 	'rm --version',
 	'rm -rf src && ls /',
+	// A `cd` into a project and a relative cleanup there stays allowed, and a
+	// relative `cd` from an unknown directory does not make `..` destructive.
+	'cd ~/project && rm -rf node_modules dist',
+	'cd ~/project/build && rm -rf ../dist',
+	'cd /tmp && rm -rf *',
+	'cd / && rm -rf tmp/nanocoder-build',
+	'cd build && rm -rf ..',
+	'cd - && rm -rf ..',
 	// A bare newline ends the command: `rm -rf` runs with no operand and `/`
 	// is a separate (permission-denied) command, so this is not a delete of /.
 	'rm -rf\n/',
@@ -640,6 +700,10 @@ for (const command of [
 	"cd docs && grep -rn 'rm -rf ~' . | grep -v draft",
 	'grep "rm -rf /" build.log 2>&1',
 	'git commit -m "fix #12: never run rm -rf / on CI"',
+	// A `cd` and an `rm` that are only text are not a cd-then-delete either.
+	'git commit -m "block cd ~ && rm -rf .. (#2323)"',
+	"echo 'cd ~; rm -rf ..' >> notes.txt",
+	'cd ~/project && git commit -m "never cd ~ && rm -rf .."',
 ]) {
 	test(`execute_bash validator allows quoted rm ${JSON.stringify(command)}`, async t => {
 		const result = await executeBashTool.validator!({command});

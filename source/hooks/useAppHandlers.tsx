@@ -1,5 +1,6 @@
 import {randomBytes} from 'node:crypto';
 import React from 'react';
+import {pairUnansweredToolCalls} from '@/ai-sdk-client/converters/message-converter';
 import type {SettingsTabId} from '@/app/components/settings-constants';
 import {
 	createClearMessagesHandler,
@@ -16,6 +17,7 @@ import Status from '@/components/status';
 import UserMessage from '@/components/user-message';
 import {getAppConfig} from '@/config/index';
 import {loadPreferences} from '@/config/preferences';
+import {ARCHITECT_REVERT_NOTICE_PREFIX} from '@/constants';
 import {resolveAutoCompactSettings} from '@/conversation/compaction/auto-compact';
 import {getLastBuiltPrompt} from '@/conversation/prompt-builder';
 import {CustomCommandExecutor} from '@/custom-commands/executor';
@@ -30,8 +32,11 @@ import {
 } from '@/services/lifecycle-hooks';
 import {getProjectRoot} from '@/services/session-cwd';
 import {buildSessionHistoryComponents} from '@/session/session-history-renderer';
-import type {Session} from '@/session/session-manager';
-import {sessionManager} from '@/session/session-manager';
+import {
+	formatCorruptSessionMessage,
+	type Session,
+	sessionManager,
+} from '@/session/session-manager';
 import {createTokenizer} from '@/tokenization/index';
 import {
 	type GitStatusSummary,
@@ -48,6 +53,7 @@ import type {
 	LSPConnectionStatus,
 	MCPConnectionStatus,
 	Message,
+	MessageSubmissionOptions,
 } from '@/types';
 import type {CustomCommand} from '@/types/commands';
 import type {TuneConfig} from '@/types/config';
@@ -82,6 +88,8 @@ interface UseAppHandlersProps {
 
 	// Callbacks
 	onClearCounterIncrement?: () => void;
+	/** Cancel autosave for the live session before its file is deleted. */
+	cancelSessionAutosave?: () => Promise<void>;
 
 	// State setters
 	updateMessages: (newMessages: Message[]) => void;
@@ -128,6 +136,7 @@ interface UseAppHandlersProps {
 	addToChatQueue: (component: React.ReactNode) => void;
 	setChatComponents: (components: React.ReactNode[]) => void;
 	setLiveComponent: (component: React.ReactNode) => void;
+	setBtwPanel?: (component: React.ReactNode) => void;
 	setLiveComponentCapturesInput: (value: boolean) => void;
 	client: LLMClient | null;
 	getMessageTokens: (message: Message) => number;
@@ -147,9 +156,11 @@ interface UseAppHandlersProps {
 	) => Promise<boolean>;
 
 	// Chat handler
-	handleChatMessage: (message: string, displayValue?: string) => Promise<void>;
+	handleChatMessage: MessageSubmissionOptions['onHandleChatMessage'];
 	lastApiUsage?: ApiUsageSnapshot | null;
 	apiCallHistory?: ApiCallRecord[];
+	/** Record an out-of-band API call (e.g. /btw) so /usage and stats stay honest. */
+	onApiCallComplete?: (record: ApiCallRecord) => void;
 
 	// VS Code active editor dismissal (dropped on /clear)
 	dismissActiveEditor?: () => void;
@@ -166,9 +177,11 @@ export interface AppHandlers {
 	) => Promise<void>;
 	handleCheckpointCancel: () => void;
 	enterSessionSelectorMode: (showAll?: boolean) => void;
-	applySession: (session: Session) => void;
+	applySession: (session: Session, action?: 'resume' | 'fork') => void;
 	handleSessionSelect: (sessionId: string) => Promise<void>;
 	handleSessionCancel: () => void;
+	deleteSession: (sessionId: string) => Promise<void>;
+	setSessionPinned: (sessionId: string, pinned: boolean) => Promise<void>;
 	enterCheckpointLoadMode: (
 		checkpoints: CheckpointListItem[],
 		currentMessageCount: number,
@@ -197,6 +210,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 		abortController,
 		addToChatQueue,
 		apiCallHistory,
+		cancelSessionAutosave,
 		architectReviewState,
 		client,
 		currentModel,
@@ -224,6 +238,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 		lspServersStatus,
 		mcpServersStatus,
 		messages,
+		onApiCallComplete,
 		onClearCounterIncrement,
 		preferencesLoaded,
 		setActiveMode,
@@ -236,6 +251,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 		setIsConversationComplete,
 		setIsToolExecuting,
 		setLiveComponent,
+		setBtwPanel,
 		setLiveComponentCapturesInput,
 		setLiveTaskList,
 		setPendingPlanProceed,
@@ -312,40 +328,17 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 		}
 	}, [abortController, setIsCancelling, logger]);
 
-	// Toggle development mode handler
-	const handleToggleDevelopmentMode = React.useCallback(() => {
-		// Don't allow toggling out of headless via Shift+Tab: it's a
-		// non-interactive mode entered by the daemon, not the user.
-		if (developmentMode === 'headless') return;
+	// Switch to the provider/model a mode should run on, once that mode is
+	// already set. Shared by every exit into a mode: Shift+Tab cycling and
+	// approving a plan (which lands on normal), so a mode's configured model
+	// follows the user there. A mode without its own entry restores the user's
+	// configured default. Never rejects — a failed switch is logged and the
+	// caller carries on with the current model.
+	const applyModeProvider = React.useCallback(
+		async (nextMode: DevelopmentMode) => {
+			const config = getAppConfig();
+			const modeConfig = config.modeProviders?.[nextMode];
 
-		const modes: Array<
-			'normal' | 'auto-accept' | 'yolo' | 'plan' | 'architect'
-		> = ['normal', 'auto-accept', 'yolo', 'plan', 'architect'];
-		const currentIndex = modes.indexOf(
-			developmentMode as
-				| 'normal'
-				| 'auto-accept'
-				| 'yolo'
-				| 'plan'
-				| 'architect',
-		);
-		const nextIndex = (currentIndex + 1) % modes.length;
-		const nextMode = modes[nextIndex];
-
-		logger.info('Development mode toggled', {
-			previousMode: developmentMode,
-			nextMode,
-			modeIndex: nextIndex,
-			totalModes: modes.length,
-		});
-
-		setDevelopmentMode(nextMode);
-
-		// Handle mode-specific provider switching
-		const config = getAppConfig();
-		const modeConfig = config.modeProviders?.[nextMode];
-
-		void (async () => {
 			let targetProvider: string | undefined;
 			let targetModel: string | undefined;
 
@@ -393,20 +386,47 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 
 				await handleModelSelect(targetProvider, targetModel, true);
 			}
-		})().catch(error => {
+		},
+		[handleModelSelect, currentModel, addToChatQueue, currentProvider],
+	);
+
+	// Toggle development mode handler
+	const handleToggleDevelopmentMode = React.useCallback(() => {
+		// Don't allow toggling out of headless via Shift+Tab: it's a
+		// non-interactive mode entered by the daemon, not the user.
+		if (developmentMode === 'headless') return;
+
+		const modes: Array<
+			'normal' | 'auto-accept' | 'yolo' | 'plan' | 'architect'
+		> = ['normal', 'auto-accept', 'yolo', 'plan', 'architect'];
+		const currentIndex = modes.indexOf(
+			developmentMode as
+				| 'normal'
+				| 'auto-accept'
+				| 'yolo'
+				| 'plan'
+				| 'architect',
+		);
+		const nextIndex = (currentIndex + 1) % modes.length;
+		const nextMode = modes[nextIndex];
+
+		logger.info('Development mode toggled', {
+			previousMode: developmentMode,
+			nextMode,
+			modeIndex: nextIndex,
+			totalModes: modes.length,
+		});
+
+		setDevelopmentMode(nextMode);
+
+		// Handle mode-specific provider switching. Shift+Tab is a quick flip:
+		// the switch runs in the background and any failure only logs.
+		applyModeProvider(nextMode).catch(error => {
 			logger.error('Failed to switch model on mode toggle', {
 				error: error instanceof Error ? error.message : String(error),
 			});
 		});
-	}, [
-		developmentMode,
-		setDevelopmentMode,
-		handleModelSelect,
-		logger,
-		currentModel,
-		addToChatQueue,
-		currentProvider,
-	]);
+	}, [developmentMode, setDevelopmentMode, applyModeProvider, logger]);
 
 	// Show status handler
 	const handleShowStatus = React.useCallback(async () => {
@@ -630,8 +650,11 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 	// the labels here without the client made replies from the old model get
 	// labelled, saved and priced as the resumed one.
 	const applySession = React.useCallback(
-		(session: Session) => {
-			updateMessages(session.messages);
+		(session: Session, action: 'resume' | 'fork' = 'resume') => {
+			// Sessions quit during tool confirmation can end with unanswered
+			// tool_calls; pair them before the next request hits the provider.
+			const messages = pairUnansweredToolCalls(session.messages);
+			updateMessages(messages);
 			// The resumed history has not seen this process's reads.
 			bumpReadContentGeneration();
 			setCurrentSessionId(session.id);
@@ -641,17 +664,27 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			});
 			// Replay the persisted conversation into scrollback so the user can see
 			// what they resumed (prompts, assistant replies, tool activity) instead
-			// of an empty screen with only a success line.
-			for (const component of buildSessionHistoryComponents(
-				session.messages,
-				session.model,
-			)) {
-				addToChatQueue(component);
+			// of an empty screen with only a success line. A fork continues the
+			// conversation already on screen, so replaying it would just duplicate
+			// the whole transcript above the new success line.
+			if (action === 'resume') {
+				for (const component of buildSessionHistoryComponents(
+					messages,
+					session.model,
+				)) {
+					addToChatQueue(component);
+				}
 			}
 			addToChatQueue(
 				<SuccessMessage
-					key={generateKey('resume-success')}
-					message={`Resumed session: ${session.title}`}
+					key={generateKey(
+						action === 'fork' ? 'fork-success' : 'resume-success',
+					)}
+					message={
+						action === 'fork'
+							? `Forked session: ${session.title}. The original stays available in /resume.`
+							: `Resumed session: ${session.title}`
+					}
 					hideBox={true}
 				/>,
 			);
@@ -674,14 +707,10 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 	// the provider is no longer configured, handleModelSelect reports it and the
 	// current client and labels stay.
 	const resumeSession = React.useCallback(
-		async (session: Session) => {
-			applySession(session);
-			await handleModelSelect(
-				session.provider,
-				session.model,
-				true,
-				session.messages,
-			);
+		async (session: Session, action: 'resume' | 'fork' = 'resume') => {
+			const messages = pairUnansweredToolCalls(session.messages);
+			applySession({...session, messages}, action);
+			await handleModelSelect(session.provider, session.model, true, messages);
 		},
 		[applySession, handleModelSelect],
 	);
@@ -689,14 +718,24 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 	const handleSessionSelect = React.useCallback(
 		async (sessionId: string) => {
 			try {
-				const session = await sessionManager.loadSession(sessionId);
+				// Check readability first: loadSession would read the same file
+				// again before returning null for a missing or corrupt session.
+				const read = await sessionManager.readSessionResult(sessionId);
+				const session = read.ok
+					? await sessionManager.loadSession(sessionId)
+					: null;
 				if (session) {
 					await resumeSession(session);
 				} else {
+					const message =
+						!read.ok &&
+						(read.reason === 'corrupt' || read.reason === 'unreadable')
+							? formatCorruptSessionMessage(read.filePath)
+							: 'Session not found';
 					addToChatQueue(
 						<ErrorMessage
 							key={generateKey('resume-error')}
-							message="Session not found"
+							message={message}
 							hideBox={true}
 						/>,
 					);
@@ -720,6 +759,45 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 		setActiveMode(null);
 	}, [setActiveMode]);
 
+	// CLI counterpart of ACP's session/delete. Stopping the jobs matters even
+	// for an inactive session: a deleted session must not leave background
+	// work running under an id that no longer exists. For the live session,
+	// clearMessages stops its jobs; we only cancel/wait for autosave first, so
+	// a debounced or in-flight save cannot recreate the file after it is
+	// unlinked (and the cleared transcript cannot be saved under a new id).
+	const deleteSession = React.useCallback(
+		async (sessionId: string) => {
+			await sessionManager.initialize();
+			const isLive = sessionId === currentSessionId;
+			if (isLive) {
+				await cancelSessionAutosave?.();
+			} else {
+				await bashExecutor.stopSessionJobs(sessionId);
+			}
+			await sessionManager.deleteSession(sessionId);
+			if (isLive) {
+				await clearMessages();
+				onClearCounterIncrement?.();
+				setActiveMode(null);
+			}
+		},
+		[
+			currentSessionId,
+			cancelSessionAutosave,
+			clearMessages,
+			onClearCounterIncrement,
+			setActiveMode,
+		],
+	);
+
+	const setSessionPinned = React.useCallback(
+		async (sessionId: string, pinned: boolean) => {
+			await sessionManager.initialize();
+			await sessionManager.setPinned(sessionId, pinned);
+		},
+		[],
+	);
+
 	// Plan review action bar handlers
 	const handlePlanProceed = React.useCallback(async () => {
 		// Approving must always be able to proceed. A missing session id or an
@@ -729,16 +807,34 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 		const approvedPlanMessage = currentSessionId
 			? await createApprovedPlanMessage(currentSessionId)
 			: await createApprovedPlanMessage('');
-		// The effect in InteractiveApp waits for this mode change before it
-		// submits the persisted plan, preventing a stale plan-mode turn.
+		// Dismiss the bar and arm the dispatch together, before the model
+		// switch below: the armed plan keeps the queue drain blocked while the
+		// switch runs, and the effect in InteractiveApp still waits for the
+		// mode change before submitting, so the persisted plan cannot start
+		// early. The switch itself is the same rule as Shift+Tab — plan mode
+		// commonly runs a cheap planning model while normal mode runs a
+		// stronger one — but awaited rather than fire-and-forget, because the
+		// mode flip below is what releases the implement turn: firing it in
+		// the background would start the turn on the plan-mode client. A
+		// failed switch is logged and the plan proceeds with the current
+		// model; approval must never be a dead end.
 		setPlanReviewState(null);
-		setDevelopmentMode('normal');
 		setPendingPlanProceed(approvedPlanMessage);
+		try {
+			await applyModeProvider('normal');
+		} catch (error) {
+			logger.error('Failed to switch model when proceeding from plan mode', {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+		setDevelopmentMode('normal');
 	}, [
 		currentSessionId,
 		setPlanReviewState,
 		setDevelopmentMode,
 		setPendingPlanProceed,
+		applyModeProvider,
+		logger,
 	]);
 
 	const handlePlanAskMore = React.useCallback(async () => {
@@ -818,7 +914,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 				...messages,
 				{
 					role: 'user',
-					content: `[The changes from your previous turn were reverted and are no longer on disk.${fileList} Re-read any file before editing it - your earlier edits are gone.]`,
+					content: `${ARCHITECT_REVERT_NOTICE_PREFIX}${fileList} Re-read any file before editing it - your earlier edits are gone.]`,
 				},
 			]);
 		},
@@ -1048,12 +1144,15 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 					onEnterCheckpointLoadMode: enterCheckpointLoadMode,
 					onEnterSessionSelectorMode: enterSessionSelectorMode,
 					onResumeSession: resumeSession,
+					onDeleteSession: deleteSession,
+					onSetSessionPinned: setSessionPinned,
 					onShowStatus: handleShowStatus,
 					onHandleChatMessage: handleChatMessage,
 					onSwitchModel: handleModelSelect,
 					onSwitchMode: setDevelopmentMode,
 					onAddToChatQueue: addToChatQueue,
 					setLiveComponent: setLiveComponent,
+					setBtwPanel: setBtwPanel,
 					setLiveComponentCapturesInput: setLiveComponentCapturesInput,
 					setIsToolExecuting: setIsToolExecuting,
 					onCommandComplete: () => setIsConversationComplete(true),
@@ -1071,6 +1170,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 					developmentMode: developmentMode,
 					lastApiUsage: lastApiUsage,
 					apiCallHistory: apiCallHistory,
+					onApiCallComplete: onApiCallComplete,
 					sessionId: ensureCurrentSessionId(),
 				},
 				// Injected hook context must not reach the transcript — fall back to
@@ -1093,6 +1193,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			handleChatMessage,
 			addToChatQueue,
 			setLiveComponent,
+			setBtwPanel,
 			setIsToolExecuting,
 			updateMessages,
 			appendMessages,
@@ -1107,11 +1208,14 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			developmentMode,
 			lastApiUsage,
 			apiCallHistory,
+			onApiCallComplete,
 			ensureCurrentSessionId,
 			clearMessages,
 			enterCheckpointLoadMode,
 			handleShowStatus,
 			resumeSession,
+			deleteSession,
+			setSessionPinned,
 			enterSessionSelectorMode,
 			onClearCounterIncrement,
 			setLiveComponentCapturesInput,
@@ -1137,6 +1241,8 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			applySession,
 			handleSessionSelect,
 			handleSessionCancel,
+			deleteSession,
+			setSessionPinned,
 			handleMessageSubmit,
 			handlePlanProceed,
 			handlePlanAskMore,
@@ -1157,6 +1263,8 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			applySession,
 			handleSessionSelect,
 			handleSessionCancel,
+			deleteSession,
+			setSessionPinned,
 			handleMessageSubmit,
 			handlePlanProceed,
 			handlePlanAskMore,

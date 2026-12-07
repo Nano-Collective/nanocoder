@@ -30,7 +30,7 @@ test('reads telemetry and the report, with stdin already closed', async t => {
 		t,
 		`process.stdin.resume();
 		process.stdin.on('end', () => {
-			process.stderr.write('{"type":"turn"}\\n{"type":"tool","tool":"read_file"}\\nplain log line\\n');
+			process.stderr.write('{"type":"model","step":1}\\n{"type":"tool","name":"read_file"}\\nplain log line\\n');
 			process.stdout.write(JSON.stringify({kind: 'success', usage: {totalTokens: 42}}, null, 2));
 		});
 		if (process.stdin.readableEnded) process.exit(2);`,
@@ -68,7 +68,7 @@ test('aborting kills the worker and the processes it started', async t => {
 		process.on('SIGTERM', () => {});
 		const child = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'], {stdio: 'ignore'});
 		require('node:fs').writeFileSync('grandchild.pid', String(child.pid));
-		process.stderr.write('{"type":"turn"}\\n');
+		process.stderr.write('{"type":"model","step":1}\\n');
 		setInterval(() => {}, 1000);`,
 	);
 	const abort = new AbortController();

@@ -160,6 +160,26 @@ test.serial('selectCurrent attaches the highlighted file and closes the list', a
 	t.false(s.mentions.isActive);
 });
 
+test.serial(
+	'selectCurrent replaces the mention under the caret, not an earlier placeholder sharing its prefix',
+	async t => {
+		inTempDir(t, ['zzapp.tsx', 'zzapi.ts']);
+		const s = setup('compare [@zzapp.tsx] with @zzap');
+		t.teardown(s.unmount);
+		await until(() => s.mentions.completions.length === 2);
+		const apiIndex = s.mentions.completions.findIndex(
+			c => c.path === 'zzapi.ts',
+		);
+		while (s.mentions.selectedIndex !== apiIndex) {
+			s.mentions.moveSelection('down');
+			await wait();
+		}
+
+		t.true(await s.mentions.selectCurrent());
+		t.is(s.replaced.at(-1)!.displayValue, 'compare [@zzapp.tsx] with [@zzapi.ts]');
+	},
+);
+
 test.serial('selectCurrent does nothing while the list is closed', async t => {
 	const s = setup('plain text');
 	t.teardown(s.unmount);
@@ -206,4 +226,16 @@ test.serial('files handed over by the explorer are attached and the handoff clea
 	t.regex(s.replaced[0]!.displayValue, /\[@zzexplored\.txt\]/);
 	t.is(s.remounts, 1);
 	await until(() => s.ui.pendingFileMentions.length === 0);
+});
+
+test.serial('an explorer file whose name prefixes an earlier one leaves that placeholder intact', async t => {
+	inTempDir(t, ['zzapp.tsx', 'zzapp.ts']);
+	const s = setup('');
+	t.teardown(s.unmount);
+	await wait(50);
+
+	s.ui.setPendingFileMentions(['zzapp.tsx', 'zzapp.ts']);
+	await until(() => s.replaced.length > 0);
+	t.is(s.replaced[0]!.displayValue, '[@zzapp.tsx] [@zzapp.ts]');
+	t.is(Object.keys(s.replaced[0]!.placeholderContent).length, 2);
 });

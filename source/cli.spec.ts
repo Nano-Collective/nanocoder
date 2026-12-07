@@ -420,14 +420,13 @@ test('alt-screen: flag and preference both true is not double-negated', t => {
 });
 
 // --continue / -c and --resume / -r flag parsing tests. Mirrors the logic in
-// cli.tsx: mutual exclusion, optional id/index after --resume, and rejection
-// when combined with the `run` command.
+// cli.tsx: mutual exclusion and optional id/index after --resume.
 function resolveResumeFlags(args: string[]): {
 	continueRequested: boolean;
 	resumeRequested: boolean;
 	resumeArg: string | undefined;
 	mutuallyExclusiveError: boolean;
-	nonInteractiveError: boolean;
+	missingRunResumeId: boolean;
 } {
 	const nonInteractiveMode = args.findIndex(arg => arg === 'run') !== -1;
 
@@ -448,17 +447,14 @@ function resolveResumeFlags(args: string[]): {
 		}
 	}
 
-	const nonInteractiveError =
-		(continueRequested || resumeRequested) &&
-		nonInteractiveMode &&
-		!mutuallyExclusiveError;
+	const missingRunResumeId = resumeRequested && nonInteractiveMode && !resumeArg;
 
 	return {
 		continueRequested,
 		resumeRequested,
 		resumeArg,
 		mutuallyExclusiveError,
-		nonInteractiveError,
+		missingRunResumeId,
 	};
 }
 
@@ -535,19 +531,19 @@ test('resume flags: neither flag alone is not a mutual-exclusion error', t => {
 	t.false(resolveResumeFlags([]).mutuallyExclusiveError);
 });
 
-test('resume flags: --continue combined with `run` is an error', t => {
-	const {nonInteractiveError} = resolveResumeFlags(['--continue', 'run', 'hi']);
-	t.true(nonInteractiveError);
+test('resume flags: --continue works with `run`', t => {
+	const {missingRunResumeId} = resolveResumeFlags(['--continue', 'run', 'hi']);
+	t.false(missingRunResumeId);
 });
 
-test('resume flags: --resume combined with `run` is an error', t => {
-	const {nonInteractiveError} = resolveResumeFlags(['--resume', 'run', 'hi']);
-	t.true(nonInteractiveError);
+test('resume flags: bare --resume requires an id with `run`', t => {
+	const {missingRunResumeId} = resolveResumeFlags(['--resume', 'run', 'hi']);
+	t.true(missingRunResumeId);
 });
 
-test('resume flags: --continue without `run` is not a non-interactive error', t => {
-	const {nonInteractiveError} = resolveResumeFlags(['--continue']);
-	t.false(nonInteractiveError);
+test('resume flags: --resume with an id works with `run`', t => {
+	const {missingRunResumeId} = resolveResumeFlags(['--resume', 'last', 'run', 'hi']);
+	t.false(missingRunResumeId);
 });
 
 test('--prompt-file and its value do not leak into the prompt', t => {

@@ -561,6 +561,36 @@ test.serial(
 	},
 );
 
+test.serial(
+	"find_files applies the project root's ignore files after a cd into a subdir",
+	async t => {
+		const root = mkdtempSync(join(tmpdir(), 'nc-proj-'));
+		try {
+			mkdirSync(join(root, 'pkg', 'generated'), {recursive: true});
+			mkdirSync(join(root, 'pkg', 'fixtures'), {recursive: true});
+			writeFileSync(join(root, '.gitignore'), 'generated/\n/pkg/anchored.ts\n');
+			writeFileSync(join(root, '.nanocoderignore'), 'fixtures/\n');
+			writeFileSync(join(root, 'pkg', 'index.ts'), '');
+			writeFileSync(join(root, 'pkg', 'anchored.ts'), '');
+			writeFileSync(join(root, 'pkg', 'generated', 'big.ts'), '');
+			writeFileSync(join(root, 'pkg', 'fixtures', 'huge.ts'), '');
+			setProjectRoot(root);
+			setSessionCwd(join(root, 'pkg')); // like a bash `cd pkg`
+			const result = await findFilesTool.tool.execute!(
+				{pattern: '*.ts', maxResults: 50},
+				{toolCallId: 'test', messages: []},
+			);
+			t.true(result.includes('index.ts'));
+			t.false(result.includes('big.ts'), 'root .gitignore applies');
+			t.false(result.includes('anchored.ts'), 'anchored root rule applies');
+			t.false(result.includes('huge.ts'), 'root .nanocoderignore applies');
+		} finally {
+			resetSessionCwd();
+			rmSync(root, {recursive: true, force: true});
+		}
+	},
+);
+
 test('find_files tool has handler function', t => {
 	t.is(typeof findFilesTool.tool.execute, 'function');
 });
@@ -956,3 +986,36 @@ test.serial(
 		}
 	},
 );
+
+test.serial('find_files handles negative and fractional maxResults safely', async t => {
+	const testDir = mkdtempSync(join(tmpdir(), 'nanocoder-find-files-limit-'));
+	try {
+		mkdirSync(join(testDir, 'src'), {recursive: true});
+		writeFileSync(join(testDir, 'src', 'a.ts'), 'export const a = 1;\n');
+		writeFileSync(join(testDir, 'src', 'b.ts'), 'export const b = 2;\n');
+		writeFileSync(join(testDir, 'src', 'c.ts'), 'export const c = 3;\n');
+
+		const originalCwd = process.cwd();
+		process.chdir(testDir);
+		try {
+			// biome-ignore lint/suspicious/noExplicitAny: Test calling tool execute directly
+			const execute = (findFilesTool.tool as any).execute;
+			const negResult = await execute(
+				{pattern: 'src/**/*.ts', maxResults: -1},
+				{toolCallId: 'test', messages: []},
+			);
+			t.true(negResult.includes('Found 3 matches'));
+
+			const fracResult = await execute(
+				{pattern: 'src/**/*.ts', maxResults: 2.5},
+				{toolCallId: 'test', messages: []},
+			);
+			t.true(fracResult.includes('(showing first 2)'));
+			t.false(fracResult.includes('2.5'));
+		} finally {
+			process.chdir(originalCwd);
+		}
+	} finally {
+		rmSync(testDir, {recursive: true, force: true});
+	}
+});
