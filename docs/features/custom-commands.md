@@ -142,6 +142,9 @@ Built-in variables are always available:
 - `{{cwd}}` - Current working directory
 - `{{command}}` - The command name
 - `{{args}}` - All arguments as a single string, exactly as typed (quotes and apostrophes preserved). Named positional parameters still receive shell-style parsed tokens
+- `{{date}}` - Local date in `YYYY-MM-DD` format
+- `{{branch}}` - Current git branch of the session directory (empty string when not in a git repo or on a detached HEAD)
+- `{{project}}` - Basename of the session directory
 
 ### Optional arguments
 

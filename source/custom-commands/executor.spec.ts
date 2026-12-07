@@ -241,3 +241,54 @@ test('args variable keeps the raw text: apostrophes, quotes and $ patterns', t =
 	const result = executor.execute(command, ['ignored'], raw);
 	t.true(result.includes(`All args: ${raw} END`));
 });
+
+
+test('built-in date, branch, and project variables expand and respect parameter overrides', async t => {
+	const {execFileSync} = await import('node:child_process');
+	const {mkdtempSync, realpathSync, rmSync} = await import('node:fs');
+	const {tmpdir} = await import('node:os');
+	const path = await import('node:path');
+	const {createSessionContext, runInSessionContext} = await import(
+		'@/services/session-context'
+	);
+
+	const repoDir = realpathSync(mkdtempSync(path.join(tmpdir(), 'nanocoder-cmd-vars-')));
+	const nonRepoDir = realpathSync(
+		mkdtempSync(path.join(tmpdir(), 'nanocoder-cmd-norepo-')),
+	);
+	try {
+		execFileSync('git', ['init', '-b', 'feat/demo'], {cwd: repoDir});
+
+		const cmd = createTestCommand({
+			content:
+				'date={{date}} branch={{branch}} project={{project}}{{#branch}} on:{{branch}}{{/branch}}',
+		});
+		const out = runInSessionContext(createSessionContext(repoDir), () =>
+			executor.execute(cmd, []),
+		);
+		t.regex(out, /date=\d{4}-\d{2}-\d{2}/);
+		t.true(out.includes('branch=feat/demo'));
+		t.true(out.includes(`project=${path.basename(repoDir)}`));
+		t.true(out.includes('on:feat/demo'));
+
+		const nonRepoOut = runInSessionContext(
+			createSessionContext(nonRepoDir),
+			() => executor.execute(cmd, []),
+		);
+		t.true(nonRepoOut.includes('branch= project='));
+		t.false(nonRepoOut.includes('on:'));
+
+		const overrideCmd = createTestCommand({
+			metadata: {parameters: ['branch=main', 'date=2025-01-01']},
+			content: 'branch={{branch}} date={{date}}',
+		});
+		const overrideOut = runInSessionContext(
+			createSessionContext(repoDir),
+			() => executor.execute(overrideCmd, ['custom-branch']),
+		);
+		t.true(overrideOut.includes('branch=custom-branch date=2025-01-01'));
+	} finally {
+		rmSync(repoDir, {recursive: true, force: true});
+		rmSync(nonRepoDir, {recursive: true, force: true});
+	}
+});

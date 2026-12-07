@@ -1,10 +1,20 @@
+import path from 'node:path';
 import {parseCustomCommandArgs} from '@/custom-commands/args';
 import {
 	parseCommandParameterSpec,
 	substituteTemplateVariables,
 } from '@/custom-commands/parser';
+import {getSafeSessionCwd} from '@/services/session-cwd';
+import {getCurrentBranchSync} from '@/tools/git/utils';
 import type {CustomCommand} from '@/types/index';
 import {expandSections} from '@/utils/template-sections';
+
+function localDateYmd(now = new Date()): string {
+	const year = now.getFullYear();
+	const month = String(now.getMonth() + 1).padStart(2, '0');
+	const day = String(now.getDate()).padStart(2, '0');
+	return `${year}-${month}-${day}`;
+}
 
 /**
  * Render declared parameters in conventional usage notation: `<name>` for
@@ -45,12 +55,22 @@ export class CustomCommandExecutor {
 			});
 		}
 
-		// Also provide all args as a single variable
-		variables['args'] = rawArgs ?? args.join(' ');
-
-		// Add some default context variables
-		variables['cwd'] = process.cwd();
-		variables['command'] = command.fullName;
+		// Built-in context variables (user-declared parameters keep priority)
+		const cwd = getSafeSessionCwd();
+		const branchInfo = getCurrentBranchSync(cwd);
+		const builtins: Record<string, string> = {
+			args: rawArgs ?? args.join(' '),
+			cwd,
+			command: command.fullName,
+			date: localDateYmd(),
+			branch: branchInfo && !branchInfo.detached ? branchInfo.branch : '',
+			project: path.basename(cwd),
+		};
+		for (const [key, value] of Object.entries(builtins)) {
+			if (!(key in variables)) {
+				variables[key] = value;
+			}
+		}
 
 		// Expand optional sections first so the body can drop clauses tied to an
 		// omitted argument, then substitute the remaining {{ name }} variables.
