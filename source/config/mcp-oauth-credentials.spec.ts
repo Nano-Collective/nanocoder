@@ -3,6 +3,7 @@ import test from 'ava';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import {pathToFileURL} from 'node:url';
 import {
 	loadMCPOAuthCredential,
 	mcpOAuthCredentialKey,
@@ -204,65 +205,70 @@ test.serial('other servers are untouched by a removal', async t => {
 	);
 });
 
-const CHILD_COUNT = 12;
+const WRITER_COUNT = 2;
+const ENTRIES_PER_WRITER = 40;
 
 /**
- * Child script: signals readiness once its module graph is loaded, sleeps on
- * a barrier file, then saves one credential. The sleeping poll (not a tight
- * spin) keeps the children from saturating the CPU while their siblings are
- * still booting.
+ * Child script: imports the built module before signalling readiness, waits on
+ * a shared barrier, then saves a distinct batch of credentials concurrently.
  */
 const CHILD_SCRIPT = `
 import {existsSync, writeFileSync} from 'node:fs';
-import {saveMCPOAuthCredential} from '@/config/mcp-oauth-credentials.js';
-const [ready, barrier, url, token] = process.argv.slice(2);
+const [moduleUrl, readyPath, barrierPath, prefix, countText] = process.argv.slice(2);
+const {saveMCPOAuthCredential} = await import(moduleUrl);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-writeFileSync(ready, 'ready');
+writeFileSync(readyPath, 'ready');
 const deadline = Date.now() + 30_000;
-while (!existsSync(barrier)) {
+while (!existsSync(barrierPath)) {
 	if (Date.now() > deadline) process.exit(1);
 	await sleep(2);
 }
-await saveMCPOAuthCredential(url, {
-	tokens: {access_token: token, token_type: 'Bearer'},
-});
+await Promise.all(Array.from({length: Number(countText)}, (_, i) =>
+	saveMCPOAuthCredential('https://' + prefix + '-' + i + '.example.com/mcp', {
+		tokens: {access_token: prefix + '-token-' + i, token_type: 'Bearer'},
+	}),
+));
 `;
 
 test.serial(
-	'concurrent processes each keep their saved entry',
+	'two independent processes preserve every credential entry',
 	async t => {
 		t.timeout(120_000);
 		const repoRoot = process.cwd();
-		const fixtureDir = path.join(repoRoot, '.test-temp');
-		fs.mkdirSync(fixtureDir, {recursive: true});
-		const fixturePath = path.join(fixtureDir, 'mcp-oauth-child.mts');
-		fs.writeFileSync(fixturePath, CHILD_SCRIPT);
-		const barrierPath = path.join(fixtureDir, 'mcp-oauth-barrier');
-		try {
-			fs.rmSync(barrierPath, {force: true});
-			for (let i = 0; i < CHILD_COUNT; i++) {
-				fs.rmSync(path.join(fixtureDir, `mcp-oauth-ready-${i}`), {
-					force: true,
-				});
-			}
+		const builtModulePath = path.join(
+			repoRoot,
+			'dist',
+			'config',
+			'mcp-oauth-credentials.js',
+		);
+		if (!fs.existsSync(builtModulePath)) {
+			t.fail('Built module is missing; run `pnpm run build` before this spec');
+			return;
+		}
 
-			const children = Array.from({length: CHILD_COUNT}, (_, i) => {
+		const fixtureDir = fs.mkdtempSync(
+			path.join(os.tmpdir(), 'nanocoder-mcp-oauth-process-'),
+		);
+		const fixturePath = path.join(fixtureDir, 'child.mjs');
+		const barrierPath = path.join(fixtureDir, 'go');
+		fs.writeFileSync(fixturePath, CHILD_SCRIPT);
+		try {
+			const children = Array.from({length: WRITER_COUNT}, (_, writer) => {
+				const readyPath = path.join(fixtureDir, `writer-${writer}.ready`);
+				const prefix = `writer-${writer}`;
 				const child = spawn(
 					process.execPath,
 					[
-						'--import',
-						'tsx',
 						fixturePath,
-						path.join(fixtureDir, `mcp-oauth-ready-${i}`),
+						pathToFileURL(builtModulePath).href,
+						readyPath,
 						barrierPath,
-						`https://child-${i}.example.com/mcp`,
-						`token-${i}`,
+						prefix,
+						String(ENTRIES_PER_WRITER),
 					],
 					{
 						cwd: repoRoot,
 						env: {...process.env, NANOCODER_CONFIG_DIR: testConfigDir},
-						// Keep stderr so a failed child explains itself; stdout
-						// would only be noise.
 						stdio: ['ignore', 'ignore', 'pipe'],
 					},
 				);
@@ -270,87 +276,64 @@ test.serial(
 				child.stderr?.on('data', chunk => {
 					stderr += String(chunk);
 				});
-				t.teardown(() => {
-					child.kill();
+				let exitCode: number | null | undefined;
+				const exited = new Promise<number | null>(resolveExit => {
+					const finish = (code: number | null) => {
+						exitCode = code;
+						resolveExit(code);
+					};
+					child.on('error', () => finish(null));
+					child.on('exit', finish);
 				});
-				return {child, stderrOf: () => stderr};
+				t.teardown(() => child.kill());
+				return {child, readyPath, exited, exitCode: () => exitCode, stderr: () => stderr};
 			});
 
-			// Wait until every child has loaded its module graph, so the
-			// barrier below actually synchronizes the saves instead of
-			// releasing children that have not booted yet.
 			const readyDeadline = Date.now() + 30_000;
-			while (true) {
-				const allReady = Array.from(
-					{length: CHILD_COUNT},
-					(_, i) =>
-						fs.existsSync(
-							path.join(fixtureDir, `mcp-oauth-ready-${i}`),
-						),
-				).every(Boolean);
-				if (allReady) break;
+			while (!children.every(({readyPath}) => fs.existsSync(readyPath))) {
+				const failed = children.find(
+					({readyPath, exitCode}) =>
+						exitCode() !== undefined && !fs.existsSync(readyPath),
+				);
+				if (failed) {
+					t.fail(`child failed before ready: ${failed.stderr()}`);
+					return;
+				}
 				if (Date.now() > readyDeadline) {
 					t.fail('children did not report readiness in time');
 					return;
 				}
-				await new Promise(resolve => setTimeout(resolve, 10));
+				await new Promise(resolveWait => setTimeout(resolveWait, 10));
 			}
 
-			// Release every child at once, mirroring the synchronized burst
-			// from the issue report.
 			fs.writeFileSync(barrierPath, 'go');
+			const exits = await Promise.all(children.map(({exited}) => exited));
+			for (const [index, code] of exits.entries()) {
+				t.is(code, 0, `writer ${index} failed: ${children[index]?.stderr()}`);
+			}
+			if (exits.some(code => code !== 0)) return;
 
-			const exits = await Promise.all(
-				children.map(
-					({child, stderrOf}) =>
-						new Promise<number | null>((resolve, reject) => {
-							child.on('error', reject);
-							child.on('exit', code => {
-								if (code === 0) {
-									resolve(code);
-								} else {
-									reject(
-										new Error(
-											`child exited with code ${code}: ${stderrOf()}`,
-										),
-									);
-								}
-							});
-						}),
-				),
-			);
-			t.deepEqual(exits, Array(CHILD_COUNT).fill(0));
-
+			type StoredCredential = {tokens?: {access_token?: string}};
 			const store = JSON.parse(
 				fs.readFileSync(
 					path.join(testConfigDir, 'mcp-oauth-credentials.json'),
 					'utf-8',
 				),
-			) as Record<string, unknown>;
-			t.is(Object.keys(store).length, CHILD_COUNT);
-			for (let i = 0; i < CHILD_COUNT; i++) {
-				t.is(
-					(
-						store[`https://child-${i}.example.com/mcp`] as {
-							tokens?: {access_token?: string};
-						}
-					)?.tokens?.access_token,
-					`token-${i}`,
-				);
+			) as Record<string, StoredCredential>;
+			const expectedCount = WRITER_COUNT * ENTRIES_PER_WRITER;
+			t.is(Object.keys(store).length, expectedCount);
+			for (let writer = 0; writer < WRITER_COUNT; writer++) {
+				for (let i = 0; i < ENTRIES_PER_WRITER; i++) {
+					const prefix = `writer-${writer}`;
+					t.is(
+						store[`https://${prefix}-${i}.example.com/mcp`]?.tokens
+							?.access_token,
+						`${prefix}-token-${i}`,
+					);
+				}
 			}
 		} finally {
-			fs.rmSync(barrierPath, {force: true});
-			fs.rmSync(fixturePath, {force: true});
-			for (let i = 0; i < CHILD_COUNT; i++) {
-				fs.rmSync(path.join(fixtureDir, `mcp-oauth-ready-${i}`), {
-					force: true,
-				});
-			}
-			try {
-				fs.rmdirSync(fixtureDir);
-			} catch {
-				// Leave .test-temp if another test placed files in it.
-			}
+			fs.rmSync(fixtureDir, {recursive: true, force: true});
 		}
 	},
 );
