@@ -3949,6 +3949,7 @@ test.serial('AcpAgent - waiting for trust refuses every request that reads the f
 			agent.newSession({cwd: launch}),
 			agent.listSessions({}),
 			agent.extMethod('_nanocoder/pinSession', {sessionId: 'a', pinned: true}),
+			agent.unstable_listProviders({}),
 		];
 		for (const refusal of refusals) {
 			const error = await t.throwsAsync(refusal);
@@ -3957,6 +3958,7 @@ test.serial('AcpAgent - waiting for trust refuses every request that reads the f
 				'nanocoder/trustRequired': {cwd: launch, status: 'not-trusted'},
 			});
 		}
+		t.is(starts, 0);
 
 		// Trust is still asked and granted without loading anything.
 		const shown = (await agent.extMethod('_nanocoder/trust/status', {
@@ -3970,7 +3972,11 @@ test.serial('AcpAgent - waiting for trust refuses every request that reads the f
 		t.is(starts, 0);
 
 		await t.notThrowsAsync(
-			Promise.all([agent.newSession({cwd: launch}), agent.listSessions({})]),
+			Promise.all([
+				agent.newSession({cwd: launch}),
+				agent.listSessions({}),
+				agent.unstable_listProviders({}),
+			]),
 		);
 		await t.notThrowsAsync(agent.newSession({cwd: launch}));
 		t.is(starts, 1);

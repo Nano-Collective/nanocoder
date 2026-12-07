@@ -1331,6 +1331,8 @@ export class AcpAgent implements Agent {
 	async unstable_listProviders(
 		_params: ListProvidersRequest,
 	): Promise<ListProvidersResponse> {
+		// The provider list comes from the folder's config, so it waits for trust too.
+		await this.startOnceTrusted();
 		const config = getAppConfig();
 		const providers = (config.providers ?? []).map(p => ({
 			id: p.name,
