@@ -237,6 +237,42 @@ test.serial('TimelineManager revert deletes files created after the checkpoint',
 	}
 });
 
+test.serial('TimelineManager revert reports a missing before-image as failed', async t => {
+	const tempDir = await createTempDir();
+	try {
+		const manager = new TimelineManager(tempDir, 'session-missing-snapshot');
+		const entry = await manager.capture({
+			toolCallId: 'c1',
+			toolName: 'write_file',
+			title: 'edit',
+			truncateToMessageIndex: 1,
+			files: filesMap([['a.ts', 'before']]),
+		});
+
+		// Simulate a pruned or corrupted snapshot. The file on disk is left
+		// untouched, and the revert must say so instead of returning a clean
+		// result that implies every path was restored.
+		await fs.rm(
+			path.join(
+				tempDir,
+				'.nanocoder',
+				'timeline',
+				'session-missing-snapshot',
+				'entries',
+				entry!.id,
+				'files',
+				'a.ts',
+			),
+		);
+
+		const result = await manager.revertTo(entry!.id);
+		t.deepEqual(result.filesRestored, []);
+		t.deepEqual(result.filesFailed, ['a.ts']);
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
+
 test.serial('TimelineManager prunes oldest entries past the retention cap', async t => {
 	const tempDir = await createTempDir();
 	try {
@@ -646,6 +682,9 @@ test.serial('TimelineManager refuses index paths that escape the workspace', asy
 		const result = await fresh.revertTo(entry!.id);
 
 		t.deepEqual(result.filesRestored, []);
+		// The path was not restored, so it must be reported rather than
+		// silently dropped from a result the caller treats as complete.
+		t.deepEqual(result.filesFailed, ['../escaped.ts']);
 		t.false(existsSync(path.join(path.dirname(tempDir), 'escaped.ts')));
 	} finally {
 		await cleanupTempDir(tempDir);

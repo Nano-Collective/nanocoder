@@ -440,9 +440,9 @@ export class TimelineManager {
 		// One assistant turn can issue several tool calls, and the conversation
 		// can only be truncated to the whole turn. Reverting just the second
 		// call of a turn would erase the first call from history while leaving
-		// its edits on disk, so widen the range to the start of the turn. Every
-		// checkpoint from the same turn shares a truncation point, and message
-		// indexes only grow, so a match is always the same turn.
+		// its edits on disk, so widen the range to the start of the turn.
+		// Entries from the same turn share a `turnId`; older entries without
+		// one fall back to the truncation index.
 		const targetIndex = this.expandToTurnStart(index, found);
 
 		const toRevert = index.entries.slice(targetIndex).reverse();
@@ -573,6 +573,7 @@ export class TimelineManager {
 			// normalisation that happened at capture time.
 			const relativePath = this.toRelativePath(indexedPath);
 			if (!relativePath || relativePath !== indexedPath) {
+				failed.push(indexedPath);
 				notifyWarning('Ignoring unsafe path in timeline index', true, {
 					context: {relativePath: indexedPath},
 				});
@@ -601,6 +602,7 @@ export class TimelineManager {
 
 				snapshots.set(relativePath, content);
 			} catch (error) {
+				failed.push(relativePath);
 				notifyWarning('Could not load timeline file snapshot', true, {
 					context: {
 						relativePath,
