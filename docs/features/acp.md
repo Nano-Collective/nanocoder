@@ -77,7 +77,7 @@ Take the names from that list as they are rather than building them from a prefi
 
 - `{"kind": "text", "content": "..."}` - the file's contents before the call.
 - `{"kind": "created"}` - the file did not exist before the call, so there is no before-image.
-- `{"kind": "unavailable", "reason": "..."}` - there is nothing to return. This covers a checkpoint that was reverted or pruned, a path the checkpoint does not hold, a binary file, and a saved copy that is missing from disk.
+- `{"kind": "unavailable", "reason": "..."}` - there is nothing to return. This covers a checkpoint that was reverted or pruned, a path the checkpoint does not hold, a binary file, a saved copy that is not valid UTF-8 (returning it as text would lose the original bytes; a revert still restores it exactly), and a saved copy that is missing from disk.
 
 `path` is relative to the session's working directory, or an absolute path inside it. A path outside the working directory fails with an error. The session must be loaded, as for `timeline/list`.
 
