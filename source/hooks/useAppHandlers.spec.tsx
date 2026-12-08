@@ -1,4 +1,4 @@
-import test from 'ava';
+import test, {type ExecutionContext} from 'ava';
 import {cleanup, render} from 'ink-testing-library';
 import React from 'react';
 import type {CheckpointListItem} from '@/types/checkpoint';
@@ -40,7 +40,23 @@ import {readFileTool} from '@/tools/read-file';
 import {clearReadTracker} from '@/tools/runtime/read-tracker';
 import {writeFileSync} from 'fs';
 import {commandRegistry} from '@/commands';
+import {compactCommand} from '@/commands/compact';
 import {lazyCommands} from '@/commands/lazy-registry';
+import {
+	AGGRESSIVE_COMPACT_THRESHOLD,
+	applyTuneCompaction,
+	resetAutoCompactSession,
+	resolveAutoCompactSettings,
+} from '@/conversation/compaction/auto-compact';
+import {
+	autoCompactSessionOverrides,
+	setAutoCompactEnabled,
+	setAutoCompactMode,
+	setAutoCompactStrategy,
+	setAutoCompactThreshold,
+} from '@/conversation/compaction/auto-compact-session';
+import {compressionBackup} from '@/conversation/compaction/compression-backup';
+import type {CommandContext} from '@/types/commands';
 
 // The app registers built-in commands at init; slash commands that reach the
 // registry (such as /resume) need them here too.
@@ -792,6 +808,113 @@ test('enterSessionSelectorMode forwards showAll=true when requested', t => {
 	t.deepEqual(spies.setShowAllSessions.calls, [[true]]);
 	t.deepEqual(spies.setActiveMode.calls, [['sessionSelector']]);
 });
+
+const previousCompaction: Message[] = [
+	{role: 'user', content: 'A: secret project question'},
+	{role: 'assistant', content: 'A: answer'},
+];
+
+const resumedMessages: Message[] = [
+	{role: 'user', content: 'B: current question'},
+];
+
+function plantPreviousCompaction() {
+	compressionBackup.storeBackup(previousCompaction);
+	setAutoCompactEnabled(false);
+	setAutoCompactThreshold(80);
+	setAutoCompactMode('aggressive');
+	setAutoCompactStrategy('mechanical');
+	applyTuneCompaction({
+		enabled: true,
+		toolProfile: 'auto',
+		aggressiveCompact: true,
+	});
+}
+
+function clearPlantedCompaction() {
+	resetAutoCompactSession();
+	compressionBackup.clearBackup();
+}
+
+async function restoreAgainst(t: ExecutionContext, messages: Message[]) {
+	const queued: React.ReactElement[] = [];
+	let current = messages;
+	await compactCommand.run({
+		argText: '--restore',
+		messages,
+		setMessages: (next: Message[]) => {
+			current = next;
+		},
+		addToChatQueue: (element: React.ReactNode) => {
+			queued.push(element as React.ReactElement);
+		},
+		setIsToolExecuting: () => {},
+		provider: 'test',
+		model: 'test-model',
+		client: null,
+	} as unknown as CommandContext);
+	t.is(queued.length, 1);
+	t.is(queued[0]?.props.message, 'No backup available to restore.');
+	t.deepEqual(current, messages);
+}
+
+function assertCompactionSessionReset(t: ExecutionContext) {
+	t.false(compressionBackup.hasBackup());
+	t.is(autoCompactSessionOverrides.enabled, null);
+	t.is(autoCompactSessionOverrides.threshold, null);
+	t.is(autoCompactSessionOverrides.mode, null);
+	t.is(autoCompactSessionOverrides.strategy, null);
+	const resolved = resolveAutoCompactSettings({
+		enabled: true,
+		threshold: 70,
+		mode: 'conservative',
+		strategy: 'llm',
+	});
+	t.is(resolved.threshold, AGGRESSIVE_COMPACT_THRESHOLD);
+	t.is(resolved.mode, 'aggressive');
+}
+
+test.serial(
+	'clearMessages drops the previous conversation compaction backup',
+	async t => {
+		try {
+			plantPreviousCompaction();
+			const {handlers} = setup({messages: resumedMessages});
+			await handlers.clearMessages();
+			assertCompactionSessionReset(t);
+			await restoreAgainst(t, resumedMessages);
+		} finally {
+			clearPlantedCompaction();
+		}
+	},
+);
+
+test.serial(
+	'applySession drops the previous conversation compaction backup',
+	async t => {
+		try {
+			for (const action of ['resume', 'fork'] as const) {
+				plantPreviousCompaction();
+				const {handlers} = setup();
+				handlers.applySession(
+					{
+						id: '22222222-2222-4222-8222-222222222222',
+						title: 'Other session',
+						messages: resumedMessages,
+						provider: 'openai-compatible',
+						model: 'mock-model',
+					} as never,
+					action,
+				);
+				assertCompactionSessionReset(t);
+				await restoreAgainst(t, resumedMessages);
+				cleanup();
+			}
+		} finally {
+			clearPlantedCompaction();
+		}
+	},
+);
 
 test('clearMessages resets key generator session ID', async t => {
 	const { handlers } = setup({

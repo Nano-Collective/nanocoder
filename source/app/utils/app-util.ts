@@ -4,6 +4,8 @@ import BashProgress from '@/components/bash-progress';
 import {errorMsg} from '@/components/message-factory';
 import {clearExpandableToolResults} from '@/components/tool-result-display';
 import {BASH_OUTPUT_PREFIX} from '@/constants';
+import {resetAutoCompactSession} from '@/conversation/compaction/auto-compact-session';
+import {compressionBackup} from '@/conversation/compaction/compression-backup';
 import {clearPendingHookContext} from '@/services/lifecycle-hooks';
 import {getActiveSessionContext} from '@/services/session-context';
 import {
@@ -130,6 +132,9 @@ export function createClearMessagesHandler(
 		// The external-content mark belongs to the conversation being cleared;
 		// never let a new conversation inherit a page the user threw away.
 		clearSessionExternalContent(getActiveSessionContext()?.sessionId);
+		// Compaction backup and /compact overrides belong to this conversation.
+		compressionBackup.clearBackup();
+		resetAutoCompactSession();
 		if (client) {
 			await client.clearContext();
 		}

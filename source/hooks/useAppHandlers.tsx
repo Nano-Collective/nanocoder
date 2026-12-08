@@ -19,6 +19,8 @@ import {getAppConfig} from '@/config/index';
 import {loadPreferences} from '@/config/preferences';
 import {ARCHITECT_REVERT_NOTICE_PREFIX} from '@/constants';
 import {resolveAutoCompactSettings} from '@/conversation/compaction/auto-compact';
+import {resetAutoCompactSession} from '@/conversation/compaction/auto-compact-session';
+import {compressionBackup} from '@/conversation/compaction/compression-backup';
 import {getLastBuiltPrompt} from '@/conversation/prompt-builder';
 import {CustomCommandExecutor} from '@/custom-commands/executor';
 import {CustomCommandLoader} from '@/custom-commands/loader';
@@ -659,6 +661,9 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			updateMessages(messages);
 			// The resumed history has not seen this process's reads.
 			bumpReadContentGeneration();
+			// Compaction backup and /compact overrides belong to this conversation.
+			compressionBackup.clearBackup();
+			resetAutoCompactSession();
 			setCurrentSessionId(session.id);
 			setKeyGeneratorSessionId(session.id);
 			void loadTasks(session.id).then(tasks => {
