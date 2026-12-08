@@ -129,6 +129,32 @@ test('AssistantMessage renders with markdown table', t => {
 	t.regex(output!, /│/);
 });
 
+test('AssistantMessage renders a bare table with alignment and natural width', t => {
+	// No outer pipes, right-aligned numeric column, no stretch to the box width
+	const message = ['Name | Size', '--- | ---:', 'a.ts | 12', 'b.ts | 3400'].join('\n');
+	const previousColumns = process.stdout.columns;
+	process.stdout.columns = 87; // box width 83, inner text budget 80
+	let renderResult: ReturnType<typeof render> | undefined;
+	try {
+		renderResult = render(
+			<MockThemeProvider>
+				<AssistantMessage message={message} model="test-model" />
+			</MockThemeProvider>,
+		);
+
+		const output = stripAnsi(renderResult.lastFrame() ?? '');
+		t.true(output.includes('a.ts'));
+		t.true(output.includes('3400'));
+		// Natural width: the whole top border is exactly 15 columns (1 + 6 + 1 + 6 + 1)
+		t.regex(output, /┌─{6}┬─{6}┐/);
+		// Right-aligned: the numeric cell is pushed against its right pad
+		t.regex(output, /│ {3}12 │/);
+	} finally {
+		renderResult?.unmount();
+		process.stdout.columns = previousColumns;
+	}
+});
+
 test('AssistantMessage renders with headings', t => {
 	const {lastFrame} = render(
 		<MockThemeProvider>

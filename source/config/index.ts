@@ -1,5 +1,5 @@
 import {existsSync, realpathSync} from 'fs';
-import {join, resolve} from 'path';
+import {isAbsolute, join, resolve} from 'path';
 import {type CliMode, VALID_MODES} from '@/app/types';
 import {
 	clearConfigFileCache,
@@ -504,12 +504,12 @@ function loadPromptLanesConfig(cwd: string): boolean {
 			if (value === false) return false;
 			if (value !== undefined) {
 				notifyWarning(
-					`nanocoder.promptLanes must be true or false (got ${JSON.stringify(value)}); treating as off`,
+					`nanocoder.promptLanes must be true or false (got ${JSON.stringify(value)}); treating as on`,
 				);
-				return false;
+				return true;
 			}
 			return null;
-		}) ?? false
+		}) ?? true
 	);
 }
 
@@ -525,6 +525,31 @@ function loadFirewallConfig(cwd: string): Partial<FirewallConfig> | undefined {
 	);
 }
 
+function loadUntrustedContentConfig(
+	cwd: string,
+): AppConfig['untrustedContent'] {
+	return (
+		loadHierarchicalConfig(
+			cwd,
+			'agents.config.json',
+			'untrustedContent',
+			config => {
+				const untrustedContent = config.nanocoder?.untrustedContent;
+				if (!untrustedContent || typeof untrustedContent !== 'object') {
+					return null;
+				}
+				const escalate = untrustedContent.escalate;
+				if (escalate === undefined) return {};
+				if (typeof escalate === 'boolean') return {escalate};
+				notifyWarning(
+					'nanocoder.untrustedContent.escalate must be true or false; ignoring it.',
+				);
+				return {};
+			},
+		) ?? undefined
+	);
+}
+
 function loadAlwaysAllowConfig(cwd: string): string[] | undefined {
 	return (
 		loadHierarchicalConfig(cwd, 'agents.config.json', 'alwaysAllow', config => {
@@ -536,6 +561,40 @@ function loadAlwaysAllowConfig(cwd: string): string[] | undefined {
 			}
 			return null;
 		}) ?? undefined
+	);
+}
+
+/**
+ * Fallback project instruction filenames. This option is deliberately read
+ * only from the user-level config: a cloned `agents.config.json` (or project
+ * profile) is untrusted until the folder is approved, and it must not be able
+ * to name an arbitrary project file for inclusion in the system prompt. Keep
+ * entries relative to the project root as defence in depth.
+ */
+function loadInstructionFilesConfig(): string[] | undefined {
+	return (
+		tryLoadConfig(
+			join(getConfigPath(), 'agents.config.json'), // nosemgrep
+			'instructionFiles',
+			config => {
+				const value = config.nanocoder?.instructionFiles;
+				if (!Array.isArray(value)) return null;
+
+				const files: string[] = [];
+				const seen = new Set<string>();
+				for (const item of value) {
+					if (typeof item !== 'string') continue;
+					const name = item.trim();
+					if (!name || isAbsolute(name)) continue;
+					if (name.split(/[\\/]/).includes('..')) continue;
+					const key = name.toLowerCase();
+					if (seen.has(key)) continue;
+					seen.add(key);
+					files.push(name);
+				}
+				return files;
+			},
+		) ?? undefined
 	);
 }
 
@@ -1136,6 +1195,9 @@ function loadAppConfig(cwd: string): AppConfig {
 	// Load command-level allow/deny rules for tool execution
 	const permissions = loadPermissionsConfig(cwd);
 
+	// Load fallback project instruction filenames from the user-level config.
+	const instructionFiles = loadInstructionFilesConfig();
+
 	// Load custom system prompt override
 	const systemPrompt = loadSystemPromptConfig(cwd);
 
@@ -1168,6 +1230,8 @@ function loadAppConfig(cwd: string): AppConfig {
 
 	const firewall = loadFirewallConfig(cwd);
 
+	const untrustedContent = loadUntrustedContentConfig(cwd);
+
 	// Load user-defined LSP servers (auto-discovery still runs alongside)
 	const lspServers = loadLspServersConfig(cwd);
 	const lsp = loadLspConfig(cwd);
@@ -1185,6 +1249,7 @@ function loadAppConfig(cwd: string): AppConfig {
 		nanocoderTools,
 		alwaysAllow,
 		disabledTools,
+		instructionFiles,
 		additionalDirectories: loadAdditionalDirectoriesConfig(cwd),
 		permissions,
 		systemPrompt,
@@ -1200,6 +1265,7 @@ function loadAppConfig(cwd: string): AppConfig {
 		gitContext,
 		promptLanes,
 		firewall,
+		untrustedContent,
 	};
 }
 

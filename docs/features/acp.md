@@ -52,7 +52,7 @@ ACP reserves method names starting with `_` for custom methods. Nanocoder's are:
 | `_nanocoder/renameSession` | `sessionId`, `title` | Sets a session's title |
 | `_nanocoder/pinSession` | `sessionId`, `pinned` | Marks a session as retained, or clears the mark, so retention skips it (see [Pinned sessions](session-management.md#retention-and-pinned-sessions)) |
 | `_nanocoder/timeline/list` | `sessionId` | Lists the session's file-change checkpoints, including which `filesChanged` were `createdFiles` and the `turnId` of the prompt that made them |
-| `_nanocoder/timeline/revert` | `sessionId`, `checkpointId` | Reverts the files and history to before a checkpoint |
+| `_nanocoder/timeline/revert` | `sessionId`, `checkpointId` | Reverts the files and history to before a checkpoint. Returns `filesRestored` and `filesFailed`, so a partial restore is visible to the client |
 | `_nanocoder/timeline/read` | `sessionId`, `checkpointId`, `path` | Reads a file as it was just before a checkpoint's tool call (read-only; see [Reading before-images](#reading-before-images)) |
 | `_nanocoder/retryTurn` | `sessionId`, optional `promptText` | Removes the last turn so the prompt can be sent again |
 | `_nanocoder/cancelSubagent` | `sessionId`, `childRunId` | Cancels one running subagent; the turn and the other subagents carry on (see [Subagent events](#subagent-events)) |
@@ -77,7 +77,7 @@ Take the names from that list as they are rather than building them from a prefi
 
 - `{"kind": "text", "content": "..."}` - the file's contents before the call.
 - `{"kind": "created"}` - the file did not exist before the call, so there is no before-image.
-- `{"kind": "unavailable", "reason": "..."}` - there is nothing to return. This covers a checkpoint that was reverted or pruned, a path the checkpoint does not hold, a binary file, and a saved copy that is missing from disk.
+- `{"kind": "unavailable", "reason": "..."}` - there is nothing to return. This covers a checkpoint that was reverted or pruned, a path the checkpoint does not hold, a binary file, a saved copy that is not valid UTF-8 (returning it as text would lose the original bytes; a revert still restores it exactly), and a saved copy that is missing from disk.
 
 `path` is relative to the session's working directory, or an absolute path inside it. A path outside the working directory fails with an error. The session must be loaded, as for `timeline/list`.
 
@@ -187,9 +187,27 @@ Run these in the project folder. Neither loads the folder's config, `.env` or an
 - `nanocoder trust --status [--json]` prints the folder, a `status` (`trusted`, `not-trusted`, `changed` or `needs-re-approval`), a `summary` of what the folder will run, and its `fingerprint`.
 - `nanocoder trust --grant <fingerprint>` saves the folder only if its fingerprint still matches the one given. It exits `1` if the folder changed in the meantime, so the user can be asked about the new contents.
 
+- `nanocoder trust --list [--json]` lists the folders that have saved trust, and `nanocoder trust --revoke [<path>]` removes the entry for the folder, or for `<path>`, so it is asked about again.
+
 Each trust entry records which fingerprint version it was saved with. An entry from another version reads as `needs-re-approval` instead of `changed`.
 
+A client that stays connected can do the same without starting a CLI process, with these requests. Each takes an absolute `cwd`, and none of them loads anything the folder defines. They are advertised in `agentCapabilities._meta.nanocoder.extMethods`.
+
+- `_nanocoder/trust/status` returns `{path, status, summary, fingerprint}`, as `trust --status --json` does.
+- `_nanocoder/trust/grant` takes `{cwd, fingerprint}` and saves the folder only if its fingerprint still matches. It fails if the folder changed in the meantime, and returns the new status when it succeeds.
+- `_nanocoder/trust/revoke` removes the entry and returns `{path, revoked, closedSessions}`. It ends every session open in that folder and disconnects the MCP servers it set up for them. An agent that was started in that folder keeps what it loaded at startup until it restarts.
+
 A session's `cwd` is checked too. `session/new`, `session/load` and `session/resume` for a folder other than the one `nanocoder --acp` started in fail unless that folder is trusted on its own. The error has code `-32003` and `data["nanocoder/trustRequired"]` = `{cwd, status}` (status as in `trust --status`), so a client can run the two commands above in that folder and retry.
+
+### Waiting for trust
+
+By default `nanocoder --acp` exits with code `3` when the folder it starts in is not trusted, so a client has to start it once just to find that out. With `--wait-for-trust` it stays running instead, so a client that stays connected can use the requests above and then open a session without restarting it.
+
+- Until the folder is trusted, nothing it defines is loaded: no `.env`, `agents.config.json`, hooks, plugins, MCP servers or LSP servers. `initialize` and the `_nanocoder/trust/*` requests answer as usual, and `initialize` leaves out `nanocoder/retention`.
+- Requests that would read the folder's config fail with the `-32003` error above. They are opening a session, listing, resuming or deleting saved sessions, and `_nanocoder/renameSession` and `_nanocoder/pinSession`. The error's `cwd` is the folder `nanocoder --acp` started in, whatever folder the request named.
+- The first such request after the folder is trusted, by `_nanocoder/trust/grant` or by `nanocoder trust --grant` in another terminal, loads the folder's config and then runs. If loading fails, the error is returned and the next request tries again.
+
+Without the flag nothing changes, and `--wait-for-trust` is refused without `--acp`. Keep it off for clients that rely on exit code `3`, such as the VS Code extension.
 
 ## Troubleshooting
 

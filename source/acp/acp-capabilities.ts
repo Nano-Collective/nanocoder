@@ -52,6 +52,9 @@ export const ACP_EXT_METHODS = [
 	...ACP_EXT_ALIASES,
 	'timeline/read',
 	'cancelSubagent',
+	'trust/status',
+	'trust/grant',
+	'trust/revoke',
 ] as const;
 
 /**

@@ -5,10 +5,12 @@ import {
 	SuccessMessage,
 } from '@/components/message-box';
 import {getToolManager} from '@/message-handler';
+import {detectInstallationMethod} from '@/services/installation-detector';
 import {checkForUpdates} from '@/services/update-checker';
 import {Command} from '@/types/index';
 import {formatError} from '@/utils/error-formatter';
 import {notifyError, notifyInfo} from '@/utils/message-queue-core';
+import {getPackageVersion} from '@/utils/package-version';
 
 /**
  * Determines if a command execution failed based on multiple signals.
@@ -124,6 +126,32 @@ export const updateCommand: Command = {
 								message: `Update command failed. Output: ${String(result)}`,
 								hideBox: true,
 							});
+						}
+
+						// The package manager can exit 0 without updating the
+						// copy this process is running from, so do not claim
+						// success until the installed version actually moved.
+						// Only npm and bun installs are re-read: their install
+						// paths are stable, so the running copy is replaced in
+						// place. Homebrew (`Cellar/nanocoder/<version>/...`)
+						// and pnpm (`.pnpm/...@<version>/...`) install into a
+						// new versioned directory and remove the old one, so
+						// the running process still reads the old package.json
+						// (or none at all) after a good upgrade — asserting on
+						// it would report a failure that did not happen.
+						const method = detectInstallationMethod();
+						if (method === 'npm' || method === 'bun') {
+							const installedVersion = getPackageVersion();
+							if (installedVersion !== updateInfo.latestVersion) {
+								notifyError(
+									`Update command ran but the installed version is still ${installedVersion} (expected ${updateInfo.latestVersion}).`,
+									true,
+								);
+								return React.createElement(InfoMessage, {
+									message: `Update command ran, but the installed version is still ${installedVersion} (expected ${updateInfo.latestVersion}). Your package manager may have updated a different copy — try updating @nanocollective/nanocoder with your package manager manually, then restart your session.`,
+									hideBox: true,
+								});
+							}
 						}
 
 						// Show success message

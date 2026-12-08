@@ -7,6 +7,7 @@ import {
 	setAutoCompactEnabled,
 	setAutoCompactStrategy,
 	setAutoCompactThreshold,
+	summaryAnchorBudget,
 } from '@/conversation/compaction/auto-compact';
 import {compressionBackup} from '@/conversation/compaction/compression-backup';
 import {
@@ -44,6 +45,28 @@ import {generateKey} from '@/utils/key-generator';
  * which already carries a `?context-max` once-value when one was given,
  * so the two overrides compose.
  */
+async function resolveContextLimit(deps: {
+	provider: string;
+	model: string;
+	providerConfig?: AIProviderConfig | null;
+}): Promise<number | null> {
+	let limit = getSessionContextLimit({
+		provider: deps.provider,
+		model: deps.model,
+	});
+	if (limit === null) {
+		try {
+			limit =
+				(await getModelContextLimit(deps.model, {
+					providerConfig: deps.providerConfig ?? undefined,
+				})) ?? null;
+		} catch {
+			return null;
+		}
+	}
+	return limit !== null && limit > 0 ? limit : null;
+}
+
 async function checkOnceThresholdGate(
 	deps: {
 		provider: string;
@@ -63,21 +86,8 @@ async function checkOnceThresholdGate(
 			for (const msg of [systemMessage, ...messages]) {
 				totalTokens += tokenizer.countTokens(msg);
 			}
-			let limit = getSessionContextLimit({
-				provider: deps.provider,
-				model: deps.model,
-			});
+			const limit = await resolveContextLimit(deps);
 			if (limit === null) {
-				try {
-					limit =
-						(await getModelContextLimit(deps.model, {
-							providerConfig: deps.providerConfig ?? undefined,
-						})) ?? null;
-				} catch {
-					return null;
-				}
-			}
-			if (limit === null || limit <= 0) {
 				return null;
 			}
 			return {usagePct: (totalTokens / limit) * 100};
@@ -331,12 +341,21 @@ export const compactCommand: StatefulCommand = {
 				);
 				setIsToolExecuting?.(true);
 				try {
+					const contextLimit = await resolveContextLimit({
+						provider,
+						model,
+						providerConfig: providerConfig ?? client.getProviderConfig(),
+					});
 					llmResult = (
 						await summariseWithLLM({
 							messages,
 							systemMessage,
 							client,
 							tokenizer,
+							anchorTokenBudget:
+								contextLimit === null
+									? undefined
+									: summaryAnchorBudget(contextLimit),
 						})
 					).messages;
 				} finally {

@@ -3,6 +3,7 @@ import {
 	NO_RESPONSE_MESSAGE,
 	runTurnEngine,
 	type ToolExecutionOutcome,
+	type TurnContext,
 } from '@/agent-loop/turn-engine';
 import type {ConversationStateManager} from '@/app/utils/conversation-state';
 import {
@@ -23,6 +24,7 @@ import {buildCompletionNote} from '@/conversation/completion-note';
 import {MessageBuilder} from '@/conversation/message-builder';
 import {modeTurnContext} from '@/conversation/prompt-builder';
 import {markRunFailed} from '@/conversation/run-outcome';
+import {planTurnContext} from '@/plans/context';
 import {
 	formatVerificationSummary,
 	takeEvidenceRejection,
@@ -130,6 +132,8 @@ interface ProcessAssistantResponseParams {
 	privacyEnabled?: boolean;
 	sessionId?: string;
 	workingDirectory?: string;
+	/** Shared id of this prompt's timeline marker and tool checkpoints. */
+	turnId?: string;
 	onPrivacyEvent?: (scrubbedDelta: number) => void;
 	onToolExecuted?: (toolName: string) => void;
 	onFinalAssistantText?: (content: string) => void;
@@ -207,6 +211,7 @@ export const processAssistantResponse = async (
 		onToolExecuted,
 		sessionId,
 		workingDirectory,
+		turnId,
 	} = params;
 	const walkthroughLifecycle = createWalkthroughLifecycle(messages);
 
@@ -396,6 +401,7 @@ export const processAssistantResponse = async (
 
 	const executeTools = async (
 		validToolCalls: ToolCall[],
+		context: TurnContext,
 	): Promise<ToolExecutionOutcome<ToolTurnStop>> => {
 		const outcome = await runToolTurn(validToolCalls, {
 			toolManager,
@@ -416,12 +422,15 @@ export const processAssistantResponse = async (
 			currentModel,
 			sessionId,
 			workingDirectory,
+			timelineTurnId: turnId,
+			timelineMessageIndex: history.length,
 			onToolExecuted,
 			walkthroughLifecycle,
 			turnStartMessages,
 			availableNames,
 			notOfferedReason,
 			flushAll,
+			externalContent: context.externalContent,
 			markLiveTaskUpdates: () => {
 				hasLiveTaskUpdates = true;
 			},
@@ -454,6 +463,7 @@ export const processAssistantResponse = async (
 		// No turn ceiling: the user is there to stop a run.
 		maxTurns: Number.POSITIVE_INFINITY,
 		retryLimits,
+		sessionId,
 		policy: {
 			// Open-weights models marketed as native-tool-capable sometimes
 			// regress and emit text-based tool calls instead. Without this
@@ -680,13 +690,17 @@ export const processAssistantResponse = async (
 			// nothing saying they are refused (#1574). Read live: Shift+Tab may
 			// have changed the mode since this turn started. Empty without the
 			// flag, which makes this a no-op.
-			postCompactionContext: () =>
+			postCompactionContext: async () => [
 				modeTurnContext(
 					developmentModeRef?.current ?? developmentMode,
 					tune,
 					liveAvailableNames(),
 					currentModel,
 				),
+				// Read live, like the mode: the model may have moved a node with
+				// `update_plan_node` earlier in this very turn.
+				await planTurnContext(),
+			],
 			onTurnRecorded: ({assistantMessage, compacted}) => {
 				turnRecorded = assistantMessage !== undefined;
 				if (assistantMessage) {

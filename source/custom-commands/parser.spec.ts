@@ -447,10 +447,84 @@ Content`;
 
 	const result = parseCommandFile(filePath);
 
-	// Blank lines within multi-line blocks are preserved by the parser
-	// The regex needs to match literal newlines in the string
-	t.true(result.metadata.description!.includes('Line 1'));
-	t.true(result.metadata.description!.includes('Line 2'));
+	t.is(result.metadata.description, 'Line 1\n\nLine 2');
+});
+
+test('parseEnhancedFrontmatter keeps lines starting with # inside a block scalar', t => {
+	const filePath = join(testDir, 'multiline-hash-middle.md');
+	const content = `---
+description: |
+  Runs the tests.
+  # Then fixes failures
+  Reports back.
+---
+Content`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.is(
+		result.metadata.description,
+		'Runs the tests.\n# Then fixes failures\nReports back.',
+	);
+});
+
+test('parseEnhancedFrontmatter keeps a block scalar whose last line starts with #', t => {
+	const filePath = join(testDir, 'multiline-hash-last.md');
+	const content = `---
+description: |
+  Run the release.
+  #1 rule: never skip CI
+---
+Do the release.`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.is(result.metadata.description, 'Run the release.\n#1 rule: never skip CI');
+});
+
+test('parseEnhancedFrontmatter parses keys after a block scalar that ends with a blank line', t => {
+	const filePath = join(testDir, 'multiline-then-key.md');
+	const content = `---
+description: |
+  First paragraph.
+
+  Second paragraph.
+
+aliases: [rel]
+# a real comment
+tags:
+  - release
+---
+Content`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.deepEqual(result.metadata, {
+		description: 'First paragraph.\n\nSecond paragraph.',
+		aliases: ['rel'],
+		tags: ['release'],
+	});
+});
+
+test('parseEnhancedFrontmatter does not swallow the next key after an empty block scalar', t => {
+	const filePath = join(testDir, 'multiline-empty.md');
+	const content = `---
+description: |
+aliases: [x]
+---
+Content`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.deepEqual(result.metadata, {aliases: ['x']});
 });
 
 // ============================================================================

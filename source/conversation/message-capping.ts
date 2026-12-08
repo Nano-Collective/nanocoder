@@ -152,6 +152,52 @@ function forgetDroppedReadBodies(dropped: Message[], kept: Message[]): void {
 }
 
 /**
+ * Share of the cap evicted at once when stepping, so the window can stand
+ * still between evictions (#1574).
+ */
+const STEP_FRACTION = 0.25;
+
+interface CapOptions {
+	/**
+	 * Evict in blocks instead of one message per turn.
+	 *
+	 * The plain cap keeps the *last* `maxMessages` messages, so every turn past
+	 * the cap drops one more from the front: the history lane starts at a
+	 * different message on each request and a local backend re-prefills all of
+	 * it, every turn. Stepping quantizes how much has been evicted, so the
+	 * window starts at the same message for a block of turns — history is
+	 * append-only in between, and one request in a block pays the prefill
+	 * instead of all of them.
+	 *
+	 * The same number of messages is dropped overall; they are dropped sooner
+	 * and in groups. Off by default, so `nanocoder.promptLanes` off keeps
+	 * main's behaviour exactly.
+	 */
+	stepped?: boolean;
+}
+
+/**
+ * Where the kept window starts: the first index that is not evicted.
+ *
+ * Stepped, the count of evicted messages is rounded up to a whole block, which
+ * is what makes it stable — `messages.length` grows by one each turn, but the
+ * block count only changes when it crosses a boundary, so the start index holds
+ * still until then and never moves backward.
+ */
+function windowStart(
+	length: number,
+	maxMessages: number,
+	stepped: boolean,
+): number {
+	const over = length - maxMessages;
+	if (!stepped) {
+		return over;
+	}
+	const block = Math.max(1, Math.floor(maxMessages * STEP_FRACTION));
+	return Math.ceil(over / block) * block;
+}
+
+/**
  * Caps the message history sent to the model to at most `maxMessages` messages.
  * Avoids orphaning tool calls/results by snapping the slice boundary to complete turns.
  *
@@ -162,16 +208,22 @@ function forgetDroppedReadBodies(dropped: Message[], kept: Message[]): void {
  * - read_file stub entries whose body is dropped are forgotten, and so are the
  *   visibility receipts of files whose content is no longer shown in the kept
  *   window (see `forgetDroppedReadBodies`).
+ * - With `stepped`, eviction happens in blocks so the window can stay put
+ *   between them (see `CapOptions`).
  */
 export function capMessagesForModel(
 	messages: Message[],
 	maxMessages: number,
+	options: CapOptions = {},
 ): Message[] {
 	if (messages.length <= maxMessages) {
 		return messages;
 	}
 
-	let start = messages.length - maxMessages;
+	let start = Math.min(
+		messages.length,
+		windowStart(messages.length, maxMessages, options.stepped === true),
+	);
 
 	// Walk back to avoid starting in the middle of a tool-call sequence.
 	// If the boundary lands on a 'tool' role message, walk backward to find the

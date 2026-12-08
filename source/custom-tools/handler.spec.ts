@@ -123,7 +123,10 @@ spawnArgTest('runScript passes shellArgs argv into spawn', async t => {
 		shell: bin,
 		timeoutMs: 5_000,
 	});
-	t.is(result, 'EXIT_CODE: 0\n/d\n/v:off\n/s\n/c\n"echo hi"');
+	t.is(
+		result,
+		'EXIT_CODE: 0\n/d\n/v:on\n/s\n/c\n""%SystemRoot%\\System32\\chcp.com" 65001 >nul 2>&1 & "%ComSpec%" /d /v:off /s /c !NC_CMD_SCRIPT!"',
+	);
 });
 
 const cmdExecutionTest = process.platform === 'win32' ? test : test.skip;
@@ -146,6 +149,16 @@ cmdExecutionTest('buildHandler preserves quoted cmd.exe arguments', async t => {
 	const value = 'a b&c|d<e>f^g"h!i';
 	const result = await handler({node: 'node', probe, value});
 	t.is(result, `EXIT_CODE: 0\n${JSON.stringify([value])}`);
+});
+
+cmdExecutionTest('runScript keeps non-ASCII cmd.exe output', async t => {
+	const result = await runScript('echo héllo wörld 你好', {
+		cwd: testDir,
+		env: process.env,
+		shell: process.env.ComSpec || 'cmd.exe',
+		timeoutMs: 10_000,
+	});
+	t.is(result, 'EXIT_CODE: 0\nhéllo wörld 你好');
 });
 /* c8 ignore stop */
 
@@ -311,16 +324,23 @@ shellCase('runScript: timeout kills long-running script', async t => {
 	);
 });
 
+// The streaming cap's notice; the later 2000-character cut has its own marker
+// ('... [Output truncated: N characters total; ...'), so match the stream
+// wording specifically.
+const STDOUT_NOTICE =
+	/\.\.\. \[Output truncated: \d+ bytes omitted of \d+ total to prevent memory exhaustion\]/;
+const STDERR_NOTICE =
+	/\.\.\. \[Stderr truncated: \d+ bytes omitted of \d+ total to prevent memory exhaustion\]/;
+
 shellCase(
-	'runScript: caps output accumulation at BASH_MAX_OUTPUT_BYTES with a marker',
+	'runScript: output past BASH_MAX_OUTPUT_BYTES keeps the ending the head-only cap dropped',
 	async t => {
 		// Emits well over BASH_MAX_OUTPUT_BYTES (37 bytes * 250_000 lines ≈ 9 MB),
-		// so the streaming cap must trip. The notice is written at the end of the
-		// capped stdout section and survives the final truncation (which keeps the
-		// tail) — asserting it there proves the cap engaged rather than merely that
-		// the result was trimmed to the 2000-character limit.
+		// so the streaming cap trips. The cap used to stop at the cut and drop
+		// everything after it, which is where build and test summaries live
+		// (#2237).
 		const result = await runScript(
-			`yes '0123456789abcdefghijklmnopqrstuvwxyz' | head -n 250000`,
+			`yes '0123456789abcdefghijklmnopqrstuvwxyz' | head -n 250000; printf 'SUMMARY: 1 failed\\n'`,
 			{
 				cwd: testDir,
 				env: process.env,
@@ -329,13 +349,16 @@ shellCase(
 			},
 		);
 
-		const marker = '... [Output truncated to prevent memory exhaustion]';
 		t.true(
-			result.endsWith(marker),
-			'cap marker must survive truncation at the tail of the result',
+			result.includes('SUMMARY: 1 failed'),
+			'the ending of a capped stream must survive the final cut',
 		);
-		const matches = result.split(marker).length - 1;
-		t.is(matches, 1, 'truncation marker must appear exactly once');
+		t.true(result.length <= 2100, `result is trimmed (${result.length} chars)`);
+		t.regex(
+			result,
+			/Output truncated: \d+ bytes total across stdout and stderr \(\d+ omitted by the collection cap\)/,
+			'the final cut reports the true stream size the inline notice loses',
+		);
 	},
 );
 
@@ -399,13 +422,10 @@ shellCase(
 );
 
 shellCase(
-	'runScript: caps stderr-only output and appends the per-stream stderr notice exactly once',
+	'runScript: caps an stderr-only flood and keeps its ending',
 	async t => {
-		const stdoutMarker = '... [Output truncated to prevent memory exhaustion]';
-		const stderrMarker = '... [Stderr truncated to prevent memory exhaustion]';
-
 		const result = await runScript(
-			`yes '0123456789abcdefghijklmnopqrstuvwxyz' | head -n 250000 >&2`,
+			`yes '0123456789abcdefghijklmnopqrstuvwxyz' | head -n 250000 >&2; printf 'STDERR-SUMMARY: 1 failed\\n' >&2`,
 			{
 				cwd: testDir,
 				env: process.env,
@@ -415,16 +435,12 @@ shellCase(
 		);
 
 		t.true(
-			result.includes(stderrMarker),
-			'the stderr notice must appear when only stderr hits the cap',
+			result.includes('STDERR-SUMMARY: 1 failed'),
+			'the ending of a capped stderr stream must survive the final cut',
 		);
-		t.is(
-			result.split(stderrMarker).length - 1,
-			1,
-			'the stderr notice must appear exactly once',
-		);
-		t.false(
-			result.includes(stdoutMarker),
+		t.notRegex(
+			result,
+			STDOUT_NOTICE,
 			'the stdout notice must not appear when stdout was not capped',
 		);
 		t.regex(
@@ -436,13 +452,10 @@ shellCase(
 );
 
 shellCase(
-	'runScript: per-stream notices stay with their own stream when only stdout is capped',
+	'runScript: a capped stdout keeps its ending and leaves stderr whole',
 	async t => {
-		const stdoutMarker = '... [Output truncated to prevent memory exhaustion]';
-		const stderrMarker = '... [Stderr truncated to prevent memory exhaustion]';
-
 		const result = await runScript(
-			`echo 'small stderr line' >&2; yes '0123456789abcdefghijklmnopqrstuvwxyz' | head -n 250000`,
+			`echo 'small stderr line' >&2; yes '0123456789abcdefghijklmnopqrstuvwxyz' | head -n 250000; printf 'STDOUT-SUMMARY: done\\n'`,
 			{
 				cwd: testDir,
 				env: process.env,
@@ -452,11 +465,12 @@ shellCase(
 		);
 
 		t.true(
-			result.includes(stdoutMarker),
-			'the stdout notice must appear when stdout hits the cap',
+			result.includes('STDOUT-SUMMARY: done'),
+			'the ending of a capped stdout stream must survive the final cut',
 		);
-		t.false(
-			result.includes(stderrMarker),
+		t.notRegex(
+			result,
+			STDERR_NOTICE,
 			'the stderr notice must not appear when stderr fits the budget',
 		);
 		t.regex(
@@ -489,12 +503,9 @@ shellCase(
 			/CRITICAL_ERROR_LINE/,
 			'stderr written after a stdout flood must survive',
 		);
-		t.true(
-			result.includes('... [Output truncated to prevent memory exhaustion]'),
-			'the stdout notice must still mark the capped stream',
-		);
-		t.false(
-			result.includes('... [Stderr truncated to prevent memory exhaustion]'),
+		t.notRegex(
+			result,
+			STDERR_NOTICE,
 			'stderr fit its own budget, so it must not be marked truncated',
 		);
 	},

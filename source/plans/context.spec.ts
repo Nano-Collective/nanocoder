@@ -6,6 +6,7 @@ import {
 	appendActivePlanContext,
 	renderPlanContextBlock,
 } from './context.js';
+import {clearAppConfig, getAppConfig} from '@/config/index';
 import {PlanStore} from './storage.js';
 import type {PlanGraph} from './types.js';
 
@@ -81,6 +82,8 @@ test('appendActivePlanContext is a no-op when no plan is active', async t => {
 });
 
 test('appendActivePlanContext appends the active plan from disk', async t => {
+	getAppConfig().promptLanes = false;
+	t.teardown(clearAppConfig);
 	const root = await mkdtemp(join(tmpdir(), 'nanocoder-plan-context-'));
 	try {
 		const store = new PlanStore(root);

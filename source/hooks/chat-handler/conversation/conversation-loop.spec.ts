@@ -108,6 +108,7 @@ const createMockToolManager = (config: {
 	},
 	getAvailableToolNames: (_tune: unknown, _mode: string) =>
 		config.tools ?? ['some_tool', 'read_file'],
+	getOfferedToolNames: () => config.tools ?? ['some_tool', 'read_file'],
 	getFilteredTools: (names: string[]) => {
 		const tools: Record<string, unknown> = {};
 		for (const name of names) {

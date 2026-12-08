@@ -446,6 +446,12 @@ export interface DiskNanocoderConfig {
 	/** Custom system prompt — replaces or extends the built-in prompt. */
 	systemPrompt?: SystemPromptConfig;
 	/**
+	 * Project instruction filenames tried after AGENTS.md, in priority order.
+	 * Read only from the user-level config so a cloned project cannot redirect
+	 * which of its files are included in the system prompt.
+	 */
+	instructionFiles?: string[];
+	/**
 	 * Shell commands run at fixed points in the agent loop, keyed by lifecycle
 	 * event. A project-local file can set these, so they carry the same
 	 * code-execution weight as project MCP servers (`.mcp.json`) and are
@@ -482,12 +488,24 @@ export interface DiskNanocoderConfig {
 	 * system information block and a `systemPrompt` file are read once per
 	 * session instead of per turn, and switching mode no longer rewrites the
 	 * prompt or the tool list — the mode travels with each message and is
-	 * enforced when a tool runs. Off by default: a masked mode offers tools it
-	 * will refuse.
+	 * enforced when a tool runs. On by default; set it to `false` to have
+	 * each mode offer only the tools it permits, at the cost of the cache.
 	 */
 	promptLanes?: boolean;
 	/** Negative-space mutation firewall. Off by default. */
 	firewall?: Partial<FirewallConfig>;
+	/**
+	 * Untrusted external content (web, browser, MCP). The frame those results
+	 * carry is always on; this block only controls what happens to approvals.
+	 */
+	untrustedContent?: {
+		/**
+		 * Confirm file writes, commands and network calls while external content
+		 * is in the model's view, in auto-accept and architect. On by default;
+		 * set to false to opt out.
+		 */
+		escalate?: boolean;
+	};
 	/**
 	 * Project-level verify policy: CI-watch trust level and poll cadence, and
 	 * `required` completion evidence (commands that must exit 0 after the last
@@ -594,6 +612,10 @@ export interface AppConfig {
 	// Custom system prompt — replaces or extends the built-in prompt
 	systemPrompt?: SystemPromptConfig;
 
+	// Project instruction filenames tried after AGENTS.md, in priority order.
+	// User-level config only; profiles cannot redirect prompt instructions.
+	instructionFiles?: string[];
+
 	// Lifecycle hooks — shell commands run at fixed points in the agent loop.
 	// Project-local config, so it carries the same code-execution weight as
 	// `mcpServers`, gated by the same directory-trust prompt.
@@ -675,6 +697,12 @@ export interface AppConfig {
 
 	// Negative-space mutation firewall
 	firewall?: Partial<FirewallConfig>;
+
+	// Untrusted external content: the frame is always on, escalation is on by
+	// default and an explicit `false` opts out.
+	untrustedContent?: {
+		escalate?: boolean;
+	};
 }
 
 // MCP Server configuration with source tracking
@@ -870,6 +898,17 @@ export const TUNE_DEFAULTS: TuneConfig = {
 	toolProfile: 'auto',
 	aggressiveCompact: false,
 };
+
+/**
+ * Fallback project instruction filenames tried after AGENTS.md. Kept here so
+ * both the prompt resolver and `config show` report the same built-in list.
+ */
+export const DEFAULT_INSTRUCTION_FILES: readonly string[] = [
+	'CLAUDE.md',
+	'GEMINI.md',
+	'.github/copilot-instructions.md',
+	'.cursorrules',
+];
 
 export interface VoiceConfig {
 	enabled: boolean;

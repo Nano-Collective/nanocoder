@@ -204,6 +204,12 @@ export const lazyCommands: LazyCommand[] = [
 		load: () => import('@/commands/rename').then(m => m.renameCommand),
 	},
 	{
+		name: 'fork',
+		description:
+			'Copy the current conversation into a new session (/fork [title])',
+		load: () => import('@/commands/fork').then(m => m.forkCommand),
+	},
+	{
 		name: 'resume',
 		description:
 			'List, resume, delete or pin chat sessions. Aliases: /sessions, /history',
@@ -214,6 +220,12 @@ export const lazyCommands: LazyCommand[] = [
 		description:
 			'Re-run the last user turn (use --model <id> to switch models first)',
 		load: () => import('@/commands/retry').then(m => m.retryCommand),
+	},
+	{
+		name: 'rewind',
+		description:
+			'Restore files and conversation to before an earlier prompt, with the prompt back in the input',
+		load: () => import('@/commands/rewind').then(m => m.rewindCommand),
 	},
 	{
 		name: 'memory',

@@ -1,4 +1,4 @@
-import {NO_RESPONSE_MESSAGE, runTurnEngine} from '@/agent-loop/turn-engine';
+﻿import {NO_RESPONSE_MESSAGE, runTurnEngine} from '@/agent-loop/turn-engine';
 import {
 	createWalkthroughLifecycle,
 	observeSuccessfulLifecycleTool,
@@ -9,6 +9,7 @@ import {
 	getAppConfig,
 	getRetryLimits,
 } from '@/config/index';
+import {isUntrustedContentEscalationEnabled} from '@/config/untrusted-content';
 import {TOOL_APPROVAL_REQUIRED_KIND} from '@/constants';
 import {modeTurnContext} from '@/conversation/prompt-builder';
 import {partitionUnknownToolCalls} from '@/hooks/chat-handler/utils/tool-filters';
@@ -19,6 +20,7 @@ import {
 	validateStructuredOutput,
 } from '@/plain/structured-output';
 import {color, write, writeError, writeLine, writeStatus} from '@/plain/writer';
+import {planTurnContext} from '@/plans/context';
 import {
 	formatVerificationSummary,
 	recordToolOutcome,
@@ -29,6 +31,7 @@ import {
 	runLifecycleHooks,
 } from '@/services/lifecycle-hooks';
 import {
+	type ExternalContentApproval,
 	getFileMutationCheckpointWarning,
 	resolveToolPermission,
 	type ToolPermissionResult,
@@ -47,6 +50,7 @@ import type {
 	ToolResult,
 } from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
+import {getRestrictedScope} from '@/utils/restricted-scope';
 
 export interface ToolCallLog {
 	name: string;
@@ -148,7 +152,7 @@ interface ApprovalRequired {
  * Headless conversation loop. Streams assistant text to stdout, runs tools
  * via processToolUse, and runs the shared turn engine until the model produces a content-only
  * response or hits a tool that needs human approval (which exits early in
- * plain mode — there's no interactive prompt).
+ * plain mode â€” there's no interactive prompt).
  *
  * The turn ceiling guards against a wedged model looping unbounded in an
  * unattended run. It defaults to DEFAULT_HEADLESS_MAX_TURNS and is overridable
@@ -179,7 +183,7 @@ export async function runPlainConversation(
 	try {
 		return await runPlainConversationBody(options, initialMessages, model);
 	} finally {
-		// Debounced stats writes use an unref'd timer — flush before exit so
+		// Debounced stats writes use an unref'd timer â€” flush before exit so
 		// --plain / headless runs don't lose the ledger.
 		try {
 			const {finalizeStatsForExit} = await import('@/stats/record');
@@ -209,6 +213,10 @@ async function runPlainConversationBody(
 		jsonSchema,
 		enforceWalkthrough = false,
 	} = options;
+
+	// A run limited to some paths is unattended work inside a larger job, so a
+	// call it cannot approve is refused and the model carries on without it.
+	const refuseUnapproved = getRestrictedScope() !== undefined;
 
 	const isJson = outputFormat === 'json';
 	// With a schema, stdout belongs to the validated document. Status lines
@@ -245,7 +253,7 @@ async function runPlainConversationBody(
 	};
 
 	// The client always returns a `usage` object, but every field inside it is
-	// optional — providers that report nothing leave all three undefined, and
+	// optional â€” providers that report nothing leave all three undefined, and
 	// OpenAI-compatible local servers commonly report input/output without a
 	// total. Only count a turn as reporting usage when at least one field is a
 	// finite number, so the block stays absent (rather than an all-zero block
@@ -341,6 +349,7 @@ async function runPlainConversationBody(
 		signal: abortSignal,
 		maxTurns,
 		retryLimits,
+		sessionId,
 		adapter: {
 			history: {
 				get: () => messages,
@@ -434,7 +443,7 @@ async function runPlainConversationBody(
 			}),
 			// A plain run cannot change mode, but compaction still strips the
 			// block the prompt put there, so it is restated here too (#1574).
-			postCompactionContext: () =>
+			postCompactionContext: async () => [
 				modeTurnContext(
 					developmentMode,
 					tune,
@@ -446,6 +455,8 @@ async function runPlainConversationBody(
 					),
 					model,
 				),
+				await planTurnContext(),
+			],
 			onMalformedRetry: ({error, attempt}) => {
 				accumulatedFinalText = finalTextBeforeTurn;
 				accumulatedReasoning = reasoningBeforeTurn;
@@ -459,13 +470,15 @@ async function runPlainConversationBody(
 				if (!isJson) {
 					// Count attempts, not nudges, so the denominator matches the
 					// "no output after N attempts" stop message.
-					writeStatus(`empty response — retry ${attempt}/${maxEmptyTurns + 1}`);
+					writeStatus(
+						`empty response â€” retry ${attempt}/${maxEmptyTurns + 1}`,
+					);
 				}
 			},
 			onTruncatedRetry: attempt => {
 				if (!isJson) {
 					writeStatus(
-						`response truncated at the output limit — continuing ${attempt}/${maxTruncatedTurns}`,
+						`response truncated at the output limit â€” continuing ${attempt}/${maxTruncatedTurns}`,
 					);
 				}
 			},
@@ -571,7 +584,7 @@ async function runPlainConversationBody(
 				// the hook failure instead of continuing into a generic max-turns
 				// error.
 				if (finalTurn || turnEndRetryCount >= maxMalformedRetries) {
-					turnEndGiveUpMessage = `The turn-end hook failed ${turnEndRetryCount + 1} time${turnEndRetryCount === 0 ? '' : 's'} in a row and the model could not resolve it — stopping (nanocoder.retries.maxMalformedRetries = ${maxMalformedRetries}).`;
+					turnEndGiveUpMessage = `The turn-end hook failed ${turnEndRetryCount + 1} time${turnEndRetryCount === 0 ? '' : 's'} in a row and the model could not resolve it â€” stopping (nanocoder.retries.maxMalformedRetries = ${maxMalformedRetries}).`;
 					return {kind: 'finish'};
 				}
 				turnEndRetryCount++;
@@ -588,7 +601,11 @@ async function runPlainConversationBody(
 					resetRetryGuards: true,
 				};
 			},
-			executeTools: async toolCalls => {
+			executeTools: async (toolCalls, context) => {
+				const externalContent: ExternalContentApproval = {
+					inContext: context.externalContent.inContext,
+					escalate: isUntrustedContentEscalationEnabled(),
+				};
 				const toolsNeedingApproval: ToolCall[] = [];
 				const deniedToolResults = new Map<string, ToolResult>();
 				for (const toolCall of toolCalls) {
@@ -599,6 +616,7 @@ async function runPlainConversationBody(
 						toolManager,
 						nonInteractiveAlwaysAllow,
 						developmentMode,
+						externalContent,
 					);
 					if (permission.decision === 'deny') {
 						deniedToolResults.set(
@@ -619,7 +637,7 @@ async function runPlainConversationBody(
 
 				// Plain mode has no interactive prompt, so a call that needs
 				// approval ends the run before anything executes.
-				if (toolsNeedingApproval.length > 0) {
+				if (toolsNeedingApproval.length > 0 && !refuseUnapproved) {
 					return {
 						kind: 'stop',
 						payload: {
@@ -629,6 +647,7 @@ async function runPlainConversationBody(
 								toolManager,
 								nonInteractiveAlwaysAllow,
 								developmentMode,
+								externalContent,
 							),
 						},
 					};
@@ -636,6 +655,22 @@ async function runPlainConversationBody(
 
 				const toolResults: ToolResult[] = [];
 				let executedCalls = 0;
+				const refuse = (toolCall: ToolCall) => {
+					const content = `âœ— ${toolCall.function.name} needs approval, which this run cannot give. Finish the task without it.`;
+					toolResults.push({
+						tool_call_id: toolCall.id,
+						role: 'tool',
+						name: toolCall.function.name,
+						content,
+						isError: true,
+					});
+					toolCallsLog.push({
+						name: toolCall.function.name,
+						arguments: toolCall.function.arguments || {},
+						result: null,
+						error: content,
+					});
+				};
 				for (const toolCall of toolCalls) {
 					// A denied call is a refusal, not a reason to stop: its error
 					// goes back to the model alongside the results of any allowed
@@ -647,16 +682,29 @@ async function runPlainConversationBody(
 					// batch can change it; re-check before running the rest. The
 					// re-check goes through the same resolver so a deny rule still
 					// applies to the later calls in a batch.
+					// An earlier call in this batch can also have brought outside
+					// text in, which the batch-start mark does not know about.
+					const batchExternalContent = {
+						...externalContent,
+						inContext:
+							externalContent.inContext ||
+							toolResults.some(result => result.externalSource !== undefined),
+					};
 					if (!denied && executedCalls > 0) {
 						const permission = await evaluateToolPermission(
 							toolCall,
 							toolManager,
 							nonInteractiveAlwaysAllow,
 							developmentMode,
+							batchExternalContent,
 						);
 						if (permission.decision === 'deny') {
 							denied = deniedToolResult(toolCall, permission);
 						} else if (permission.decision === 'ask') {
+							if (refuseUnapproved) {
+								refuse(toolCall);
+								continue;
+							}
 							return {
 								kind: 'stop',
 								payload: {
@@ -666,11 +714,16 @@ async function runPlainConversationBody(
 										toolManager,
 										nonInteractiveAlwaysAllow,
 										developmentMode,
+										batchExternalContent,
 									),
 								},
 								results: toolResults,
 							};
 						}
+					}
+					if (!denied && toolsNeedingApproval.includes(toolCall)) {
+						refuse(toolCall);
+						continue;
 					}
 					if (denied) {
 						toolResults.push(denied);
@@ -698,6 +751,7 @@ async function runPlainConversationBody(
 						abortSignal,
 						sessionId,
 						workingDirectory,
+						externalContentTouched: context.externalContent.inContext,
 					});
 					toolResults.push(toolResult);
 					recordToolOutcome(walkthroughLifecycle.ledger, toolCall, toolResult);
@@ -720,7 +774,7 @@ async function runPlainConversationBody(
 						: null;
 
 					// processToolUse signals failure via `isError`, not a separate
-					// `.error` field — the failure message itself still lives in
+					// `.error` field â€” the failure message itself still lives in
 					// `content` (it has to, since that's what gets sent back to the
 					// model as the tool message). `isError` just tells us how to
 					// bucket it for the JSON telemetry report.
@@ -840,6 +894,7 @@ async function evaluateToolPermission(
 	toolManager: ToolManager,
 	nonInteractiveAlwaysAllow: string[],
 	mode: DevelopmentMode,
+	externalContent?: ExternalContentApproval,
 ): Promise<ToolPermissionResult> {
 	const toolEntry = toolManager.getToolEntry(toolCall.function.name);
 	return resolveToolPermission(
@@ -850,6 +905,7 @@ async function evaluateToolPermission(
 			mode,
 			alwaysAllow: nonInteractiveAlwaysAllow,
 			permissions: getAppConfig().permissions,
+			externalContent,
 		},
 	);
 }
@@ -862,6 +918,7 @@ async function evaluateAutoAcceptWouldRun(
 	toolManager: ToolManager,
 	nonInteractiveAlwaysAllow: string[],
 	mode: DevelopmentMode,
+	externalContent?: ExternalContentApproval,
 ): Promise<boolean> {
 	if (mode === 'auto-accept') return false;
 	for (const toolCall of blockedToolCalls) {
@@ -870,6 +927,7 @@ async function evaluateAutoAcceptWouldRun(
 			toolManager,
 			nonInteractiveAlwaysAllow,
 			'auto-accept',
+			externalContent,
 		);
 		if (permission.decision !== 'allow') return false;
 	}

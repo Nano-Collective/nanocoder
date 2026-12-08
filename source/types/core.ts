@@ -7,7 +7,11 @@ import {
 } from 'ai';
 import React from 'react';
 import type {ToolManager} from '@/tools/tool-manager';
-import type {AIProviderConfig, ModelPricingConfig} from '@/types/config';
+import type {
+	AIProviderConfig,
+	CompressionMode,
+	ModelPricingConfig,
+} from '@/types/config';
 import type {ResponseUsage} from '@/types/usage';
 
 export {asSchema, jsonSchema, tool};
@@ -31,6 +35,8 @@ export interface ImageAttachment {
 
 export interface Message {
 	role: 'user' | 'assistant' | 'system' | 'tool';
+	/** Stable id on a user message, so `/rewind` can find it after compaction. */
+	id?: string;
 	content: string;
 	tool_calls?: ToolCall[];
 	tool_call_id?: string;
@@ -38,6 +44,12 @@ export interface Message {
 	reasoning?: string;
 	structuredContent?: JSONValue;
 	images?: ImageAttachment[];
+	/**
+	 * Set on a framed external result that also carries images: the provider
+	 * converter appends this after the image parts, so the frame encloses the
+	 * images instead of leaving them as trusted siblings.
+	 */
+	externalFrameClose?: string;
 	durationMs?: number;
 	outcome?: 'completed' | 'cancelled' | 'failed';
 	/** A harness-authored user-role message that still goes to the model. */
@@ -53,6 +65,31 @@ export interface Message {
 	 * drops the tool results that answer it.
 	 */
 	displayOnly?: boolean;
+	/**
+	 * The strongest compression mode this message's content has already been
+	 * reduced to, set by `compressMessages`.
+	 *
+	 * Compression is not idempotent: a tool result it has already summarised
+	 * reads, to a second pass, as a short body whose first line is the header
+	 * the first pass wrote, so the pass replaces the summary with an echo of
+	 * that header and the content is lost. Recording the mode lets a later
+	 * compaction skip what is already compressed, and still let a stronger mode
+	 * (`/compact --mode aggressive` after an automatic one) reduce it further.
+	 *
+	 * Persisted with session history, so resuming a session does not re-compress
+	 * what an earlier process already did.
+	 */
+	compacted?: CompressionMode;
+	/**
+	 * Set on the synthetic `user` message a compaction leaves in place of the
+	 * segment it summarised (`llm-summariser.ts`).
+	 *
+	 * Under `nanocoder.promptLanes` these are the anchor: a later compaction
+	 * re-emits them byte-identical and places its own summary after them, so the
+	 * prefix survives up to the newest one instead of being rewritten from the
+	 * first message every time (#1574).
+	 */
+	compactionSummary?: boolean;
 	/**
 	 * Provider-reported usage for the completed ACP prompt that produced this
 	 * assistant message. Persisted so clients can restore the response footer
@@ -76,6 +113,49 @@ export interface ToolCall {
 	argumentsError?: string;
 }
 
+/**
+ * Where a tool's output comes from when it is not this machine: the web tools,
+ * page automation, or any tool an MCP server exposes. Local file, shell and LSP
+ * tools belong to the workspace and are not external content.
+ *
+ * The kind is a classification, not a trust level: every kind is treated the
+ * same way (see `@/tools/runtime/external-content`), it only decides the label
+ * the model sees and the source named in a confirmation prompt.
+ */
+export type ExternalContentKind =
+	| 'web'
+	| 'search'
+	| 'browser'
+	| 'mcp'
+	| 'subagent';
+
+/**
+ * What a tool *is*, declared once where the tool is registered. The approval
+ * policy reads it to know which calls reach outside the workspace, and the
+ * message builder reads it to frame the result for the model.
+ */
+export interface ExternalToolSource {
+	kind: ExternalContentKind;
+	/**
+	 * Argument that carries the address a call reads (`fetch_url`'s `url`).
+	 * Copied onto the result so the frame can name what was read.
+	 */
+	urlArg?: string;
+	/** MCP server owning the tool. */
+	server?: string;
+}
+
+/**
+ * What one result *carries*, resolved at execution time from the tool's
+ * declaration plus the arguments of the call. Present exactly when the model
+ * is about to read text this machine did not produce.
+ */
+export interface ExternalContentSource {
+	kind: ExternalContentKind;
+	url?: string;
+	server?: string;
+}
+
 export interface ToolResult {
 	tool_call_id: string;
 	role: 'tool';
@@ -85,6 +165,12 @@ export interface ToolResult {
 	/** Raw base64. Sent as image parts, not copied into `content`. */
 	images?: ImageAttachment[];
 	isError?: boolean;
+	/**
+	 * Set when this result came from outside the workspace. The message written
+	 * to history is then wrapped in an `<external_content>` frame; an unmarked
+	 * result is written through unchanged.
+	 */
+	externalSource?: ExternalContentSource;
 }
 
 export interface ToolParameterSchema {
@@ -109,6 +195,13 @@ export interface Tool {
 export interface StructuredToolOutput {
 	llmContent: string;
 	structured?: JSONValue;
+	/**
+	 * Set by a handler whose output came from outside the workspace *for this
+	 * call*, where the tool itself is not an external source. `agent` uses it:
+	 * a subagent that read a page returns a summary written by a model that was
+	 * looking at that page, so the parent must see it framed and marked.
+	 */
+	externalSource?: ExternalContentSource;
 	/**
 	 * Set by a handler whose run failed without throwing - a shell command that
 	 * exited non-zero, say - so the result carries the failure instead of every
@@ -141,8 +234,23 @@ export interface ToolExecutionContext {
 	toolManager?: ToolManager;
 	/** The call being executed, so a subagent it starts can name its parent call. */
 	toolCallId?: string;
+	/**
+	 * Set by the interactive loop for a prompt's turn. Its presence turns on
+	 * per-tool timeline capture, so `/rewind` can restore exactly the files the
+	 * agent touched instead of every file that was dirty.
+	 */
+	turnId?: string;
+	/** History length when the turn's tool calls started, for timeline meta. */
+	timelineMessageIndex?: number;
 	/** Set for a subagent's own tool calls: the run executing them. */
 	subagentRunId?: string;
+	/**
+	 * Whether the model has read text from outside the workspace this run. Read
+	 * by tools that start something of their own - `agent` hands it to the
+	 * subagent, so delegated work inherits the escalation instead of laundering
+	 * it away.
+	 */
+	externalContentTouched?: boolean;
 	/**
 	 * The client the call's turn runs on, when it is not the process-wide one:
 	 * an ACP session that picked its own model. Auto-commit writes its message
@@ -197,6 +305,10 @@ export interface NanocoderToolExport {
 	validator?: ToolValidator;
 	readOnly?: boolean;
 	approval?: ToolApprovalPolicy;
+	/** Set for tools whose output comes from outside the workspace. */
+	externalSource?: ExternalToolSource;
+	/** Opt out of external-content approval escalation (benign state tools). */
+	escalateWithExternalContent?: boolean;
 }
 
 /**
@@ -218,6 +330,14 @@ export interface ToolEntry {
 	validator?: ToolValidator;
 	readOnly?: boolean;
 	approval?: ToolApprovalPolicy;
+	/** Set for tools whose output comes from outside the workspace. */
+	externalSource?: ExternalToolSource;
+	/**
+	 * Whether a page in context should make this call ask for confirmation.
+	 * Defaults to true for tools that are not read-only and do not declare
+	 * `approval: false`; benign state tools set it to false explicitly.
+	 */
+	escalateWithExternalContent?: boolean;
 	ownerSkill?: string;
 	scoped?: boolean;
 	source?: ToolSource;

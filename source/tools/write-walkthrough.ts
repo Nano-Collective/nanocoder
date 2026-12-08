@@ -175,6 +175,7 @@ export function createWriteWalkthroughTool(
 			return {valid: true};
 		},
 		approval: false,
+		escalateWithExternalContent: false,
 	};
 }
 

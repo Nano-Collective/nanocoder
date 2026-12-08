@@ -60,7 +60,7 @@ test('updateCommand: runs update command when installed via npm', async t => {
 	setToolManagerGetter(() =>
 		mockToolManager(async ({command}: {command: string}) => {
 			called = true;
-			t.is(command, 'npm update -g @nanocollective/nanocoder');
+			t.is(command, 'npm i -g @nanocollective/nanocoder@latest');
 			return 'ok';
 		}),
 	);
@@ -75,8 +75,134 @@ test('updateCommand: runs update command when installed via npm', async t => {
 	t.true(called);
 });
 
-test('updateCommand: does not run execute_bash for nix installations', async t => {
+test('updateCommand: reports when the update command ran but the installed version did not change', async t => {
+	// Regression: a package manager can exit 0 without updating the copy
+	// this process runs from (e.g. `npm i -g` landing in a different prefix),
+	// and /update used to report success anyway. The check only runs for
+	// npm/bun installs, whose paths are stable — see the homebrew/pnpm tests
+	// below for why the versioned-path methods skip it.
 	const originalFetch = globalThis.fetch;
+	globalThis.fetch = (async () => {
+		return {
+			ok: true,
+			status: 200,
+			statusText: 'OK',
+			json: async () => ({
+				version: '99.99.99',
+				name: '@nanocollective/nanocoder',
+			}),
+		} as unknown as Response;
+	}) as typeof fetch;
+
+	process.env.NANOCODER_INSTALL_METHOD = 'npm';
+
+	setToolManagerGetter(() =>
+		mockToolManager(async () => {
+			return 'EXIT_CODE: 0\nadded 1 package';
+		}),
+	);
+
+	const result = await updateCommand.handler([]);
+
+	// Cleanup
+	setToolManagerGetter(() => null);
+	globalThis.fetch = originalFetch;
+	delete process.env.NANOCODER_INSTALL_METHOD;
+
+	// The installed version (this repo's package.json) is not 99.99.99,
+	// so the handler must say the version did not change, not claim success.
+	// @ts-ignore
+	t.regex(result.props?.message, /still .* \(expected 99\.99\.99\)/);
+	// @ts-ignore
+	t.false(result.props?.message?.includes('has been updated'));
+});
+
+test('updateCommand: homebrew installs report success without a version re-check', async t => {
+	// Homebrew installs into a new `Cellar/nanocoder/<version>/` directory
+	// on upgrade and removes the old one, so the running process still reads
+	// the old package.json (or none at all). The version check must not run
+	// here: a successful `brew upgrade` would otherwise be reported as a
+	// failure ("still <old>"). The installed version in this repo (1.32.0)
+	// is not 99.99.99, which is exactly the post-upgrade state.
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = (async () => {
+		return {
+			ok: true,
+			status: 200,
+			statusText: 'OK',
+			json: async () => ({
+				version: '99.99.99',
+				name: '@nanocollective/nanocoder',
+			}),
+		} as unknown as Response;
+	}) as typeof fetch;
+
+	process.env.NANOCODER_INSTALL_METHOD = 'homebrew';
+
+	let command = '';
+	setToolManagerGetter(() =>
+		mockToolManager(async ({command: cmd}: {command: string}) => {
+			command = cmd;
+			return 'EXIT_CODE: 0\n==> Upgrading nanocoder';
+		}),
+	);
+
+	const result = await updateCommand.handler([]);
+
+	// Cleanup
+	setToolManagerGetter(() => null);
+	globalThis.fetch = originalFetch;
+	delete process.env.NANOCODER_INSTALL_METHOD;
+
+	t.true(command.includes('brew upgrade nanocoder'));
+	// @ts-ignore
+	t.true(result.props?.message?.includes('has been updated'));
+	// @ts-ignore
+	t.false(result.props?.message?.includes('still'));
+});
+
+test('updateCommand: pnpm installs report success without a version re-check', async t => {
+	// pnpm installs into a new `.pnpm/...@<version>/` directory on upgrade,
+	// so the running process still reads the old package.json after a good
+	// `pnpm add -g ...@latest` — same versioned-path problem as Homebrew.
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = (async () => {
+		return {
+			ok: true,
+			status: 200,
+			statusText: 'OK',
+			json: async () => ({
+				version: '99.99.99',
+				name: '@nanocollective/nanocoder',
+			}),
+		} as unknown as Response;
+	}) as typeof fetch;
+
+	process.env.NANOCODER_INSTALL_METHOD = 'pnpm';
+
+	let command = '';
+	setToolManagerGetter(() =>
+		mockToolManager(async ({command: cmd}: {command: string}) => {
+			command = cmd;
+			return 'EXIT_CODE: 0\nadded 1 package';
+		}),
+	);
+
+	const result = await updateCommand.handler([]);
+
+	// Cleanup
+	setToolManagerGetter(() => null);
+	globalThis.fetch = originalFetch;
+	delete process.env.NANOCODER_INSTALL_METHOD;
+
+	t.is(command, 'pnpm add -g @nanocollective/nanocoder@latest');
+	// @ts-ignore
+	t.true(result.props?.message?.includes('has been updated'));
+	// @ts-ignore
+	t.false(result.props?.message?.includes('still'));
+});
+
+test('updateCommand: does not run execute_bash for nix installations', async t => {	const originalFetch = globalThis.fetch;
 	globalThis.fetch = (async () => {
 		return {
 			ok: true,
