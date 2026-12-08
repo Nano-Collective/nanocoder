@@ -4,6 +4,7 @@ import {
 	matchesCommandPattern,
 	parsePermissionRule,
 	splitSimpleCommands,
+	suggestExecuteBashAllowRule,
 } from './command-permissions.js';
 
 // ============================================================================
@@ -431,4 +432,27 @@ test('deny rules still apply on Windows with cmd metacharacters', t => {
 			'win32',
 		).deniedReason !== undefined,
 	);
+});
+
+// ============================================================================
+// suggestExecuteBashAllowRule
+// ============================================================================
+
+test('suggestExecuteBashAllowRule suggests a prefix rule for a simple command', t => {
+	t.is(
+		suggestExecuteBashAllowRule('pnpm test --watch'),
+		'execute_bash(pnpm test*)',
+	);
+	t.is(
+		suggestExecuteBashAllowRule('git status'),
+		'execute_bash(git status*)',
+	);
+	t.is(suggestExecuteBashAllowRule('ls'), 'execute_bash(ls*)');
+});
+
+test('suggestExecuteBashAllowRule returns null for unsafe or compound commands', t => {
+	t.is(suggestExecuteBashAllowRule('git status && rm -rf x'), null);
+	t.is(suggestExecuteBashAllowRule(''), null);
+	t.is(suggestExecuteBashAllowRule('   '), null);
+	t.is(suggestExecuteBashAllowRule('echo $(whoami)'), null);
 });

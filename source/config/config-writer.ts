@@ -134,3 +134,45 @@ function writeConfigObject(
 function getActiveConfigPath(): string {
 	return getClosestConfigFile('agents.config.json');
 }
+/**
+ * Adds an allow rule to the project's `nanocoder.permissions.allow` list.
+ * Creates `agents.config.json` in `cwd` when missing. Returns true when the
+ * rule is present in the file (already there or written successfully).
+ */
+export function addPermissionAllowRuleToProjectConfig(
+	rule: string,
+	cwd = process.cwd(),
+): boolean {
+	const configPath = path.join(cwd, 'agents.config.json');
+	const config = readConfigObject(configPath);
+	if (!config) return false;
+
+	if (!config.nanocoder || typeof config.nanocoder !== 'object') {
+		config.nanocoder = {};
+	}
+	const nanocoder = config.nanocoder as Record<string, unknown>;
+	if (
+		!nanocoder.permissions ||
+		typeof nanocoder.permissions !== 'object' ||
+		Array.isArray(nanocoder.permissions)
+	) {
+		nanocoder.permissions = {};
+	}
+	const permissions = nanocoder.permissions as Record<string, unknown>;
+	const allow = Array.isArray(permissions.allow)
+		? permissions.allow.filter(
+				(item: unknown): item is string => typeof item === 'string',
+			)
+		: [];
+	if (allow.includes(rule)) return true;
+	allow.push(rule);
+	permissions.allow = allow;
+
+	try {
+		writeConfigFileAtomic(configPath, config);
+		return true;
+	} catch (error) {
+		notifyError(`Failed to write config update: ${String(error)}`);
+		return false;
+	}
+}

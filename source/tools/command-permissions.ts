@@ -532,6 +532,43 @@ function hasCmdMetacharacters(command: string): boolean {
 }
 
 /**
+ * Suggest an allow rule for an execute_bash command, or null when no safe
+ * suggestion can be made.
+ *
+ * The suggestion uses the command's leading words as a prefix (e.g.
+ * `pnpm test --watch` -> `execute_bash(pnpm test*)`) so approving it covers
+ * the same command family without trusting the whole execute_bash tool.
+ * Only single, safely-splittable commands get a suggestion.
+ */
+export function suggestExecuteBashAllowRule(command: string): string | null {
+	const trimmed = command.trim();
+	if (trimmed === '') return null;
+
+	const simple = splitSimpleCommands(trimmed);
+	if (!simple || simple.length !== 1) return null;
+
+	const only = simple[0]?.trim() ?? '';
+	if (only === '') return null;
+
+	const tokens = tokenizeCommand(only);
+	if (!tokens || tokens.length === 0) return null;
+
+	// Use the first two tokens as the prefix when available ("pnpm test"),
+	// otherwise the single command name ("ls"). Keep the prefix literal.
+	const prefixTokens = tokens.slice(0, Math.min(2, tokens.length));
+	const prefix = prefixTokens.join(' ');
+	if (prefix === '' || /[()\r\n]/.test(prefix)) return null;
+
+	// Use a wildcard so the same command family is covered (e.g. extra args).
+	const pattern = `${prefix}*`;
+
+	// Refuse to suggest a rule that would be meaningless or overly broad.
+	if (pattern === '*' || pattern === '') return null;
+
+	return `execute_bash(${pattern})`;
+}
+
+/**
  * Apply `nanocoder.permissions` to one tool call.
  *
  * Rule order: deny matches first and wins over allow, over `alwaysAllow`, and
