@@ -1,3 +1,4 @@
+import {promptLanesEnabled} from '@/conversation/prompt-builder';
 import {
 	computePlanStats,
 	getReadyNodes,
@@ -107,17 +108,47 @@ export function renderPlanContextBlock(
 /**
  * Append the active plan to a system prompt. Any storage failure degrades to
  * the unchanged prompt — a corrupt plan file must never block a chat turn.
+ *
+ * Stands down under `nanocoder.promptLanes`; see `planTurnContext`.
  */
 export async function appendActivePlanContext(
 	systemPrompt: string,
 	store: PlanStore = new PlanStore(),
 	options: PlanContextOptions = {},
 ): Promise<string> {
+	// Under `nanocoder.promptLanes` `planTurnContext` carries the block in the
+	// user message instead, so the two can never both put it in one request.
+	if (promptLanesEnabled()) return systemPrompt;
 	try {
 		const plan = await store.getActivePlan();
 		if (!plan) return systemPrompt;
 		return `${systemPrompt}\n\n${renderPlanContextBlock(plan, options)}`;
 	} catch {
 		return systemPrompt;
+	}
+}
+
+/**
+ * The active plan as a turn-context section (#1574).
+ *
+ * The block changes on every `update_plan_node`, so appending it to the
+ * system prompt rewrites the request above the tool schemas and the whole
+ * history — a full prefill per turn for a session working through a plan,
+ * which is exactly the case where the turns are many. Carried in the user
+ * message it costs only itself, and history stays append-only.
+ *
+ * Returns '' without the flag, with no plan active, or when the store cannot
+ * be read: a corrupt plan file must never block a turn.
+ */
+export async function planTurnContext(
+	store: PlanStore = new PlanStore(),
+	options: PlanContextOptions = {},
+): Promise<string> {
+	if (!promptLanesEnabled()) return '';
+	try {
+		const plan = await store.getActivePlan();
+		return plan ? renderPlanContextBlock(plan, options) : '';
+	} catch {
+		return '';
 	}
 }

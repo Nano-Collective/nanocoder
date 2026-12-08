@@ -38,7 +38,7 @@ import {
 	summarizeFileMutations,
 } from '@/plain/runtime-helpers';
 import {writeError, writeStatus, writeWarning} from '@/plain/writer';
-import {appendActivePlanContext} from '@/plans/context';
+import {appendActivePlanContext, planTurnContext} from '@/plans/context';
 import {loadPlugins} from '@/plugins/host';
 import {
 	type HeadlessReviewJson,
@@ -475,6 +475,10 @@ async function runNanocoderTaskInContext(
 						// the guidance arrives here. A hosted task never changes
 						// mode, so this is for uniformity, not cache (#1574).
 						modeTurnContext(input.mode, tune, availableNames, init.model),
+						// The plan block travels with the message too under the flag, so
+						// an `update_plan_node` no longer rewrites the system prompt and
+						// every schema after it (#1574). Empty without the flag.
+						await planTurnContext(),
 						projectContext.content,
 					],
 				),

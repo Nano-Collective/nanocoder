@@ -24,6 +24,7 @@ import {buildCompletionNote} from '@/conversation/completion-note';
 import {MessageBuilder} from '@/conversation/message-builder';
 import {modeTurnContext} from '@/conversation/prompt-builder';
 import {markRunFailed} from '@/conversation/run-outcome';
+import {planTurnContext} from '@/plans/context';
 import {
 	formatVerificationSummary,
 	takeEvidenceRejection,
@@ -689,13 +690,17 @@ export const processAssistantResponse = async (
 			// nothing saying they are refused (#1574). Read live: Shift+Tab may
 			// have changed the mode since this turn started. Empty without the
 			// flag, which makes this a no-op.
-			postCompactionContext: () =>
+			postCompactionContext: async () => [
 				modeTurnContext(
 					developmentModeRef?.current ?? developmentMode,
 					tune,
 					liveAvailableNames(),
 					currentModel,
 				),
+				// Read live, like the mode: the model may have moved a node with
+				// `update_plan_node` earlier in this very turn.
+				await planTurnContext(),
+			],
 			onTurnRecorded: ({assistantMessage, compacted}) => {
 				turnRecorded = assistantMessage !== undefined;
 				if (assistantMessage) {

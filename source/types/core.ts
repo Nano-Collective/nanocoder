@@ -7,7 +7,11 @@ import {
 } from 'ai';
 import React from 'react';
 import type {ToolManager} from '@/tools/tool-manager';
-import type {AIProviderConfig, ModelPricingConfig} from '@/types/config';
+import type {
+	AIProviderConfig,
+	CompressionMode,
+	ModelPricingConfig,
+} from '@/types/config';
 import type {ResponseUsage} from '@/types/usage';
 
 export {asSchema, jsonSchema, tool};
@@ -61,6 +65,31 @@ export interface Message {
 	 * drops the tool results that answer it.
 	 */
 	displayOnly?: boolean;
+	/**
+	 * The strongest compression mode this message's content has already been
+	 * reduced to, set by `compressMessages`.
+	 *
+	 * Compression is not idempotent: a tool result it has already summarised
+	 * reads, to a second pass, as a short body whose first line is the header
+	 * the first pass wrote, so the pass replaces the summary with an echo of
+	 * that header and the content is lost. Recording the mode lets a later
+	 * compaction skip what is already compressed, and still let a stronger mode
+	 * (`/compact --mode aggressive` after an automatic one) reduce it further.
+	 *
+	 * Persisted with session history, so resuming a session does not re-compress
+	 * what an earlier process already did.
+	 */
+	compacted?: CompressionMode;
+	/**
+	 * Set on the synthetic `user` message a compaction leaves in place of the
+	 * segment it summarised (`llm-summariser.ts`).
+	 *
+	 * Under `nanocoder.promptLanes` these are the anchor: a later compaction
+	 * re-emits them byte-identical and places its own summary after them, so the
+	 * prefix survives up to the newest one instead of being rewritten from the
+	 * first message every time (#1574).
+	 */
+	compactionSummary?: boolean;
 	/**
 	 * Provider-reported usage for the completed ACP prompt that produced this
 	 * assistant message. Persisted so clients can restore the response footer

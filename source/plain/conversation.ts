@@ -20,6 +20,7 @@ import {
 	validateStructuredOutput,
 } from '@/plain/structured-output';
 import {color, write, writeError, writeLine, writeStatus} from '@/plain/writer';
+import {planTurnContext} from '@/plans/context';
 import {
 	formatVerificationSummary,
 	recordToolOutcome,
@@ -441,7 +442,7 @@ async function runPlainConversationBody(
 			}),
 			// A plain run cannot change mode, but compaction still strips the
 			// block the prompt put there, so it is restated here too (#1574).
-			postCompactionContext: () =>
+			postCompactionContext: async () => [
 				modeTurnContext(
 					developmentMode,
 					tune,
@@ -453,6 +454,8 @@ async function runPlainConversationBody(
 					),
 					model,
 				),
+				await planTurnContext(),
+			],
 			onMalformedRetry: ({error, attempt}) => {
 				accumulatedFinalText = finalTextBeforeTurn;
 				accumulatedReasoning = reasoningBeforeTurn;

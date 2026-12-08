@@ -12,6 +12,23 @@ export interface SummariseWithLLMParams {
 	tokenizer: Tokenizer;
 	keepRecentMessages?: number;
 	signal?: AbortSignal;
+	/**
+	 * Token budget for keeping earlier summaries byte-identical at the head
+	 * instead of folding them into the new one (#1574).
+	 *
+	 * Left undefined, every earlier summary is re-summarised, which is what
+	 * `nanocoder.promptLanes` off must keep doing. Set, the earlier summaries
+	 * are re-emitted unchanged and the new summary is placed after them, so a
+	 * local backend reuses the prefill up to the newest one rather than losing
+	 * the whole prefix at every compaction. Once they no longer fit the budget
+	 * the anchor is rebuilt from scratch — one expensive compaction instead of
+	 * an unbounded stack of summaries.
+	 *
+	 * Automatic compaction passes a budget; `/compact` deliberately does not.
+	 * Typing it is asking to reclaim what can be reclaimed, and folding the
+	 * summaries into one reclaims them too. It costs that one request's prefill.
+	 */
+	anchorTokenBudget?: number;
 }
 
 /** Why no summary was produced, so callers can tell the user what happened. */
@@ -74,6 +91,7 @@ export async function summariseWithLLM(
 		tokenizer,
 		keepRecentMessages = COMPRESSION_CONSTANTS.DEFAULT_KEEP_RECENT_MESSAGES,
 		signal,
+		anchorTokenBudget,
 	} = params;
 
 	// Determine where the verbatim "recent" tail begins. Walk the boundary
@@ -91,12 +109,17 @@ export async function summariseWithLLM(
 
 	const compressible: Message[] = [];
 	const recent: Message[] = [];
+	// Summaries an earlier compaction left behind, in order, excluding any that
+	// the recent tail already keeps verbatim.
+	const priorSummaries: Message[] = [];
 
 	for (let i = 0; i < messages.length; i++) {
 		const msg = messages[i];
 		if (msg.role === 'system') continue;
 		if (i >= splitIndex) {
 			recent.push(msg);
+		} else if (msg.compactionSummary) {
+			priorSummaries.push(msg);
 		} else if (isModelFacing(msg)) {
 			compressible.push(msg);
 		}
@@ -105,6 +128,20 @@ export async function summariseWithLLM(
 		// into the summary would smuggle harness chrome back into context as a
 		// real `user` message. Notices in `recent` are kept verbatim and stay
 		// filtered at conversion time.
+	}
+
+	// Anchoring is off (flag off), or the stack of earlier summaries has outgrown
+	// its budget: fold them back in and rebuild from one summary, exactly as
+	// before this existed.
+	const anchorTokens = priorSummaries.reduce(
+		(sum, msg) => sum + tokenizer.countTokens(msg),
+		0,
+	);
+	const anchored =
+		anchorTokenBudget !== undefined && anchorTokens <= anchorTokenBudget;
+	const anchor = anchored ? priorSummaries.map(canonicalSummary) : [];
+	if (!anchored) {
+		compressible.unshift(...priorSummaries);
 	}
 
 	if (compressible.length === 0) {
@@ -117,7 +154,11 @@ export async function summariseWithLLM(
 		{role: 'system', content: SUMMARISER_SYSTEM_PROMPT},
 		{
 			role: 'user',
-			content: `Summarise the following conversation segment.\n\nOriginal task context (system prompt, for reference only):\n<original-system>\n${truncate(systemMessage.content || '', 1500)}\n</original-system>\n\nConversation segment to compact:\n<segment>\n${transcript}\n</segment>`,
+			content: `Summarise the following conversation segment.${
+				anchor.length > 0
+					? ' Earlier parts of this conversation were summarised separately and are still in context, so cover only the segment below.'
+					: ''
+			}\n\nOriginal task context (system prompt, for reference only):\n<original-system>\n${truncate(systemMessage.content || '', 1500)}\n</original-system>\n\nConversation segment to compact:\n<segment>\n${transcript}\n</segment>`,
 		},
 	];
 
@@ -147,6 +188,11 @@ export async function summariseWithLLM(
 
 	const summaryMessage: Message = {
 		role: 'user',
+		// Marks this as a compaction's own message, so a later compaction can
+		// keep it byte-identical at the head rather than summarising a summary
+		// (#1574), and so callers that skip summaries do not have to sniff the
+		// content for a tag.
+		compactionSummary: true,
 		content: hadExternalContent
 			? `<external_content source="compaction">\n${summaryContent}\n</external_content>\n\n(The above is an automated summary of earlier conversation, including external content. Continue from the most recent message.)`
 			: `<conversation-summary>\n${summaryContent}\n</conversation-summary>\n\n(The above is an automated summary of earlier conversation. Continue from the most recent message.)`,
@@ -164,7 +210,33 @@ export async function summariseWithLLM(
 		return {messages: null, reason: 'not-smaller'};
 	}
 
-	return {messages: [summaryMessage, ...recent]};
+	// Earlier summaries first and unchanged, then this one, then the verbatim
+	// tail: a later compaction adds to the head instead of rewriting it, so the
+	// prefill up to the newest summary is still cached (#1574). Without a budget
+	// `anchor` is empty and this is main's `[summary, ...recent]`.
+	return {messages: [...anchor, summaryMessage, ...recent]};
+}
+
+/**
+ * A kept summary, with any turn-context block taken back off it.
+ *
+ * A compaction inside a tool loop leaves `assistant(tool_calls)` and its
+ * results as the recent tail, so the engine's post-compaction restatement finds
+ * no other user message and attaches the live mode and plan to the summary
+ * itself. That used to clean itself up — the next compaction re-summarised the
+ * message, and `serialiseTranscript` strips the block. Keeping the summary
+ * instead would carry that snapshot for the rest of the session, so a mode
+ * switched afterwards would leave history stating one mode and the newest
+ * message another.
+ *
+ * The block is restated on the newest user message every turn, so taking it off
+ * here loses nothing. Returns the same object when there was no block, which is
+ * the ordinary case.
+ */
+function canonicalSummary(message: Message): Message {
+	const content = stripTurnContext(message.content || '');
+	if (content === message.content) return message;
+	return {...message, content};
 }
 
 function serialiseTranscript(messages: Message[]): string {

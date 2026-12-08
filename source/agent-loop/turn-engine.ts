@@ -212,11 +212,16 @@ export interface TurnEngineAdapter<S> {
 	 *
 	 * Compaction strips the per-turn context blocks, which is right for
 	 * per-request context but wrong for live state. Under
-	 * `nanocoder.promptLanes` the active mode and its guidance travel in that
-	 * lane instead of the system prompt, so a frontend returns them here or the
-	 * model finishes the turn with no statement of the mode it is in.
+	 * `nanocoder.promptLanes` the active mode, its guidance and the active plan
+	 * travel in that lane instead of the system prompt, so a frontend returns
+	 * them here or the model finishes the turn with no statement of the mode it
+	 * is in and no plan to work from.
+	 *
+	 * May be async: the plan block is read from disk.
 	 */
-	postCompactionContext?(): string | undefined;
+	postCompactionContext?():
+		| Promise<readonly (string | undefined)[]>
+		| readonly (string | undefined)[];
 	executeTools(
 		toolCalls: ToolCall[],
 		context: TurnContext,
@@ -458,11 +463,15 @@ export async function runTurnEngine<S>(
 		const maxMessages = capHistory
 			? (getAppConfig().sessions?.maxMessages ?? 1000)
 			: Number.POSITIVE_INFINITY;
+		// Under `nanocoder.promptLanes` the cap evicts in blocks, so the history
+		// lane starts at the same message for a run of turns instead of losing
+		// one more from the front on each (#1574).
+		const capOptions = {stepped: getAppConfig().promptLanes === true};
 		// The view this iteration sends. The request and the approval decision
 		// both read it, so what the model can see and what counts as "tainted"
 		// are the same thing rather than two drifting copies.
 		const requestView = capHistory
-			? capMessagesForModel(history.get(), maxMessages)
+			? capMessagesForModel(history.get(), maxMessages, capOptions)
 			: history.get();
 		const detected = externalContentIn(requestView);
 		externalContentTouched = externalContentTouched || detected.inContext;
@@ -635,7 +644,7 @@ export async function runTurnEngine<S>(
 			// Gate on the same view the next turn will send, so the threshold is not
 			// measured against rows the cap already drops from the request.
 			const compactGateInput = capHistory
-				? capMessagesForModel(history.get(), maxMessages)
+				? capMessagesForModel(history.get(), maxMessages, capOptions)
 				: history.get();
 			const compacted = await maybeAutoCompact(
 				compactGateInput,
@@ -653,7 +662,10 @@ export async function runTurnEngine<S>(
 				// turn-context blocks with it, and the rest of this turn would run
 				// with the write tools offered and nothing saying they are refused.
 				history.set(
-					restateTurnContext(compacted, adapter.postCompactionContext?.()),
+					restateTurnContext(
+						compacted,
+						(await adapter.postCompactionContext?.()) ?? [],
+					),
 				);
 			}
 		}
