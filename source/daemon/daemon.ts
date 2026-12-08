@@ -159,8 +159,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<DaemonHandle> {
 	// and writing the lockfile were separated by the watcher and IPC start, so
 	// two starts in the same tick both saw an empty lockfile and the loser
 	// surfaced as a raw `listen EADDRINUSE` instead of "already running"
-	// (#2490). The exclusive create is the arbitration; the loser reports the
-	// same message as a daemon that was already up.
+	// The exclusive create is the arbitration; the loser reports the same
+	// message as a daemon that was already up.
 	const claimed = await claimLockfile({
 		pid: process.pid,
 		// Filled in once the IPC server is listening. Readers treat an empty

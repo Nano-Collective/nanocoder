@@ -151,7 +151,6 @@ export async function writeLockfile(lock: DaemonLock): Promise<void> {
  * written. `open(path, 'wx')` is the arbitration: the kernel creates the file
  * for exactly one caller, and the loser gets EEXIST instead of a raw
  * `listen EADDRINUSE` from the IPC server several hundred milliseconds later
- * (#2490).
  *
  * The file is written with an empty `socketPath` because the endpoint cannot
  * exist yet. `claimLockfileIfLive` and `readLiveLockfile` treat that as a
