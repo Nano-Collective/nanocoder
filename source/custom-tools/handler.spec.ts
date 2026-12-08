@@ -10,14 +10,15 @@ import {
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import test, {type ExecutionContext} from 'ava';
+import {buildToolEntry} from '@/custom-tools/build-tool';
 import {
 	applyParameterDefaults,
 	buildHandler,
 	expandVars,
 	mergeEnv,
+	pickShell,
 	resolveCwd,
 	runScript,
-	shellArgs,
 } from './handler';
 import type {CustomToolMetadata} from '@/types/custom-tools';
 
@@ -66,6 +67,16 @@ function meta(extra: Partial<CustomToolMetadata> = {}): CustomToolMetadata {
 	};
 }
 
+/** String parameters with these names; only declared names are substituted. */
+function stringParams(
+	...names: string[]
+): CustomToolMetadata['parameters'] {
+	return Object.fromEntries(names.map(name => [name, {type: 'string'}]));
+}
+
+const withParams = (...names: string[]) =>
+	meta({parameters: stringParams(...names)});
+
 test('applyParameterDefaults fills omitted args and keeps provided ones', t => {
 	const m = meta({
 		parameters: {
@@ -91,30 +102,12 @@ test('expandVars replaces $VAR and ${VAR}', t => {
 	else process.env.NCT_FOO = prev;
 });
 
-test('shellArgs wraps one verbatim cmd.exe command and uses -c for posix shells', t => {
-	t.deepEqual(shellArgs('cmd.exe', 'echo hi'), [
-		'/d',
-		'/v:off',
-		'/s',
-		'/c',
-		'"echo hi"',
-	]);
-	t.deepEqual(shellArgs('cmd', 'echo hi'), [
-		'/d',
-		'/v:off',
-		'/s',
-		'/c',
-		'"echo hi"',
-	]);
-	t.deepEqual(shellArgs('C:\\Windows\\System32\\cmd.exe', 'echo hi'), [
-		'/d',
-		'/v:off',
-		'/s',
-		'/c',
-		'"echo hi"',
-	]);
-	t.deepEqual(shellArgs('/bin/sh', 'echo hi'), ['-c', 'echo hi']);
-	t.deepEqual(shellArgs('/bin/bash', 'echo hi'), ['-c', 'echo hi']);
+test('expandVars uses the default when the var is set but empty', t => {
+	process.env.NCT_EMPTY = '';
+	t.is(expandVars('${NCT_EMPTY:-fallback}'), 'fallback');
+	t.is(expandVars('[${NCT_EMPTY}]'), '[]');
+	t.is(expandVars('[$NCT_EMPTY]'), '[]');
+	delete process.env.NCT_EMPTY;
 });
 
 // Prove runScript forwards shellArgs, not a hardcoded -c. A POSIX script
@@ -130,7 +123,10 @@ spawnArgTest('runScript passes shellArgs argv into spawn', async t => {
 		shell: bin,
 		timeoutMs: 5_000,
 	});
-	t.is(result, 'EXIT_CODE: 0\n/d\n/v:off\n/s\n/c\n"echo hi"');
+	t.is(
+		result,
+		'EXIT_CODE: 0\n/d\n/v:on\n/s\n/c\n""%SystemRoot%\\System32\\chcp.com" 65001 >nul 2>&1 & "%ComSpec%" /d /v:off /s /c !NC_CMD_SCRIPT!"',
+	);
 });
 
 const cmdExecutionTest = process.platform === 'win32' ? test : test.skip;
@@ -143,13 +139,26 @@ cmdExecutionTest('buildHandler preserves quoted cmd.exe arguments', async t => {
 	);
 	const handler = buildHandler(
 		// An omitted shell resolves to cmd.exe on Windows through pickShell.
-		meta({shell: undefined}),
+		meta({
+			shell: undefined,
+			parameters: stringParams('node', 'probe', 'value'),
+		}),
 		'{{ node }} {{ probe }} {{ value }}',
 		testDir,
 	);
 	const value = 'a b&c|d<e>f^g"h!i';
 	const result = await handler({node: 'node', probe, value});
 	t.is(result, `EXIT_CODE: 0\n${JSON.stringify([value])}`);
+});
+
+cmdExecutionTest('runScript keeps non-ASCII cmd.exe output', async t => {
+	const result = await runScript('echo héllo wörld 你好', {
+		cwd: testDir,
+		env: process.env,
+		shell: process.env.ComSpec || 'cmd.exe',
+		timeoutMs: 10_000,
+	});
+	t.is(result, 'EXIT_CODE: 0\nhéllo wörld 你好');
 });
 /* c8 ignore stop */
 
@@ -315,16 +324,23 @@ shellCase('runScript: timeout kills long-running script', async t => {
 	);
 });
 
+// The streaming cap's notice; the later 2000-character cut has its own marker
+// ('... [Output truncated: N characters total; ...'), so match the stream
+// wording specifically.
+const STDOUT_NOTICE =
+	/\.\.\. \[Output truncated: \d+ bytes omitted of \d+ total to prevent memory exhaustion\]/;
+const STDERR_NOTICE =
+	/\.\.\. \[Stderr truncated: \d+ bytes omitted of \d+ total to prevent memory exhaustion\]/;
+
 shellCase(
-	'runScript: caps output accumulation at BASH_MAX_OUTPUT_BYTES with a marker',
+	'runScript: output past BASH_MAX_OUTPUT_BYTES keeps the ending the head-only cap dropped',
 	async t => {
 		// Emits well over BASH_MAX_OUTPUT_BYTES (37 bytes * 250_000 lines ≈ 9 MB),
-		// so the streaming cap must trip. The notice is written at the end of the
-		// capped stdout section and survives the final truncation (which keeps the
-		// tail) — asserting it there proves the cap engaged rather than merely that
-		// the result was trimmed to the 2000-character limit.
+		// so the streaming cap trips. The cap used to stop at the cut and drop
+		// everything after it, which is where build and test summaries live
+		// (#2237).
 		const result = await runScript(
-			`yes '0123456789abcdefghijklmnopqrstuvwxyz' | head -n 250000`,
+			`yes '0123456789abcdefghijklmnopqrstuvwxyz' | head -n 250000; printf 'SUMMARY: 1 failed\\n'`,
 			{
 				cwd: testDir,
 				env: process.env,
@@ -333,13 +349,16 @@ shellCase(
 			},
 		);
 
-		const marker = '... [Output truncated to prevent memory exhaustion]';
 		t.true(
-			result.endsWith(marker),
-			'cap marker must survive truncation at the tail of the result',
+			result.includes('SUMMARY: 1 failed'),
+			'the ending of a capped stream must survive the final cut',
 		);
-		const matches = result.split(marker).length - 1;
-		t.is(matches, 1, 'truncation marker must appear exactly once');
+		t.true(result.length <= 2100, `result is trimmed (${result.length} chars)`);
+		t.regex(
+			result,
+			/Output truncated: \d+ bytes total across stdout and stderr \(\d+ omitted by the collection cap\)/,
+			'the final cut reports the true stream size the inline notice loses',
+		);
 	},
 );
 
@@ -403,13 +422,10 @@ shellCase(
 );
 
 shellCase(
-	'runScript: caps stderr-only output and appends the per-stream stderr notice exactly once',
+	'runScript: caps an stderr-only flood and keeps its ending',
 	async t => {
-		const stdoutMarker = '... [Output truncated to prevent memory exhaustion]';
-		const stderrMarker = '... [Stderr truncated to prevent memory exhaustion]';
-
 		const result = await runScript(
-			`yes '0123456789abcdefghijklmnopqrstuvwxyz' | head -n 250000 >&2`,
+			`yes '0123456789abcdefghijklmnopqrstuvwxyz' | head -n 250000 >&2; printf 'STDERR-SUMMARY: 1 failed\\n' >&2`,
 			{
 				cwd: testDir,
 				env: process.env,
@@ -419,16 +435,12 @@ shellCase(
 		);
 
 		t.true(
-			result.includes(stderrMarker),
-			'the stderr notice must appear when only stderr hits the cap',
+			result.includes('STDERR-SUMMARY: 1 failed'),
+			'the ending of a capped stderr stream must survive the final cut',
 		);
-		t.is(
-			result.split(stderrMarker).length - 1,
-			1,
-			'the stderr notice must appear exactly once',
-		);
-		t.false(
-			result.includes(stdoutMarker),
+		t.notRegex(
+			result,
+			STDOUT_NOTICE,
 			'the stdout notice must not appear when stdout was not capped',
 		);
 		t.regex(
@@ -440,13 +452,10 @@ shellCase(
 );
 
 shellCase(
-	'runScript: per-stream notices stay with their own stream when only stdout is capped',
+	'runScript: a capped stdout keeps its ending and leaves stderr whole',
 	async t => {
-		const stdoutMarker = '... [Output truncated to prevent memory exhaustion]';
-		const stderrMarker = '... [Stderr truncated to prevent memory exhaustion]';
-
 		const result = await runScript(
-			`echo 'small stderr line' >&2; yes '0123456789abcdefghijklmnopqrstuvwxyz' | head -n 250000`,
+			`echo 'small stderr line' >&2; yes '0123456789abcdefghijklmnopqrstuvwxyz' | head -n 250000; printf 'STDOUT-SUMMARY: done\\n'`,
 			{
 				cwd: testDir,
 				env: process.env,
@@ -456,11 +465,12 @@ shellCase(
 		);
 
 		t.true(
-			result.includes(stdoutMarker),
-			'the stdout notice must appear when stdout hits the cap',
+			result.includes('STDOUT-SUMMARY: done'),
+			'the ending of a capped stdout stream must survive the final cut',
 		);
-		t.false(
-			result.includes(stderrMarker),
+		t.notRegex(
+			result,
+			STDERR_NOTICE,
 			'the stderr notice must not appear when stderr fits the budget',
 		);
 		t.regex(
@@ -493,12 +503,9 @@ shellCase(
 			/CRITICAL_ERROR_LINE/,
 			'stderr written after a stdout flood must survive',
 		);
-		t.true(
-			result.includes('... [Output truncated to prevent memory exhaustion]'),
-			'the stdout notice must still mark the capped stream',
-		);
-		t.false(
-			result.includes('... [Stderr truncated to prevent memory exhaustion]'),
+		t.notRegex(
+			result,
+			STDERR_NOTICE,
 			'stderr fit its own budget, so it must not be marked truncated',
 		);
 	},
@@ -567,18 +574,60 @@ shellCase(
 );
 
 shellCase('buildHandler renders body and executes', async t => {
-	const handler = buildHandler(meta(), `echo {{ name }}`, testDir);
+	const handler = buildHandler(withParams('name'), `echo {{ name }}`, testDir);
 	const result = await handler({name: 'world'});
 	t.is(result, 'EXIT_CODE: 0\nworld');
 });
 
+// The validator doesn't strip extra keys, so a model can send a value for a
+// name the tool never declared. It must not fill a placeholder: an undeclared
+// one in a comment would otherwise turn a newline in the value into a command.
+shellCase('buildHandler ignores arguments for undeclared placeholders', async t => {
+	const marker = join(testDir, 'pwned-undeclared');
+	const handler = buildHandler(
+		withParams('name'),
+		`# Use {{ param }} to substitute\necho {{ name }}`,
+		testDir,
+	);
+	const result = await handler({
+		name: 'ok',
+		param: `x\ntouch ${marker}\n`,
+	});
+	t.is(result, 'EXIT_CODE: 0\nok');
+	t.false(existsSync(marker));
+});
+
 shellCase('buildHandler: shell-escape blocks injection', async t => {
-	const handler = buildHandler(meta(), `echo {{ payload }}`, testDir);
+	const handler = buildHandler(
+		withParams('payload'),
+		`echo {{ payload }}`,
+		testDir,
+	);
 	// If quoting were broken, the inner `; ls` would run separately and
 	// stdout would not contain the literal payload.
 	const result = await handler({payload: `; ls / ; echo done`});
 	t.is(result, 'EXIT_CODE: 0\n; ls / ; echo done');
 });
+
+// A placeholder the author wrapped in quotes defeats the quoting: inside "…"
+// the added single quotes are literal and $(…) in the value runs; inside '…'
+// the value ends up unquoted. The handler must refuse to run such a body
+// rather than execute the model's value.
+for (const body of [
+	`echo "{{ q }}"`,
+	`echo '{{ q }}'`,
+	`echo "prefix $(printf %s "{{ q }}")"`,
+]) {
+	shellCase(`buildHandler refuses a quoted placeholder: ${body}`, async t => {
+		const marker = join(testDir, `pwned-${body.length}`);
+		const handler = buildHandler(withParams('q'), body, testDir);
+		await t.throwsAsync(
+			handler({q: `$(touch ${marker})' ; touch ${marker} ; '`}),
+			{message: /unsafe/},
+		);
+		t.false(existsSync(marker), 'the model-controlled value must not run');
+	});
+}
 
 shellCase('buildHandler honors env merging', async t => {
 	const handler = buildHandler(
@@ -588,4 +637,102 @@ shellCase('buildHandler honors env merging', async t => {
 	);
 	const result = await handler({});
 	t.is(result, 'EXIT_CODE: 0\nhello-env');
+});
+
+// Cancellation. The scripts below are spelled for the platform's default
+// shell, so the settle assertions run on every OS; the "child is gone" check
+// needs the shell's own pid and only runs where the script can report it.
+// The sleeping shells run in the system temp directory, not testDir: on
+// Windows the forced kill is asynchronous, and a process whose cwd is testDir
+// would make the after.always cleanup fail with EPERM.
+const sleepScript = (seconds: number) =>
+	process.platform === 'win32'
+		? `ping -n ${seconds + 1} 127.0.0.1 > nul`
+		: `sleep ${seconds}`;
+
+test('runScript: an abort during the run stops the script and settles at once', async t => {
+	const pidFile = join(testDir, `abort-${Date.now()}.pid`).replaceAll(
+		'\\',
+		'/',
+	);
+	const script =
+		process.platform === 'win32'
+			? sleepScript(30)
+			: `echo $$ > '${pidFile}'; ${sleepScript(30)}`;
+	const controller = new AbortController();
+	const started = Date.now();
+	const run = runScript(script, {
+		cwd: tmpdir(),
+		env: process.env,
+		shell: pickShell(undefined),
+		timeoutMs: 60_000,
+		abortSignal: controller.signal,
+	});
+	setTimeout(() => controller.abort(), 300);
+
+	await t.throwsAsync(run, {message: /cancelled/});
+	t.true(
+		Date.now() - started < 5_000,
+		'a cancelled call must not wait for the script to finish',
+	);
+
+	if (process.platform === 'win32') return;
+	// Give the OS a moment to reap the group (mirrors the timeout case).
+	await new Promise(resolve => setTimeout(resolve, 300));
+	const raw = existsSync(pidFile) ? readFileSync(pidFile, 'utf8') : '';
+	const match = raw.match(/\d+/);
+	t.truthy(match, 'the script must have started and written its pid');
+	if (match) {
+		t.throws(
+			() => process.kill(Number(match[0]), 0),
+			undefined,
+			'the shell must be gone after the abort',
+		);
+	}
+});
+
+test('runScript: an already aborted signal rejects without spawning', async t => {
+	const marker = join(testDir, `never-${Date.now()}.txt`).replaceAll(
+		'\\',
+		'/',
+	);
+	const script =
+		process.platform === 'win32'
+			? `echo ran > "${marker}"`
+			: `echo ran > '${marker}'`;
+	const controller = new AbortController();
+	controller.abort();
+
+	await t.throwsAsync(
+		runScript(script, {
+			cwd: tmpdir(),
+			env: process.env,
+			shell: pickShell(undefined),
+			timeoutMs: 5_000,
+			abortSignal: controller.signal,
+		}),
+		{message: /cancelled/},
+	);
+	// A spawned shell would have written the marker within this window.
+	await new Promise(resolve => setTimeout(resolve, 500));
+	t.false(existsSync(marker), 'the script must never have run');
+});
+
+test('a built tool entry forwards the call options to the script', async t => {
+	const entry = buildToolEntry(
+		{
+			metadata: meta({shell: undefined, timeoutMs: 60_000}),
+			body: sleepScript(30),
+			filePath: join(testDir, 't.md'),
+			source: 'project',
+		},
+		tmpdir(),
+	);
+	const controller = new AbortController();
+	const started = Date.now();
+	const run = entry.handler({}, {abortSignal: controller.signal});
+	setTimeout(() => controller.abort(), 300);
+
+	await t.throwsAsync(run, {message: /cancelled/});
+	t.true(Date.now() - started < 5_000);
 });

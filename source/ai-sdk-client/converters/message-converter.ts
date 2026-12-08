@@ -6,10 +6,11 @@ import type {
 	ToolCallPart,
 	UserContent,
 } from 'ai';
-import type {Message} from '@/types/index';
+import {filterModelFacing} from '@/conversation/message-visibility';
+import {createCancellationResults} from '@/tools/runtime/tool-cancellation';
+import {truncateToolResult} from '@/tools/runtime/truncate-tool-result';
+import type {ImageAttachment, Message, ToolCall} from '@/types/index';
 import {getLogger} from '@/utils/logging';
-import {filterModelFacing} from '@/utils/message-visibility';
-import {truncateToolResult} from '@/utils/truncate-tool-result';
 import type {TestableMessage} from '../types.js';
 
 /**
@@ -46,23 +47,73 @@ export function isEmptyAssistantMessage(message: TestableMessage): boolean {
  * Exported for testing.
  */
 export function dropOrphanedToolResults(messages: Message[]): Message[] {
-	const seenToolCallIds = new Set<string>();
+	const openToolCallIds = new Set<string>();
 	const result: Message[] = [];
 	for (const msg of messages) {
 		if (msg.role === 'tool') {
-			if (msg.tool_call_id && seenToolCallIds.has(msg.tool_call_id)) {
+			if (msg.tool_call_id && openToolCallIds.has(msg.tool_call_id)) {
 				result.push(msg);
+				openToolCallIds.delete(msg.tool_call_id);
 			}
-			// else: orphaned tool result with no matching prior tool_call — drop.
 			continue;
 		}
 		if (msg.role === 'assistant' && msg.tool_calls) {
 			for (const toolCall of msg.tool_calls) {
-				if (toolCall.id) seenToolCallIds.add(toolCall.id);
+				if (toolCall.id) openToolCallIds.add(toolCall.id);
 			}
 		}
 		result.push(msg);
 	}
+	return result;
+}
+
+/**
+ * Pair assistant `tool_calls` that have no matching tool result with a
+ * cancellation result. Sessions quit while a confirmation prompt is open can
+ * end with unanswered calls; providers reject the next request until each call
+ * has a result. Exported for testing and for resume/save repair.
+ */
+export function pairUnansweredToolCalls(messages: Message[]): Message[] {
+	const result: Message[] = [];
+	let pending: ToolCall[] = [];
+	const answered = new Set<string>();
+
+	const flushPending = () => {
+		const unanswered = pending.filter(
+			toolCall => toolCall.id && !answered.has(toolCall.id),
+		);
+		if (unanswered.length > 0) {
+			for (const toolResult of createCancellationResults(unanswered)) {
+				result.push({
+					role: 'tool',
+					content: toolResult.content,
+					tool_call_id: toolResult.tool_call_id,
+					name: toolResult.name,
+				});
+			}
+		}
+		pending = [];
+		answered.clear();
+	};
+
+	for (const message of messages) {
+		if (message.role === 'assistant' && message.tool_calls?.length) {
+			flushPending();
+			result.push(message);
+			pending = message.tool_calls;
+			continue;
+		}
+		if (message.role === 'tool' && pending.length > 0) {
+			result.push(message);
+			if (message.tool_call_id) {
+				answered.add(message.tool_call_id);
+			}
+			continue;
+		}
+		flushPending();
+		result.push(message);
+	}
+	flushPending();
 	return result;
 }
 
@@ -125,6 +176,55 @@ export function withCacheBreakpoints(
 }
 
 /**
+ * Where tool-result images go.
+ * - inline: inside the tool result (Anthropic, Google, OpenAI Responses).
+ * - user-message: Chat Completions only allows text in a tool message, and
+ *   the SDK would stringify the base64 into it. Send the images in a user
+ *   message after the run of tool results instead.
+ * - omit: the model takes no image input.
+ */
+export type ToolImageDelivery = 'inline' | 'user-message' | 'omit';
+
+function placeToolImages(
+	messages: Message[],
+	delivery: ToolImageDelivery,
+): Message[] {
+	if (delivery === 'inline') {
+		return messages;
+	}
+	const placed: Message[] = [];
+	let pending: ImageAttachment[] = [];
+	messages.forEach((msg, index) => {
+		if (msg.role === 'tool' && msg.images && msg.images.length > 0) {
+			const {images, externalFrameClose, ...text} = msg;
+			const close = externalFrameClose ? `\n${externalFrameClose}` : '';
+			if (delivery === 'omit') {
+				placed.push({
+					...text,
+					content: `${text.content}\n[Image not sent: this model does not accept image input.]${close}`,
+				});
+			} else {
+				placed.push({...text, content: `${text.content}${close}`});
+				pending.push(...images);
+			}
+		} else {
+			placed.push(msg);
+		}
+		// Every tool result has to follow its assistant turn directly, so the
+		// image message waits until the run of tool results ends.
+		if (pending.length > 0 && messages[index + 1]?.role !== 'tool') {
+			placed.push({
+				role: 'user',
+				content: 'Images from the tool results above.',
+				images: pending,
+			});
+			pending = [];
+		}
+	});
+	return placed;
+}
+
+/**
  * Convert our Message format to AI SDK v6 ModelMessage format
  *
  * Tool messages: Converted to AI SDK tool-result format with proper structure.
@@ -137,7 +237,10 @@ export function withCacheBreakpoints(
  * carrying tool_calls would take its answering tool results down with it —
  * that combination is a bug, so warn loudly rather than fail silently.
  */
-export function convertToModelMessages(messages: Message[]): ModelMessage[] {
+export function convertToModelMessages(
+	messages: Message[],
+	toolImages: ToolImageDelivery = 'inline',
+): ModelMessage[] {
 	const modelFacing = filterModelFacing(messages);
 	if (modelFacing.length !== messages.length) {
 		for (const msg of messages) {
@@ -152,13 +255,42 @@ export function convertToModelMessages(messages: Message[]): ModelMessage[] {
 			}
 		}
 	}
-	return dropOrphanedToolResults(modelFacing).map((msg): ModelMessage => {
+	const paired = placeToolImages(
+		dropOrphanedToolResults(pairUnansweredToolCalls(modelFacing)),
+		toolImages,
+	);
+	return paired.map((msg): ModelMessage => {
 		if (msg.role === 'tool') {
-			// Convert to AI SDK tool-result format
-			// AI SDK expects: { role: 'tool', content: [{ type: 'tool-result', toolCallId, toolName, output }] }
-			// where output is { type: 'text', value: string } or { type: 'json', value: JSONValue }.
-			// Structured tool results travel as JSON so the model can reason over
-			// the typed shape; everything else falls back to the text content.
+			// Convert to AI SDK tool-result format.
+			// output is text, json, or content. content is the SDK's multimodal
+			// tool result: text parts plus image-data. Anthropic, Google, and
+			// OpenAI Responses each map image-data onto their own image block.
+			if (msg.images && msg.images.length > 0) {
+				return {
+					role: 'tool',
+					content: [
+						{
+							type: 'tool-result',
+							toolCallId: msg.tool_call_id || '',
+							toolName: msg.name || '',
+							output: {
+								type: 'content',
+								value: [
+									{type: 'text', text: truncateToolResult(msg.content)},
+									...msg.images.map(image => ({
+										type: 'image-data' as const,
+										data: image.data,
+										mediaType: image.mediaType,
+									})),
+									...(msg.externalFrameClose
+										? [{type: 'text' as const, text: msg.externalFrameClose}]
+										: []),
+								],
+							},
+						},
+					],
+				};
+			}
 			let output;
 			if (msg.structuredContent === undefined) {
 				output = {

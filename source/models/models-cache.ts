@@ -1,34 +1,23 @@
 /**
  * Cache management for models.dev data
- * Stores model database in XDG_CACHE_HOME for fast lookup
+ * Stores model database in the platform cache dir (see getCachePath)
  */
 
 import {constants} from 'node:fs';
 import {access, mkdir, readFile, writeFile} from 'node:fs/promises';
-import * as os from 'node:os';
 import * as path from 'node:path';
-import {xdgCache} from 'xdg-basedir';
+import {getCachePath} from '@/config/platform-dirs';
 import {CACHE_MODELS_EXPIRATION_MS} from '@/constants';
 import {formatError} from '@/utils/error-formatter';
 import {getLogger} from '@/utils/logging';
 import type {CachedModelsData, ModelsDevDatabase} from './models-types.js';
 
-const DEFAULT_CACHE_DIR =
-	process.platform === 'darwin'
-		? path.join(os.homedir(), 'Library', 'Caches')
-		: path.join(os.homedir(), '.cache');
-
-function getCacheDir(): string {
-	const cacheBase = xdgCache || DEFAULT_CACHE_DIR;
-	return path.join(cacheBase, 'nanocoder');
-}
-
 function getCacheFilePath(): string {
-	return path.join(getCacheDir(), 'models.json');
+	return path.join(getCachePath(), 'models.json');
 }
 
 async function ensureCacheDir(): Promise<void> {
-	const dir = getCacheDir();
+	const dir = getCachePath();
 
 	try {
 		await access(dir, constants.F_OK);
@@ -37,7 +26,16 @@ async function ensureCacheDir(): Promise<void> {
 	}
 }
 
-export async function readCache(): Promise<CachedModelsData | null> {
+/**
+ * Read the models cache. An expired cache counts as a miss unless
+ * `allowExpired` is set, which the offline fallback uses so stale data
+ * beats no data when models.dev cannot be reached.
+ */
+export async function readCache({
+	allowExpired = false,
+}: {
+	allowExpired?: boolean;
+} = {}): Promise<CachedModelsData | null> {
 	try {
 		const cachePath = getCacheFilePath();
 
@@ -47,7 +45,7 @@ export async function readCache(): Promise<CachedModelsData | null> {
 		const cached = JSON.parse(content) as CachedModelsData;
 
 		// Check if cache is expired
-		if (Date.now() > cached.expiresAt) {
+		if (!allowExpired && Date.now() > cached.expiresAt) {
 			return null;
 		}
 

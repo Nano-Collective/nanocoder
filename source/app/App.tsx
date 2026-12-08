@@ -3,31 +3,43 @@ import Spinner from 'ink-spinner';
 import React, {useMemo} from 'react';
 import {createStaticComponents} from '@/app/components/app-container';
 import {NonInteractiveShell} from '@/app/components/non-interactive-shell';
+import {shouldDetachSubagentForPrompt} from '@/app/helpers';
 import {useAppLogging} from '@/app/hooks/useAppLogging';
 import {useGlobalHandlerQueues} from '@/app/hooks/useGlobalHandlerQueues';
 import {
 	useUserSubmit,
 	useVSCodePromptDispatcher,
 } from '@/app/hooks/useVSCodePromptHandling';
-import {InteractiveApp} from '@/app/sections/interactive-app';
+import {
+	InteractiveApp,
+	type InteractiveAppHandle,
+} from '@/app/sections/interactive-app';
 import type {AppProps} from '@/app/types';
+import {isExitKeyPress} from '@/app/utils/exit-keys';
 import AssistantReasoning from '@/components/assistant-reasoning';
-import {SuccessMessage} from '@/components/message-box';
+import {SuccessMessage, WarningMessage} from '@/components/message-box';
+import {setGlobalMessageQueue} from '@/components/message-queue';
 import SecurityDisclaimer from '@/components/security-disclaimer';
 import StreamingMessage from '@/components/streaming-message';
 import StreamingReasoning from '@/components/streaming-reasoning';
 import {SubagentView} from '@/components/subagent-view';
-import type {TitleShape} from '@/components/ui/styled-title';
 import {
 	shouldPromptExtensionInstall,
 	VSCodeExtensionPrompt,
 } from '@/components/vscode-extension-prompt';
 import WelcomeMessage from '@/components/welcome-message';
 import {getAppConfig, loadDefaultMode} from '@/config/index';
-import {getPrivacyPreference, updateSelectedTheme} from '@/config/preferences';
+import {
+	getPreferencesVersion,
+	getPrivacyPreference,
+	subscribeToPreferences,
+	updateSelectedTheme,
+} from '@/config/preferences';
 import {getThemeColors} from '@/config/themes';
 import {PrivacyContext} from '@/context/privacy-context';
 import {useChatHandler} from '@/hooks/chat-handler';
+import {loadBannerModules} from '@/hooks/use-banner-modules';
+import {useAdditionalDirectories} from '@/hooks/useAdditionalDirectories';
 import {useAppHandlers} from '@/hooks/useAppHandlers';
 import {useAppInitialization} from '@/hooks/useAppInitialization';
 import {useAppState} from '@/hooks/useAppState';
@@ -45,14 +57,14 @@ import {useUserMessageQueue} from '@/hooks/useUserMessageQueue';
 import {useVSCodeServer} from '@/hooks/useVSCodeServer';
 import {setAutoCommitClient} from '@/services/auto-commit';
 import {CheckpointManager} from '@/services/checkpoint-manager';
+import {setNotificationsConfig} from '@/services/notifications';
 import {getProjectRoot} from '@/services/session-cwd';
 import {getAllSubagentProgress} from '@/services/subagent-events';
-import {generateKey} from '@/session/key-generator';
-import type {ThemePreset} from '@/types/ui';
+import type {ThemePreset, TitleShape} from '@/types/ui';
+import {generateKey} from '@/utils/key-generator';
 import {createPinoLogger} from '@/utils/logging/pino-logger';
-import {setGlobalMessageQueue} from '@/utils/message-queue';
-import {setNotificationsConfig} from '@/utils/notifications';
 import {getShutdownManager} from '@/utils/shutdown';
+import {takeLegacyVscodeDeprecationNotice} from '@/vscode/deprecation';
 import {isExtensionInstalled} from '@/vscode/extension-installer';
 
 // Rows the interactive frame keeps for itself in fullscreen: the root box's
@@ -91,6 +103,15 @@ export default function App({
 
 	// Use extracted hooks
 	const appState = useAppState(initialDevelopmentMode);
+	const preferencesVersion = React.useSyncExternalStore(
+		subscribeToPreferences,
+		getPreferencesVersion,
+	);
+
+	const privacyEnabled = React.useMemo(() => {
+		void preferencesVersion;
+		return getPrivacyPreference();
+	}, [preferencesVersion]);
 	const userMessageQueue = useUserMessageQueue();
 	const {exit} = useApp();
 	const {isTrusted, handleConfirmTrust, isTrustLoading, isTrustedError} =
@@ -98,8 +119,12 @@ export default function App({
 
 	// Ephemeral trust override for non-interactive `--trust-directory` runs.
 	// Bypasses the disclaimer without touching the preferences file.
-	const isEffectivelyTrusted =
-		isTrusted || (nonInteractiveMode && trustDirectory);
+	const primaryTrusted = isTrusted || (nonInteractiveMode && trustDirectory);
+	const additionalTrust = useAdditionalDirectories(
+		primaryTrusted,
+		nonInteractiveMode && trustDirectory,
+	);
+	const isEffectivelyTrusted = primaryTrusted && additionalTrust.ready;
 
 	// VS Code extension installation prompt state
 	const [showExtensionPrompt, setShowExtensionPrompt] = React.useState(
@@ -141,24 +166,42 @@ export default function App({
 	// through <Static> (append-only, permanent scrollback), so switching
 	// views needs the same treatment as /clear: wipe the real terminal, then
 	// let the remounted <Static> (keyed by agentId / conversationId) reprint.
-	const changeAttachedAgent = (nextAgentId: string | null) => {
-		if (attachedAgentIdRef.current === nextAgentId) {
-			return;
-		}
-		attachedAgentIdRef.current = nextAgentId;
-		if (!altScreenActive && process.stdout.isTTY) {
-			process.stdout.write('\x1B[2J\x1B[3J\x1B[H');
-		}
-		appState.setAttachedAgentId(nextAgentId);
-	};
+	const changeAttachedAgent = React.useCallback(
+		(nextAgentId: string | null) => {
+			if (attachedAgentIdRef.current === nextAgentId) {
+				return;
+			}
+			attachedAgentIdRef.current = nextAgentId;
+			if (!altScreenActive && process.stdout.isTTY) {
+				process.stdout.write('\x1B[2J\x1B[3J\x1B[H');
+			}
+			appState.setAttachedAgentId(nextAgentId);
+		},
+		[altScreenActive, appState.setAttachedAgentId],
+	);
+
+	const hasPendingPromptRef = React.useRef(false);
 
 	// Ink's built-in exitOnCtrlC is disabled (cli.tsx) so Ctrl+C can run
 	// the same graceful path as /exit instead of abandoning the last frame.
+	// isExitKeyPress decides when Ctrl+C / Ctrl+D exit.
+	const interactiveAppRef = React.useRef<InteractiveAppHandle>(null);
 	useInput((input, key) => {
-		if (key.ctrl && input === 'c') {
+		if (
+			isExitKeyPress(input, key, {
+				exiting: isExitingRef.current,
+				// The rendered value, not attachedAgentIdRef: SubagentView may
+				// detach (and clear the ref) earlier in this same keypress.
+				subagentAttached: appState.attachedAgentId !== null,
+				chat: interactiveAppRef.current,
+			})
+		) {
 			handleExit();
 		}
 		if (key.ctrl && input === 's') {
+			if (hasPendingPromptRef.current) {
+				return;
+			}
 			const progresses = Array.from(getAllSubagentProgress().entries());
 			const runningAgents = progresses
 				.filter(([_, p]) => p.status !== 'complete' && p.status !== 'error')
@@ -249,6 +292,22 @@ export default function App({
 		setIsQuestionMode: appState.setIsQuestionMode,
 	});
 
+	// Detach from SubagentView whenever an approval, confirmation, or question
+	// prompt becomes pending: those prompts render inside InteractiveApp, which
+	// is unmounted while attached.
+	const hasPendingPrompt = shouldDetachSubagentForPrompt({
+		pendingSubagentApproval,
+		pendingToolConfirmation,
+		isQuestionMode: appState.isQuestionMode,
+		pendingVoiceInstall,
+	});
+	hasPendingPromptRef.current = hasPendingPrompt;
+	React.useEffect(() => {
+		if (appState.attachedAgentId !== null && hasPendingPrompt) {
+			changeAttachedAgent(null);
+		}
+	}, [appState.attachedAgentId, hasPendingPrompt, changeAttachedAgent]);
+
 	// Auto-commit writes its commit messages with the session's current client.
 	// Synced here rather than at each setClient call so /model, /provider and
 	// mode-provider switches are all picked up.
@@ -263,6 +322,19 @@ export default function App({
 			setNotificationsConfig(config.notifications);
 		}
 	}, []);
+
+	const handleApiCallComplete = React.useCallback(
+		(record: import('@/types').ApiCallRecord) => {
+			appState.setApiCallHistory(prev => [...prev, record]);
+			// Lifetime /stats: tokens + estimated cost (never blocks UI).
+			void import('@/stats/record')
+				.then(({recordApiCallForStats}) => recordApiCallForStats(record))
+				.catch(() => {
+					/* ignore */
+				});
+		},
+		[appState.setApiCallHistory],
+	);
 
 	// Setup chat handler
 	const chatHandler = useChatHandler({
@@ -335,19 +407,11 @@ export default function App({
 		onSetLiveTaskList: appState.setLiveTaskList,
 		setLiveComponent: appState.setLiveComponent,
 		setLastApiUsage: appState.setLastApiUsage,
-		onApiCallComplete: record => {
-			appState.setApiCallHistory(prev => [...prev, record]);
-			// Lifetime /stats: tokens + estimated cost (never blocks UI).
-			void import('@/stats/record')
-				.then(({recordApiCallForStats}) => recordApiCallForStats(record))
-				.catch(() => {
-					/* ignore */
-				});
-		},
+		onApiCallComplete: handleApiCallComplete,
 		tune: appState.tune,
 		subagentsReady: appState.subagentsReady,
 		privacySessionMapRef: appState.privacySessionMapRef,
-		privacyEnabled: getPrivacyPreference(),
+		privacyEnabled,
 		ensureCurrentSessionId: appState.ensureCurrentSessionId,
 	});
 
@@ -479,7 +543,11 @@ export default function App({
 				})();
 			}
 		},
-		[appState],
+		[
+			appState.setActiveMode,
+			appState.setIsVscodeEnabled,
+			appState.addToChatQueue,
+		],
 	);
 
 	// Show confirmation once VS Code server is ready with its port
@@ -503,7 +571,45 @@ export default function App({
 				/>,
 			);
 		}
-	}, [vscodeServer.actualPort, appState]);
+	}, [
+		vscodeServer.actualPort,
+		appState.isVscodeEnabled,
+		appState.addToChatQueue,
+	]);
+
+	// The WebSocket companion is deprecated in favour of the ACP-based
+	// extension. Warn the first time it is enabled, by the flag or by /ide.
+	React.useEffect(() => {
+		if (!effectiveVscodeEnabled) return;
+		const notice = takeLegacyVscodeDeprecationNotice();
+		if (!notice) return;
+		logger.warn(notice);
+		appState.addToChatQueue(
+			<WarningMessage
+				key={generateKey('vscode-companion-deprecated')}
+				message={notice}
+				hideBox={true}
+			/>,
+		);
+	}, [effectiveVscodeEnabled, appState.addToChatQueue, logger]);
+
+	// Setup session autosave
+	const {isSaving, renameSession, cancelPending} = useSessionAutosave({
+		messages: appState.messages,
+		currentProvider: appState.currentProvider,
+		currentModel: appState.currentModel,
+		currentSessionId: appState.currentSessionId,
+		setCurrentSessionId: appState.setCurrentSessionId,
+	});
+
+	const {setSessionName} = appState;
+	const handleRenameSession = React.useCallback(
+		(name: string) => {
+			setSessionName(name);
+			renameSession(name);
+		},
+		[setSessionName, renameSession],
+	);
 
 	// Setup app handlers
 	const appHandlers = useAppHandlers({
@@ -516,6 +622,7 @@ export default function App({
 		tune: appState.tune,
 		lastApiUsage: appState.lastApiUsage,
 		apiCallHistory: appState.apiCallHistory,
+		onApiCallComplete: handleApiCallComplete,
 		abortController: appState.abortController,
 		updateInfo: appState.updateInfo,
 		mcpServersStatus: appState.mcpServersStatus,
@@ -527,6 +634,7 @@ export default function App({
 		customCommandExecutor: appState.customCommandExecutor,
 		currentSessionId: appState.currentSessionId,
 		ensureCurrentSessionId: appState.ensureCurrentSessionId,
+		cancelSessionAutosave: cancelPending,
 		onClearCounterIncrement: () => {
 			// Inline mode: /clear must wipe the real terminal (screen +
 			// native scrollback + home) like Claude Code's classic renderer,
@@ -539,6 +647,7 @@ export default function App({
 			setShowWelcome(true);
 		},
 		updateMessages: appState.updateMessages,
+		appendMessages: appState.appendMessages,
 		setIsCancelling: appState.setIsCancelling,
 		setDevelopmentMode: appState.setDevelopmentMode,
 		setIsConversationComplete: appState.setIsConversationComplete,
@@ -548,9 +657,7 @@ export default function App({
 		setCheckpointLoadData: appState.setCheckpointLoadData,
 		setShowAllSessions: appState.setShowAllSessions,
 		setCurrentSessionId: appState.setCurrentSessionId,
-		setSessionName: appState.setSessionName,
-		setCurrentProvider: appState.setCurrentProvider,
-		setCurrentModel: appState.setCurrentModel,
+		setSessionName: handleRenameSession,
 		setLiveTaskList: appState.setLiveTaskList,
 		setPlanReviewState: appState.setPlanReviewState,
 		setArchitectReviewState: appState.setArchitectReviewState,
@@ -559,6 +666,7 @@ export default function App({
 		addToChatQueue: appState.addToChatQueue,
 		setChatComponents: appState.setChatComponents,
 		setLiveComponent: appState.setLiveComponent,
+		setBtwPanel: appState.setBtwPanel,
 		client: appState.client,
 		getMessageTokens: appState.getMessageTokens,
 		enterModelSelectionMode: modeHandlers.enterModelSelectionMode,
@@ -573,12 +681,14 @@ export default function App({
 	});
 
 	// Apply a session resolved by cli.tsx from --continue/--resume <id> (or open
-	// the picker for a bare --resume), once on mount. Reuses the exact same
-	// applySession path as the in-app /resume command so messages, provider,
-	// model, sessionId, key-generator reseed, and scrollback replay all stay
-	// in sync. Guarded by a ref (not an empty dep array) so a re-render before
-	// the effect fires — e.g. from the vscode-prompt-dispatcher bind above —
-	// can't apply it twice.
+	// the picker for a bare --resume), once on mount. Reuses the same
+	// applySession path as the in-app /resume command so messages, sessionId,
+	// key-generator reseed, and scrollback replay all stay in sync. Provider
+	// and model come from init, which creates the client after this runs; the
+	// in-app /resume switches the client itself (resumeSession), which would
+	// race init here. Guarded by a ref (not an empty dep array) so a re-render
+	// before the effect fires — e.g. from the vscode-prompt-dispatcher bind
+	// above — can't apply it twice.
 	const startupSessionAppliedRef = React.useRef(false);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: startup-only effect, guarded by the ref above
 	React.useEffect(() => {
@@ -623,14 +733,32 @@ export default function App({
 		developmentMode: initialDevelopmentMode,
 	});
 
-	// Setup session autosave
-	const {isSaving} = useSessionAutosave({
-		messages: appState.messages,
-		currentProvider: appState.currentProvider,
-		currentModel: appState.currentModel,
-		currentSessionId: appState.currentSessionId,
-		setCurrentSessionId: appState.setCurrentSessionId,
-	});
+	// Prepare the banner before committing it to Ink's <Static>.
+	// Static items cannot repaint after their first render.
+	const shouldShowWelcome = showWelcome && !nonInteractiveMode;
+	const [welcomeModulesSettled, setWelcomeModulesSettled] =
+		React.useState(false);
+	const welcomeModulesPending = shouldShowWelcome && !welcomeModulesSettled;
+
+	React.useEffect(() => {
+		if (!shouldShowWelcome) return;
+
+		let active = true;
+
+		void loadBannerModules().then(
+			() => {
+				if (active) setWelcomeModulesSettled(true);
+			},
+			() => {
+				// On failure, allow the plain-text fallback to render.
+				if (active) setWelcomeModulesSettled(true);
+			},
+		);
+
+		return () => {
+			active = false;
+		};
+	}, [shouldShowWelcome]);
 
 	// Memoize static components. We pin the run-mode header to the
 	// initial development mode so it never changes during the run — the
@@ -660,8 +788,12 @@ export default function App({
 	}
 	const {startChat} = appState;
 	const staticComponents = React.useMemo(() => {
+		if (welcomeModulesPending) {
+			return [];
+		}
+
 		return createStaticComponents({
-			shouldShowWelcome: showWelcome && !nonInteractiveMode,
+			shouldShowWelcome,
 			currentProvider: startChat ? (bootIdentity.current?.provider ?? '') : '',
 			currentModel: startChat ? (bootIdentity.current?.model ?? '') : '',
 			nonInteractiveMode,
@@ -669,7 +801,8 @@ export default function App({
 			availableRows: welcomeRows,
 		});
 	}, [
-		showWelcome,
+		shouldShowWelcome,
+		welcomeModulesPending,
 		nonInteractiveMode,
 		initialDevelopmentMode,
 		welcomeRows,
@@ -692,7 +825,7 @@ export default function App({
 	}
 
 	// Handle error state for directory trust
-	if (isTrustedError) {
+	if (isTrustedError || additionalTrust.error) {
 		logger.error('Directory trust check failed', {
 			error: isTrustedError,
 			suggestion: 'restart_application_or_check_permissions',
@@ -702,7 +835,8 @@ export default function App({
 			<ThemeContext.Provider value={themeContextValue}>
 				<Box flexDirection="column" padding={1}>
 					<Text color={themeContextValue.colors.error}>
-						⚠️ Error checking directory trust: {isTrustedError}
+						⚠️ Error checking directory trust:{' '}
+						{isTrustedError ?? additionalTrust.error}
 					</Text>
 					<Text color={themeContextValue.colors.secondary}>
 						Please restart the application or check your permissions.
@@ -713,20 +847,27 @@ export default function App({
 	}
 
 	// Show security disclaimer if directory is not trusted
-	if (!isEffectivelyTrusted) {
+	if (!isEffectivelyTrusted && (!primaryTrusted || additionalTrust.pending)) {
 		logger.info('Directory not trusted, showing security disclaimer');
 
 		return (
 			<ThemeContext.Provider value={themeContextValue}>
 				<TitleShapeContext.Provider value={titleShapeContextValue}>
 					<SecurityDisclaimer
-						onConfirm={handleConfirmTrust}
+						directory={additionalTrust.pending?.path}
+						onConfirm={
+							additionalTrust.pending
+								? additionalTrust.confirm
+								: handleConfirmTrust
+						}
 						onExit={handleExit}
 					/>
 				</TitleShapeContext.Provider>
 			</ThemeContext.Provider>
 		);
 	}
+
+	if (!isEffectivelyTrusted) return null;
 
 	// Directory is trusted - application can proceed
 	logger.debug('Directory trusted, proceeding with application initialization');
@@ -761,9 +902,8 @@ export default function App({
 		);
 	}
 
-	const liveComponent =
-		appState.liveComponent ??
-		(chatHandler.isGenerating &&
+	const streamingComponent =
+		chatHandler.isGenerating &&
 		(chatHandler.streamingContent || chatHandler.streamingReasoning) ? (
 			<>
 				{chatHandler.streamingReasoning && !chatHandler.streamingContent && (
@@ -786,7 +926,15 @@ export default function App({
 					/>
 				)}
 			</>
-		) : null);
+		) : null;
+	const liveComponent =
+		appState.liveComponent || appState.btwPanel || streamingComponent ? (
+			<>
+				{appState.btwPanel}
+				{appState.liveComponent}
+				{streamingComponent}
+			</>
+		) : null;
 
 	// Non-interactive render tree — minimal transcript + one status line,
 	// no interactive affordances.
@@ -814,7 +962,7 @@ export default function App({
 			<TitleShapeContext.Provider value={titleShapeContextValue}>
 				<PrivacyContext.Provider
 					value={{
-						privacyEnabled: getPrivacyPreference(),
+						privacyEnabled,
 						privacySessionMapRef: appState.privacySessionMapRef,
 					}}
 				>
@@ -822,11 +970,13 @@ export default function App({
 						<SubagentView
 							agentId={appState.attachedAgentId}
 							onDetach={() => changeAttachedAgent(null)}
+							onCancel={appHandlers.handleCancel}
 							reasoningExpanded={appState.reasoningExpanded}
 							altScreenActive={altScreenActive}
 						/>
 					) : (
 						<InteractiveApp
+							ref={interactiveAppRef}
 							altScreenActive={altScreenActive}
 							appState={appState}
 							chatHandler={chatHandler}
@@ -834,6 +984,8 @@ export default function App({
 							appHandlers={appHandlers}
 							vscodeServer={vscodeServer}
 							staticComponents={staticComponents}
+							welcomeModulesPending={welcomeModulesPending}
+							hasConversationMessages={appState.messages.length > 0}
 							clearKey={conversationId}
 							liveComponent={liveComponent}
 							pendingSubagentApproval={pendingSubagentApproval}

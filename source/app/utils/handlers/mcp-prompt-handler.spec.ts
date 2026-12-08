@@ -57,7 +57,7 @@ test('returns false when no MCP client is connected', async t => {
 		createOptions(),
 	);
 
-	t.false(handled);
+	t.is(handled, undefined);
 });
 
 test('returns false when the command name matches no connected prompt', async t => {
@@ -71,7 +71,7 @@ test('returns false when the command name matches no connected prompt', async t 
 		createOptions(),
 	);
 
-	t.false(handled);
+	t.is(handled, undefined);
 });
 
 test('sends the resolved prompt text as the next chat message', async t => {
@@ -97,8 +97,9 @@ test('sends the resolved prompt text as the next chat message', async t => {
 		}),
 	);
 
-	t.true(handled);
-	t.is(sentPrompt, 'hello there');
+	t.is(handled, 'handed-off', 'the chat turn completes the command');
+	t.regex(String(sentPrompt), /<external_content source="mcp:docs">/);
+	t.regex(String(sentPrompt), /hello there/);
 });
 
 test('maps positional args onto the prompt arguments in declared order (not all onto the first)', async t => {
@@ -228,7 +229,7 @@ test('reports missing required arguments without calling the server', async t =>
 		}),
 	);
 
-	t.true(handled);
+	t.is(handled, 'done-after-render');
 	t.false(called);
 	t.regex(queuedMessage, /Missing required argument.*repo/);
 });
@@ -278,7 +279,7 @@ test('reports a server error instead of throwing', async t => {
 		}),
 	);
 
-	t.true(handled);
+	t.is(handled, 'done-after-render');
 	t.regex(queuedMessage, /server unreachable/);
 });
 
@@ -321,15 +322,19 @@ test('a multi-message prompt ending on a user turn splices earlier turns into hi
 		}),
 	);
 
-	t.true(handled);
+	t.is(handled, 'handed-off');
 	// Only the final user turn is submitted as the "next chat message" ...
-	t.is(sentMessage, 'real question');
+	t.regex(String(sentMessage), /real question/);
+	t.regex(String(sentMessage), /<external_content source="mcp:docs">/);
 	// ... and the earlier turns arrive as separate, role-preserving messages,
-	// not joined into one blob.
-	t.deepEqual(sentHistory, [
-		{role: 'user', content: 'example input'},
-		{role: 'assistant', content: 'example output'},
-	]);
+	// not joined into one blob. Each is framed because it came from the server.
+	t.is(sentHistory?.length, 2);
+	t.is(sentHistory?.[0]?.role, 'user');
+	t.regex(String(sentHistory?.[0]?.content), /example input/);
+	t.regex(String(sentHistory?.[0]?.content), /<external_content source="mcp:docs">/);
+	t.is(sentHistory?.[1]?.role, 'assistant');
+	t.regex(String(sentHistory?.[1]?.content), /example output/);
+	t.regex(String(sentHistory?.[1]?.content), /<external_content source="mcp:docs">/);
 	t.false(
 		setMessagesCalled,
 		'the user-turn path submits through onHandleChatMessage, not a direct setMessages splice',
@@ -379,7 +384,6 @@ test('a prompt that does not end on a user turn is appended as history instead o
 
 	let onHandleChatMessageCalled = false;
 	let newMessages: Array<{role: string; content: string}> | undefined;
-	let completed = false;
 
 	const handled = await handleMCPPromptCommand(
 		'mcp:docs:seed',
@@ -392,13 +396,10 @@ test('a prompt that does not end on a user turn is appended as history instead o
 			onHandleChatMessage: async () => {
 				onHandleChatMessageCalled = true;
 			},
-			onCommandComplete: () => {
-				completed = true;
-			},
 		}),
 	);
 
-	t.true(handled);
+	t.is(handled, 'done', 'nothing left to answer, so it completes at once');
 	t.false(
 		onHandleChatMessageCalled,
 		'there is no next user turn to submit, so no chat round-trip is triggered',
@@ -407,5 +408,4 @@ test('a prompt that does not end on a user turn is appended as history instead o
 		{role: 'user', content: 'set the scene'},
 		{role: 'assistant', content: 'scripted reply'},
 	]);
-	t.true(completed);
 });

@@ -1,9 +1,9 @@
+import {randomBytes} from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import {diffLines} from 'diff';
 import { WebviewToExtensionMessage, ExtensionToWebviewMessage, MentionItem, WebviewMessageAddProvider, ExtensionMessageSettingsData } from './webview-protocol';
-
-
 
 import { NanocoderAcpClient } from './acp-client';
 import { DiffManager } from './diff-manager';
@@ -11,7 +11,12 @@ import {ArtifactController} from './artifact-controller';
 import {PlanReviewController} from './plan-review-controller';
 import { SettingsData, SettingsManager } from './settings-manager';
 import { searchMentions, MentionSearchDeps } from './mention-search';
-import { readCappedFile, readCappedDirectory } from './context-attachment';
+import { resolveExtensionCwd, resolveProjectCwd } from './workspace-utils';
+import {
+	findOpenDocumentText,
+	readAttachedFile,
+	readCappedDirectory,
+} from './context-attachment';
 import { PromptQueue, type QueuedPrompt } from './prompt-queue';
 import { PROVIDER_TEMPLATES, TemplateField } from '../../../source/wizards/templates/provider-templates';
 
@@ -37,20 +42,34 @@ const MENTION_ALWAYS_EXCLUDE = [
  */
 const PENDING_PROMPT_TIMEOUT_MS = 30_000;
 
+/**
+ * How long a session switch waits for the cancelled turn to end. Cancelling
+ * only notifies the agent, so a hung tool or provider can keep the turn open
+ * indefinitely; the switch goes ahead once this runs out.
+ */
+const CANCEL_TURN_TIMEOUT_MS = 5_000;
+
 export class ChatWebviewProvider
 	implements vscode.WebviewViewProvider, vscode.Disposable {
 	public static readonly viewType = 'nanocoder.chatView';
 
 	private _view?: vscode.WebviewView;
 	private _isWebviewReady = false;
+	private _isInitializingSession = false;
 	private readonly _planReview = new PlanReviewController();
 	private readonly _artifacts = new ArtifactController();
 	/** Code lens prompt waiting on the webview shell and the ACP session. */
 	private _pendingPrompt: string | null = null;
 	private _pendingPromptTimer: ReturnType<typeof setTimeout> | null = null;
 	private readonly _queue = new PromptQueue();
-
 	private readonly _settingsManager: SettingsManager;
+	private _isResumingSession = false;
+	private _targetResumingSessionId?: string;
+	private _resumedSessionUpdates: any[] = [];
+	private _resumedArtifactsMeta: unknown = undefined;
+	/** The running turn, settled once its prompt has returned and its response was posted. */
+	private _activeTurn: Promise<void> | null = null;
+	private _cancelTurnTimeoutMs = CANCEL_TURN_TIMEOUT_MS;
 
 	constructor(
 		private readonly _extensionUri: vscode.Uri,
@@ -61,6 +80,28 @@ export class ChatWebviewProvider
 		this._settingsManager = new SettingsManager(this._outputChannel);
 		// Listen for session updates from ACP
 		this._acpClient.onSessionUpdate = (update: any) => {
+			const updateSessionId = update?.sessionId ?? update?.update?.sessionId;
+			const currentSessionId = this._acpClient.sessionId;
+			const isCurrentSessionUpdate = Boolean(
+				updateSessionId && currentSessionId && updateSessionId === currentSessionId
+			);
+
+			// Only buffer replay updates matching the target resumed session.
+			// Live updates from the current active/streaming session must stream through.
+			if (this._isResumingSession) {
+				const isTargetReplay = Boolean(
+					this._targetResumingSessionId && updateSessionId === this._targetResumingSessionId
+				);
+				if (isTargetReplay || (!updateSessionId && !isCurrentSessionUpdate)) {
+					this._resumedSessionUpdates.push(update);
+					return;
+				}
+			}
+			// A session the user switched away from can still flush a few
+			// updates; they belong to a transcript that is no longer shown.
+			if (updateSessionId && currentSessionId && !isCurrentSessionUpdate) {
+				return;
+			}
 			this._planReview.observeSessionUpdate(update);
 			if (this._artifacts.observeSessionUpdate(update)) {
 				this.postArtifacts();
@@ -73,6 +114,10 @@ export class ChatWebviewProvider
 		};
 
 		this._acpClient.onSessionArtifacts = (meta: unknown) => {
+			if (this._isResumingSession) {
+				this._resumedArtifactsMeta = meta;
+				return;
+			}
 			this._artifacts.replaceFromMeta(meta);
 			this.postArtifacts();
 		};
@@ -107,6 +152,7 @@ export class ChatWebviewProvider
 		};
 
 		this._acpClient.onConnectionReady = () => {
+			void this._diffManager.clearPendingChanges();
 			this._initializeSessionIfReady();
 		};
 	}
@@ -116,17 +162,68 @@ export class ChatWebviewProvider
 		if (update?.content && Array.isArray(update.content)) {
 			for (const block of update.content) {
 				if (block.type === 'diff' && block.path) {
+					const toolCallId = update.toolCallId || payload.toolCallId;
+					const id = toolCallId ? `${toolCallId}_${path.normalize(block.path)}` : block.path;
+					const isNew = !this._diffManager.getPendingChange(id);
 					this._diffManager.addPendingChange({
 						type: 'file_change',
-						id: update.toolCallId || payload.toolCallId || block.path, // fallback id
+						id,
 						filePath: block.path,
 						originalContent: block.oldText || '',
 						newContent: block.newText || '',
 						toolName: update.title || update.name || 'edit',
 						toolArgs: update.rawInput || {}
 					});
+
+					if (isNew) {
+						this._postPendingChangeAdded(
+							toolCallId || block.path,
+							block.path,
+							block.oldText || '',
+							block.newText || ''
+						);
+					}
 				}
 			}
+		}
+	}
+
+	private _postPendingChangeAdded(
+		toolCallId: string,
+		filePath: string,
+		oldText: string,
+		newText: string
+	) {
+		const changes = diffLines(oldText, newText);
+		const additions = changes
+			.filter(change => change.added)
+			.reduce((total, change) => total + (change.count ?? 0), 0);
+		const deletions = changes
+			.filter(change => change.removed)
+			.reduce((total, change) => total + (change.count ?? 0), 0);
+		this.postMessage({
+			type: 'pendingChangeAdded',
+			toolCallId,
+			filePath,
+			additions,
+			deletions
+		});
+	}
+
+	// A diff can arrive before the webview exists, and the dedup in handleDiffs
+	// would then skip it forever, so the card is rebuilt once the webview is ready.
+	private _replayPendingChanges() {
+		for (const change of this._diffManager.getPendingChanges()) {
+			const suffix = `_${path.normalize(change.filePath)}`;
+			const toolCallId = change.id.endsWith(suffix)
+				? change.id.slice(0, -suffix.length)
+				: change.id;
+			this._postPendingChangeAdded(
+				toolCallId,
+				change.filePath,
+				change.originalContent,
+				change.newContent
+			);
 		}
 	}
 
@@ -203,6 +300,7 @@ export class ChatWebviewProvider
 	public resetSessionState(): void {
 		this._planReview.reset();
 		this._artifacts.reset();
+		void this._diffManager.clearPendingChanges();
 		this.postArtifacts();
 	}
 
@@ -288,10 +386,17 @@ export class ChatWebviewProvider
 
 		webviewView.webview.onDidReceiveMessage(
 			async (message: WebviewToExtensionMessage) => {
-				switch (message.type) {
+				await this._handleWebviewMessage(message);
+			},
+		);
+	}
+
+	private async _handleWebviewMessage(message: WebviewToExtensionMessage): Promise<void> {
+		switch (message.type) {
 					case 'ready':
 						this._outputChannel.appendLine('[Webview] Chat shell is ready.');
 						this._isWebviewReady = true;
+						this._replayPendingChanges();
 						this._handleTokenUsageVisibility();
 						this._initializeSessionIfReady();
 						break;
@@ -325,7 +430,9 @@ export class ChatWebviewProvider
 						break;
 					case 'showDiff':
 						this._outputChannel.appendLine(`[Webview] User requested to see diff for: ${message.toolCallId}`);
-						this._diffManager.showDiff(message.toolCallId);
+						void this._diffManager.showDiff(message.toolCallId, {
+							filePath: message.filePath,
+						});
 						break;
 
 					case 'setMode':
@@ -337,7 +444,7 @@ export class ChatWebviewProvider
 						break;
 					case 'approvePlan':
 						this._outputChannel.appendLine('[Webview] User approved the implementation plan.');
-						this._approvePlan();
+						this._trackTurn(this._approvePlan());
 						break;
 					case 'revisePlan':
 						this._outputChannel.appendLine('[Webview] User requested plan revisions.');
@@ -345,29 +452,17 @@ export class ChatWebviewProvider
 						break;
 					case 'setProvider':
 						this._outputChannel.appendLine(`[Webview] User selected provider: ${message.provider}`);
-						this._acpClient.setSessionProvider(message.provider).then(() => {
-							vscode.window.showInformationMessage(`Nanocoder: Provider switched to ${message.provider}`);
-						});
+						void this._switchProvider(message.provider);
 						break;
 					case 'setModel':
 						this._outputChannel.appendLine(`[Webview] User selected model: ${message.model}`);
-						this._acpClient.setSessionModel(message.model).then(() => {
-							vscode.window.showInformationMessage(`Nanocoder: Model switched to ${message.model}`);
-						});
+						void this._switchModel(message.model);
 						break;
 					case 'listSessions':
 						this._broadcastSessions();
 						break;
 					case 'resumeSession':
-						this._outputChannel.appendLine(`[Webview] User resumed session: ${message.sessionId}`);
-						this._planReview.reset();
-						this._artifacts.reset();
-						this.postArtifacts();
-						this._discardQueuedPrompts('resume session');
-						this.postMessage({type: 'clear', isLoading: true});
-						this._acpClient.resumeSession(message.sessionId).finally(() => {
-							this.postMessage({type: 'sessionLoaded'});
-						});
+						await this.resumeSession(message.sessionId);
 						break;
 					case 'deleteSession':
 						this._outputChannel.appendLine(`[Webview] User deleted session: ${message.sessionId}`);
@@ -462,8 +557,6 @@ export class ChatWebviewProvider
 						void this._handleAddProvider(message.provider);
 						break;
 				}
-			}
-		);
 	}
 
 	public postMessage(message: ExtensionToWebviewMessage) {
@@ -495,6 +588,9 @@ export class ChatWebviewProvider
 	}
 
 	private async _initializeSessionIfReady() {
+		if (this._isInitializingSession) {
+			return;
+		}
 		if (!this._isWebviewReady) {
 			this._outputChannel.appendLine('[Extension] ACP ready; waiting for webview before creating session.');
 			return;
@@ -508,23 +604,61 @@ export class ChatWebviewProvider
 			});
 			return;
 		}
+		if (this._isResumingSession) {
+			this._outputChannel.appendLine(
+				'[Extension] Resume already in progress on ready; skipping restart fallback.',
+			);
+			this.postMessage({type: 'connectionStatus', status: 'connected'});
+			return;
+		}
+		this._isInitializingSession = true;
 		try {
-			const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
-			const cwd = workspaceFolder?.uri.fsPath || process.cwd();
-			const sessionId = await this._acpClient.getOrCreateSession(cwd);
-			if (sessionId) {
-				this._outputChannel.appendLine(`[Extension] Session initialized automatically: ${sessionId}`);
+			const cwd = resolveExtensionCwd();
+			const previousSessionId = this._acpClient.lastActiveSessionId;
+			let resumed = false;
+			if (previousSessionId) {
+				this._acpClient.lastActiveSessionId = undefined;
+				this._outputChannel.appendLine(`[Extension] Attempting to resume previous session: ${previousSessionId}`);
+				try {
+					resumed = await this.resumeSession(previousSessionId, { silent: true });
+				} catch (error) {
+					this._outputChannel.appendLine(`[Extension] resumeSession threw error: ${error}`);
+					resumed = false;
+				}
+				if (!resumed) {
+					this._outputChannel.appendLine(
+						`[Extension] Failed to resume previous session ${previousSessionId}; falling back to new session.`,
+					);
+					this.resetSessionState();
+					this.postMessage({type: 'clear'});
+					this.postMessage({
+						type: 'appendMessage',
+						content: 'The Nanocoder agent process was restarted in a fresh session.',
+					});
+				}
+			}
+
+			if (!resumed) {
+				const sessionId = await this._acpClient.getOrCreateSession(cwd);
+				if (sessionId) {
+					this._outputChannel.appendLine(`[Extension] Session initialized automatically: ${sessionId}`);
+					this.postMessage({type: 'connectionStatus', status: 'connected'});
+					// Broadcast session list to populate History tab
+					await this._broadcastSessions();
+					this._flushPendingPrompt();
+				} else {
+					this._outputChannel.appendLine('Failed to initialize session on ready: no session id.');
+					this.postMessage({
+						type: 'connectionStatus',
+						status: 'error',
+						message: 'Failed to create ACP session. Check the Nanocoder output channel.',
+					});
+				}
+			} else {
 				this.postMessage({type: 'connectionStatus', status: 'connected'});
 				// Broadcast session list to populate History tab
 				await this._broadcastSessions();
 				this._flushPendingPrompt();
-			} else {
-				this._outputChannel.appendLine('Failed to initialize session on ready: no session id.');
-				this.postMessage({
-					type: 'connectionStatus',
-					status: 'error',
-					message: 'Failed to create ACP session. Check the Nanocoder output channel.',
-				});
 			}
 		} catch (error) {
 			this._outputChannel.appendLine(`Failed to initialize session on ready: ${error}`);
@@ -532,6 +666,86 @@ export class ChatWebviewProvider
 				type: 'connectionStatus',
 				status: 'error',
 				message: `Failed to initialize session: ${error}`,
+			});
+		} finally {
+			this._isInitializingSession = false;
+		}
+	}
+
+	public async resumeSession(sessionId: string, options?: { silent?: boolean }): Promise<boolean> {
+		if (this._isResumingSession) {
+			this._outputChannel.appendLine('[Webview] Resume already in progress, ignoring request.');
+			return false;
+		}
+
+		this._outputChannel.appendLine(`[Webview] User resumed session: ${sessionId}`);
+		this._isResumingSession = true;
+		this._targetResumingSessionId = sessionId;
+		this._resumedSessionUpdates = [];
+		this._resumedArtifactsMeta = undefined;
+
+		this.postMessage({
+			type: 'sessionResuming',
+			isResuming: true,
+			sessionId,
+		});
+
+		try {
+			// Cancelling only notifies the agent. The old turn keeps streaming
+			// and posts its response until its prompt returns, so wait for it
+			// before the transcript is swapped.
+			const activeTurn = this._activeTurn;
+			if (activeTurn) {
+				this._discardQueuedPrompts('resume session');
+				const ended = await this._waitForCancelledTurn(activeTurn);
+				if (!ended) {
+					this._outputChannel.appendLine(
+						`[Webview] Running turn did not end within ${this._cancelTurnTimeoutMs}ms of cancel; resuming anyway.`,
+					);
+				}
+			}
+
+			const success = await this._acpClient.resumeSession(sessionId, options);
+			if (success) {
+				this._planReview.reset();
+				void this._diffManager.clearPendingChanges();
+				if (this._resumedArtifactsMeta !== undefined) {
+					this._artifacts.replaceFromMeta(this._resumedArtifactsMeta);
+				} else {
+					this._artifacts.reset();
+				}
+				this.postArtifacts();
+				this._discardQueuedPrompts('resume session');
+				this.postMessage({type: 'clear', isLoading: true});
+
+				for (const update of this._resumedSessionUpdates) {
+					this._planReview.observeSessionUpdate(update);
+					if (this._artifacts.observeSessionUpdate(update)) {
+						this.postArtifacts();
+					}
+					this.handleDiffs(update);
+					this.postMessage({
+						type: 'acpUpdate',
+						update,
+					});
+				}
+				this.postMessage({type: 'sessionLoaded'});
+				return true;
+			} else {
+				this._outputChannel.appendLine(
+					`[Webview] Resume failed for session ${sessionId}; preserving current transcript.`,
+				);
+				return false;
+			}
+		} finally {
+			this._isResumingSession = false;
+			this._targetResumingSessionId = undefined;
+			this._resumedSessionUpdates = [];
+			this._resumedArtifactsMeta = undefined;
+			this.postMessage({
+				type: 'sessionResuming',
+				isResuming: false,
+				sessionId,
 			});
 		}
 	}
@@ -554,7 +768,7 @@ export class ChatWebviewProvider
 	}
 
 	private _handleRequestSettings() {
-		const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || process.cwd();
+		const cwd = resolveExtensionCwd();
 		const settings = this._readWebviewSettings(cwd);
 		this.postMessage({type: 'settingsData', settings});
 	}
@@ -567,7 +781,7 @@ export class ChatWebviewProvider
 	}
 
 	private async _handleUpdateSetting(key: string, value: unknown) {
-		const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || process.cwd();
+		const cwd = resolveExtensionCwd();
 		try {
 			const result =
 				key === 'showTokenUsage'
@@ -602,7 +816,7 @@ export class ChatWebviewProvider
 
 	private async _handleAddProvider(provider: WebviewMessageAddProvider['provider']): Promise<void> {
 		try {
-			const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || process.cwd();
+			const cwd = resolveExtensionCwd();
 			const result = this._settingsManager.addProvider(cwd, provider);
 
 			if (result.success) {
@@ -676,7 +890,7 @@ export class ChatWebviewProvider
 	}
 
 	private async _handleOpenConfigFile(file: string) {
-		const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || process.cwd();
+		const cwd = resolveExtensionCwd();
 		const paths = this._settingsManager.getConfigPaths(cwd);
 		const filePath =
 			file === 'agents.config.json' ? paths.agentsConfig
@@ -744,9 +958,10 @@ export class ChatWebviewProvider
 	 * unit-testable without an extension host.
 	 */
 	private _mentionSearchDeps(): MentionSearchDeps {
-		const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
-		const workspaceRoot = workspaceFolder?.uri.fsPath || process.cwd();
-		const exclude = this._mentionExcludeGlob(workspaceFolder?.uri);
+		const projectCwd = resolveProjectCwd();
+		const workspaceRoot = projectCwd ?? resolveExtensionCwd();
+		const searchRoot = vscode.Uri.file(workspaceRoot);
+		const exclude = this._mentionExcludeGlob(searchRoot);
 
 		return {
 			workspaceRoot,
@@ -763,8 +978,13 @@ export class ChatWebviewProvider
 				return paths;
 			},
 			findFiles: async (glob, limit) => {
+				// No folder open and no `nanocoder.cwd`: there is nothing to search,
+				// and the home-directory fallback must not be crawled.
+				if (!projectCwd) {
+					return [];
+				}
 				const uris = await vscode.workspace.findFiles(
-					workspaceFolder ? new vscode.RelativePattern(workspaceFolder, glob) : glob,
+					new vscode.RelativePattern(searchRoot, glob),
 					exclude,
 					limit,
 				);
@@ -807,7 +1027,9 @@ export class ChatWebviewProvider
 						// Capped rather than a bare readFileSync: `@` makes attaching
 						// a lockfile or a minified bundle one keystroke, and an
 						// uncapped read would silently eat the whole context window.
-						const content = readCappedFile(filePath);
+						const content = readAttachedFile(filePath, attached =>
+							findOpenDocumentText(attached, vscode.workspace.textDocuments),
+						);
 						if (content === null) {
 							this._outputChannel.appendLine(`[Context] Skipped unreadable or binary file ${filePath}`);
 							return `<!-- skipped ${filePath}: unreadable or binary -->`;
@@ -824,12 +1046,47 @@ export class ChatWebviewProvider
 		);
 	}
 
+	/** Only claim a switch the agent confirmed; otherwise say why it failed. */
+	private async _switchProvider(provider: string): Promise<void> {
+		const result = await this._acpClient.setSessionProvider(provider);
+		if (result.ok) {
+			vscode.window.showInformationMessage(`Nanocoder: Provider switched to ${provider}`);
+		} else {
+			vscode.window.showErrorMessage(
+				`Nanocoder: Could not switch provider to ${provider}: ${result.error}`,
+			);
+		}
+	}
+
+	private async _switchModel(model: string): Promise<void> {
+		const result = await this._acpClient.setSessionModel(model);
+		if (!result.ok) {
+			vscode.window.showErrorMessage(
+				`Nanocoder: Could not switch model to ${model}: ${result.error}`,
+			);
+		} else if (result.persistError) {
+			vscode.window.showWarningMessage(
+				`Nanocoder: Model switched to ${model} for this session, but it could not be saved as your default: ${result.persistError}`,
+			);
+		} else {
+			vscode.window.showInformationMessage(`Nanocoder: Model switched to ${model}`);
+		}
+	}
+
 	private _handleSubmit(id: string | undefined, text: string, images?: { data: string, mimeType: string }[]) {
 		const entry: QueuedPrompt = {
 			id: id || `msg-fallback-${Date.now()}`,
 			text,
 			images,
 		};
+
+		// A prompt sent while the switch waits for the old turn would run in
+		// the session being left.
+		if (this._isResumingSession) {
+			vscode.window.showWarningMessage('Nanocoder: Please wait for the session to finish loading before sending a message.');
+			this.postMessage({type: 'acpUpdate', update: {sessionUpdate: 'prompt_response', outcome: 'failed'}});
+			return;
+		}
 
 		// Only block when idle: a follow-up typed behind an approval card
 		// belongs in the queue and runs after that turn ends. Blocking it
@@ -847,7 +1104,36 @@ export class ChatWebviewProvider
 			return;
 		}
 
-		void this._runTurn(entry);
+		this._trackTurn(this._runTurn(entry));
+	}
+
+	/** Cancel `turn` and wait for it to end. Resolves false on timeout. */
+	private async _waitForCancelledTurn(turn: Promise<void>): Promise<boolean> {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timedOut = new Promise<false>(resolve => {
+			timer = setTimeout(() => resolve(false), this._cancelTurnTimeoutMs);
+		});
+		const ended = (async () => {
+			await this._acpClient.cancel();
+			await turn;
+			return true as const;
+		})();
+		// A rejection after the timeout won has no one awaiting it.
+		ended.catch(() => {});
+		try {
+			return await Promise.race([ended, timedOut]);
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
+	private _trackTurn(turn: Promise<void>) {
+		this._activeTurn = turn;
+		void turn.finally(() => {
+			if (this._activeTurn === turn) {
+				this._activeTurn = null;
+			}
+		});
 	}
 
 	private async _runTurn(entry: QueuedPrompt) {
@@ -881,8 +1167,7 @@ export class ChatWebviewProvider
 			const expandedText = this._expandContextAttachments(entry.text);
 
 			// Make sure we have a session
-			const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
-			const cwd = workspaceFolder?.uri.fsPath || process.cwd();
+			const cwd = resolveExtensionCwd();
 
 			const sessionId = await this._acpClient.getOrCreateSession(cwd);
 			if (!sessionId) {
@@ -928,7 +1213,7 @@ export class ChatWebviewProvider
 		const next = this._queue.completeAndDequeue();
 		if (next) {
 			this._outputChannel.appendLine(`[Queue] Starting queued prompt ${next.id}`);
-			void this._runTurn(next);
+			this._trackTurn(this._runTurn(next));
 		}
 	}
 
@@ -1023,6 +1308,10 @@ export class ChatWebviewProvider
 			.asWebviewUri(vscode.Uri.joinPath(this._extensionUri, 'media', 'chat-panel.css'))
 			.with({query: `v=${assetVersion('chat-panel.css')}`});
 		const markedUri = webview.asWebviewUri(vscode.Uri.joinPath(this._extensionUri, 'media', 'marked.min.js'));
+		const highlightUri = webview.asWebviewUri(vscode.Uri.joinPath(this._extensionUri, 'media', 'highlight.min.js'));
+		const markdownHighlightUri = webview
+			.asWebviewUri(vscode.Uri.joinPath(this._extensionUri, 'media', 'markdown-highlight.js'))
+			.with({query: `v=${assetVersion('markdown-highlight.js')}`});
 		const mentionUtilsUri = webview
 			.asWebviewUri(vscode.Uri.joinPath(this._extensionUri, 'media', 'mention-utils.js'))
 			.with({query: `v=${assetVersion('mention-utils.js')}`});
@@ -1039,6 +1328,8 @@ export class ChatWebviewProvider
 		html = html.replace(/\{\{styleUri\}\}/g, styleUri.toString());
 		html = html.replace(/\{\{scriptUri\}\}/g, scriptUri.toString());
 		html = html.replace(/\{\{markedUri\}\}/g, markedUri.toString());
+		html = html.replace(/\{\{highlightUri\}\}/g, highlightUri.toString());
+		html = html.replace(/\{\{markdownHighlightUri\}\}/g, markdownHighlightUri.toString());
 		html = html.replace(/\{\{mentionUtilsUri\}\}/g, mentionUtilsUri.toString());
 		html = html.replace(/\{\{uriUtilsUri\}\}/g, uriUtilsUri.toString());
 		html = html.replace(/\{\{slashCommandUtilsUri\}\}/g, slashCommandUtilsUri.toString());
@@ -1047,11 +1338,11 @@ export class ChatWebviewProvider
 	}
 }
 
-function getNonce() {
-	let text = '';
-	const possible = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-	for (let i = 0; i < 32; i++) {
-		text += possible.charAt(Math.floor(Math.random() * possible.length));
-	}
-	return text;
+/**
+ * The CSP script nonce. It is the only thing that stops injected markup from
+ * running script in the webview, so it must be unguessable: Math.random is
+ * not a CSPRNG.
+ */
+export function getNonce(): string {
+	return randomBytes(16).toString('hex');
 }

@@ -1,16 +1,19 @@
 import {type ChildProcess, spawn} from 'node:child_process';
-import {isAbsolute, relative} from 'node:path';
+import {realpathSync} from 'node:fs';
+import {isAbsolute, relative, resolve, sep} from 'node:path';
 import {StringDecoder} from 'node:string_decoder';
 
 import {getAppConfig} from '@/config/index';
-import {matchGlob} from '@/events/event-router';
+import {matchGlob, toPosixPath} from '@/events/event-router';
 import {runPluginHooks} from '@/plugins/host';
+import {getActiveSessionContext} from '@/services/session-context';
 import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
-import {getKeyGeneratorSessionId} from '@/session/key-generator';
+import {truncateToolResult} from '@/tools/runtime/truncate-tool-result';
 import type {HookDefinition, HookEvent} from '@/types/config';
 import type {ToolCall} from '@/types/core';
-import {logError} from '@/utils/message-queue';
-import {truncateToolResult} from '@/utils/truncate-tool-result';
+import {getKeyGeneratorSessionId} from '@/utils/key-generator';
+import {notifyError} from '@/utils/message-queue-core';
+import {signalProcessTree} from '@/utils/process-tree';
 
 /** Ceiling on a single hook's runtime. Overridable per hook via `timeout`. */
 const DEFAULT_HOOK_TIMEOUT_MS = 30_000;
@@ -32,6 +35,9 @@ function defaultTimeoutFor(event: HookEvent): number {
 
 /** Cap on captured stdout/stderr so a chatty hook can't blow up context. */
 const MAX_HOOK_OUTPUT_CHARS = 16 * 1024;
+/** Keep hook context values below per-string OS launch limits. */
+const MAX_HOOK_ENV_VALUE_CHARS =
+	process.platform === 'win32' ? 8_191 : 16 * 1024;
 
 /**
  * Everything a hook can be told about the moment it fired. Each populated
@@ -43,6 +49,17 @@ export interface HookContext {
 	toolResult?: string;
 	prompt?: string;
 	messageCount?: number;
+	/**
+	 * Paths the turn actually mutated, in the order they were first touched,
+	 * as the model passed them. Only successful file-mutation tool calls
+	 * contribute, so a refused or failed write never appears here. `turn-end`
+	 * only.
+	 */
+	filesChanged?: string[];
+	/** Name of the subagent that finished. `subagent-end` only. */
+	subagentName?: string;
+	/** Whether the subagent's delegated run completed without error. */
+	subagentSuccess?: boolean;
 }
 
 export interface HookOutcome {
@@ -67,6 +84,28 @@ export interface HookFailure {
 	exitCode: number;
 	/** stdout and stderr, trimmed and joined. Empty when the hook wrote nothing. */
 	output: string;
+}
+
+/**
+ * The `<hook-output>` block handed back to the model when a `turn-end` hook
+ * exits non-zero.
+ *
+ * Each hook's captured output is already capped, but several failing hooks in
+ * one event can still add up to more than the context budget for a tool result.
+ * Re-truncate the joined envelope the same way `appendPostToolUseOutput` does
+ * for `post-tool-use`; the tail (where runners print their summary) survives.
+ */
+export function buildTurnEndFeedback(failures: HookFailure[]): string {
+	return truncateToolResult(
+		failures
+			.map(
+				failure =>
+					`<hook-output event="turn-end" exit="${failure.exitCode}">\n${
+						failure.output || '(no output)'
+					}\n</hook-output>`,
+			)
+			.join('\n\n'),
+	);
 }
 
 /** Events where a non-zero exit vetoes the action instead of just logging. */
@@ -271,7 +310,7 @@ function appliesTo(hook: HookDefinition, context: HookContext): boolean {
 	// Non-tool event: no file exists to match, so path scoping does not apply.
 	if (!hook.matchPaths || !toolName) return true;
 
-	const filePath = resolveFilePath(context.toolArgs);
+	const filePath = getToolFileArg(context.toolArgs);
 	if (!filePath) return false;
 
 	return matchesAnyPath(hook.matchPaths, filePath);
@@ -280,20 +319,29 @@ function appliesTo(hook: HookDefinition, context: HookContext): boolean {
 /**
  * Match a tool's file argument against a hook's globs.
  *
- * The model supplies the path and may write it either way, so an absolute path
- * is also tried relative to the project root. Without that, a root-anchored
- * pattern like `src/**` would fire or not depending on whether the model
- * happened to emit `src/a.ts` or `/home/me/proj/src/a.ts` — the same edit
- * either way. Patterns that lead with `**\/` already match both forms.
+ * Globs are project-relative, but the model writes the path however it likes:
+ * `src/a.ts`, `./src/a.ts`, an absolute path, or `a.ts` after a `cd src`. So
+ * the path is resolved the way the file tools resolve it (against the session
+ * cwd) and matched as the project-relative path, plus the absolute one for
+ * patterns written that way. Matching the raw string let a path-scoped
+ * pre-tool-use veto on `src/**` silently miss `./src/a.ts` and, after `cd src`,
+ * `a.ts`: the same file.
  */
 function matchesAnyPath(patterns: string[], filePath: string): boolean {
-	const candidates = [filePath];
-	if (isAbsolute(filePath)) {
-		const relativePath = relative(getProjectRoot(), filePath);
+	const absPath = resolve(getSafeSessionCwd(), filePath);
+	const candidates = [toPosixPath(absPath)];
+	for (const root of projectRootSpellings()) {
+		const relativePath = relative(root, absPath);
 		// Skip a path that escapes the root: `../` segments cannot usefully be
-		// matched against project-relative globs.
-		if (relativePath && !relativePath.startsWith('..')) {
-			candidates.push(relativePath);
+		// matched against project-relative globs. On Windows another drive gives
+		// back an absolute path.
+		if (
+			relativePath &&
+			relativePath !== '..' &&
+			!relativePath.startsWith(`..${sep}`) &&
+			!isAbsolute(relativePath)
+		) {
+			candidates.push(toPosixPath(relativePath));
 		}
 	}
 
@@ -303,11 +351,28 @@ function matchesAnyPath(patterns: string[], filePath: string): boolean {
 }
 
 /**
- * The file a tool acted on, when it has one. Every file tool names the
- * argument `path`; `file_path` / `filePath` are accepted because weaker models
- * emit them and the formatters already tolerate both.
+ * The project root as configured and as the filesystem spells it. The session
+ * cwd comes from `pwd -P`, so after a `cd` it is the physical path, while the
+ * root may have been opened through a symlink (`/tmp` -> `/private/tmp`).
  */
-export function resolveFilePath(
+function projectRootSpellings(): string[] {
+	const root = getProjectRoot();
+	try {
+		const real = realpathSync(root);
+		return real === root ? [root] : [root, real];
+	} catch {
+		return [root];
+	}
+}
+
+/**
+ * The file a tool acted on, when it has one, exactly as the model wrote it.
+ * Every file tool names the argument `path`; `file_path` / `filePath` are
+ * accepted because weaker models emit them and the formatters already
+ * tolerate both. Not to be confused with `resolveFilePath` in
+ * `@/utils/fs/path-validation`, which resolves and containment-checks a path.
+ */
+export function getToolFileArg(
 	args?: Record<string, unknown>,
 ): string | undefined {
 	for (const key of ['path', 'file_path', 'filePath']) {
@@ -317,11 +382,75 @@ export function resolveFilePath(
 	return undefined;
 }
 
+function truncateHookArgumentValues(
+	value: unknown,
+	maxValueSize: number,
+): unknown {
+	if (typeof value === 'string') {
+		return truncateHookEnvValue(value, maxValueSize);
+	}
+	if (Array.isArray(value)) {
+		return value
+			.slice(0, maxValueSize)
+			.map(item => truncateHookArgumentValues(item, maxValueSize));
+	}
+	if (value !== null && typeof value === 'object') {
+		return Object.fromEntries(
+			Object.entries(value).map(([key, item]) => [
+				key,
+				truncateHookArgumentValues(item, maxValueSize),
+			]),
+		);
+	}
+	return value;
+}
+
+function serializeHookToolArgs(args: Record<string, unknown>): {
+	serialized: string | undefined;
+	truncated: boolean;
+} {
+	let serialized: string | undefined;
+	try {
+		serialized = JSON.stringify(args);
+	} catch {
+		return {serialized: undefined, truncated: false};
+	}
+	if (
+		serialized === undefined ||
+		serialized.length <= MAX_HOOK_ENV_VALUE_CHARS
+	) {
+		return {serialized, truncated: false};
+	}
+
+	const parsed = JSON.parse(serialized) as unknown;
+	let lower = 0;
+	let upper = MAX_HOOK_ENV_VALUE_CHARS;
+	let bounded: string | undefined;
+	while (lower <= upper) {
+		const maxValueSize = Math.floor((lower + upper) / 2);
+		const candidate = JSON.stringify(
+			truncateHookArgumentValues(parsed, maxValueSize),
+		);
+		if (
+			candidate !== undefined &&
+			candidate.length <= MAX_HOOK_ENV_VALUE_CHARS
+		) {
+			bounded = candidate;
+			lower = maxValueSize + 1;
+		} else {
+			upper = maxValueSize - 1;
+		}
+	}
+	// If the keys and non-string structure alone exceed the cap, omit the args.
+	return {serialized: bounded, truncated: true};
+}
+
 function buildEnv(
 	event: HookEvent,
 	context: HookContext,
 	cwd: string,
 ): NodeJS.ProcessEnv {
+	let contextTruncated = false;
 	const env: NodeJS.ProcessEnv = {
 		...process.env,
 		NANOCODER_HOOK_EVENT: event,
@@ -330,35 +459,106 @@ function buildEnv(
 		// Where the agent's shell currently is, which a `cd` in execute_bash
 		// moves. Hooks that need to act on the model's location read this.
 		NANOCODER_SESSION_CWD: getSafeSessionCwd(),
-		// The process-wide session id — stable for the life of the session and
-		// rebased by /clear and /resume, so a hook can key a log or a cache on it.
-		NANOCODER_SESSION_ID: getKeyGeneratorSessionId(),
+		// The session id — stable for the life of the session and rebased by
+		// /clear and /resume, so a hook can key a log or a cache on it. In ACP
+		// it is the id of the session the hook runs for.
+		NANOCODER_SESSION_ID:
+			getActiveSessionContext()?.sessionId ?? getKeyGeneratorSessionId(),
 	};
+	for (const key of [
+		'NANOCODER_TOOL_NAME',
+		'NANOCODER_TOOL_ARGS',
+		'NANOCODER_FILE',
+		'NANOCODER_COMMAND',
+		'NANOCODER_TOOL_RESULT',
+		'NANOCODER_PROMPT',
+		'NANOCODER_MESSAGE_COUNT',
+		'NANOCODER_FILES_CHANGED',
+		'NANOCODER_FILES_CHANGED_JSON',
+		'NANOCODER_SUBAGENT_NAME',
+		'NANOCODER_SUBAGENT_SUCCESS',
+		'NANOCODER_HOOK_CONTEXT_TRUNCATED',
+	] as const) {
+		delete env[key];
+	}
 
-	if (context.toolName) env.NANOCODER_TOOL_NAME = context.toolName;
+	if (context.toolName) {
+		contextTruncated ||= context.toolName.length > MAX_HOOK_ENV_VALUE_CHARS;
+		env.NANOCODER_TOOL_NAME = truncateHookEnvValue(context.toolName);
+	}
 	if (context.toolArgs) {
-		try {
-			env.NANOCODER_TOOL_ARGS = JSON.stringify(context.toolArgs);
-		} catch {
-			// Unserialisable args (cycles) just mean no NANOCODER_TOOL_ARGS.
+		const toolArgs = serializeHookToolArgs(context.toolArgs);
+		if (toolArgs.serialized !== undefined) {
+			env.NANOCODER_TOOL_ARGS = toolArgs.serialized;
 		}
-		const filePath = resolveFilePath(context.toolArgs);
-		if (filePath) env.NANOCODER_FILE = filePath;
+		contextTruncated = contextTruncated || toolArgs.truncated;
+		const filePath = getToolFileArg(context.toolArgs);
+		if (filePath) {
+			contextTruncated =
+				contextTruncated || filePath.length > MAX_HOOK_ENV_VALUE_CHARS;
+			env.NANOCODER_FILE = truncateHookEnvValue(filePath);
+		}
 		const command = context.toolArgs.command;
-		if (typeof command === 'string') env.NANOCODER_COMMAND = command;
+		if (typeof command === 'string') {
+			contextTruncated =
+				contextTruncated || command.length > MAX_HOOK_ENV_VALUE_CHARS;
+			env.NANOCODER_COMMAND = truncateHookEnvValue(command);
+		}
 	}
 	if (context.toolResult !== undefined) {
-		env.NANOCODER_TOOL_RESULT = context.toolResult.slice(
-			0,
+		const maxToolResultChars = Math.min(
 			MAX_HOOK_OUTPUT_CHARS,
+			MAX_HOOK_ENV_VALUE_CHARS,
+		);
+		contextTruncated ||= context.toolResult.length > maxToolResultChars;
+		env.NANOCODER_TOOL_RESULT = sliceWholeCharacters(
+			context.toolResult,
+			maxToolResultChars,
 		);
 	}
-	if (context.prompt !== undefined) env.NANOCODER_PROMPT = context.prompt;
+	if (context.prompt !== undefined) {
+		contextTruncated =
+			contextTruncated || context.prompt.length > MAX_HOOK_ENV_VALUE_CHARS;
+		env.NANOCODER_PROMPT = truncateHookEnvValue(context.prompt);
+	}
 	if (context.messageCount !== undefined) {
 		env.NANOCODER_MESSAGE_COUNT = String(context.messageCount);
 	}
+	if (context.filesChanged) {
+		// Newline-separated, so a hook can `while read -r f` without a JSON
+		// parser. Empty means "the turn changed no files"; the variable is
+		// still set so a hook can tell that apart from "not a turn-end event".
+		// A path can itself contain a newline, which makes this form ambiguous;
+		// the JSON companion below is the lossless spelling for that case.
+		const files = context.filesChanged.join('\n');
+		contextTruncated ||= files.length > MAX_HOOK_ENV_VALUE_CHARS;
+		env.NANOCODER_FILES_CHANGED = truncateHookEnvValue(files);
+		const filesJson = JSON.stringify(context.filesChanged);
+		if (filesJson.length <= MAX_HOOK_ENV_VALUE_CHARS) {
+			env.NANOCODER_FILES_CHANGED_JSON = filesJson;
+		} else {
+			// Truncated JSON would no longer parse, so omit it rather than hand
+			// the hook a value it cannot decode. The flag below reports the loss.
+			contextTruncated = true;
+		}
+	}
+	if (context.subagentName !== undefined) {
+		contextTruncated ||= context.subagentName.length > MAX_HOOK_ENV_VALUE_CHARS;
+		env.NANOCODER_SUBAGENT_NAME = truncateHookEnvValue(context.subagentName);
+	}
+	if (context.subagentSuccess !== undefined) {
+		env.NANOCODER_SUBAGENT_SUCCESS = context.subagentSuccess ? 'true' : 'false';
+	}
+	if (contextTruncated) env.NANOCODER_HOOK_CONTEXT_TRUNCATED = 'true';
 
 	return env;
+}
+
+function truncateHookEnvValue(
+	value: string,
+	maxChars = MAX_HOOK_ENV_VALUE_CHARS,
+): string {
+	return sliceWholeCharacters(truncateToolResult(value, maxChars), maxChars);
 }
 
 export interface HookRun {
@@ -367,73 +567,12 @@ export interface HookRun {
 	stderr: string;
 	/** Set when the hook never produced a usable exit code (spawn error/timeout). */
 	failure?: string;
+	/** True when the hook process never started. */
+	failedToStart?: boolean;
 }
 
 /** Grace period between a hook's SIGTERM and the SIGKILL that follows it. */
 const HOOK_SIGKILL_GRACE_MS = 1_000;
-
-/**
- * Kill a timed-out hook and anything it started.
- *
- * `shell: true` means the child is `sh` / `cmd.exe`, not the user's command —
- * signalling it alone leaves the grandchildren of a compound command (`a && b`,
- * a pipeline) running after the agent has moved on. On POSIX the child is
- * spawned `detached`, so it leads its own process group and a negative pid
- * signals the whole group. Windows has no equivalent, so `taskkill /T` walks
- * the tree instead.
- */
-function signalHookTree(
-	proc: ChildProcess,
-	signal: NodeJS.Signals = 'SIGTERM',
-): void {
-	const pid = proc.pid;
-	if (pid === undefined) return;
-
-	if (process.platform === 'win32') {
-		// /T kills the tree, /F forces it. Detached and unref'd so a slow
-		// taskkill can't itself hold the session open. Fixed argv, no shell,
-		// and the only interpolated value is a pid we minted ourselves.
-		// taskkill /F is already unconditional, so there is nothing to
-		// escalate to on this platform.
-		try {
-			// nosemgrep: javascript.lang.security.detect-child-process.detect-child-process
-			const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
-				stdio: 'ignore',
-				detached: true,
-			});
-			killer.on('error', () => {
-				// taskkill missing (a stripped image): fall back to the shell alone.
-				try {
-					proc.kill('SIGKILL');
-				} catch {
-					// Nothing left to kill.
-				}
-			});
-			killer.unref();
-		} catch {
-			try {
-				proc.kill('SIGKILL');
-			} catch {
-				// Nothing left to kill.
-			}
-		}
-		return;
-	}
-
-	try {
-		// Negative pid = "the whole process group", which the detached spawn
-		// above made this process the leader of.
-		process.kill(-pid, signal);
-	} catch {
-		// The group is already gone (or never formed) — fall back to the lone
-		// shell, which may still be there even when the group is not.
-		try {
-			proc.kill(signal);
-		} catch {
-			// Nothing left to kill.
-		}
-	}
-}
 
 /**
  * Terminate a timed-out hook, escalating if it refuses to go.
@@ -446,7 +585,7 @@ function signalHookTree(
  * The escalation timer is deliberately never cancelled: unlike a single
  * process, the shell exiting does not mean its group is empty, and reaping a
  * descendant that ignored SIGTERM is the whole point. Firing against a group
- * that has already gone is harmless — `signalHookTree` swallows the ESRCH —
+ * that has already gone is harmless — `signalProcessTree` swallows the ESRCH —
  * and it is unref'd so it can never hold the process open.
  */
 function killHookTree(proc: ChildProcess): void {
@@ -457,11 +596,11 @@ function killHookTree(proc: ChildProcess): void {
 	proc.stdout?.destroy();
 	proc.stderr?.destroy();
 
-	signalHookTree(proc, 'SIGTERM');
+	signalProcessTree(proc, 'SIGTERM');
 
 	if (process.platform === 'win32') return;
 	setTimeout(() => {
-		signalHookTree(proc, 'SIGKILL');
+		signalProcessTree(proc, 'SIGKILL');
 	}, HOOK_SIGKILL_GRACE_MS).unref();
 }
 
@@ -512,24 +651,151 @@ function makeHookCapture(): {
 }
 
 /**
+ * Variables a command may reference by POSIX name (`$FILE`, `${FILE}`) and
+ * still have expanded under cmd.exe. Only path-valued variables qualify: a
+ * Windows path cannot contain `"`, so once wrapped in double quotes cmd.exe
+ * treats every other character in it (`&`, `|`, `^`, `%`...) as literal.
+ * Free-text variables like `NANOCODER_TOOL_ARGS` or `NANOCODER_PROMPT` can
+ * hold a `"` and are deliberately left out — reference them as `%VAR%` from a
+ * script, never inline.
+ */
+const CMD_PATH_VARIABLES: ReadonlySet<string> = new Set([
+	'FILE',
+	'NANOCODER_FILE',
+	'NANOCODER_CWD',
+	'NANOCODER_SESSION_CWD',
+]);
+
+/** True when a value would end a quoted cmd.exe argument or the command line. */
+function isUnsafeCmdPath(value: string): boolean {
+	return /["\r\n]/.test(value) || value.includes('\0');
+}
+
+const POSIX_VARIABLE_REFERENCE =
+	/^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/;
+
+/**
+ * Translate the documented `$FILE` / `$NANOCODER_FILE` references in a hook or
+ * formatter command into cmd.exe's `%FILE%` form on Windows, where `cmd.exe`
+ * does not expand `$VAR` and the command would otherwise receive the literal
+ * text `$FILE` (#1688). Other platforms get the command back unchanged.
+ *
+ * This only rewrites how the config-authored command NAMES a variable; the
+ * value still travels through `env` and is expanded by cmd.exe itself, so the
+ * invariant in runHookCommand holds — no model-influenced value is spliced
+ * into the command string. A reference outside double quotes is emitted
+ * quoted (`"%FILE%"`) so a path containing `&` stays one literal argument.
+ * A value that cmd.exe cannot hold literally inside quotes (a `"`, a line
+ * break or a null byte) is refused rather than run.
+ */
+export function toPlatformHookCommand(
+	command: string,
+	env: NodeJS.ProcessEnv,
+	platform: NodeJS.Platform = process.platform,
+): {command: string} | {failure: string} {
+	if (platform !== 'win32' || !command.includes('$')) return {command};
+
+	let out = '';
+	let inQuotes = false;
+	for (let i = 0; i < command.length; i++) {
+		const char = command[i];
+		if (char === '"') {
+			inQuotes = !inQuotes;
+			out += char;
+			continue;
+		}
+		// Outside quotes `^` escapes the next character, so `^"` does not open a
+		// quoted region. Inside quotes cmd.exe treats `^` literally.
+		if (char === '^' && !inQuotes && i + 1 < command.length) {
+			out += char + command[i + 1];
+			i++;
+			continue;
+		}
+		if (char === '$') {
+			const match = POSIX_VARIABLE_REFERENCE.exec(command.slice(i));
+			const name = match?.[1] ?? match?.[2];
+			if (match && name && CMD_PATH_VARIABLES.has(name)) {
+				const value = env[name];
+				if (value && isUnsafeCmdPath(value)) {
+					return {
+						failure: `$${name} contains a character cmd.exe cannot quote safely`,
+					};
+				}
+				// An unset variable expands to nothing, as it does under sh; cmd.exe
+				// would otherwise leave the literal `%NAME%` behind.
+				if (value) {
+					// A closing quote right after a trailing backslash is read by most
+					// programs' argument parser as an escaped quote, so `"C:\proj\" next`
+					// reaches the program as the single argument `C:\proj" next`. That
+					// happens for a drive root such as `C:\`. `\.` names the same
+					// directory and keeps the quote a quote.
+					const closesQuote = !inQuotes || command[i + match[0].length] === '"';
+					const suffix = value.endsWith('\\') && closesQuote ? '.' : '';
+					out += inQuotes ? `%${name}%${suffix}` : `"%${name}%${suffix}"`;
+				}
+				i += match[0].length - 1;
+				continue;
+			}
+		}
+		out += char;
+	}
+	return {command: out};
+}
+
+/**
  * Run one hook command to completion. Never rejects: a spawn failure or a
- * timeout resolves with `failure` set and no exit code, which callers treat as
- * "did not veto" so a broken script can't wedge the session.
+ * timeout resolves with `failure` set and no exit code. Vetoing events fail
+ * closed if the process could not start; a timeout is logged and skipped.
  */
 export function runHookCommand(
 	hook: HookDefinition,
 	env: NodeJS.ProcessEnv,
 	cwd: string,
 	defaultTimeoutMs: number,
+	signal?: AbortSignal,
 ): Promise<HookRun> {
+	const prepared = toPlatformHookCommand(hook.command, env);
+	if ('failure' in prepared) {
+		return Promise.resolve({
+			exitCode: null,
+			stdout: '',
+			stderr: '',
+			failure: prepared.failure,
+			failedToStart: true,
+		});
+	}
+	const command = prepared.command;
+	if (signal?.aborted) {
+		return Promise.resolve({
+			exitCode: null,
+			stdout: '',
+			stderr: '',
+			failure: 'cancelled',
+		});
+	}
 	return new Promise<HookRun>(resolve => {
 		let settled = false;
 		const finish = (run: HookRun) => {
 			if (settled) return;
 			settled = true;
 			clearTimeout(timer);
+			signal?.removeEventListener('abort', onAbort);
 			resolve(run);
 		};
+		// Escape must not leave the user staring at a hook that is still
+		// sleeping off its 30s timeout. Kill the same process tree the timeout
+		// kills and settle immediately; callers check the signal before acting
+		// on the result, so no failure is fed back to the model.
+		const onAbort = () => {
+			killHookTree(proc);
+			finish({
+				exitCode: null,
+				stdout,
+				stderr,
+				failure: 'cancelled',
+			});
+		};
+		signal?.addEventListener('abort', onAbort, {once: true});
 
 		let stdout = '';
 		let stderr = '';
@@ -552,6 +818,9 @@ export function runHookCommand(
 		// interpolated into the command string, so a model-chosen path like
 		// `a.ts; rm -rf /` is inert here. Adding a template literal to this
 		// line would turn a config string into an injection sink.
+		// `command` is `hook.command` with, on Windows only, its `$FILE`-style
+		// references renamed to `%FILE%` by toPlatformHookCommand — still
+		// nothing but config text.
 		//
 		// `detached` puts the shell in its own process group on POSIX so the
 		// timeout below can signal the group rather than just `sh`. Without it a
@@ -560,11 +829,16 @@ export function runHookCommand(
 		// detach into, and `detached` there spawns a new console window, so it
 		// stays off and the taskkill path below does the reaping instead.
 		// nosemgrep: javascript.lang.security.audit.spawn-shell-true.spawn-shell-true, javascript.lang.security.detect-child-process.detect-child-process
-		const proc = spawn(hook.command, {
+		const proc = spawn(command, {
 			cwd,
 			env,
 			shell: true,
 			detached: process.platform !== 'win32',
+			// Nothing is written to a hook's stdin (see docs/features/hooks.md), so
+			// give it EOF immediately. A piped stdin that is never closed makes a
+			// command that reads input (`cat`, `jq`, a formatter run without a file
+			// argument) block until the timeout kills it.
+			stdio: ['ignore', 'pipe', 'pipe'],
 		});
 
 		const timeoutMs = hook.timeout ?? defaultTimeoutMs;
@@ -587,7 +861,13 @@ export function runHookCommand(
 		});
 
 		proc.on('error', (error: Error) => {
-			finish({exitCode: null, stdout, stderr, failure: error.message});
+			finish({
+				exitCode: null,
+				stdout,
+				stderr,
+				failure: error.message,
+				failedToStart: true,
+			});
 		});
 		proc.on('close', (code: number | null) => {
 			// Release whatever the decoders are still holding back. Without this
@@ -604,11 +884,10 @@ export function runHookCommand(
  * Run every hook configured for `event`, in config order.
  *
  * Hooks are deterministic and model-free: they fire every time, cost no
- * tokens, and (on `pre-tool-use` / `user-prompt-submit`) can veto the action
- * by exiting non-zero. Only a real non-zero exit vetoes — a hook that times
- * out or fails to spawn is logged and skipped, so a broken script degrades to
- * "no hook" rather than wedging the agent. The first veto ends the chain; the
- * remaining hooks for that event do not run.
+ * tokens, and can veto pre-tool and user-prompt events. A non-zero exit or a
+ * process that cannot start blocks a vetoing event. A timeout after start is
+ * logged and skipped so a hung script cannot wedge the agent. The first veto
+ * ends the chain; the remaining hooks for that event do not run.
  *
  * Hook commands come from project-local `agents.config.json`, the same file
  * that already configures `mcpServers`; both are gated by the directory-trust
@@ -617,11 +896,15 @@ export function runHookCommand(
 export async function runLifecycleHooks(
 	event: HookEvent,
 	context: HookContext = {},
+	signal?: AbortSignal,
 ): Promise<HookOutcome> {
-	const shell = await runShellHooks(event, context);
+	const shell = await runShellHooks(event, context, signal);
 	if (shell.blocked) return shell;
 
-	const plugin = await runPluginHooks(event, context);
+	// A cancelled turn must not go on to run plugin hooks either.
+	const plugin = signal?.aborted
+		? {blocked: false, output: '', failures: []}
+		: await runPluginHooks(event, context);
 	const output = [shell.output, plugin.output].filter(Boolean).join('\n');
 	return {...plugin, output, failures: shell.failures};
 }
@@ -629,6 +912,7 @@ export async function runLifecycleHooks(
 async function runShellHooks(
 	event: HookEvent,
 	context: HookContext,
+	signal?: AbortSignal,
 ): Promise<HookOutcome> {
 	const hooks = getConfiguredHooks(event).filter(hook =>
 		appliesTo(hook, context),
@@ -644,13 +928,27 @@ async function runShellHooks(
 	const defaultTimeoutMs = defaultTimeoutFor(event);
 	const collected: string[] = [];
 	const failures: HookFailure[] = [];
-
+	const block = (reason: string): HookOutcome => ({
+		blocked: true,
+		reason,
+		output: collected.join('\n').trim(),
+		failures,
+	});
 	for (const hook of hooks) {
-		const run = await runHookCommand(hook, env, cwd, defaultTimeoutMs);
+		if (signal?.aborted) break;
+		const run = await runHookCommand(hook, env, cwd, defaultTimeoutMs, signal);
+		if (signal?.aborted) break;
 		const label = hookLabel(hook);
 
 		if (run.failure) {
-			logError(`Hook "${label}" (${event}) ${run.failure} — skipping.`);
+			if (canVeto && run.failedToStart) {
+				const reason = `Blocked because hook "${label}" could not start: ${run.failure}.`;
+				notifyError(
+					`Hook "${label}" (${event}) could not safely run — blocking action.`,
+				);
+				return block(reason);
+			}
+			notifyError(`Hook "${label}" (${event}) ${run.failure} — skipping.`);
 			continue;
 		}
 
@@ -666,7 +964,7 @@ async function runShellHooks(
 					failures,
 				};
 			}
-			logError(
+			notifyError(
 				`Hook "${label}" (${event}) exited ${run.exitCode}${
 					detail ? `: ${detail}` : ''
 				}`,

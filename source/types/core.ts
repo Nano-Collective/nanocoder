@@ -6,7 +6,8 @@ import {
 	tool,
 } from 'ai';
 import React from 'react';
-import type {AIProviderConfig} from '@/types/config';
+import type {ToolManager} from '@/tools/tool-manager';
+import type {AIProviderConfig, ModelPricingConfig} from '@/types/config';
 import type {ResponseUsage} from '@/types/usage';
 
 export {asSchema, jsonSchema, tool};
@@ -30,6 +31,8 @@ export interface ImageAttachment {
 
 export interface Message {
 	role: 'user' | 'assistant' | 'system' | 'tool';
+	/** Stable id on a user message, so `/rewind` can find it after compaction. */
+	id?: string;
 	content: string;
 	tool_calls?: ToolCall[];
 	tool_call_id?: string;
@@ -37,8 +40,16 @@ export interface Message {
 	reasoning?: string;
 	structuredContent?: JSONValue;
 	images?: ImageAttachment[];
+	/**
+	 * Set on a framed external result that also carries images: the provider
+	 * converter appends this after the image parts, so the frame encloses the
+	 * images instead of leaving them as trusted siblings.
+	 */
+	externalFrameClose?: string;
 	durationMs?: number;
 	outcome?: 'completed' | 'cancelled' | 'failed';
+	/** A harness-authored user-role message that still goes to the model. */
+	synthetic?: boolean;
 	/**
 	 * Harness-authored chrome: rendered in chat and persisted with session
 	 * history, but filtered out of the provider payload (see
@@ -64,6 +75,56 @@ export interface ToolCall {
 		name: string;
 		arguments: Record<string, unknown>;
 	};
+	/**
+	 * Set when the model's arguments were not a JSON object, such as text cut
+	 * off at the output-token limit. `arguments` is then `{}`, so the broken
+	 * text is never run or replayed. The call must not be run: it is answered
+	 * with this error so the model can retry.
+	 */
+	argumentsError?: string;
+}
+
+/**
+ * Where a tool's output comes from when it is not this machine: the web tools,
+ * page automation, or any tool an MCP server exposes. Local file, shell and LSP
+ * tools belong to the workspace and are not external content.
+ *
+ * The kind is a classification, not a trust level: every kind is treated the
+ * same way (see `@/tools/runtime/external-content`), it only decides the label
+ * the model sees and the source named in a confirmation prompt.
+ */
+export type ExternalContentKind =
+	| 'web'
+	| 'search'
+	| 'browser'
+	| 'mcp'
+	| 'subagent';
+
+/**
+ * What a tool *is*, declared once where the tool is registered. The approval
+ * policy reads it to know which calls reach outside the workspace, and the
+ * message builder reads it to frame the result for the model.
+ */
+export interface ExternalToolSource {
+	kind: ExternalContentKind;
+	/**
+	 * Argument that carries the address a call reads (`fetch_url`'s `url`).
+	 * Copied onto the result so the frame can name what was read.
+	 */
+	urlArg?: string;
+	/** MCP server owning the tool. */
+	server?: string;
+}
+
+/**
+ * What one result *carries*, resolved at execution time from the tool's
+ * declaration plus the arguments of the call. Present exactly when the model
+ * is about to read text this machine did not produce.
+ */
+export interface ExternalContentSource {
+	kind: ExternalContentKind;
+	url?: string;
+	server?: string;
 }
 
 export interface ToolResult {
@@ -72,7 +133,15 @@ export interface ToolResult {
 	name: string;
 	content: string;
 	structuredContent?: JSONValue;
+	/** Raw base64. Sent as image parts, not copied into `content`. */
+	images?: ImageAttachment[];
 	isError?: boolean;
+	/**
+	 * Set when this result came from outside the workspace. The message written
+	 * to history is then wrapped in an `<external_content>` frame; an unmarked
+	 * result is written through unchanged.
+	 */
+	externalSource?: ExternalContentSource;
 }
 
 export interface ToolParameterSchema {
@@ -98,6 +167,13 @@ export interface StructuredToolOutput {
 	llmContent: string;
 	structured?: JSONValue;
 	/**
+	 * Set by a handler whose output came from outside the workspace *for this
+	 * call*, where the tool itself is not an external source. `agent` uses it:
+	 * a subagent that read a page returns a summary written by a model that was
+	 * looking at that page, so the parent must see it framed and marked.
+	 */
+	externalSource?: ExternalContentSource;
+	/**
 	 * Set by a handler whose run failed without throwing - a shell command that
 	 * exited non-zero, say - so the result carries the failure instead of every
 	 * caller re-deriving it from the text.
@@ -105,12 +181,53 @@ export interface StructuredToolOutput {
 	isError?: boolean;
 }
 
-export type ToolExecuteResult = string | StructuredToolOutput;
+export interface VisualToolOutput {
+	llmContent: string;
+	images: ImageAttachment[];
+	/** Same failure flag as `StructuredToolOutput`. A throw still becomes `isError` in the catch path. */
+	isError?: boolean;
+}
+
+export type ToolExecuteResult =
+	| string
+	| StructuredToolOutput
+	| VisualToolOutput;
 
 export interface ToolExecutionContext {
 	abortSignal?: AbortSignal;
 	sessionId?: string;
 	workingDirectory?: string;
+	/**
+	 * The tools this call runs against, when they are not the process-wide set:
+	 * an ACP session with MCP servers of its own. A subagent it starts uses the
+	 * same ones.
+	 */
+	toolManager?: ToolManager;
+	/** The call being executed, so a subagent it starts can name its parent call. */
+	toolCallId?: string;
+	/**
+	 * Set by the interactive loop for a prompt's turn. Its presence turns on
+	 * per-tool timeline capture, so `/rewind` can restore exactly the files the
+	 * agent touched instead of every file that was dirty.
+	 */
+	turnId?: string;
+	/** History length when the turn's tool calls started, for timeline meta. */
+	timelineMessageIndex?: number;
+	/** Set for a subagent's own tool calls: the run executing them. */
+	subagentRunId?: string;
+	/**
+	 * Whether the model has read text from outside the workspace this run. Read
+	 * by tools that start something of their own - `agent` hands it to the
+	 * subagent, so delegated work inherits the escalation instead of laundering
+	 * it away.
+	 */
+	externalContentTouched?: boolean;
+	/**
+	 * The client the call's turn runs on, when it is not the process-wide one:
+	 * an ACP session that picked its own model. Auto-commit writes its message
+	 * with it.
+	 */
+	client?: LLMClient;
 }
 
 export type ToolHandler = (
@@ -159,7 +276,21 @@ export interface NanocoderToolExport {
 	validator?: ToolValidator;
 	readOnly?: boolean;
 	approval?: ToolApprovalPolicy;
+	/** Set for tools whose output comes from outside the workspace. */
+	externalSource?: ExternalToolSource;
+	/** Opt out of external-content approval escalation (benign state tools). */
+	escalateWithExternalContent?: boolean;
 }
+
+/**
+ * Where a registered tool came from. The registry orders the tools it offers
+ * by this, so the schema array a request carries does not depend on the order
+ * things happened to register in (#1574): MCP servers connect in parallel and
+ * custom tools arrive in readdir order, neither of which is stable between
+ * sessions. Built-ins keep their authored order; every other group is sorted
+ * by name. An entry without a source counts as a built-in.
+ */
+export type ToolSource = 'builtin' | 'custom' | 'skill' | 'mcp';
 
 export interface ToolEntry {
 	name: string;
@@ -170,8 +301,17 @@ export interface ToolEntry {
 	validator?: ToolValidator;
 	readOnly?: boolean;
 	approval?: ToolApprovalPolicy;
+	/** Set for tools whose output comes from outside the workspace. */
+	externalSource?: ExternalToolSource;
+	/**
+	 * Whether a page in context should make this call ask for confirmation.
+	 * Defaults to true for tools that are not read-only and do not declare
+	 * `approval: false`; benign state tools set it to false explicitly.
+	 */
+	escalateWithExternalContent?: boolean;
 	ownerSkill?: string;
 	scoped?: boolean;
+	source?: ToolSource;
 }
 
 interface LLMMessage {
@@ -209,6 +349,10 @@ export interface ApiCallRecord {
 	totalTokens?: number;
 	cacheReadTokens?: number;
 	cacheWriteTokens?: number;
+	/** Provider base URL at call time; a local one (Ollama, LM Studio) is never priced. */
+	baseURL?: string;
+	/** Configured per-model rates captured at call time for accurate session totals. */
+	pricingOverride?: ModelPricingConfig;
 	timestamp: number;
 }
 
@@ -267,6 +411,11 @@ export interface ModeOverrides {
 		Record<string, string>
 	>;
 	privacyEnabled?: boolean;
+	/**
+	 * Tune's tool mode is XML or JSON: the caller's system prompt carries the
+	 * tool definitions as text, so native tools must not be sent as well.
+	 */
+	nativeToolsDisabled?: boolean;
 }
 
 export interface LLMClient {

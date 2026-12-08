@@ -14,6 +14,7 @@ process.env.NANOCODER_CONFIG_DIR = mkdtempSync(
 const {resetPreferencesCache} = await import('@/config/preferences');
 resetPreferencesCache();
 
+import {toolCallsText} from '@/tokenization/tool-calls-text';
 import type {DevelopmentMode, Message} from '@/types/core';
 import {useAppState} from './useAppState';
 
@@ -40,7 +41,9 @@ function tokenCacheKey(
 	model = '',
 	provider = 'openai-compatible',
 ) {
-	return (message.content || '') + message.role + provider + model;
+	return (
+		(message.content || '') + toolCallsText(message) + message.role + provider + model
+	);
 }
 
 function setup(initialMode: DevelopmentMode = 'normal') {
@@ -161,6 +164,21 @@ test('updateMessages updates messages', t => {
 	instance.rerender(<Probe />);
 
 	t.deepEqual(captured!.messages, msgs);
+});
+
+test('appendMessages uses the latest updates before React rerenders', t => {
+	const {hook, instance} = setup();
+	const original: Message = {role: 'user', content: 'original'};
+	const intervening: Message = {role: 'user', content: 'intervening'};
+	const review: Message = {role: 'assistant', content: 'review'};
+	hook.updateMessages([original]);
+	hook.setLastApiUsage({inputTokens: 1000, outputTokens: 200, atMessageCount: 1});
+	hook.appendMessages([intervening]);
+	hook.appendMessages([review]);
+	instance.rerender(<Probe />);
+	t.deepEqual(captured!.messages, [original, intervening, review]);
+	t.not(captured!.lastApiUsage, null);
+	t.is(captured!.appendMessages, hook.appendMessages);
 });
 
 test('updateMessages preserves the API usage snapshot across an in-conversation append', t => {
@@ -508,4 +526,53 @@ test('setLiveTaskList does not mark unread while the list is expanded', t => {
 
 	t.true(captured!.showTaskList);
 	t.false(captured!.taskListHasUnread);
+});
+
+test('the returned object keeps its identity across a render with no state change', t => {
+	const {hook, instance} = setup();
+	const rendersAfterMount = renderCount;
+
+	instance.rerender(<Probe />);
+
+	// The Probe really did render again; only the hook's result was reused.
+	t.true(renderCount > rendersAfterMount);
+	t.is(captured, hook);
+});
+
+test('the returned object gets a new identity when a value in it changes', t => {
+	const {hook, instance} = setup();
+
+	hook.setIsSettingsMode(true);
+	instance.rerender(<Probe />);
+
+	t.not(captured, hook);
+	t.true(captured!.isSettingsMode);
+	// Stable members carry over to the new object unchanged.
+	t.is(captured!.setIsSettingsMode, hook.setIsSettingsMode);
+	t.is(captured!.addToChatQueue, hook.addToChatQueue);
+});
+
+test('getMessageTokens keeps tool-call messages with empty content apart (#2512)', t => {
+	const {hook} = setup();
+	const call = (path: string): Message =>
+		({
+			role: 'assistant',
+			content: '',
+			tool_calls: [
+				{
+					id: 'c1',
+					function: {
+						name: 'write_file',
+						arguments: {path, content: 'x'.repeat(4000)},
+					},
+				},
+			],
+		}) as Message;
+
+	const big = hook.getMessageTokens(call('a.ts'));
+	t.true(big > 500);
+	t.is(hook.messageTokenCache.size, 1);
+
+	hook.getMessageTokens(call('b.ts'));
+	t.is(hook.messageTokenCache.size, 2);
 });

@@ -1,5 +1,6 @@
 import test from 'ava';
 import type {Message} from '@/types/index';
+import {appendTurnContext} from '@/utils/turn-context';
 import {exportCommand} from './export';
 import {lazyCommands} from './lazy-registry';
 import {promises as fs} from 'fs';
@@ -581,4 +582,69 @@ test('exportCommand accepts a file name with spaces after --json', async t => {
 		JSON.parse(await fs.readFile(filepath, 'utf8')).messages,
 		JSON.parse(JSON.stringify(testMessages)),
 	);
+});
+
+// An exported transcript is for people to read, so it shows the message the
+// user typed, not the skills and memories assembled for the model (#1574).
+test('exportCommand writes the user message without its per-turn context block', async t => {
+	const messages: Message[] = [
+		{
+			role: 'user',
+			content: appendTurnContext('Hello world', [
+				'## Project Context\n\n- Auth uses Clerk.',
+			]),
+		},
+	];
+	await exportCommand.handler(['test.md'], messages, testMetadata);
+
+	const content = mockWriteFileCalls[0].content;
+	t.true(content.includes('## User\nHello world'));
+	t.false(content.includes('<turn-context>'));
+	t.false(content.includes('## Project Context'));
+});
+
+// The dispatcher splits `/export "my notes.md"` on whitespace, so the handler
+// receives `"my` and `notes.md"`. One matching pair of quotes around the
+// joined path is dropped so the file is not created with quotes in its name.
+test('exportCommand drops one pair of quotes around a file name with spaces', async t => {
+	fs.writeFile = originalWriteFile;
+	const filename = `my quoted notes ${process.pid}.md`;
+	const filepath = path.join(process.cwd(), filename);
+	t.teardown(() => fs.rm(filepath, {force: true}));
+
+	await exportCommand.handler(
+		[`"my`, 'quoted', 'notes', `${process.pid}.md"`],
+		testMessages,
+		testMetadata,
+	);
+
+	t.true((await fs.stat(filepath)).isFile());
+	t.false(
+		await fs
+			.stat(path.join(process.cwd(), `"${filename}"`))
+			.then(() => true)
+			.catch(() => false),
+	);
+});
+
+test('exportCommand drops single quotes around a file name after --json', async t => {
+	fs.writeFile = originalWriteFile;
+	const filename = `my quoted export ${process.pid}.json`;
+	const filepath = path.join(process.cwd(), filename);
+	t.teardown(() => fs.rm(filepath, {force: true}));
+
+	await exportCommand.handler(
+		['--json', `'my`, 'quoted', 'export', `${process.pid}.json'`],
+		testMessages,
+		testMetadata,
+	);
+
+	t.true((await fs.stat(filepath)).isFile());
+});
+
+test('exportCommand keeps an unmatched leading quote in the file name', async t => {
+	await exportCommand.handler([`"odd.md`], testMessages, testMetadata);
+
+	t.is(mockWriteFileCalls.length, 1);
+	t.is(path.basename(mockWriteFileCalls[0].path), '"odd.md');
 });

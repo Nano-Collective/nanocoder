@@ -1,15 +1,18 @@
-import {Command} from '@/types/index';
+import {resetFrozenPromptInputs} from '@/conversation/prompt-builder';
+import {sharedProposalStore} from '@/memory/proposal-store';
+import type {StatefulCommand} from '@/types/index';
 
-/**
- * Clear command registration for /help display.
- * Actual handling is in app-util.ts handleSpecialCommand since it needs app state
- * (onClearMessages) to clear chat history and model context.
- */
-export const clearCommand: Command = {
+export const clearCommand: StatefulCommand = {
 	name: 'clear',
 	description: 'Clear the chat history, model context, and tasks',
-	handler: async (_args: string[]) => {
-		// Handled by handleSpecialCommand in app-util.ts
-		return undefined;
+	run: async context => {
+		await context.clearMessages();
+		// Memory proposals belong to the conversation being cleared.
+		sharedProposalStore.clear();
+		// Nothing is left of the cached prefix, so this is a free moment to pick
+		// up an AGENTS.md or systemPrompt edit the session had frozen (#1574).
+		resetFrozenPromptInputs();
+		context.notifyCleared();
+		return 'done-after-render';
 	},
 };

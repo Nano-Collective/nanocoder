@@ -470,6 +470,9 @@ test('UsageDisplay handles null context limit', t => {
 	const output = lastFrame();
 	t.truthy(output);
 	t.regex(output!, /Unknown/); // Should display "Unknown" for context limit
+	t.notRegex(output!, /\b0%/);
+	t.notRegex(output!, /Available:.*0 tokens/);
+	t.regex(output!, /Available:.*unknown \(set one with \/context-max\)/);
 });
 
 test('UsageDisplay handles zero current tokens', t => {
@@ -536,7 +539,9 @@ test('UsageDisplay handles 100% usage', t => {
 	const output = lastFrame();
 	t.truthy(output);
 	t.regex(output!, /100%/);
-	t.regex(output!, /Available:.*0 tokens/); // 0 tokens available
+	// Allow ANSI color codes between the label and value (CI enables FORCE_COLOR).
+	t.regex(output!, /Available:.*0 tokens/);
+	t.notRegex(output!, /over by/);
 });
 
 test('UsageDisplay handles over 100% usage', t => {
@@ -555,8 +560,9 @@ test('UsageDisplay handles over 100% usage', t => {
 
 	const output = lastFrame();
 	t.truthy(output);
-	// Should handle gracefully, though this is an edge case
 	t.regex(output!, /\d+%/); // Should display some percentage
+	t.notRegex(output!, /Available:.*-\d/);
+	t.regex(output!, /Available:.*0 tokens \(over by 1,000\)/);
 });
 
 test('UsageDisplay displays warning color for moderate usage', t => {
@@ -750,7 +756,7 @@ test('UsageDisplay shows formatted USD for a priced cost breakdown', t => {
 
 	const output = lastFrame();
 	t.truthy(output);
-	t.regex(output!, /Estimated Cost/);
+	t.regex(output!, /Cost/);
 	t.regex(output!, /\$0\.0027/);
 	t.regex(output!, /\$1\.23/);
 });
@@ -777,9 +783,9 @@ test('UsageDisplay shows em dash placeholder when cost values are NaN', t => {
 
 	const output = lastFrame();
 	t.truthy(output);
-	t.regex(output!, /Estimated Cost/);
-	t.regex(output!, /Current Context:.*—/);
-	t.regex(output!, /Cumulative Session:.*—/);
+	t.regex(output!, /Cost/);
+	t.regex(output!, /Current Context \(estimated\):.*—/);
+	t.regex(output!, /Cumulative Session \(estimated\):.*—/);
 });
 
 test('UsageDisplay shows per-provider subtotals when multiple providers', t => {
@@ -808,7 +814,7 @@ test('UsageDisplay shows per-provider subtotals when multiple providers', t => {
 
 	const output = lastFrame();
 	t.truthy(output);
-	t.regex(output!, /Estimated Cost/);
+	t.regex(output!, /Cost/);
 	t.regex(output!, /Per-Provider:/);
 	t.regex(output!, /openai:.*\$0\.008/);
 	t.regex(output!, /ollama:.*\$0\.004/);
@@ -830,5 +836,5 @@ test('UsageDisplay does not render cost section when cost prop is undefined', t 
 
 	const output = lastFrame();
 	t.truthy(output);
-	t.notRegex(output!, /Estimated Cost/);
+	t.notRegex(output!, /Cost/);
 });

@@ -3,34 +3,34 @@ import type {ConversationStateManager} from '@/app/utils/conversation-state';
 import AgentProgress, {MultiAgentProgress} from '@/components/agent-progress';
 import BashProgress from '@/components/bash-progress';
 import {ErrorMessage} from '@/components/message-box';
-import {getShowAgentBashOutput} from '@/config/preferences';
-import type {BashExecutionState} from '@/services/bash-executor';
-import {
-	clearAllSubagentProgress,
-	getSubagentProgress,
-	resetSubagentProgressById,
-} from '@/services/subagent-events';
-import {generateKey} from '@/session/key-generator';
-import {buildSubagentFailureMessage} from '@/subagents/failure-message';
-import {MAX_CONCURRENT_AGENTS} from '@/subagents/subagent-executor';
-import type {AgentToolArgs} from '@/tools/agent-tool';
-import {startAgentExecution} from '@/tools/agent-tool';
-import type {Task} from '@/tools/tasks/types';
-import type {ToolManager} from '@/tools/tool-manager';
-import type {ToolCall, ToolExecutionContext, ToolResult} from '@/types/core';
-import {formatError} from '@/utils/error-formatter';
-import {
-	runStreamingBashTool,
-	type StreamingBashRun,
-} from '@/utils/streaming-bash-tool';
-import {parseToolArguments} from '@/utils/tool-args-parser';
 import {
 	ALWAYS_EXPANDED_TOOLS,
 	displayToolResult,
 	isToolResultError,
 	LIVE_TASK_TOOLS,
 	recordExpandableToolResult,
-} from '@/utils/tool-result-display';
+} from '@/components/tool-result-display';
+import {getShowAgentBashOutput} from '@/config/preferences';
+import {
+	runStreamingBashTool,
+	type StreamingBashRun,
+} from '@/hooks/chat-handler/conversation/streaming-bash-tool';
+import type {BashExecutionState} from '@/services/bash-executor';
+import {
+	clearAllSubagentProgress,
+	getSubagentProgress,
+	resetSubagentProgressById,
+} from '@/services/subagent-events';
+import {buildSubagentFailureMessage} from '@/subagents/failure-message';
+import {MAX_CONCURRENT_AGENTS} from '@/subagents/subagent-executor';
+import type {AgentToolArgs} from '@/tools/agent-tool';
+import {startAgentExecution} from '@/tools/agent-tool';
+import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
+import type {Task} from '@/tools/tasks/types';
+import type {ToolManager} from '@/tools/tool-manager';
+import type {ToolCall, ToolExecutionContext, ToolResult} from '@/types/core';
+import {formatError} from '@/utils/error-formatter';
+import {generateKey} from '@/utils/key-generator';
 
 /**
  * Validates and executes a single tool call.
@@ -70,15 +70,48 @@ const executeBashStreaming = async (
 	toolManager: ToolManager | null,
 	setLiveComponent: (component: React.ReactNode) => void,
 	signal?: AbortSignal,
+	executionContext?: Omit<ToolExecutionContext, 'abortSignal'>,
 ): Promise<StreamingBashRun> => {
-	const execution = await runStreamingBashTool(
-		toolCall,
-		toolManager,
-		setLiveComponent,
-		'direct-bash',
-		signal,
+	// This path bypasses processToolUse, so it takes its own timeline
+	// checkpoint. Bash is opaque: the scan before and after is the only way to
+	// know which files the command touched.
+	const {beginTimelineCapture, finishTimelineCapture} = await import(
+		'@/acp/acp-timeline'
 	);
-	return {...execution, toolCall};
+	const {getSessionTimeline} = await import('@/services/rewind');
+	const timeline =
+		executionContext?.turnId && executionContext.sessionId
+			? getSessionTimeline(
+					executionContext.sessionId,
+					executionContext.workingDirectory,
+				)
+			: null;
+	const capture =
+		timeline && toolManager
+			? await beginTimelineCapture(
+					{timeline},
+					toolManager,
+					toolCall,
+					executionContext?.timelineMessageIndex ?? 0,
+					toolCall.function.name,
+					executionContext?.turnId,
+				)
+			: null;
+	try {
+		const execution = await runStreamingBashTool(
+			toolCall,
+			toolManager,
+			setLiveComponent,
+			'direct-bash',
+			signal,
+			executionContext?.sessionId,
+		);
+		return {...execution, toolCall};
+	} finally {
+		if (timeline) {
+			await finishTimelineCapture({timeline}, capture);
+		}
+	}
 };
 
 /** Display + conversation-state options shared by every executed tool. */
@@ -101,6 +134,7 @@ export const executeApprovedTool = (
 	processToolUse: (toolCall: ToolCall) => Promise<ToolResult>,
 	setLiveComponent?: (component: React.ReactNode) => void,
 	signal?: AbortSignal,
+	executionContext?: Omit<ToolExecutionContext, 'abortSignal'>,
 ): Promise<StreamingBashRun | {toolCall: ToolCall; result: ToolResult}> => {
 	if (toolCall.function.name === 'execute_bash' && setLiveComponent) {
 		return executeBashStreaming(
@@ -108,6 +142,7 @@ export const executeApprovedTool = (
 			toolManager,
 			setLiveComponent,
 			signal,
+			executionContext,
 		);
 	}
 	return executeOne(toolCall, processToolUse);
@@ -140,6 +175,7 @@ export const displayExecutedTool = async (
 		toolCall,
 		result.content,
 	);
+
 	const expandId = recordExpandableToolResult(toolCall, result, bashState);
 
 	if (
@@ -410,6 +446,11 @@ const executeAgentBatch = async (
 			content: agentResult.success
 				? agentResult.content
 				: buildFailedAgentContent(agentResult),
+			// A subagent that read a page hands back a summary written while
+			// looking at it: mark it so the parent's next call is judged with it.
+			...(agentResult.success && agentResult.externalSource
+				? {externalSource: agentResult.externalSource}
+				: {}),
 		};
 
 		results.push({toolCall: e.toolCall, result});
@@ -483,7 +524,12 @@ const executeAgentBatch = async (
  * Other tools are executed sequentially to preserve ordering.
  * Results are displayed in the original input order.
  *
- * @returns Array of tool results from executed tools
+ * Stops before the next tool once `options.signal` is aborted, so an Escape
+ * during one tool of an auto-approved batch does not let the rest run.
+ *
+ * @returns Results for the tools that ran, in input order. When the batch
+ * stops early (abort, or `beforeExecute` declining) this is a prefix of the
+ * input and the caller must pair the remaining tool calls with results.
  */
 export const executeToolsDirectly = async (
 	toolsToExecuteDirectly: ToolCall[],
@@ -508,6 +554,8 @@ export const executeToolsDirectly = async (
 		 */
 		signal?: AbortSignal;
 		executionContext?: Omit<ToolExecutionContext, 'abortSignal'>;
+		/** Stop the batch when an execution-time approval decision changes. */
+		beforeExecute?: (toolCall: ToolCall) => Promise<boolean>;
 	},
 ): Promise<ToolResult[]> => {
 	// Import processToolUse here to avoid circular dependencies
@@ -524,6 +572,14 @@ export const executeToolsDirectly = async (
 	const directResults: ToolResult[] = [];
 
 	for (const {group, type} of groups) {
+		if (options?.signal?.aborted) {
+			return directResults;
+		}
+		for (const toolCall of group) {
+			if (options?.beforeExecute && !(await options.beforeExecute(toolCall))) {
+				return directResults;
+			}
+		}
 		let executions: Array<{
 			toolCall: ToolCall;
 			result: ToolResult;
@@ -566,6 +622,8 @@ export const executeToolsDirectly = async (
 			// Sequential execution for non-parallelizable tools (or single-item groups)
 			executions = [];
 			for (const toolCall of group) {
+				// Escape during the previous tool: don't start the next one.
+				if (options?.signal?.aborted) break;
 				executions.push(
 					await executeApprovedTool(
 						toolCall,
@@ -573,6 +631,7 @@ export const executeToolsDirectly = async (
 						processToolWithContext,
 						options?.setLiveComponent,
 						options?.signal,
+						options?.executionContext,
 					),
 				);
 			}

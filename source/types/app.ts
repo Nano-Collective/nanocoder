@@ -34,21 +34,33 @@ export interface MessageSubmissionOptions {
 		currentMessageCount: number,
 	) => void;
 	onEnterSessionSelectorMode?: (showAll?: boolean) => void;
-	onResumeSession?: (session: Session) => void;
+	onResumeSession?: (
+		session: Session,
+		action?: 'resume' | 'fork',
+	) => void | Promise<void>;
+	onDeleteSession?: (sessionId: string) => void | Promise<void>;
+	onSetSessionPinned?: (
+		sessionId: string,
+		pinned: boolean,
+	) => void | Promise<void>;
 	onShowStatus: () => void;
 	onHandleChatMessage: (
 		message: string,
 		displayValue?: string,
 		images?: ImageAttachment[],
 		historyMessages?: Message[],
+		replaceFrom?: number,
 	) => Promise<void>;
 	onSwitchModel?: (provider: string, model: string) => Promise<boolean>;
+	onSwitchMode?: (mode: DevelopmentMode) => void;
 	onAddToChatQueue: (component: React.ReactNode) => void;
 	setLiveComponent: (component: React.ReactNode) => void;
+	setBtwPanel?: (component: React.ReactNode) => void;
 	setLiveComponentCapturesInput: (value: boolean) => void;
 	setIsToolExecuting: (value: boolean) => void;
 	onCommandComplete?: () => void;
 	setMessages: (messages: Message[]) => void;
+	appendMessages?: (messages: Message[]) => void;
 	messages: Message[];
 	provider: string;
 	providerConfig: AIProviderConfig | null;
@@ -61,5 +73,7 @@ export interface MessageSubmissionOptions {
 	developmentMode?: DevelopmentMode;
 	lastApiUsage?: ApiUsageSnapshot | null;
 	apiCallHistory?: ApiCallRecord[];
+	/** Record an out-of-band API call (e.g. /btw) so /usage and stats stay honest. */
+	onApiCallComplete?: (record: ApiCallRecord) => void;
 	sessionId?: string;
 }

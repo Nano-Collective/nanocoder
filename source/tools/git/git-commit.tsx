@@ -13,6 +13,7 @@ import {jsonSchema, tool} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
 import {
 	execGit,
+	execGitReadOnly,
 	type FileChange,
 	getDiffStats,
 	hasStagedChanges,
@@ -42,7 +43,7 @@ async function getCommitPreview(args: GitCommitInput): Promise<{
 	amendWarning: string | null;
 }> {
 	// Get staged files
-	const statusOutput = await execGit(['status', '--porcelain']);
+	const statusOutput = await execGitReadOnly(['status', '--porcelain']);
 	const {staged} = parseGitStatus(statusOutput);
 
 	// Get diff stats
@@ -73,6 +74,12 @@ async function getCommitPreview(args: GitCommitInput): Promise<{
 // ============================================================================
 // Execution
 // ============================================================================
+
+/** Extract the short commit hash from `git commit` summary output. */
+export function extractCommitHash(output: string): string | null {
+	const match = output.match(/^\[[^\]]+\s+([a-f0-9]+)\]/m);
+	return match ? match[1] : null;
+}
 
 const executeGitCommit = async (args: GitCommitInput): Promise<string> => {
 	try {
@@ -107,9 +114,9 @@ const executeGitCommit = async (args: GitCommitInput): Promise<string> => {
 		const lines: string[] = [];
 
 		// Extract commit hash if present
-		const hashMatch = output.match(/\[[\w-]+\s+([a-f0-9]+)\]/);
-		if (hashMatch) {
-			lines.push(`Commit created: ${hashMatch[1]}`);
+		const commitHash = extractCommitHash(output);
+		if (commitHash) {
+			lines.push(`Commit created: ${commitHash}`);
 		} else {
 			lines.push('Commit created successfully.');
 		}

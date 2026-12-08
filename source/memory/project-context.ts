@@ -1,8 +1,10 @@
 import {getLogger} from '@/utils/logging';
-import type {SemanticMemory} from './semantic-memory-manager';
+import {estimateTokens} from '@/utils/token-calculator';
+import type {MemoryFileChange, SemanticMemory} from './semantic-memory-manager';
 import {SemanticMemoryManager} from './semantic-memory-manager';
 
-export type MemoryFinder = Pick<SemanticMemoryManager, 'findRelevantMemories'>;
+export type MemoryFinder = Pick<SemanticMemoryManager, 'findRelevantMemories'> &
+	Partial<Pick<SemanticMemoryManager, 'findChangedFiles'>>;
 
 export interface ProjectContextOptions {
 	memoryLimit?: number;
@@ -10,10 +12,16 @@ export interface ProjectContextOptions {
 	semanticMemoryEnabled?: boolean;
 }
 
-export interface ProjectContextResult {
-	systemPrompt: string;
+/** A formatted `## Project Context` section, empty when nothing was recalled. */
+export interface ProjectContextSection {
+	content: string;
 	memoryCount: number;
 }
+
+const EMPTY_SECTION: ProjectContextSection = Object.freeze({
+	content: '',
+	memoryCount: 0,
+});
 
 export const DEFAULT_MEMORY_LIMIT = 8;
 export const DEFAULT_TOKEN_BUDGET = 240;
@@ -23,10 +31,6 @@ export const MIN_MEMORY_LIMIT = 1;
 export const MAX_MEMORY_LIMIT = 50;
 export const MIN_TOKEN_BUDGET = 40;
 export const MAX_TOKEN_BUDGET = 4000;
-
-function estimateTokens(value: string): number {
-	return Math.ceil(value.length / 4);
-}
 
 /**
  * Picks a fence longer than the longest backtick run in the body, the way
@@ -41,11 +45,67 @@ function fenceFor(body: string): string {
 	return '`'.repeat(Math.max(3, longest + 1));
 }
 
+const MAX_LISTED_CHANGED_FILES = 3;
+
+function joinFiles(files: string[]): string {
+	const listed = files.slice(0, MAX_LISTED_CHANGED_FILES);
+	const hidden = files.length - listed.length;
+	return hidden > 0
+		? `${listed.join(', ')} and ${hidden} more`
+		: listed.join(', ');
+}
+
+/** Kept short: it is paid for out of the same token budget as the memories. */
+function formatStaleWarning(
+	commit: string,
+	changes: MemoryFileChange[],
+): string {
+	const modified = changes
+		.filter(change => change.status === 'modified')
+		.map(change => change.path);
+	const deleted = changes
+		.filter(change => change.status === 'deleted')
+		.map(change => change.path);
+	const clauses = [
+		...(modified.length > 0
+			? [
+					`${joinFiles(modified)} ${modified.length === 1 ? 'has' : 'have'} changed`,
+				]
+			: []),
+		...(deleted.length > 0
+			? [
+					`${joinFiles(deleted)} ${deleted.length === 1 ? 'has' : 'have'} been deleted`,
+				]
+			: []),
+	];
+	return `[WARNING: recorded at ${commit.slice(0, 7)}, ${clauses.join(' and ')} since. Verify before trusting.]`;
+}
+
+/**
+ * Staleness is advisory: if git cannot answer, memories are injected exactly
+ * as they were before the check existed.
+ */
+async function findChangedFiles(
+	memoryFinder: MemoryFinder,
+	memories: SemanticMemory[],
+): Promise<Map<string, MemoryFileChange[]>> {
+	if (!memoryFinder.findChangedFiles || memories.length === 0) {
+		return new Map();
+	}
+	try {
+		return await memoryFinder.findChangedFiles(memories);
+	} catch (error) {
+		getLogger().warn({error}, 'Failed to check project memory freshness');
+		return new Map();
+	}
+}
+
 function formatProjectContextWithCount(
 	memories: SemanticMemory[],
 	options: ProjectContextOptions = {},
-): {content: string; memoryCount: number} {
-	if (memories.length === 0) return {content: '', memoryCount: 0};
+	changedFiles: Map<string, MemoryFileChange[]> = new Map(),
+): ProjectContextSection {
+	if (memories.length === 0) return EMPTY_SECTION;
 
 	const tokenBudget = options.tokenBudget ?? DEFAULT_TOKEN_BUDGET;
 	const bullets: string[] = [];
@@ -57,7 +117,12 @@ function formatProjectContextWithCount(
 			.replaceAll(/\s+/gu, ' ')
 			.trim()
 			.replace(/^[-*]\s+/u, '');
-		const bullet = `- ${text}`;
+		const changes = changedFiles.get(memory.id);
+		const warning =
+			changes && memory.git
+				? `${formatStaleWarning(memory.git.commit, changes)} `
+				: '';
+		const bullet = `- ${warning}${text}`;
 		const bulletTokens = estimateTokens(`${bullet}\n`);
 		if (usedTokens + bulletTokens > tokenBudget) continue;
 
@@ -65,7 +130,7 @@ function formatProjectContextWithCount(
 		usedTokens += bulletTokens;
 	}
 
-	if (bullets.length === 0) return {content: '', memoryCount: 0};
+	if (bullets.length === 0) return EMPTY_SECTION;
 
 	const body = bullets.join('\n');
 	const fence = fenceFor(body);
@@ -76,33 +141,36 @@ function formatProjectContextWithCount(
 	};
 }
 
-export async function appendRelevantProjectContextWithCount(
-	systemPrompt: string,
+/**
+ * Recall the memories relevant to `query` and format them as a standalone
+ * `## Project Context` section, or an empty section when there is nothing to
+ * add.
+ *
+ * Callers carry this in the turn's user message rather than in the system
+ * prompt, so the system block stays byte-stable across turns and local
+ * backends can reuse their KV cache (#1574). See `@/utils/turn-context`.
+ */
+export async function buildProjectContextSection(
 	query: string,
 	memoryFinder: MemoryFinder = new SemanticMemoryManager(),
 	options: ProjectContextOptions = {},
-): Promise<ProjectContextResult> {
+): Promise<ProjectContextSection> {
 	if (options.semanticMemoryEnabled === false) {
-		return {systemPrompt, memoryCount: 0};
+		return EMPTY_SECTION;
 	}
 
 	try {
-		const projectContext = formatProjectContextWithCount(
-			await memoryFinder.findRelevantMemories(
-				query,
-				options.memoryLimit ?? DEFAULT_MEMORY_LIMIT,
-			),
-			options,
+		const memories = await memoryFinder.findRelevantMemories(
+			query,
+			options.memoryLimit ?? DEFAULT_MEMORY_LIMIT,
 		);
-
-		if (!projectContext.content) return {systemPrompt, memoryCount: 0};
-
-		return {
-			systemPrompt: `${systemPrompt}\n\n${projectContext.content}`,
-			memoryCount: projectContext.memoryCount,
-		};
+		return formatProjectContextWithCount(
+			memories,
+			options,
+			await findChangedFiles(memoryFinder, memories),
+		);
 	} catch (error) {
 		getLogger().warn({error}, 'Failed to recall project memories');
-		return {systemPrompt, memoryCount: 0};
+		return EMPTY_SECTION;
 	}
 }

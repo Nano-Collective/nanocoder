@@ -1,6 +1,18 @@
-import {existsSync, mkdirSync, rmSync, writeFileSync, readFileSync} from 'fs';
+import {
+	chmodSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	readdirSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+	readFileSync,
+} from 'fs';
+import fsPromises from 'fs/promises';
 import {tmpdir} from 'os';
-import {join} from 'path';
+import {basename, join} from 'path';
 import test from 'ava';
 import {PromptHistory} from './prompt-history.js';
 import type {InputState} from './types/hooks';
@@ -244,53 +256,6 @@ test('resetIndex resets navigation', t => {
 	t.is(prev?.displayValue, 'command two', 'Should start from most recent');
 });
 
-test('getPreviousString returns string value', t => {
-	const history = createTestHistory();
-
-	history.addPrompt('test command');
-
-	const prevString = history.getPreviousString();
-	t.is(prevString, 'test command', 'Should return string value');
-});
-
-test('getPreviousString returns null for empty history', t => {
-	const history = createTestHistory();
-
-	t.is(
-		history.getPreviousString(),
-		null,
-		'Should return null for empty history',
-	);
-});
-
-test('getNextString returns string value', t => {
-	const history = createTestHistory();
-
-	history.addPrompt('command one');
-	history.addPrompt('command two');
-
-	history.getPrevious();
-	history.getPrevious();
-
-	const nextString = history.getNextString();
-	t.is(nextString, 'command two', 'Should return string value');
-});
-
-test('getNextString returns null at end', t => {
-	const history = createTestHistory();
-
-	history.addPrompt('command one');
-
-	history.getPrevious();
-
-	const nextString = history.getNextString();
-	t.is(
-		nextString,
-		null,
-		'Should return null when reaching end',
-	);
-});
-
 test('getHistory returns copy of history', t => {
 	const history = createTestHistory();
 
@@ -469,11 +434,9 @@ test('history maintains order after adding many items', t => {
 	t.is(historyItems[49]?.displayValue, 'command 49');
 });
 
-test('migrateStringArrayToInputState preserves order', t => {
+test('string and InputState prompts keep their order', t => {
 	const history = createTestHistory();
 
-	// We can't directly test the private method, but we can test its effect
-	// by testing the public API with different input types
 	history.addPrompt('first');
 	history.addPrompt(createInputState('second', {id: 'test'}));
 	history.addPrompt('third');
@@ -522,34 +485,6 @@ test('getNext after reaching end resets index to -1', t => {
 	// getNext at -1 should return null
 	const shouldBeNull = history.getNext();
 	t.is(shouldBeNull, null);
-});
-
-test('backwards compatibility - getPreviousString vs getPrevious', t => {
-	const history = createTestHistory();
-
-	history.addPrompt(createInputState('test', {id: 'data'}));
-
-	const inputState = history.getPrevious();
-	const stringValue = history.getPreviousString();
-
-	// After getPrevious, calling getPreviousString will try to go back again
-	// but since we're at the oldest, it should return the same
-	t.is(inputState?.displayValue, 'test');
-	t.is(stringValue, 'test');
-});
-
-test('backwards compatibility - getNextString returns null at end', t => {
-	const history = createTestHistory();
-
-	history.addPrompt('test');
-	history.getPrevious();
-
-	const nextString = history.getNextString();
-	t.is(
-		nextString,
-		null,
-		'Legacy method should return null, matching getNext',
-	);
 });
 
 // File I/O Tests - Testing loadHistory and saveHistory
@@ -625,40 +560,39 @@ test('saveHistory persists data to disk', async t => {
 	t.deepEqual(loaded[1]?.placeholderContent, {key: 'value'});
 });
 
-test('loadHistory handles legacy ENTRY_SEPARATOR format', async t => {
-	const tempFile = join(testDir, `history-${Date.now()}-${Math.random()}.json`);
+// The plain-text formats used before 1.27.0 are no longer migrated (#2631).
+// A leftover file is backed up like any other unreadable history, so its
+// prompts are not lost to the next save.
+for (const [format, legacyContent] of [
+	['ENTRY_SEPARATOR', `command 1${ENTRY_SEPARATOR}command 2${ENTRY_SEPARATOR}command 3`],
+	['newline-separated', 'command 1\ncommand 2\ncommand 3\n'],
+] as const) {
+	test(`loadHistory backs up a pre-1.27.0 ${format} file instead of migrating it`, async t => {
+		const tempFile = join(testDir, `history-${Date.now()}-${Math.random()}.json`);
+		writeFileSync(tempFile, legacyContent, 'utf8');
 
-	// Create a legacy format file manually
-	const legacyContent = `command 1${ENTRY_SEPARATOR}command 2${ENTRY_SEPARATOR}command 3`;
-	writeFileSync(tempFile, legacyContent, 'utf8');
+		const history = new PromptHistory(tempFile);
+		await history.loadHistory();
+
+		t.deepEqual(history.getHistory(), []);
+		t.is(
+			readFileSync(`${tempFile}.corrupt`, 'utf8'),
+			legacyContent,
+			'the legacy file should be kept, byte for byte, as a backup',
+		);
+	});
+}
+
+test('loadHistory treats an empty file as empty history', async t => {
+	const tempFile = join(testDir, `history-empty-${Date.now()}-${Math.random()}.json`);
+	writeFileSync(tempFile, '', 'utf8');
 
 	const history = new PromptHistory(tempFile);
 	await history.loadHistory();
 
-	const loaded = history.getHistory();
-	t.is(loaded.length, 3, 'Should have loaded 3 entries');
-	t.is(loaded[0]?.displayValue, 'command 1');
-	t.is(loaded[1]?.displayValue, 'command 2');
-	t.is(loaded[2]?.displayValue, 'command 3');
-	t.deepEqual(loaded[0]?.placeholderContent, {}, 'Migrated entries should have empty placeholderContent');
-});
-
-test('loadHistory handles very old newline format', async t => {
-	const tempFile = join(testDir, `history-${Date.now()}-${Math.random()}.json`);
-
-	// Create a very old format file (newline-separated)
-	const oldContent = 'command 1\ncommand 2\ncommand 3\n';
-	writeFileSync(tempFile, oldContent, 'utf8');
-
-	const history = new PromptHistory(tempFile);
-	await history.loadHistory();
-
-	const loaded = history.getHistory();
-	t.is(loaded.length, 3, 'Should have loaded 3 entries');
-	t.is(loaded[0]?.displayValue, 'command 1');
-	t.is(loaded[1]?.displayValue, 'command 2');
-	t.is(loaded[2]?.displayValue, 'command 3');
-	t.deepEqual(loaded[0]?.placeholderContent, {}, 'Migrated entries should have empty placeholderContent');
+	t.deepEqual(history.getHistory(), []);
+	t.false(existsSync(`${tempFile}.corrupt`), 'an empty file is not corrupt');
+	t.true(existsSync(tempFile), 'the empty file is left where it is');
 });
 
 test('saveHistory handles write errors gracefully', async t => {
@@ -674,11 +608,9 @@ test('saveHistory handles write errors gracefully', async t => {
 	});
 });
 
-test('migrateStringArrayToInputState converts strings correctly', t => {
+test('string prompts are stored as InputState with empty placeholderContent', t => {
 	const history = createTestHistory();
 
-	// We can't call the private method directly, but we can test its effect
-	// by verifying that string prompts are converted to InputState format
 	history.addPrompt('string prompt 1');
 	history.addPrompt('string prompt 2');
 
@@ -716,6 +648,38 @@ test('history file uses JSON format marker', async t => {
 	t.is(loaded[0]?.displayValue, uniqueCommand, 'Should load the saved command');
 });
 
+test('loadHistory drops or upgrades malformed JSON entries', async t => {
+	// Regression: a valid JSON array holding `null` or bare strings used to be
+	// loaded as-is, and Ctrl+R then threw calling toLowerCase() on it.
+	const tempFile = join(
+		testDir,
+		`history-malformed-${Date.now()}-${Math.random()}.json`,
+	);
+	writeFileSync(
+		tempFile,
+		`${JSON_FORMAT_MARKER}${JSON.stringify([
+			null,
+			'x',
+			'   ',
+			42,
+			{placeholderContent: {}},
+			{displayValue: 7},
+			{displayValue: 'kept', placeholderContent: null},
+			{displayValue: 'full', placeholderContent: {id: 'p'}},
+		])}`,
+		'utf8',
+	);
+
+	const history = new PromptHistory(tempFile);
+	await history.loadHistory();
+
+	t.deepEqual(history.getHistory(), [
+		{displayValue: 'x', placeholderContent: {}},
+		{displayValue: 'kept', placeholderContent: {}},
+		{displayValue: 'full', placeholderContent: {id: 'p'}},
+	]);
+});
+
 test('loadHistory resets currentIndex after loading', async t => {
 	const tempFile = join(testDir, `history-${Date.now()}-${Math.random()}.json`);
 	const history = new PromptHistory(tempFile);
@@ -747,4 +711,306 @@ test('loadHistory treats the {} seed file as empty history', async t => {
 	const history = new PromptHistory(tempFile);
 	await history.loadHistory();
 	t.deepEqual(history.getHistory(), []);
+});
+
+test('loadHistory backs up a truncated history file instead of wiping it', async t => {
+	// A crash mid-save used to leave the marker followed by broken JSON. The
+	// next load treated that parse failure like a missing file, and the next
+	// save overwrote the old entries with an empty history.
+	const tempFile = join(
+		testDir,
+		`history-truncated-${Date.now()}-${Math.random()}.json`,
+	);
+	const truncated = `${JSON_FORMAT_MARKER}[{"displayValue":"keep me","placeholderContent":{}}`;
+	writeFileSync(tempFile, truncated, 'utf8');
+
+	const history = new PromptHistory(tempFile);
+	await history.loadHistory();
+
+	// The parse failed, so in-memory history starts empty...
+	t.deepEqual(history.getHistory(), []);
+
+	// ...but the bad file is preserved, byte for byte, as a backup.
+	const backup = `${tempFile}.corrupt`;
+	t.true(existsSync(backup), 'corrupt file should be backed up');
+	t.is(
+		readFileSync(backup, 'utf8'),
+		truncated,
+		'backup should keep the original bytes',
+	);
+
+	// The next prompt writes a fresh file and leaves the backup alone.
+	history.addPrompt('new prompt');
+	await history.saveHistory();
+
+	t.true(existsSync(tempFile), 'a fresh history file should exist');
+	t.is(
+		readFileSync(backup, 'utf8'),
+		truncated,
+		'backup should be untouched by the new save',
+	);
+
+	const reloaded = new PromptHistory(tempFile);
+	await reloaded.loadHistory();
+	t.deepEqual(reloaded.getHistoryStrings(), ['new prompt']);
+});
+
+test('loadHistory backs up a history file whose JSON is not an array', async t => {
+	const tempFile = join(
+		testDir,
+		`history-nonarray-${Date.now()}-${Math.random()}.json`,
+	);
+	const bad = `${JSON_FORMAT_MARKER}{"not":"an array"}`;
+	writeFileSync(tempFile, bad, 'utf8');
+
+	const history = new PromptHistory(tempFile);
+	await history.loadHistory();
+
+	t.deepEqual(history.getHistory(), []);
+	t.is(
+		readFileSync(`${tempFile}.corrupt`, 'utf8'),
+		bad,
+		'non-array payload should be quarantined',
+	);
+});
+
+test('a second corruption backs up alongside the first instead of overwriting it', async t => {
+	const tempFile = join(
+		testDir,
+		`history-twice-${Date.now()}-${Math.random()}.json`,
+	);
+	const first = `${JSON_FORMAT_MARKER}[{"displayValue":"first"}`;
+	const second = `${JSON_FORMAT_MARKER}[{"displayValue":"second"}`;
+
+	writeFileSync(tempFile, first, 'utf8');
+	await new PromptHistory(tempFile).loadHistory();
+
+	// The corrupt file reappears (another crash) at the same path.
+	writeFileSync(tempFile, second, 'utf8');
+	await new PromptHistory(tempFile).loadHistory();
+
+	const backups = readdirSync(testDir).filter(name =>
+		name.startsWith(`${basename(tempFile)}.corrupt`),
+	);
+	t.is(backups.length, 2, 'both corrupt files should be kept');
+	t.deepEqual(
+		backups
+			.map(name => readFileSync(join(testDir, name), 'utf8'))
+			.sort(),
+		[first, second].sort(),
+		'each backup should keep its own bytes',
+	);
+});
+
+test('saveHistory writes atomically and leaves no temporary files', async t => {
+	const tempFile = join(
+		testDir,
+		`history-atomic-${Date.now()}-${Math.random()}.json`,
+	);
+	const history = new PromptHistory(tempFile);
+
+	history.addPrompt('atomic write');
+	await history.saveHistory();
+
+	const prefix = `${basename(tempFile)}.`;
+	const leftovers = readdirSync(testDir).filter(
+		name => name.startsWith(prefix) && name.endsWith('.tmp'),
+	);
+	t.deepEqual(leftovers, [], 'no .tmp files should remain after save');
+});
+
+test.serial('a file that cannot be read is left in place and not overwritten', async t => {
+	// A read error (permissions, I/O) says nothing about the content, so an
+	// intact history must not be moved aside as "corrupt", and must not be
+	// replaced by a save of the empty history we ended up with.
+	const tempFile = join(
+		testDir,
+		`history-unreadable-${Date.now()}-${Math.random()}.json`,
+	);
+	const original = `${JSON_FORMAT_MARKER}[{"displayValue":"keep me","placeholderContent":{}}]`;
+	writeFileSync(tempFile, original, 'utf8');
+
+	const realReadFile = fsPromises.readFile;
+	fsPromises.readFile = (async (...args: Parameters<typeof realReadFile>) => {
+		if (String(args[0]) === tempFile) {
+			throw Object.assign(new Error('EACCES: permission denied'), {
+				code: 'EACCES',
+			});
+		}
+		return realReadFile(...args);
+	}) as typeof fsPromises.readFile;
+
+	const history = new PromptHistory(tempFile);
+	try {
+		await history.loadHistory();
+		history.addPrompt('typed while unreadable');
+		await history.saveHistory();
+	} finally {
+		fsPromises.readFile = realReadFile;
+	}
+
+	t.is(readFileSync(tempFile, 'utf8'), original, 'the file must be untouched');
+	t.deepEqual(
+		readdirSync(testDir).filter(name =>
+			name.startsWith(`${basename(tempFile)}.`),
+		),
+		[],
+		'nothing is quarantined and no temp file is left behind',
+	);
+
+	// Once the cause is fixed, the next load brings the history back and saves
+	// work again.
+	await history.loadHistory();
+	t.deepEqual(history.getHistoryStrings(), ['keep me']);
+	history.addPrompt('after recovery');
+	await history.saveHistory();
+	const reloaded = new PromptHistory(tempFile);
+	await reloaded.loadHistory();
+	t.deepEqual(reloaded.getHistoryStrings(), ['keep me', 'after recovery']);
+});
+
+const posixOnly = process.platform === 'win32' ? test.skip : test;
+
+posixOnly('saveHistory creates a history file owner-only', async t => {
+	const tempFile = join(
+		testDir,
+		`history-new-mode-${Date.now()}-${Math.random()}.json`,
+	);
+	const history = new PromptHistory(tempFile);
+	history.addPrompt('private');
+	await history.saveHistory();
+
+	t.is(statSync(tempFile).mode & 0o777, 0o600, 'a new history file is 0600');
+});
+
+posixOnly('saveHistory tightens permissions on an existing history file', async t => {
+	const tempFile = join(
+		testDir,
+		`history-existing-mode-${Date.now()}-${Math.random()}.json`,
+	);
+	writeFileSync(
+		tempFile,
+		`${JSON_FORMAT_MARKER}[{"displayValue":"private","placeholderContent":{}}]`,
+		'utf8',
+	);
+	chmodSync(tempFile, 0o644);
+
+	const history = new PromptHistory(tempFile);
+	await history.loadHistory();
+	history.addPrompt('another');
+	await history.saveHistory();
+
+	t.is(
+		statSync(tempFile).mode & 0o777,
+		0o600,
+		'an existing 0644 history file becomes 0600',
+	);
+});
+
+posixOnly(
+	'loadHistory tightens permissions when quarantining a corrupt history file',
+	async t => {
+		const tempFile = join(
+			testDir,
+			`history-corrupt-mode-${Date.now()}-${Math.random()}.json`,
+		);
+		writeFileSync(tempFile, `${JSON_FORMAT_MARKER}{not valid json`, 'utf8');
+		chmodSync(tempFile, 0o644);
+
+		const history = new PromptHistory(tempFile);
+		await history.loadHistory();
+
+		const backupFile = `${tempFile}.corrupt`;
+		t.true(existsSync(backupFile), 'corrupt history file is quarantined');
+		t.is(
+			statSync(backupFile).mode & 0o777,
+			0o600,
+			'quarantined .corrupt backup becomes 0600',
+		);
+	},
+);
+
+posixOnly('saveHistory writes through a symlinked history file', async t => {
+	const dir = join(testDir, `history-link-${Date.now()}-${Math.random()}`);
+	mkdirSync(dir, {recursive: true});
+	const realFile = join(dir, 'real-history');
+	const link = join(dir, 'linked-history');
+	writeFileSync(
+		realFile,
+		`${JSON_FORMAT_MARKER}[{"displayValue":"old","placeholderContent":{}}]`,
+		'utf8',
+	);
+	symlinkSync(realFile, link);
+
+	const history = new PromptHistory(link);
+	await history.loadHistory();
+	history.addPrompt('new');
+	await history.saveHistory();
+
+	t.true(lstatSync(link).isSymbolicLink(), 'the symlink must survive a save');
+	const reloaded = new PromptHistory(realFile);
+	await reloaded.loadHistory();
+	t.deepEqual(
+		reloaded.getHistoryStrings(),
+		['old', 'new'],
+		'the file behind the link receives the save',
+	);
+});
+
+test('two sessions sharing the history file keep each other prompts', async t => {
+	mkdirSync(testDir, {recursive: true});
+	const file = join(testDir, `shared-${Date.now()}-${Math.random()}.json`);
+	const first = new PromptHistory(file);
+	const second = new PromptHistory(file);
+	await first.loadHistory();
+	await second.loadHistory();
+
+	first.addPrompt('alpha from first');
+	await first.saveHistory();
+	// The second session loaded before alpha existed; its save must not drop it.
+	second.addPrompt('bravo from second');
+	await second.saveHistory();
+
+	const reloaded = new PromptHistory(file);
+	await reloaded.loadHistory();
+	t.deepEqual(reloaded.getHistoryStrings(), [
+		'alpha from first',
+		'bravo from second',
+	]);
+});
+
+test('a re-sent prompt moves to the end when merged with the file', async t => {
+	mkdirSync(testDir, {recursive: true});
+	const file = join(testDir, `resend-${Date.now()}-${Math.random()}.json`);
+	writeFileSync(
+		file,
+		JSON_FORMAT_MARKER +
+			JSON.stringify([createInputState('one'), createInputState('two')]),
+	);
+	const history = new PromptHistory(file);
+	await history.loadHistory();
+	history.addPrompt('one');
+	await history.saveHistory();
+	const reloaded = new PromptHistory(file);
+	await reloaded.loadHistory();
+	t.deepEqual(reloaded.getHistoryStrings(), ['two', 'one']);
+});
+
+test('loading removes stale temp files from a save that died, keeps fresh ones', async t => {
+	const dir = join(testDir, `tmp-${Date.now()}-${Math.random()}`);
+	mkdirSync(dir, {recursive: true});
+	const file = join(dir, '.nano-coder-history');
+	const stale = `${file}.11111111-1111-1111-1111-111111111111.tmp`;
+	const fresh = `${file}.22222222-2222-2222-2222-222222222222.tmp`;
+	const unrelated = join(dir, 'other.tmp');
+	for (const p of [stale, fresh, unrelated]) writeFileSync(p, 'x');
+	const old = new Date(Date.now() - 10 * 60_000);
+	await fsPromises.utimes(stale, old, old);
+	await fsPromises.utimes(unrelated, old, old);
+
+	await new PromptHistory(file).loadHistory();
+
+	t.false(existsSync(stale));
+	t.true(existsSync(fresh));
+	t.true(existsSync(unrelated));
 });

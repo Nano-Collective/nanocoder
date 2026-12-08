@@ -84,6 +84,7 @@ test('Doctor renders all diagnostic sections in one report', async t => {
 	t.regex(output!, /\/doctor/);
 	t.regex(output!, /System/);
 	t.regex(output!, /Nanocoder/);
+	t.regex(output!, /Instructions/);
 	t.regex(output!, /Providers/);
 	t.regex(output!, /LSP/);
 	t.regex(output!, /MCP/);
@@ -177,6 +178,50 @@ test('Doctor reports providers without leaking api keys', async t => {
 	t.notRegex(output, /apiKey/);
 });
 
+test('Doctor redacts credentials and tokens embedded in provider and MCP URLs', async t => {
+	const report = await collectDoctorReport(
+		createDependencies({
+			getProviders: () => [
+				{
+					name: 'ProxyProvider',
+					type: 'openai',
+					models: ['model-1'],
+					config: {
+						baseURL:
+							'https://user:sk-test-LEAKCHECK123@proxy.example.com/v1?key=QUERYKEY-LEAKCHECK',
+					},
+				},
+			],
+			getToolManager: () =>
+				({
+					getConnectedServers: () => ['zapier-like'],
+					getServerTools: () => [],
+					getServerInfo: () => ({
+						name: 'zapier-like',
+						transport: 'http',
+						connected: true,
+						url: 'https://mcp.example.com/api/mcp/s/PATHTOKEN-LEAKCHECK/mcp?api_key=APIKEY-LEAKCHECK',
+					}),
+				}) as never,
+		}),
+	);
+
+	const {lastFrame} = renderWithTheme(<Doctor report={report} />);
+	const rawOutput = lastFrame()!;
+	const normalized = rawOutput.replace(/[│\n\r]/g, '');
+
+	t.notRegex(normalized, /sk-test-LEAKCHECK123/);
+	t.notRegex(normalized, /QUERYKEY-LEAKCHECK/);
+	t.notRegex(normalized, /PATHTOKEN-LEAKCHECK/);
+	t.notRegex(normalized, /APIKEY-LEAKCHECK/);
+
+	t.regex(normalized, /https:\/\/proxy\.example\.com\/v1/);
+	t.regex(
+		normalized,
+		/https:\/\/mcp\.example\.com\/api\/mcp\/s\/<redacted>\/mcp/,
+	);
+});
+
 test('Doctor reports LSP MCP and daemon details', async t => {
 	const report = await collectDoctorReport(createDependencies());
 
@@ -258,6 +303,24 @@ test('collectDoctorReport keeps other sections when one source fails', async t =
 
 	const {lastFrame} = renderWithTheme(<Doctor report={report} />);
 	t.regex(lastFrame()!, /provider config unreadable/);
+});
+
+test('Doctor reports the resolved project instruction file', async t => {
+	const report = await collectDoctorReport(createDependencies());
+	t.is(report.instructions.status, 'ok');
+
+	const withInstructions = {
+		...report,
+		instructions: {
+			status: 'ok' as const,
+			data: {name: 'CLAUDE.md', path: '/repo/CLAUDE.md'},
+		},
+	};
+	const {lastFrame} = renderWithTheme(<Doctor report={withInstructions} />);
+	const output = lastFrame();
+	t.truthy(output);
+	t.regex(output!, /CLAUDE\.md/);
+	t.regex(output!, /\/repo\/CLAUDE\.md/);
 });
 
 test('doctorCommand has expected shape', async t => {

@@ -1,4 +1,4 @@
-import {mkdtempSync, rmSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
@@ -10,6 +10,10 @@ import {
 	formatBootSummaryProjectLabel,
 } from './app-container';
 import type {AppContainerProps} from './app-container';
+import {
+	resetRunToolAccess,
+	setRunToolAccess,
+} from '../../tools/tool-access';
 
 test('createStaticComponents includes welcome message when shouldShowWelcome is true', t => {
 	const props: AppContainerProps = {
@@ -105,6 +109,26 @@ test('createStaticComponents omits boot summary when no provider or model', t =>
 
 	const components = createStaticComponents(props);
 	t.is(components.length, 0);
+});
+
+test.serial('createStaticComponents names the run tool filter', t => {
+	setRunToolAccess({allowed: ['read_file'], disallowed: ['execute_bash']});
+	try {
+		const components = createStaticComponents({
+			shouldShowWelcome: false,
+			currentProvider: 'local',
+			currentModel: 'gpt-4',
+		});
+
+		const {lastFrame, unmount} = renderWithTheme(<>{components}</>);
+		const output = stripAnsi(lastFrame() ?? '');
+		t.regex(output, /Tools:/);
+		t.regex(output, /read_file/);
+		t.regex(output, /execute_bash/);
+		unmount();
+	} finally {
+		resetRunToolAccess();
+	}
 });
 
 test('createStaticComponents renders boot summary with mode in non-interactive mode', t => {
@@ -287,9 +311,18 @@ test.serial(
 test.serial(
 	'createStaticComponents narrow boot summary places branch on its own line',
 	t => {
+		// The summary reads the real checkout's branch and path, so pin both:
+		// a throwaway workspace whose .git/HEAD names a known branch. Against
+		// the developer's own checkout a long branch name wrapped onto a line
+		// of its own and the assertion depended on what was checked out.
+		const dir = mkdtempSync(join(tmpdir(), 'nanocoder-boot-test-'));
+		mkdirSync(join(dir, '.git'));
+		writeFileSync(join(dir, '.git', 'HEAD'), 'ref: refs/heads/feature\n');
+		const originalCwd = process.cwd();
 		const originalColumns = process.stdout.columns;
 		process.stdout.columns = 50;
 		try {
+			process.chdir(dir);
 			const props: AppContainerProps = {
 				shouldShowWelcome: false,
 				currentProvider: 'test-provider',
@@ -299,13 +332,20 @@ test.serial(
 			const {lastFrame, unmount} = renderWithTheme(<>{components}</>);
 			const output = lastFrame();
 			t.truthy(output);
-			// Branch label sits on a line by itself, separated from the
-			// provider/model line by a newline. Strip ANSI so color codes
-			// (present when CI forces color) don't break the adjacency match.
-			t.regex(stripAnsi(output!), /test-model[^\n]*\n\S+.*\s+·\s+\S+/);
+			// Branch label sits below the provider/model line, not beside it.
+			// Strip ANSI so color codes (present when CI forces color) don't
+			// break the match, and join the later lines, since the temp
+			// workspace path is itself wider than 50 columns.
+			const lines = stripAnsi(output!).split('\n');
+			const modelLine = lines.findIndex(line => line.includes('test-model'));
+			t.true(modelLine >= 0);
+			t.regex(lines[modelLine] ?? '', /test-model\s*$/);
+			t.regex(lines.slice(modelLine + 1).join(' '), /\S\s+·\s+feature\b/);
 			unmount();
 		} finally {
 			process.stdout.columns = originalColumns;
+			process.chdir(originalCwd);
+			rmSync(dir, {recursive: true, force: true});
 		}
 	},
 );

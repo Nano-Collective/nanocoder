@@ -1,8 +1,53 @@
+import {createRequire} from 'node:module';
 import chalk from 'chalk';
-import Table from 'cli-table3';
 import {DEFAULT_TERMINAL_WIDTH, TABLE_COLUMN_MIN_WIDTH} from '@/constants';
 import type {Colors} from '../types/markdown-parser';
 import {stripMarkdown} from './utils';
+
+type TableConstructor = typeof import('cli-table3');
+
+let tableConstructor: TableConstructor | undefined;
+
+function isEscapedPipe(text: string, pipeIndex: number): boolean {
+	let backslashCount = 0;
+	for (let index = pipeIndex - 1; index >= 0 && text[index] === '\\'; index--) {
+		backslashCount++;
+	}
+	return backslashCount % 2 === 1;
+}
+
+function splitTableRow(line: string): string[] {
+	let row = line.trim();
+	if (row.startsWith('|')) row = row.slice(1);
+	const lastCharacter = row.length - 1;
+	if (row.endsWith('|') && !isEscapedPipe(row, lastCharacter)) {
+		row = row.slice(0, -1);
+	}
+
+	const cells: string[] = [];
+	let cell = '';
+	for (let index = 0; index < row.length; index++) {
+		const character = row[index];
+		if (character === '|' && !isEscapedPipe(row, index)) {
+			cells.push(cell.trim());
+			cell = '';
+		} else {
+			cell += character;
+		}
+	}
+	cells.push(cell.trim());
+	return cells;
+}
+
+function getTableConstructor(): TableConstructor {
+	if (!tableConstructor) {
+		tableConstructor = createRequire(import.meta.url)(
+			'cli-table3',
+		) as TableConstructor;
+	}
+
+	return tableConstructor;
+}
 
 // Parse markdown tables using cli-table3
 export function parseMarkdownTable(
@@ -13,28 +58,50 @@ export function parseMarkdownTable(
 	const lines = tableText.trim().split('\n');
 	if (lines.length < 2) return tableText;
 
-	// Extract rows
-	const rows = lines.map(line =>
-		line
-			.split('|')
-			.map(cell => cell.trim())
-			.filter(cell => cell.length > 0),
-	);
+	// Split only on unescaped pipes; optional outer pipes are removed by the row parser.
+	const rows = lines.map(splitTableRow);
 
 	// Check if second row is separator (e.g., |---|---|)
 	const separatorRow = rows[1];
 	const isSeparator = separatorRow?.every(cell => /^:?-+:?$/.test(cell));
 	if (!isSeparator || rows.length < 3) return tableText;
 
-	// Helper to clean cell content - remove all markdown and HTML
+	// Only strip real HTML tags (not TypeScript generics like Promise<Config>, Foo<A>, or comparisons like a < b > c)
+	const multiLetterHtmlTagRegex =
+		/<\/?(?:br|em|strong|code|kbd|sub|sup|span|div|del|ins|mark|small|pre|tt|var|samp)(?:\s[^>]*)?\/?>/gi;
+	const singleLetterHtmlTagRegex = /<\/?(?:b|i|a|p|u|s)(?:\s[^>]*)?\/?>/g;
+
+	// Helper to clean cell content - preserve inline code spans verbatim, strip HTML/markdown outside them
 	const cleanCell = (text: string): string => {
-		let result = text;
-		// Remove inline code backticks (extract the content)
-		result = result.replace(/`([^`]+)`/g, '$1');
-		// Remove HTML tags
-		result = result.replace(/<[^>]+>/g, '');
-		// Strip markdown formatting (bold, italic, links)
+		// Treat escaped table pipes as literal pipes in the rendered cell (including inside code spans per GFM).
+		const unescaped = text.replace(/\\\|/g, '|');
+
+		let ns = 0;
+		let codePrefix = `__NANOCODER_TBL_CODE_${ns}_`;
+		while (unescaped.includes(codePrefix)) {
+			ns++;
+			codePrefix = `__NANOCODER_TBL_CODE_${ns}_`;
+		}
+
+		const codeSpans: string[] = [];
+		const withPlaceholders = unescaped.replace(
+			/`([^`]+)`/g,
+			(_match, code: string) => {
+				const idx = codeSpans.length;
+				codeSpans.push(code);
+				return `${codePrefix}${idx}__`;
+			},
+		);
+
+		let result = withPlaceholders
+			.replace(multiLetterHtmlTagRegex, '')
+			.replace(singleLetterHtmlTagRegex, '');
 		result = stripMarkdown(result);
+		const placeholderRegex = new RegExp(`${codePrefix}(\\d+)__`, 'g');
+		result = result.replace(
+			placeholderRegex,
+			(_match, idx: string) => codeSpans[Number(idx)] ?? '',
+		);
 		return result.trim();
 	};
 
@@ -69,6 +136,8 @@ export function parseMarkdownTable(
 
 	// Distribute width proportionally
 	const totalContentWidth = contentWidths.reduce((a, b) => a + b, 0);
+	if (totalContentWidth === 0) return tableText;
+
 	const colWidths = contentWidths.map(width =>
 		Math.max(
 			TABLE_COLUMN_MIN_WIDTH,
@@ -89,6 +158,7 @@ export function parseMarkdownTable(
 	}
 
 	// Create table with cli-table3 - full borders, proper alignment
+	const Table = getTableConstructor();
 	const table = new Table({
 		head: header.map(cell => chalk.hex(themeColors.primary).bold(cell)),
 		colWidths: colWidths,

@@ -1,17 +1,13 @@
+import type {TimelineManager} from '@/services/timeline-manager';
+import {
+	fileMutationPaths,
+	isFileMutatingTool,
+} from '@/tools/file-ops/file-mutating-tools';
 import type {ToolManager} from '@/tools/tool-manager';
 import type {Message, ToolCall} from '@/types/core';
 import type {TimelineEntryMeta} from '@/types/timeline';
 import {formatError} from '@/utils/error-formatter';
-import {logWarning} from '@/utils/message-queue';
-import type {AcpSession} from './acp-session';
-
-const FILE_ARG_TOOLS = new Set([
-	'write_file',
-	'string_replace',
-	'diff_edit',
-	'lsp_format_document',
-	'file_op',
-]);
+import {notifyWarning} from '@/utils/message-queue-core';
 
 /**
  * Tools that are not read-only but touch no workspace file, so there is
@@ -38,33 +34,10 @@ export function extractTimelineTargets(
 	toolName: string,
 	args: Record<string, unknown>,
 ): string[] | 'opaque' {
-	if (!FILE_ARG_TOOLS.has(toolName)) {
+	if (!isFileMutatingTool(toolName)) {
 		return 'opaque';
 	}
-
-	const paths: string[] = [];
-	if (typeof args.path === 'string' && args.path.length > 0) {
-		paths.push(args.path);
-	}
-	if (typeof args.file_path === 'string' && args.file_path.length > 0) {
-		paths.push(args.file_path);
-	}
-
-	if (toolName === 'file_op') {
-		const operation = args.operation;
-		if (operation === 'mkdir') {
-			return [];
-		}
-		if (
-			(operation === 'move' || operation === 'copy') &&
-			typeof args.destination === 'string' &&
-			args.destination.length > 0
-		) {
-			paths.push(args.destination);
-		}
-	}
-
-	return paths;
+	return fileMutationPaths(toolName, args);
 }
 
 /**
@@ -104,10 +77,13 @@ interface OpaqueCaptureContext {
 	mode: 'opaque';
 	beforeKeys: Set<string>;
 	files: Map<string, string | null>;
+	/** The HEAD commit the call started from; see `finishTimelineCapture`. */
+	headCommit: string | null;
 	toolCallId: string;
 	toolName: string;
 	title: string;
 	truncateToMessageIndex: number;
+	turnId?: string;
 }
 
 interface DirectCaptureContext {
@@ -120,12 +96,23 @@ export type TimelineCaptureContext =
 	| DirectCaptureContext
 	| null;
 
+/**
+ * The parts of a session a capture needs. The ACP session qualifies, and so
+ * does the bare `{timeline}` the TUI passes: the timeline is the only state
+ * the capture reads.
+ */
+export interface TimelineCaptureSource {
+	timeline: TimelineManager;
+}
+
 export async function beginTimelineCapture(
-	session: AcpSession,
+	session: TimelineCaptureSource,
 	toolManager: ToolManager,
 	toolCall: ToolCall,
-	messages: Message[],
+	/** Messages to locate the tool call in, or the index directly. */
+	messagesOrIndex: Message[] | number,
 	title: string,
+	turnId?: string,
 ): Promise<TimelineCaptureContext> {
 	const toolName = toolCall.function.name;
 	if (!isTimelineMutatingTool(toolManager, toolName)) {
@@ -138,12 +125,16 @@ export async function beginTimelineCapture(
 		return null;
 	}
 
-	const truncateToMessageIndex = assistantToolCallIndex(messages);
+	const truncateToMessageIndex =
+		typeof messagesOrIndex === 'number'
+			? messagesOrIndex
+			: assistantToolCallIndex(messagesOrIndex);
 	const meta = {
 		toolCallId: toolCall.id,
 		toolName,
 		title,
 		truncateToMessageIndex,
+		turnId,
 	};
 
 	try {
@@ -154,7 +145,7 @@ export async function beginTimelineCapture(
 			// and throw away the user's uncommitted work on revert. No
 			// checkpoint is safer than a wrong one.
 			if (scan.truncated) {
-				logWarning(
+				notifyWarning(
 					'Skipping action timeline checkpoint: too many modified files',
 					true,
 					{context: {toolName, fileCount: scan.files.length}},
@@ -169,6 +160,7 @@ export async function beginTimelineCapture(
 				mode: 'opaque',
 				beforeKeys: new Set(files.keys()),
 				files,
+				headCommit: session.timeline.getHeadCommit(),
 				...meta,
 			};
 		}
@@ -177,7 +169,7 @@ export async function beginTimelineCapture(
 		const entry = await session.timeline.capture({...meta, files});
 		return {mode: 'direct', entry};
 	} catch (error) {
-		logWarning('Failed to capture action timeline checkpoint', true, {
+		notifyWarning('Failed to capture action timeline checkpoint', true, {
 			context: {toolName, error: formatError(error)},
 		});
 		return null;
@@ -185,7 +177,7 @@ export async function beginTimelineCapture(
 }
 
 export async function finishTimelineCapture(
-	session: AcpSession,
+	session: TimelineCaptureSource,
 	context: TimelineCaptureContext,
 ): Promise<TimelineEntryMeta | null> {
 	if (!context || context.mode !== 'opaque') {
@@ -197,19 +189,55 @@ export async function finishTimelineCapture(
 		if (after.truncated || !after.available) {
 			return null;
 		}
+
+		const afterKeys = new Set<string>();
 		for (const filePath of after.files) {
 			const relative = session.timeline.toRelativePath(filePath);
-			if (!relative || context.beforeKeys.has(relative)) {
-				continue;
+			if (relative) {
+				afterKeys.add(relative);
 			}
-			// Clean before the call, dirty after it, so HEAD is the before-image.
-			const head = session.timeline.readHeadSnapshot(relative);
-			if (head.kind === 'binary') {
-				// Recording it as created would make revert delete a tracked
-				// file the tool only edited.
-				continue;
+		}
+
+		// A path recorded before the call is only the tool's doing if its bytes
+		// moved during the call. Every such path is compared, not just the ones
+		// still dirty afterwards: `git add`, `git commit`, `git reset --soft`
+		// and `git stash` can make a path clean without changing its content,
+		// and leaving its before-image behind would make a later `/rewind` undo
+		// a change the command never made. Comparing also drops the entry for a
+		// user edit made between the command finishing and the rewind, which the
+		// pre-command snapshot would otherwise overwrite.
+		if (context.beforeKeys.size > 0) {
+			const now = await session.timeline.snapshotPaths([...context.beforeKeys]);
+			for (const relative of context.beforeKeys) {
+				if (
+					now.has(relative) &&
+					now.get(relative) === context.files.get(relative)
+				) {
+					context.files.delete(relative);
+				}
 			}
-			context.files.set(relative, head.kind === 'text' ? head.content : null);
+		}
+
+		// HEAD is a before-image only while it still names the commit the call
+		// started from. After a commit, reset or checkout it describes a state
+		// the command created, so using it would "restore" a file the command
+		// never changed (or the wrong side of a reset).
+		if (session.timeline.getHeadCommit() === context.headCommit) {
+			for (const relative of afterKeys) {
+				if (context.beforeKeys.has(relative)) {
+					continue;
+				}
+				// Clean before the call, dirty after it. HEAD is the before-image
+				// only if the path was already tracked; a path absent from HEAD is
+				// either the tool's new file or one the user created while the
+				// call ran, and the two cannot be told apart. Recording it as
+				// created would delete a user's file on revert, so leave it alone.
+				const head = session.timeline.readHeadSnapshot(relative);
+				if (head.kind !== 'text') {
+					continue;
+				}
+				context.files.set(relative, head.content);
+			}
 		}
 
 		return await session.timeline.capture({
@@ -217,10 +245,11 @@ export async function finishTimelineCapture(
 			toolName: context.toolName,
 			title: context.title,
 			truncateToMessageIndex: context.truncateToMessageIndex,
+			turnId: context.turnId,
 			files: context.files,
 		});
 	} catch (error) {
-		logWarning('Failed to finalize action timeline checkpoint', true, {
+		notifyWarning('Failed to finalize action timeline checkpoint', true, {
 			context: {toolName: context.toolName, error: formatError(error)},
 		});
 		return null;

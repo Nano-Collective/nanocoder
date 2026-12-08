@@ -1,21 +1,11 @@
+import {auth} from '@modelcontextprotocol/sdk/client/auth.js';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
-import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import {WebSocketClientTransport} from '@modelcontextprotocol/sdk/client/websocket.js';
-import {formatError} from '@/utils/error-formatter';
-
-// Union type for all supported client transports
-type ClientTransport =
-	| StdioClientTransport
-	| WebSocketClientTransport
-	| StreamableHTTPClientTransport;
-
-type LifecycleTransport = ClientTransport & {
-	onclose?: () => void;
-	onerror?: (error: Error) => void;
-};
-
-import {dynamicTool} from 'ai';
+import {
+	DEFAULT_REQUEST_TIMEOUT_MSEC,
+	type RequestOptions,
+} from '@modelcontextprotocol/sdk/shared/protocol.js';
+import {ErrorCode, McpError} from '@modelcontextprotocol/sdk/types.js';
 import type {
 	AISDKCoreTool,
 	MCPHealthChange,
@@ -27,12 +17,10 @@ import type {
 	MCPResourceContent,
 	MCPServer,
 	MCPTool,
-	MCPToolInputSchema,
+	StructuredToolOutput,
 	Tool,
-	ToolApprovalPolicy,
-	ToolParameterSchema,
 } from '@/types/index';
-import {jsonSchema} from '@/types/index';
+import {formatError} from '@/utils/error-formatter';
 import {
 	generateCorrelationId,
 	getLogger,
@@ -44,10 +32,62 @@ import {
 	startMetrics,
 } from '@/utils/logging/performance.js';
 import {getSafeMemory} from '@/utils/logging/safe-process.js';
-import {getToolJsonSchema} from '@/utils/schema-validate';
-import {withValidation} from '@/utils/tool-validation';
-import {ensureString, isPlainObject} from '@/utils/type-helpers';
-import {TransportFactory} from './transport-factory.js';
+import {
+	type HealthTimers,
+	type LifecycleTransport,
+	MCPHealthMonitor,
+} from './health-monitor.js';
+import {
+	isAuthRequiredError,
+	MCPAuthRequiredError,
+	MCPOAuthProvider,
+} from './oauth-provider.js';
+import {
+	buildToolMapping,
+	findToolNameConflicts,
+	type MCPToolMapping,
+	type MCPToolNameConflict,
+	toMCPPrompt,
+	toMCPResource,
+	toMCPTool,
+	toPromptResult,
+	toResourceContents,
+} from './server-catalog.js';
+import {
+	coerceStringArguments,
+	createValidatedHandler,
+	type MCPToolEntry,
+	toFunctionTool,
+	toNativeTool,
+} from './tool-adapter.js';
+import {createMCPToolApproval, isToolAutoApproved} from './tool-approval.js';
+import {formatToolResultContent} from './tool-result-format.js';
+import {type ClientTransport, TransportFactory} from './transport-factory.js';
+
+/** The longest delay Node's setTimeout accepts (about 24.8 days). */
+const MAX_TIMER_MS = 2_147_483_647;
+
+/**
+ * The SDK's list methods return one page each. Follow `nextCursor` until the
+ * server stops sending one, or repeats one it already sent.
+ */
+async function listAllPages<T>(
+	fetchPage: (
+		params: {cursor: string} | undefined,
+	) => Promise<{items: T[]; nextCursor?: string}>,
+): Promise<T[]> {
+	const items: T[] = [];
+	const seen = new Set<string>();
+	let params: {cursor: string} | undefined;
+	for (;;) {
+		const page = await fetchPage(params);
+		items.push(...page.items);
+		const cursor = page.nextCursor;
+		if (cursor === undefined || seen.has(cursor)) return items;
+		seen.add(cursor);
+		params = {cursor};
+	}
+}
 
 export class MCPClient {
 	private clients: Map<string, Client> = new Map();
@@ -59,32 +99,54 @@ export class MCPClient {
 	 * runtime — so rebuilding the Map each time is pure waste. Invalidated
 	 * wherever serverTools changes (connect, disconnect).
 	 */
-	private toolMappingCache: Map<
-		string,
-		{serverName: string; originalName: string; readOnly: boolean}
-	> | null = null;
+	private toolMappingCache: MCPToolMapping | null = null;
 	private serverResources: Map<string, MCPResource[]> = new Map();
 	private serverPrompts: Map<string, MCPPrompt[]> = new Map();
 	private serverConfigs: Map<string, MCPServer> = new Map();
 	private isConnected: boolean = false;
-	private health: Map<string, MCPHealthStatus> = new Map();
-	private healthErrors: Map<string, string> = new Map();
-	private healthTimers: Map<string, ReturnType<typeof setInterval>> = new Map();
-	private healthChecksInFlight = new Set<string>();
-	private healthListeners = new Set<(change: MCPHealthChange) => void>();
 	private closing = new Set<string>();
+	/**
+	 * Bumped by disconnect(). A reconnect that was already awaiting
+	 * connectToServer() when the client shut down compares epochs and tears
+	 * down the connection it just made instead of resurrecting the server.
+	 */
+	private lifecycleEpoch = 0;
+	/**
+	 * HTTP servers whose last connection attempt failed because the server
+	 * demands an OAuth login the user has not completed yet. Keyed by server
+	 * name; the value is the normalized config so `/mcp login <name>` can find
+	 * the URL even though the server is not connected.
+	 */
+	private authRequired: Map<string, MCPServer> = new Map();
+	/**
+	 * Every server a connection was attempted for, connected or not, keyed by
+	 * name. Lets `/mcp login <name>` recover a configured server whose first
+	 * connection failed for a reason other than authentication.
+	 */
+	private configuredServers: Map<string, MCPServer> = new Map();
 	private logger = getLogger();
+	/** Health status, pings and reconnect backoff for every server. */
+	private readonly healthMonitor: MCPHealthMonitor;
 
-	private isToolAutoApproved(toolName: string, serverName: string): boolean {
-		const serverConfig = this.serverConfigs.get(serverName);
-		if (!serverConfig?.alwaysAllow) {
-			return false;
-		}
-
-		return serverConfig.alwaysAllow.includes(toolName);
-	}
-
-	constructor() {
+	/**
+	 * @param options.timers Timer functions for health checks and reconnect
+	 *   backoff; tests pass a fake clock.
+	 */
+	constructor(options: {timers?: HealthTimers} = {}) {
+		this.healthMonitor = new MCPHealthMonitor(
+			{
+				isClosing: serverName => this.closing.has(serverName),
+				getClient: serverName => this.clients.get(serverName),
+				getConfig: serverName => this.serverConfigs.get(serverName),
+				clearCatalog: serverName => this.clearServerCatalog(serverName),
+				rediscover: (serverName, client) =>
+					this.rediscoverServer(serverName, client),
+				reconnect: config => this.connectToServer(config),
+				forget: serverName => this.forgetServer(serverName),
+				lifecycleEpoch: () => this.lifecycleEpoch,
+			},
+			options.timers,
+		);
 		this.logger.debug('MCP client initialized');
 	}
 
@@ -113,90 +175,99 @@ export class MCPClient {
 	}
 
 	onHealthChange(listener: (change: MCPHealthChange) => void): () => void {
-		this.healthListeners.add(listener);
-		return () => this.healthListeners.delete(listener);
+		return this.healthMonitor.onChange(listener);
 	}
 
-	private emitHealthChange(change: MCPHealthChange): void {
-		for (const listener of this.healthListeners) listener(change);
-	}
-
-	private setServerHealth(
-		serverName: string,
-		status: MCPHealthStatus,
-		error?: unknown,
-	): void {
-		const errorMessage = error ? formatError(error) : undefined;
-		const previousStatus = this.health.get(serverName);
-		const previousError = this.healthErrors.get(serverName);
-		this.health.set(serverName, status);
-		if (errorMessage) this.healthErrors.set(serverName, errorMessage);
-		else this.healthErrors.delete(serverName);
-		if (previousStatus === undefined && status === 'connected') return;
-		if (previousStatus === status && previousError === errorMessage) return;
-		this.emitHealthChange({serverName, status, error: errorMessage});
-	}
-
-	private markServerUnhealthy(serverName: string, error?: unknown): void {
-		if (this.closing.has(serverName)) return;
-		this.setServerHealth(serverName, 'unhealthy', error);
+	/** An unhealthy server offers nothing until it recovers. */
+	private clearServerCatalog(serverName: string): void {
 		this.serverTools.set(serverName, []);
 		this.serverResources.set(serverName, []);
 		this.serverPrompts.set(serverName, []);
 		this.toolMappingCache = null;
 	}
 
-	private startHealthChecks(
+	/**
+	 * Re-list tools, and the resources and prompts the server declares, on a
+	 * client that answered again. Rejects if tools/list fails; a failed
+	 * resources/prompts list only logs.
+	 */
+	private async rediscoverServer(
 		serverName: string,
 		client: Client,
-		transport: LifecycleTransport,
-		interval: number,
-		pingOptions?: {timeout: number},
-	): void {
-		const markUnhealthy = (error?: unknown) =>
-			this.markServerUnhealthy(serverName, error);
-		const check = async () => {
-			if (
-				this.closing.has(serverName) ||
-				this.health.get(serverName) !== 'connected' ||
-				this.healthChecksInFlight.has(serverName) ||
-				typeof client.ping !== 'function'
-			) {
-				return;
-			}
-			this.healthChecksInFlight.add(serverName);
+	): Promise<number> {
+		// Re-discover tools from this server
+		const sdkTools = await listAllPages(async cursor => {
+			const page = await client.listTools(cursor);
+			return {items: page.tools, nextCursor: page.nextCursor};
+		});
+		const tools: MCPTool[] = sdkTools.map(tool => toMCPTool(tool, serverName));
+		this.serverTools.set(serverName, tools);
+
+		// Re-discover resources if declared
+		const capabilities = client.getServerCapabilities();
+		if (capabilities?.resources) {
 			try {
-				await client.ping(pingOptions ?? {timeout: 10_000});
+				const sdkResources = await listAllPages(async cursor => {
+					const page = await client.listResources(cursor);
+					return {items: page.resources, nextCursor: page.nextCursor};
+				});
+				const resources: MCPResource[] = sdkResources.map(resource =>
+					toMCPResource(resource, serverName),
+				);
+				this.serverResources.set(serverName, resources);
 			} catch (error) {
-				// A pending ping can reject after an intentional disconnect.
-				if (this.health.get(serverName) === 'connected') markUnhealthy(error);
-			} finally {
-				this.healthChecksInFlight.delete(serverName);
+				this.logger.warn('MCP resources/list failed on recovery', {
+					serverName,
+					error: formatError(error),
+				});
 			}
-		};
-		const previousOnClose = transport.onclose;
-		const previousOnError = transport.onerror;
-		transport.onclose = () => {
+		}
+
+		// Re-discover prompts if declared
+		if (capabilities?.prompts) {
 			try {
-				previousOnClose?.();
-			} finally {
-				markUnhealthy(new Error('MCP transport closed'));
+				const sdkPrompts = await listAllPages(async cursor => {
+					const page = await client.listPrompts(cursor);
+					return {items: page.prompts, nextCursor: page.nextCursor};
+				});
+				const prompts: MCPPrompt[] = sdkPrompts.map(prompt =>
+					toMCPPrompt(prompt, serverName),
+				);
+				this.serverPrompts.set(serverName, prompts);
+			} catch (error) {
+				this.logger.warn('MCP prompts/list failed on recovery', {
+					serverName,
+					error: formatError(error),
+				});
 			}
-		};
-		transport.onerror = error => {
-			try {
-				previousOnError?.(error);
-			} finally {
-				// HTTP/SSE errors can be recoverable; let the SDK handle the error
-				// before confirming liveness with a bounded ping. Deferring also
-				// prevents a ping's own transport error from starting another ping.
-				void Promise.resolve().then(check);
-			}
-		};
-		if (interval <= 0 || typeof client.ping !== 'function') return;
-		const timer = setInterval(() => void check(), interval);
-		if (typeof timer === 'object' && 'unref' in timer) timer.unref();
-		this.healthTimers.set(serverName, timer);
+		}
+
+		this.toolMappingCache = null;
+		return tools.length;
+	}
+
+	/** Close and drop one server's connection and all of its state. */
+	private async forgetServer(serverName: string): Promise<void> {
+		const client = this.clients.get(serverName);
+		this.closing.add(serverName);
+		this.healthMonitor.stop(serverName);
+		try {
+			await client?.close();
+		} catch (error) {
+			this.logger.debug('Error closing MCP client', {
+				serverName,
+				error: formatError(error),
+			});
+		}
+		this.clients.delete(serverName);
+		this.transports.delete(serverName);
+		this.serverTools.delete(serverName);
+		this.serverResources.delete(serverName);
+		this.serverPrompts.delete(serverName);
+		this.serverConfigs.delete(serverName);
+		this.healthMonitor.forget(serverName);
+		this.toolMappingCache = null;
+		this.closing.delete(serverName);
 	}
 
 	async connectToServer(server: MCPServer): Promise<void> {
@@ -206,6 +277,7 @@ export class MCPClient {
 		return await withNewCorrelationContext(async () => {
 			// Normalize server configuration for backward compatibility
 			const normalizedServer = this.normalizeServerConfig(server);
+			this.configuredServers.set(normalizedServer.name, normalizedServer);
 
 			this.logger.info('Connecting to MCP server', {
 				serverName: normalizedServer.name,
@@ -235,8 +307,23 @@ export class MCPClient {
 
 			let client: Client | undefined;
 			try {
+				// Remote HTTP servers get an OAuth provider so stored tokens are
+				// sent and refreshed. It is non-interactive here: a server that
+				// needs a fresh browser login makes the connect fail with an
+				// auth-required error instead of opening a browser at startup.
+				const authProvider =
+					normalizedServer.transport === 'http' && normalizedServer.url
+						? new MCPOAuthProvider({
+								serverName: normalizedServer.name,
+								serverUrl: normalizedServer.url,
+								interactive: false,
+							})
+						: undefined;
+
 				// Create transport using the factory
-				const transport = TransportFactory.createTransport(normalizedServer);
+				const transport = TransportFactory.createTransport(normalizedServer, {
+					authProvider,
+				});
 
 				this.logger.debug('MCP transport created', {
 					serverName: normalizedServer.name,
@@ -264,9 +351,11 @@ export class MCPClient {
 				// TransportFactory) so server children can't write to the
 				// user's terminal. Drain the pipe into the logger — an
 				// unconsumed pipe would fill up and block the child.
-				if ('stderr' in transport && transport.stderr) {
+				const stderr =
+					transport instanceof StdioClientTransport ? transport.stderr : null;
+				if (stderr) {
 					const serverName = normalizedServer.name;
-					transport.stderr.on('data', (chunk: Buffer) => {
+					stderr.on('data', (chunk: Buffer) => {
 						const text = chunk.toString('utf8').trimEnd();
 						if (text) {
 							this.logger.debug(`MCP server stderr [${serverName}]`, {
@@ -285,18 +374,14 @@ export class MCPClient {
 				// List available tools from this server. Do this before registering
 				// the server so a failed tools/list doesn't leave it visible as
 				// connected — the maps are populated only once discovery succeeds.
-				const toolsResult = await client.listTools(undefined, connectOptions);
-				const tools: MCPTool[] = toolsResult.tools.map(tool => ({
-					name: tool.name,
-					description: tool.description || undefined,
-					// MCP SDK types inputSchema as Record<string, object>; validate at protocol boundary
-					// before trusting the shape as JSONSchema7
-					inputSchema: isPlainObject(tool.inputSchema)
-						? (tool.inputSchema as MCPToolInputSchema)
-						: undefined,
-					serverName: normalizedServer.name,
-					readOnly: tool.annotations?.readOnlyHint === true,
-				}));
+				const connected = client;
+				const sdkTools = await listAllPages(async cursor => {
+					const page = await connected.listTools(cursor, connectOptions);
+					return {items: page.tools, nextCursor: page.nextCursor};
+				});
+				const tools: MCPTool[] = sdkTools.map(tool =>
+					toMCPTool(tool, normalizedServer.name),
+				);
 
 				// Discovery is gated on the server's declared capabilities (available
 				// on the Client only after connect() completes the handshake) rather
@@ -309,14 +394,13 @@ export class MCPClient {
 				let resources: MCPResource[] = [];
 				if (capabilities?.resources) {
 					try {
-						const resourcesResult = await client.listResources();
-						resources = resourcesResult.resources.map(resource => ({
-							uri: resource.uri,
-							name: resource.name,
-							description: resource.description || undefined,
-							mimeType: resource.mimeType || undefined,
-							serverName: normalizedServer.name,
-						}));
+						const sdkResources = await listAllPages(async cursor => {
+							const page = await connected.listResources(cursor);
+							return {items: page.resources, nextCursor: page.nextCursor};
+						});
+						resources = sdkResources.map(resource =>
+							toMCPResource(resource, normalizedServer.name),
+						);
 						this.logger.debug('MCP resources discovered', {
 							serverName: normalizedServer.name,
 							resourceCount: resources.length,
@@ -345,17 +429,13 @@ export class MCPClient {
 				let prompts: MCPPrompt[] = [];
 				if (capabilities?.prompts) {
 					try {
-						const promptsResult = await client.listPrompts();
-						prompts = promptsResult.prompts.map(prompt => ({
-							name: prompt.name,
-							description: prompt.description || undefined,
-							arguments: prompt.arguments?.map(arg => ({
-								name: arg.name,
-								description: arg.description || undefined,
-								required: arg.required || false,
-							})),
-							serverName: normalizedServer.name,
-						}));
+						const sdkPrompts = await listAllPages(async cursor => {
+							const page = await connected.listPrompts(cursor);
+							return {items: page.prompts, nextCursor: page.nextCursor};
+						});
+						prompts = sdkPrompts.map(prompt =>
+							toMCPPrompt(prompt, normalizedServer.name),
+						);
 						this.logger.debug('MCP prompts discovered', {
 							serverName: normalizedServer.name,
 							promptCount: prompts.length,
@@ -384,11 +464,21 @@ export class MCPClient {
 				this.serverConfigs.set(normalizedServer.name, normalizedServer);
 				this.serverTools.set(normalizedServer.name, tools);
 				this.toolMappingCache = null;
+				const shadowed = this.getToolNameConflicts().filter(conflict =>
+					conflict.servers.includes(normalizedServer.name),
+				);
+				if (shadowed.length > 0) {
+					this.logger.warn('MCP tool names shared by more than one server', {
+						serverName: normalizedServer.name,
+						conflicts: shadowed,
+					});
+				}
 				this.serverResources.set(normalizedServer.name, resources);
 				this.serverPrompts.set(normalizedServer.name, prompts);
-				this.setServerHealth(normalizedServer.name, 'connected');
+				this.authRequired.delete(normalizedServer.name);
+				this.healthMonitor.setStatus(normalizedServer.name, 'connected');
 				const healthInterval = normalizedServer.healthCheckInterval ?? 30_000;
-				this.startHealthChecks(
+				this.healthMonitor.watch(
 					normalizedServer.name,
 					client,
 					transport as LifecycleTransport,
@@ -425,6 +515,20 @@ export class MCPClient {
 				}
 
 				const finalMetrics = endMetrics(metrics);
+
+				if (isAuthRequiredError(error)) {
+					// Not a failure of the server or the network: the user has to
+					// sign in. Remember the config so /mcp login can find the URL,
+					// and surface one consistent, actionable message.
+					this.authRequired.set(normalizedServer.name, normalizedServer);
+					this.logger.warn('MCP server requires authentication', {
+						serverName: normalizedServer.name,
+						duration: `${finalMetrics.duration.toFixed(2)}ms`,
+						correlationId,
+					});
+					throw new MCPAuthRequiredError(normalizedServer.name);
+				}
+
 				this.logger.error('Failed to connect to MCP server', {
 					serverName: normalizedServer.name,
 					transport: normalizedServer.transport,
@@ -546,32 +650,20 @@ export class MCPClient {
 			});
 
 			for (const mcpTool of serverTools) {
-				// Convert MCP tool to nanocoder Tool format
-				// Use the original tool name for better model compatibility
-				const schema = mcpTool.inputSchema;
-
-				const tool: Tool = {
-					type: 'function',
-					function: {
-						name: mcpTool.name,
-						description: mcpTool.description
-							? `[MCP:${serverName}] ${mcpTool.description}`
-							: `MCP tool from ${serverName}`,
-						parameters: {
-							type: 'object',
-							properties: (schema?.properties || {}) as Record<
-								string,
-								ToolParameterSchema
-							>,
-							required: schema?.required || [],
-						},
-					},
-				};
-				tools.push(tool);
+				tools.push(toFunctionTool(serverName, mcpTool));
 			}
 		}
 
 		return tools;
+	}
+
+	/**
+	 * Tool names exposed by more than one connected server. Tools are keyed by
+	 * name, so only one of them is callable: the server connected last (later
+	 * in `serverTools` order) handles every call to that name.
+	 */
+	getToolNameConflicts(): MCPToolNameConflict[] {
+		return findToolNameConflicts(this.serverTools);
 	}
 
 	/**
@@ -583,26 +675,12 @@ export class MCPClient {
 
 		for (const [serverName, serverTools] of this.serverTools.entries()) {
 			for (const mcpTool of serverTools) {
-				// dynamicTool is more explicit about unknown types compared to tool()
-				// MCP schemas come from external servers and are not known at compile time
 				const toolName = mcpTool.name;
-				const coreTool = dynamicTool({
-					description: mcpTool.description
-						? `[MCP:${serverName}] ${mcpTool.description}`
-						: `MCP tool from ${serverName}`,
-					inputSchema: jsonSchema<Record<string, unknown>>(
-						mcpTool.inputSchema || {type: 'object'},
-					),
-					execute: async (input, _options) => {
-						// dynamicTool passes 'input' as unknown, validate at runtime
-						return await this.callTool(
-							toolName,
-							input as Record<string, unknown>,
-						);
-					},
-				});
-
-				nativeTools[mcpTool.name] = coreTool;
+				nativeTools[toolName] = toNativeTool(
+					serverName,
+					mcpTool,
+					(input, options) => this.callTool(toolName, input, options),
+				);
 			}
 		}
 
@@ -626,59 +704,30 @@ export class MCPClient {
 	 * All callers only look tools up (`get`/`has`); mutating it would corrupt
 	 * the cache for everyone else until the next connect/disconnect.
 	 */
-	getToolMapping(): Map<
-		string,
-		{serverName: string; originalName: string; readOnly: boolean}
-	> {
+	getToolMapping(): MCPToolMapping {
 		if (this.toolMappingCache) {
 			return this.toolMappingCache;
 		}
 
-		const mapping = new Map<
-			string,
-			{serverName: string; originalName: string; readOnly: boolean}
-		>();
-
-		for (const [serverName, serverTools] of this.serverTools.entries()) {
-			for (const mcpTool of serverTools) {
-				mapping.set(mcpTool.name, {
-					serverName,
-					originalName: mcpTool.name,
-					readOnly: mcpTool.readOnly === true,
-				});
-			}
-		}
-
+		const mapping = buildToolMapping(this.serverTools);
 		this.toolMappingCache = mapping;
 		return mapping;
 	}
 
 	/**
-	 * Get all MCP tools as entries with handlers for easy registration
-	 * Each entry contains the native AI SDK tool and its handler function
-	 *
-	 * the AI SDK tool definition and the corresponding handler function.
-	 * This enables cleaner integration with ToolManager.
-	 *
-	 * @returns Array of tool entries with name, AI SDK tool, and handler function
+	 * Get all MCP tools as entries with handlers for easy registration.
+	 * Each entry carries the AI SDK tool definition, its validated handler
+	 * and its approval policy (see createMCPToolApproval), so ToolManager can
+	 * register it like any other tool.
 	 */
-	getToolEntries(): Array<{
-		name: string;
-		tool: AISDKCoreTool;
-		handler: (args: Record<string, unknown>) => Promise<string>;
-		approval: ToolApprovalPolicy;
-	}> {
-		const entries: Array<{
-			name: string;
-			tool: AISDKCoreTool;
-			handler: (args: Record<string, unknown>) => Promise<string>;
-			approval: ToolApprovalPolicy;
-		}> = [];
+	getToolEntries(forServerName?: string): MCPToolEntry[] {
+		const entries: MCPToolEntry[] = [];
 
 		// Get native tools once to avoid redundant calls
 		const nativeTools = this.getNativeToolsRegistry();
 
 		for (const [serverName, serverTools] of this.serverTools.entries()) {
+			if (forServerName && serverName !== forServerName) continue;
 			for (const mcpTool of serverTools) {
 				const toolName = mcpTool.name;
 
@@ -686,56 +735,23 @@ export class MCPClient {
 				const coreTool = nativeTools[toolName];
 
 				if (coreTool) {
-					// Run the same lenient schema type-check the approval prompt
-					// renders (tool-confirmation → getToolJsonSchema), so a
-					// malformed call is rejected locally — it never reaches the
-					// server, and approving a "wrong type" call no longer silently
-					// skips the schema gate. No per-tool validator exists for MCP;
-					// the server remains the authority on value constraints.
-					const handler = withValidation(
-						async (args: Record<string, unknown>) => {
-							return this.callTool(toolName, args);
-						},
-						undefined,
-						getToolJsonSchema(coreTool),
-						// The wrapper types its result as the generic
-						// ToolExecuteResult union; MCP handlers always resolve a
-						// string, so the narrower entry signature is safe here.
-					) as (args: Record<string, unknown>) => Promise<string>;
-
-					// MCP tools take the same mode posture as built-in tools:
-					//   - auto-accept and headless both run unattended — headless is
-					//     daemon-driven, so there is no foreground prompt to answer
-					//     (mirrors createFileToolApproval in @/utils/tool-approval);
-					//   - plan inspects without side effects, so a server's
-					//     alwaysAllow entry must not short-circuit it; only a
-					//     server-annotated reader is safe to run there;
-					//   - normal prompts unless alwaysAllow covers the tool.
-					// readOnly deliberately does NOT skip approval in normal mode:
-					// `readOnlyHint` is a hint supplied by the very server being
-					// gated, so it must not be able to silence its own prompt.
-					// alwaysAllow — set by the user, not the server — stays the only
-					// way to skip a normal-mode prompt, exactly as
-					// docs/configuration/mcp-configuration.md describes.
-					// (Yolo is bypassed centrally by resolveToolApproval.)
-					//
-					// For the same reason the hint is not copied onto the entry as
-					// `readOnly`: that field feeds ToolManager.isReadOnly, which
-					// gates ACP checkpoint capture and parallel batching. It stays
-					// on getToolMapping(), which only plan-mode filtering reads.
-					const readOnly = mcpTool.readOnly === true;
-					const isAutoApproved = this.isToolAutoApproved(toolName, serverName);
-					const approval: ToolApprovalPolicy = (_args, mode) => {
-						if (mode === 'auto-accept' || mode === 'headless') return false;
-						if (mode === 'plan') return !readOnly;
-						return !isAutoApproved;
-					};
+					const handler = createValidatedHandler(coreTool, (args, options) =>
+						this.callTool(toolName, args, options),
+					);
+					const approval = createMCPToolApproval({
+						readOnly: mcpTool.readOnly === true,
+						autoApproved: isToolAutoApproved(
+							this.serverConfigs.get(serverName),
+							toolName,
+						),
+					});
 
 					entries.push({
 						name: toolName,
 						tool: coreTool,
 						handler,
 						approval,
+						externalSource: {kind: 'mcp', server: serverName},
 					});
 				}
 			}
@@ -749,10 +765,10 @@ export class MCPClient {
 		if (!client) {
 			throw new Error(`No MCP client connected for server: ${serverName}`);
 		}
-		if (this.health.get(serverName) === 'unhealthy') {
+		if (this.healthMonitor.getStatus(serverName) === 'unhealthy') {
 			throw new Error(
 				`MCP server is unhealthy: ${serverName}: ${
-					this.healthErrors.get(serverName) || 'health check failed'
+					this.healthMonitor.getError(serverName) || 'health check failed'
 				}`,
 			);
 		}
@@ -762,7 +778,8 @@ export class MCPClient {
 	async callTool(
 		toolName: string,
 		args: Record<string, unknown>,
-	): Promise<string> {
+		options?: {abortSignal?: AbortSignal},
+	): Promise<string | StructuredToolOutput> {
 		// First, try to find which server has this tool
 		const toolMapping = this.getToolMapping();
 		const mapping = toolMapping.get(toolName);
@@ -773,10 +790,15 @@ export class MCPClient {
 			if (parts.length >= 3 && parts[0] === 'mcp' && parts[1]) {
 				const serverName = parts[1];
 				const originalToolName = parts.slice(2).join('_');
-				return this.executeToolCall(
-					this.getHealthyClient(serverName),
-					originalToolName,
-					args,
+				const fallbackClient = this.getHealthyClient(serverName);
+				return this.healthMonitor.trackInFlight(serverName, () =>
+					this.executeToolCall(
+						fallbackClient,
+						originalToolName,
+						args,
+						serverName,
+						options?.abortSignal,
+					),
 				);
 			}
 			throw new Error(`MCP tool not found: ${toolName}`);
@@ -787,34 +809,69 @@ export class MCPClient {
 		// Sanitize arguments: If schema expects a string but we got an object, ensureString it.
 		const serverTools = this.serverTools.get(mapping.serverName) || [];
 		const toolDef = serverTools.find(t => t.name === mapping.originalName);
-		const sanitizedArgs = {...args};
+		const sanitizedArgs = coerceStringArguments(toolDef, args);
 
-		if (toolDef?.inputSchema) {
-			const schema = toolDef.inputSchema;
-			if (schema.properties) {
-				for (const [key, value] of Object.entries(args)) {
-					const propSchema = schema.properties[key];
-					// Only coerce if the schema explicitly demands a string and we have an object
-					if (
-						typeof propSchema === 'object' &&
-						propSchema?.type === 'string' &&
-						typeof value === 'object' &&
-						value !== null
-					) {
-						sanitizedArgs[key] = ensureString(value);
-					}
-				}
-			}
-		}
+		return this.healthMonitor.trackInFlight(mapping.serverName, () =>
+			this.executeToolCall(
+				client,
+				mapping.originalName,
+				sanitizedArgs,
+				mapping.serverName,
+				options?.abortSignal,
+			),
+		);
+	}
 
-		return this.executeToolCall(client, mapping.originalName, sanitizedArgs);
+	/** The tool-call timeout for a server, after `toolTimeout: 0` and clamping. */
+	private toolTimeoutFor(serverName: string): number {
+		const toolTimeout = this.serverConfigs.get(serverName)?.toolTimeout;
+		if (toolTimeout === undefined) return DEFAULT_REQUEST_TIMEOUT_MSEC;
+		// The SDK hands the value to setTimeout, so 0 would fire at once and
+		// anything past Node's ceiling overflows to 1ms.
+		return toolTimeout === 0
+			? MAX_TIMER_MS
+			: Math.min(toolTimeout, MAX_TIMER_MS);
+	}
+
+	private toolCallOptions(
+		serverName: string,
+		toolName: string,
+		abortSignal?: AbortSignal,
+	): RequestOptions {
+		const resetTimeoutOnProgress =
+			this.serverConfigs.get(serverName)?.resetTimeoutOnProgress ?? true;
+		return {
+			timeout: this.toolTimeoutFor(serverName),
+			resetTimeoutOnProgress,
+			...(abortSignal && {signal: abortSignal}),
+			// The SDK only asks the server for progress when a handler is set,
+			// so without one there would be nothing to reset the timer.
+			...(resetTimeoutOnProgress && {
+				onprogress: progress =>
+					this.logger.debug('MCP tool progress', {
+						serverName,
+						toolName,
+						progress: progress.progress,
+						total: progress.total,
+					}),
+			}),
+		};
+	}
+
+	/** Which limit a timed-out call hit, and the setting that changes it. */
+	private describeToolTimeout(serverName: string): string {
+		const resets =
+			this.serverConfigs.get(serverName)?.resetTimeoutOnProgress ?? true;
+		return `Tool calls on "${serverName}" time out after ${this.toolTimeoutFor(serverName)}ms without ${resets ? 'a response or progress update' : 'a response'}; set "toolTimeout" for this server in your MCP config to change it (0 means no limit).`;
 	}
 
 	private async executeToolCall(
 		client: Client,
 		toolName: string,
 		args: Record<string, unknown>,
-	): Promise<string> {
+		serverName?: string,
+		abortSignal?: AbortSignal,
+	): Promise<string | StructuredToolOutput> {
 		const correlationId = generateCorrelationId();
 		const metrics = startMetrics();
 
@@ -827,10 +884,16 @@ export class MCPClient {
 			});
 
 			try {
-				const result = await client.callTool({
-					name: toolName,
-					arguments: args,
-				});
+				const requestOptions = serverName
+					? this.toolCallOptions(serverName, toolName, abortSignal)
+					: abortSignal
+						? {signal: abortSignal}
+						: undefined;
+				const result = await client.callTool(
+					{name: toolName, arguments: args},
+					undefined,
+					requestOptions,
+				);
 
 				this.logger.debug('MCP tool executed successfully', {
 					toolName,
@@ -841,40 +904,30 @@ export class MCPClient {
 					correlationId,
 				});
 
+				// A server reports a failed call with `isError: true` and the reason
+				// in `content`. The text stays exactly what it was; the flag rides
+				// alongside it so processToolUse can mark the call failed.
+				const output = (text: string): string | StructuredToolOutput =>
+					result.isError === true ? {llmContent: text, isError: true} : text;
+
 				// Convert result content to string
 				if (
 					result.content &&
 					Array.isArray(result.content) &&
 					result.content.length > 0
 				) {
-					const content = result.content[0] as
-						| {type: 'text'; text?: string}
-						| Record<string, unknown>;
-					if ('type' in content && content.type === 'text') {
-						const textContent = content as {type: 'text'; text?: string};
-						const responseText = textContent.text || '';
-
-						const finalMetrics = endMetrics(metrics);
-						this.logger.info('MCP tool execution completed', {
-							toolName,
-							responseLength: responseText.length,
-							duration: `${finalMetrics.duration.toFixed(2)}ms`,
-							correlationId,
-						});
-
-						return responseText;
-					}
-					const jsonResponse = JSON.stringify(content);
+					const responseText = formatToolResultContent(result.content);
 
 					const finalMetrics = endMetrics(metrics);
-					this.logger.info('MCP tool execution completed (JSON)', {
+					this.logger.info('MCP tool execution completed', {
 						toolName,
-						responseLength: jsonResponse.length,
+						blockCount: result.content.length,
+						responseLength: responseText.length,
 						duration: `${finalMetrics.duration.toFixed(2)}ms`,
 						correlationId,
 					});
 
-					return jsonResponse;
+					return output(responseText);
 				}
 
 				const finalMetrics = endMetrics(metrics);
@@ -884,12 +937,20 @@ export class MCPClient {
 					correlationId,
 				});
 
-				return 'Tool executed successfully (no output)';
+				return output('Tool executed successfully (no output)');
 			} catch (error) {
+				const finalMetrics = endMetrics(metrics);
+				if (abortSignal?.aborted) {
+					this.logger.debug('MCP tool execution cancelled', {
+						toolName,
+						duration: `${finalMetrics.duration.toFixed(2)}ms`,
+						correlationId,
+					});
+					throw error;
+				}
+
 				const errorMessage = formatError(error);
 				const errorName = error instanceof Error ? error.name : 'Unknown';
-
-				const finalMetrics = endMetrics(metrics);
 
 				this.logger.error('MCP tool execution failed', {
 					toolName,
@@ -899,7 +960,13 @@ export class MCPClient {
 					correlationId,
 				});
 
-				throw new Error(`MCP tool execution failed: ${errorMessage}`);
+				const timedOut =
+					serverName !== undefined &&
+					error instanceof McpError &&
+					error.code === ErrorCode.RequestTimeout;
+				throw new Error(
+					`MCP tool execution failed: ${errorMessage}${timedOut ? `. ${this.describeToolTimeout(serverName)}` : ''}`,
+				);
 			}
 		}, correlationId);
 	}
@@ -940,9 +1007,9 @@ export class MCPClient {
 			toolCount: tools.length,
 			resourceCount: resources.length,
 			promptCount: prompts.length,
-			connected: this.health.get(serverName) !== 'unhealthy',
-			health: this.health.get(serverName) || 'connected',
-			healthError: this.healthErrors.get(serverName),
+			connected: this.healthMonitor.getStatus(serverName) !== 'unhealthy',
+			health: this.healthMonitor.getStatus(serverName) || 'connected',
+			healthError: this.healthMonitor.getError(serverName),
 			description: serverConfig.description,
 			tags: serverConfig.tags,
 			autoApprovedCommands: serverConfig.alwaysAllow,
@@ -1014,28 +1081,11 @@ export class MCPClient {
 			const client = this.getHealthyClient(serverName);
 
 			try {
-				const result = await client.readResource({uri});
-
-				// Text vs. blob content is NOT distinguished by a `type` field in
-				// the MCP schema — TextResourceContents carries a `text` property,
-				// BlobResourceContents carries a `blob` property, and neither
-				// declares the other. Discriminate on which key is present.
-				const contents: MCPResourceContent[] = (result.contents ?? []).map(
-					c => {
-						const block = c as {
-							uri: string;
-							mimeType?: string;
-							text?: string;
-							blob?: string;
-						};
-						return {
-							uri: block.uri,
-							mimeType: block.mimeType,
-							text: 'text' in block ? block.text : undefined,
-							blob: 'blob' in block ? block.blob : undefined,
-						};
-					},
+				const result = await this.healthMonitor.trackInFlight(serverName, () =>
+					client.readResource({uri}),
 				);
+
+				const contents = toResourceContents(result.contents);
 
 				const finalMetrics = endMetrics(metrics);
 				this.logger.info('MCP resource read completed', {
@@ -1147,33 +1197,7 @@ export class MCPClient {
 					correlationId,
 				});
 
-				return {
-					description: result.description,
-					messages: result.messages.map(
-						(msg: {
-							role: string;
-							content:
-								| {
-										type: string;
-										text?: string;
-										data?: string;
-										mimeType?: string;
-								  }
-								| string;
-						}) => ({
-							role: msg.role as 'user' | 'assistant',
-							content:
-								typeof msg.content === 'string'
-									? {type: 'text' as const, text: msg.content}
-									: {
-											type: msg.content.type as 'text' | 'image' | 'resource',
-											text: msg.content.text,
-											data: msg.content.data,
-											mimeType: msg.content.mimeType,
-										},
-						}),
-					),
-				};
+				return toPromptResult(result);
 			} catch (error) {
 				const errorMessage = formatError(error);
 				const errorName = error instanceof Error ? error.name : 'Unknown';
@@ -1197,6 +1221,7 @@ export class MCPClient {
 	async disconnect(): Promise<void> {
 		const correlationId = generateCorrelationId();
 		const serverNames = Array.from(this.clients.keys());
+		this.lifecycleEpoch++;
 
 		if (serverNames.length === 0) {
 			this.logger.debug('No MCP servers to disconnect from');
@@ -1215,10 +1240,8 @@ export class MCPClient {
 
 			for (const [serverName, client] of this.clients.entries()) {
 				this.closing.add(serverName);
-				const timer = this.healthTimers.get(serverName);
-				if (timer) clearInterval(timer);
-				this.healthTimers.delete(serverName);
-				this.healthChecksInFlight.delete(serverName);
+				this.healthMonitor.stop(serverName);
+				this.healthMonitor.clearCheckState(serverName);
 				try {
 					await client.close();
 					successfulDisconnections++;
@@ -1249,10 +1272,10 @@ export class MCPClient {
 			this.serverResources.clear();
 			this.serverPrompts.clear();
 			this.serverConfigs.clear();
-			this.health.clear();
-			this.healthErrors.clear();
-			this.healthChecksInFlight.clear();
+			this.healthMonitor.reset();
 			this.closing.clear();
+			this.authRequired.clear();
+			this.configuredServers.clear();
 			this.isConnected = false;
 
 			this.logger.info('MCP client disconnection completed', {
@@ -1266,7 +1289,7 @@ export class MCPClient {
 
 	getConnectedServers(): string[] {
 		return Array.from(this.clients.keys()).filter(
-			serverName => this.health.get(serverName) !== 'unhealthy',
+			serverName => this.healthMonitor.getStatus(serverName) !== 'unhealthy',
 		);
 	}
 
@@ -1274,14 +1297,178 @@ export class MCPClient {
 		return Array.from(this.clients.keys());
 	}
 
+	/**
+	 * Names of configured HTTP servers that could not connect because they
+	 * require an OAuth login (`/mcp login <name>`).
+	 */
+	getAuthRequiredServers(): string[] {
+		return Array.from(this.authRequired.keys());
+	}
+
+	/**
+	 * Resolve a server config by name, whether it is connected, waiting for
+	 * authentication, or configured but failed to connect.
+	 */
+	private findServerConfig(serverName: string): MCPServer | undefined {
+		return (
+			this.serverConfigs.get(serverName) ??
+			this.authRequired.get(serverName) ??
+			this.configuredServers.get(serverName)
+		);
+	}
+
+	/**
+	 * Close one server's connection and tell health listeners first, while the
+	 * tool mapping is still intact, so they can unregister its tools (the same
+	 * order markServerUnhealthy uses). No-op when the server is not connected.
+	 */
+	private async dropServer(serverName: string, reason: string): Promise<void> {
+		if (!this.clients.has(serverName)) {
+			return;
+		}
+		if (this.healthMonitor.getStatus(serverName) === 'connected') {
+			this.healthMonitor.setStatus(serverName, 'unhealthy', reason);
+		}
+		await this.forgetServer(serverName);
+	}
+
+	/**
+	 * Run the interactive OAuth authorization code flow for an HTTP server and
+	 * connect to it once tokens are stored. `onAuthorizationUrl` receives the
+	 * URL the user must open (the browser is opened automatically when
+	 * possible). Resolves once the server is connected and its tools are
+	 * registered in this client.
+	 */
+	async loginToServer(
+		serverName: string,
+		options: {
+			onAuthorizationUrl?: (url: URL) => void;
+			openBrowser?: boolean;
+			signal?: AbortSignal;
+		} = {},
+	): Promise<void> {
+		const config = this.findServerConfig(serverName);
+		if (!config) {
+			throw new Error(
+				`Unknown MCP server "${serverName}". Check the server name in your agents.config.json.`,
+			);
+		}
+		if (config.transport !== 'http' || !config.url) {
+			throw new Error(
+				`MCP server "${serverName}" uses the ${config.transport} transport; OAuth login is only available for http servers.`,
+			);
+		}
+
+		const provider = new MCPOAuthProvider({
+			serverName,
+			serverUrl: config.url,
+			interactive: true,
+			onAuthorizationUrl: options.onAuthorizationUrl,
+			openBrowser: options.openBrowser,
+			forceAuthorization: true,
+		});
+
+		options.signal?.throwIfAborted();
+
+		const fetchFn: typeof fetch = (input, init) =>
+			fetch(input, {
+				...init,
+				signal: options.signal
+					? AbortSignal.any([
+							options.signal,
+							...(init?.signal ? [init.signal] : []),
+						])
+					: init?.signal,
+			});
+		await provider.startCallbackListener();
+		try {
+			const result = await auth(provider, {serverUrl: config.url, fetchFn});
+			if (result === 'REDIRECT') {
+				const authorizationCode = await provider.waitForAuthorizationCode(
+					options.signal,
+				);
+				const exchanged = await auth(provider, {
+					serverUrl: config.url,
+					fetchFn,
+					authorizationCode,
+				});
+				if (exchanged !== 'AUTHORIZED') {
+					throw new Error(
+						`Authorization server did not issue tokens for MCP server "${serverName}".`,
+					);
+				}
+			}
+		} finally {
+			provider.stopCallbackListener();
+		}
+
+		this.logger.info('MCP OAuth login completed', {serverName});
+
+		// (Re)connect with the freshly stored tokens. An existing connection is
+		// replaced.
+		await this.dropServer(serverName, 'Re-authenticating');
+		await this.connectToServer(config);
+	}
+
+	/**
+	 * Forget stored OAuth tokens for an HTTP server and disconnect from it.
+	 * The server is reported as requiring authentication afterwards.
+	 */
+	async logoutFromServer(serverName: string): Promise<void> {
+		const config = this.findServerConfig(serverName);
+		if (!config) {
+			throw new Error(`Unknown MCP server "${serverName}".`);
+		}
+		if (config.transport !== 'http' || !config.url) {
+			throw new Error(
+				`MCP server "${serverName}" uses the ${config.transport} transport; OAuth logout is only available for http servers.`,
+			);
+		}
+
+		const provider = new MCPOAuthProvider({
+			serverName,
+			serverUrl: config.url,
+		});
+		const hadCredentials =
+			provider.tokens() !== undefined ||
+			provider.clientInformation() !== undefined;
+		if (!hadCredentials) {
+			// Nothing to sign out of (e.g. a server authenticated with static
+			// `headers`). Leave its connection alone: OAuth login could not
+			// bring it back.
+			throw new Error(
+				`MCP server "${serverName}" has no stored OAuth credentials; nothing to sign out of.`,
+			);
+		}
+		await provider.invalidateCredentials('all');
+
+		await this.dropServer(serverName, 'Signed out');
+		this.authRequired.set(serverName, config);
+		this.logger.info('MCP OAuth logout completed', {
+			serverName,
+			hadCredentials,
+		});
+	}
+
 	isServerConnected(serverName: string): boolean {
 		return (
 			this.clients.has(serverName) &&
-			this.health.get(serverName) !== 'unhealthy'
+			this.healthMonitor.getStatus(serverName) !== 'unhealthy'
 		);
 	}
 
 	getServerTools(serverName: string): MCPTool[] {
 		return this.serverTools.get(serverName) || [];
+	}
+
+	/**
+	 * Returns all discovered MCP tools across all connected servers.
+	 */
+	getAllDiscoveredTools(): MCPTool[] {
+		const result: MCPTool[] = [];
+		for (const tools of this.serverTools.values()) {
+			result.push(...tools);
+		}
+		return result;
 	}
 }

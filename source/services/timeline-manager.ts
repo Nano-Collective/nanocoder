@@ -7,16 +7,19 @@ import {
 	MAX_TIMELINE_SESSIONS,
 } from '@/constants';
 import type {
+	TimelineBeforeImage,
 	TimelineCaptureInput,
 	TimelineEntryMeta,
 	TimelineIndex,
 	TimelineIndexEntry,
+	TimelineRevertPlan,
 	TimelineRevertResult,
 	TimelineScanResult,
 } from '@/types/timeline';
-import {atomicWriteFile} from '@/utils/atomic-write';
 import {formatError} from '@/utils/error-formatter';
-import {logWarning} from '@/utils/message-queue';
+import {atomicWriteFile} from '@/utils/fs/atomic-write';
+import {ensureNanocoderGitignore} from '@/utils/fs/ensure-nanocoder-gitignore';
+import {notifyWarning} from '@/utils/message-queue-core';
 import {FileSnapshotService} from './file-snapshot';
 import {
 	acquireTimelineLock,
@@ -34,7 +37,15 @@ import {
  * This repo gitignores `.nanocoder/timeline/`, but user projects will not, so
  * the exclusion has to live here rather than rely on `git ls-files` filtering.
  */
-const EXCLUDED_PREFIXES = ['.nanocoder/timeline/', '.nanocoder/checkpoints/'];
+const EXCLUDED_PREFIXES = [
+	'.nanocoder/timeline/',
+	'.nanocoder/checkpoints/',
+	'.nanocoder/.gitignore',
+];
+
+/** Checkpoint ids are `crypto.randomUUID()`, and become a directory name. */
+const ENTRY_ID_PATTERN =
+	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * Snapshots round-trip through UTF-8, which silently corrupts binaries. A NUL
@@ -116,7 +127,7 @@ export class TimelineManager {
 			});
 			this.lockHeld = acquired;
 		} catch (error) {
-			logWarning('Could not acquire timeline session lock', true, {
+			notifyWarning('Could not acquire timeline session lock', true, {
 				context: {
 					sessionId: this.sessionId,
 					error: formatError(error),
@@ -137,7 +148,7 @@ export class TimelineManager {
 		try {
 			await releaseTimelineLock(this.timelineDir);
 		} catch (error) {
-			logWarning('Could not release timeline session lock', true, {
+			notifyWarning('Could not release timeline session lock', true, {
 				context: {
 					sessionId: this.sessionId,
 					error: formatError(error),
@@ -165,6 +176,16 @@ export class TimelineManager {
 	 */
 	getModifiedFiles(): TimelineScanResult {
 		return this.fileSnapshotService.getModifiedFilesResult();
+	}
+
+	/**
+	 * The commit HEAD points at, or null when git is unavailable or HEAD is
+	 * unborn. Two probes around a tool call tell whether that call moved HEAD
+	 * (`git commit`, `git reset`, `git checkout`) and therefore whether HEAD
+	 * still describes the state the call started from.
+	 */
+	getHeadCommit(): string | null {
+		return this.fileSnapshotService.getHeadCommit();
 	}
 
 	/**
@@ -223,7 +244,7 @@ export class TimelineManager {
 			for (const [relative, snapshot] of captured) {
 				// Checked as bytes, before the decode - see isProbablyBinary.
 				if (isProbablyBinary(snapshot)) {
-					logWarning('Skipping binary file in action timeline', true, {
+					notifyWarning('Skipping binary file in action timeline', true, {
 						context: {relativePath: relative},
 					});
 					continue;
@@ -241,10 +262,78 @@ export class TimelineManager {
 		return index.entries.map(entry => this.toMeta(entry));
 	}
 
+	/**
+	 * Read-only: the contents `filePath` had just before the checkpoint's tool
+	 * call. Only paths the checkpoint recorded are read, so this cannot be used
+	 * to read arbitrary files; a path outside the workspace throws.
+	 *
+	 * Binary files are never recorded (see `snapshotPaths`), so they come back
+	 * as `unavailable` along with any other path the checkpoint does not hold.
+	 */
+	async readBefore(
+		checkpointId: string,
+		filePath: string,
+	): Promise<TimelineBeforeImage> {
+		const relativePath = this.toRelativePath(filePath);
+		if (!relativePath) {
+			throw new Error(`Path is outside the workspace: '${filePath}'`);
+		}
+
+		const index = await this.loadIndex();
+		const entry = index.entries.find(
+			candidate => candidate.id === checkpointId,
+		);
+		if (!entry) {
+			return {
+				kind: 'unavailable',
+				reason: 'The checkpoint no longer exists (reverted or pruned)',
+			};
+		}
+		if (!entry.filesChanged.includes(relativePath)) {
+			return {
+				kind: 'unavailable',
+				reason:
+					'The checkpoint holds no before-image for this path (it is not part of the checkpoint, or it is binary)',
+			};
+		}
+		if (entry.createdFiles.includes(relativePath)) {
+			return {kind: 'created'};
+		}
+
+		// The index is user-writable JSON on disk, and `entry.id` becomes part of
+		// a path below. Only an id this manager could have generated may do that.
+		if (!ENTRY_ID_PATTERN.test(entry.id)) {
+			notifyWarning('Ignoring unsafe checkpoint id in timeline index', true, {
+				context: {checkpointId: entry.id},
+			});
+			return {
+				kind: 'unavailable',
+				reason: 'The checkpoint has an invalid id in the timeline index',
+			};
+		}
+
+		try {
+			const filesDir = this.entryFilesDir(entry.id);
+			const filePathOnDisk = path.join(filesDir, relativePath); // nosemgrep
+			return {
+				kind: 'text',
+				content: await fs.readFile(filePathOnDisk, 'utf-8'),
+			};
+		} catch {
+			return {
+				kind: 'unavailable',
+				reason: 'The saved before-image is missing',
+			};
+		}
+	}
+
 	async capture(
 		input: TimelineCaptureInput,
 	): Promise<TimelineEntryMeta | null> {
-		if (input.files.size === 0) {
+		// A `/rewind` point exists even when the prompt changed nothing: the
+		// conversation still needs restoring. Tool checkpoints keep requiring a
+		// file, so an ACP capture with no paths stays a no-op.
+		if (input.files.size === 0 && !input.promptText) {
 			return null;
 		}
 
@@ -266,7 +355,7 @@ export class TimelineManager {
 			}
 		}
 
-		if (createdFiles.length === 0 && existing.size === 0) {
+		if (createdFiles.length === 0 && existing.size === 0 && !input.promptText) {
 			return null;
 		}
 
@@ -281,6 +370,9 @@ export class TimelineManager {
 			truncateToMessageIndex: input.truncateToMessageIndex,
 			filesChanged: [...existing.keys(), ...createdFiles],
 			createdFiles,
+			...(input.turnId ? {turnId: input.turnId} : {}),
+			...(input.promptText ? {promptText: input.promptText} : {}),
+			...(input.messageId ? {messageId: input.messageId} : {}),
 		};
 
 		if (existing.size > 0) {
@@ -301,6 +393,42 @@ export class TimelineManager {
 		return this.toMeta(entry);
 	}
 
+	/**
+	 * The files reverting to `checkpointId` would write and delete, computed
+	 * without touching the workspace so the picker can ask first.
+	 *
+	 * Entries are walked oldest-first: the first entry that mentions a path
+	 * decides whether it is restored or deleted, because `revertTo` applies
+	 * them newest-first and the oldest before-image is the one left on disk.
+	 */
+	async describeRevert(checkpointId: string): Promise<TimelineRevertPlan> {
+		const index = await this.loadIndex();
+		const found = index.entries.findIndex(entry => entry.id === checkpointId);
+		if (found === -1) {
+			throw new Error(`Timeline checkpoint '${checkpointId}' does not exist`);
+		}
+
+		const targetIndex = this.expandToTurnStart(index, found);
+		const restore: string[] = [];
+		const remove: string[] = [];
+		const classified = new Set<string>();
+
+		for (const entry of index.entries.slice(targetIndex)) {
+			const created = new Set(entry.createdFiles);
+			for (const filePath of entry.filesChanged) {
+				if (classified.has(filePath)) continue;
+				classified.add(filePath);
+				if (created.has(filePath)) {
+					remove.push(filePath);
+				} else {
+					restore.push(filePath);
+				}
+			}
+		}
+
+		return {restore, remove};
+	}
+
 	async revertTo(checkpointId: string): Promise<TimelineRevertResult> {
 		const index = await this.loadIndex();
 		const found = index.entries.findIndex(entry => entry.id === checkpointId);
@@ -312,17 +440,19 @@ export class TimelineManager {
 		// One assistant turn can issue several tool calls, and the conversation
 		// can only be truncated to the whole turn. Reverting just the second
 		// call of a turn would erase the first call from history while leaving
-		// its edits on disk, so widen the range to the start of the turn. Every
-		// checkpoint from the same turn shares a truncation point, and message
-		// indexes only grow, so a match is always the same turn.
+		// its edits on disk, so widen the range to the start of the turn.
+		// Entries from the same turn share a `turnId`; older entries without
+		// one fall back to the truncation index.
 		const targetIndex = this.expandToTurnStart(index, found);
 
 		const toRevert = index.entries.slice(targetIndex).reverse();
 		const filesRestored: string[] = [];
+		const filesFailed: string[] = [];
 
 		for (const entry of toRevert) {
-			const restored = await this.restoreEntry(entry);
-			filesRestored.push(...restored);
+			const result = await this.restoreEntry(entry);
+			filesRestored.push(...result.restored);
+			filesFailed.push(...result.failed);
 		}
 
 		index.entries = index.entries.slice(0, targetIndex);
@@ -335,7 +465,28 @@ export class TimelineManager {
 		return {
 			revertedTo: this.toMeta(toRevert[toRevert.length - 1]),
 			filesRestored: [...new Set(filesRestored)],
+			filesFailed: [...new Set(filesFailed)],
 		};
+	}
+
+	/**
+	 * Drop `checkpointId` and every entry after it without restoring files.
+	 * Used when only the conversation is rewound. Matching on the entry's
+	 * position rather than a message index keeps this correct after compaction
+	 * renumbers the history.
+	 */
+	async truncateFrom(checkpointId: string): Promise<void> {
+		const index = await this.loadIndex();
+		const found = index.entries.findIndex(entry => entry.id === checkpointId);
+		if (found === -1) return;
+
+		const removed = index.entries.slice(found);
+		index.entries = index.entries.slice(0, found);
+		await this.saveIndex(index);
+
+		for (const entry of removed) {
+			await this.removeEntryDir(entry.id);
+		}
 	}
 
 	async clear(): Promise<void> {
@@ -381,23 +532,37 @@ export class TimelineManager {
 	/**
 	 * Index of the first checkpoint belonging to the same assistant turn as
 	 * `entryIndex`.
+	 *
+	 * Grouped by `turnId`, not `truncateToMessageIndex`: compaction renumbers
+	 * the history, and a later prompt's index can then equal an earlier
+	 * prompt's last tool checkpoint. Matching on the index would widen the
+	 * later rewind over the earlier prompt's files. Checkpoints recorded before
+	 * `turnId` existed fall back to the index, which is all they carry.
 	 */
 	private expandToTurnStart(index: TimelineIndex, entryIndex: number): number {
-		const turn = index.entries[entryIndex].truncateToMessageIndex;
+		const entry = index.entries[entryIndex];
+		const turnId = entry.turnId;
 		let start = entryIndex;
 
-		while (
-			start > 0 &&
-			index.entries[start - 1].truncateToMessageIndex === turn
-		) {
+		while (start > 0) {
+			const previous = index.entries[start - 1];
+			const sameTurn =
+				turnId !== undefined
+					? previous.turnId === turnId
+					: previous.turnId === undefined &&
+						previous.truncateToMessageIndex === entry.truncateToMessageIndex;
+			if (!sameTurn) break;
 			start -= 1;
 		}
 
 		return start;
 	}
 
-	private async restoreEntry(entry: TimelineIndexEntry): Promise<string[]> {
+	private async restoreEntry(
+		entry: TimelineIndexEntry,
+	): Promise<{restored: string[]; failed: string[]}> {
 		const restored: string[] = [];
+		const failed: string[] = [];
 		const created = new Set(entry.createdFiles);
 		const snapshots = new Map<string, Buffer>();
 		const filesDir = this.entryFilesDir(entry.id);
@@ -408,7 +573,8 @@ export class TimelineManager {
 			// normalisation that happened at capture time.
 			const relativePath = this.toRelativePath(indexedPath);
 			if (!relativePath || relativePath !== indexedPath) {
-				logWarning('Ignoring unsafe path in timeline index', true, {
+				failed.push(indexedPath);
+				notifyWarning('Ignoring unsafe path in timeline index', true, {
 					context: {relativePath: indexedPath},
 				});
 				continue;
@@ -419,7 +585,8 @@ export class TimelineManager {
 					await this.fileSnapshotService.deleteFile(relativePath);
 					restored.push(relativePath);
 				} catch (error) {
-					logWarning('Could not delete created timeline file', true, {
+					failed.push(relativePath);
+					notifyWarning('Could not delete created timeline file', true, {
 						context: {
 							relativePath,
 							error: formatError(error),
@@ -435,7 +602,8 @@ export class TimelineManager {
 
 				snapshots.set(relativePath, content);
 			} catch (error) {
-				logWarning('Could not load timeline file snapshot', true, {
+				failed.push(relativePath);
+				notifyWarning('Could not load timeline file snapshot', true, {
 					context: {
 						relativePath,
 						error: formatError(error),
@@ -445,11 +613,15 @@ export class TimelineManager {
 		}
 
 		if (snapshots.size > 0) {
-			await this.fileSnapshotService.restoreFiles(snapshots);
-			restored.push(...snapshots.keys());
+			// Per-path results: a failure part way must report what already
+			// landed, not discard the whole batch.
+			const result =
+				await this.fileSnapshotService.restoreFilesDetailed(snapshots);
+			restored.push(...result.restored);
+			failed.push(...result.failed);
 		}
 
-		return restored;
+		return {restored, failed};
 	}
 
 	private async pruneOldest(index: TimelineIndex): Promise<void> {
@@ -486,10 +658,15 @@ export class TimelineManager {
 			timestamp: entry.timestamp,
 			truncateToMessageIndex: entry.truncateToMessageIndex,
 			filesChanged: entry.filesChanged,
+			createdFiles: entry.createdFiles,
+			...(entry.turnId ? {turnId: entry.turnId} : {}),
+			...(entry.promptText ? {promptText: entry.promptText} : {}),
+			...(entry.messageId ? {messageId: entry.messageId} : {}),
 		};
 	}
 
 	private async ensureDir(): Promise<void> {
+		await ensureNanocoderGitignore(this.workspaceRoot);
 		await this.pruneStaleSessions();
 
 		// Try to acquire the session lock before any writes land. The
@@ -613,7 +790,7 @@ export class TimelineManager {
 			this.index = parsed;
 			return this.index;
 		} catch (error) {
-			logWarning('Could not read timeline index, starting empty', true, {
+			notifyWarning('Could not read timeline index, starting empty', true, {
 				context: {
 					error: formatError(error),
 				},

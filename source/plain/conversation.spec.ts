@@ -1,3 +1,6 @@
+import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join, resolve} from 'node:path';
 import test from "ava";
 import { dropOrphanedToolResults } from "@/ai-sdk-client/converters/message-converter";
 import { getAppConfig, reloadAppConfig } from "@/config/index";
@@ -11,24 +14,34 @@ import {
 	resetAutoCompactSession,
 	setAutoCompactStrategy,
 	setAutoCompactThreshold,
-} from "@/utils/auto-compact.js";
+} from "@/conversation/compaction/auto-compact.js";
 import type { ToolManager } from "@/tools/tool-manager";
+import { TUNE_DEFAULTS } from "@/types/config";
 import type {
 	AISDKCoreTool,
+	DevelopmentMode,
 	LLMChatResponse,
 	LLMClient,
 	Message,
+	ModeOverrides,
+	ToolApprovalPolicy,
 	ToolCall,
 	ToolEntry,
 	ToolHandler,
 } from "@/types/core";
-import { runPlainConversation } from "./conversation.js";
+import { setRestrictedScope } from "@/utils/restricted-scope";
+import "@/tools/file-ops/write-file";
+import {
+	type PlainConversationProgress,
+	runPlainConversation,
+} from "./conversation.js";
 
 // Suppress ANSI in test output so tokens streamed to stdout stay readable.
 process.env.NO_COLOR = "1";
 
 interface FakeClientOptions {
-	responses: Array<Partial<LLMChatResponse>>;
+	// An Error entry makes that call reject, the way a provider failure does.
+	responses: Array<Partial<LLMChatResponse> | Error>;
 }
 
 function makeFakeClient(options: FakeClientOptions): LLMClient {
@@ -46,6 +59,9 @@ function makeFakeClient(options: FakeClientOptions): LLMClient {
 			if (!partial) {
 				throw new Error("FakeClient ran out of canned responses");
 			}
+			if (partial instanceof Error) {
+				throw partial;
+			}
 			return {
 				choices: partial.choices ?? [
 					{ message: { role: "assistant", content: "" } },
@@ -60,14 +76,18 @@ function makeFakeClient(options: FakeClientOptions): LLMClient {
 
 interface FakeToolManagerOptions {
 	knownTools?: Set<string>;
-	needsApprovalByName?: Record<string, boolean>;
+	/** What the mode offers the model; defaults to every known tool. */
+	offeredTools?: Set<string>;
+	needsApprovalByName?: Record<string, ToolApprovalPolicy>;
+	externalSourceByName?: Record<string, "web">;
 }
 
 function makeFakeToolManager(opts: FakeToolManagerOptions = {}): ToolManager {
 	const known = opts.knownTools ?? new Set<string>();
+	const offered = opts.offeredTools ?? known;
 	const approvals = opts.needsApprovalByName ?? {};
 	return {
-		getAvailableToolNames: () => Array.from(known),
+		getAvailableToolNames: () => Array.from(offered),
 		getFilteredTools: () => {
 			const filtered: Record<string, AISDKCoreTool> = {};
 			for (const name of known) {
@@ -83,6 +103,7 @@ function makeFakeToolManager(opts: FakeToolManagerOptions = {}): ToolManager {
 				tool: {} as unknown as AISDKCoreTool,
 				handler: (async () => "ok") as ToolHandler,
 				approval: approvals[name] ?? false,
+				externalSource: opts.externalSourceByName?.[name],
 			};
 		},
 		getToolValidator: () => undefined,
@@ -119,6 +140,64 @@ test("returns success when model emits content and no tool calls", async (t) => 
 
 	t.is(outcome.kind, "success");
 	t.is(outcome.steps, 1);
+	t.deepEqual(outcome.messages?.map(message => message.role), ["user", "assistant"]);
+});
+
+test("tune's XML tool mode asks the client not to send native tools", async (t) => {
+	const seen: Array<ModeOverrides | undefined> = [];
+	const client: LLMClient = {
+		...makeFakeClient({ responses: [] }),
+		chat: async (_messages, _tools, _callbacks, _signal, modeOverrides) => {
+			seen.push(modeOverrides);
+			return {
+				choices: [{ message: { role: "assistant", content: "done" } }],
+			};
+		},
+	};
+
+	const outcome = await runPlainConversation({
+		client,
+		toolManager: makeFakeToolManager(),
+		systemMessage: SYSTEM,
+		initialMessages: [USER],
+		developmentMode: "auto-accept",
+		nonInteractiveAlwaysAllow: [],
+		abortSignal: new AbortController().signal,
+		tune: { ...TUNE_DEFAULTS, enabled: true, toolMode: "xml" },
+	});
+
+	t.is(outcome.kind, "success");
+	t.is(seen[0]?.nativeToolsDisabled, true);
+});
+
+test("passes tune's model parameters to the client only when tune is enabled", async (t) => {
+	const seen: Array<ModeOverrides | undefined> = [];
+	const client: LLMClient = {
+		...makeFakeClient({ responses: [] }),
+		chat: async (_messages, _tools, _callbacks, _signal, modeOverrides) => {
+			seen.push(modeOverrides);
+			return {
+				choices: [{ message: { role: "assistant", content: "done" } }],
+			};
+		},
+	};
+	const modelParameters = { temperature: 0.2, maxTokens: 512 };
+
+	for (const enabled of [true, false]) {
+		await runPlainConversation({
+			client,
+			toolManager: makeFakeToolManager(),
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "auto-accept",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+			tune: { ...TUNE_DEFAULTS, enabled, modelParameters },
+		});
+	}
+
+	t.deepEqual(seen[0]?.modelParameters, modelParameters);
+	t.is(seen[1]?.modelParameters, undefined);
 });
 
 test("nudges through empty responses up to the cap, then returns error", async (t) => {
@@ -226,6 +305,9 @@ test("executes a tool call that does not need approval and recurses to success",
 	// One step issued the tool call, the next produced the answer.
 	t.is(outcome.steps, 2);
 	t.is(outcome.toolCalls.length, 1);
+	t.deepEqual(outcome.messages?.map(message => message.role), [
+		"user", "assistant", "tool", "assistant",
+	]);
 });
 
 test("returns tool-approval-required when a tool needs approval and mode is not yolo", async (t) => {
@@ -267,6 +349,193 @@ test("returns tool-approval-required when a tool needs approval and mode is not 
 	t.is(outcome.steps, 1);
 	if (outcome.kind === TOOL_APPROVAL_REQUIRED_KIND) {
 		t.deepEqual(outcome.toolNames, ["risky_tool"]);
+		t.false(outcome.autoAcceptWouldRun);
+	}
+});
+
+
+// Approval can depend on what's on disk (a file_op move onto an existing
+// destination), so an earlier call in the same batch can change it.
+test("re-checks approval before each call so an earlier call in the batch can't hide an overwrite", async (t) => {
+	const existing = new Set<string>();
+	const moveTo = (id: string, destination: string): ToolCall => ({
+		id,
+		function: { name: "move_file", arguments: { destination } },
+	});
+	const client = makeFakeClient({
+		responses: [
+			{
+				choices: [
+					{
+						message: {
+							role: "assistant",
+							content: "",
+							tool_calls: [moveTo("call-1", "c.txt"), moveTo("call-2", "c.txt")],
+						},
+					},
+				],
+			},
+			{
+				choices: [{ message: { role: "assistant", content: "done" } }],
+			},
+		],
+	});
+	const toolManager = makeFakeToolManager({
+		knownTools: new Set(["move_file"]),
+		needsApprovalByName: {
+			move_file: args =>
+				existing.has((args as { destination: string }).destination),
+		},
+	});
+	const moved: string[] = [];
+	setToolRegistryGetter(() => ({
+		move_file: (async (args: { destination: string }) => {
+			moved.push(args.destination);
+			existing.add(args.destination);
+			return "moved";
+		}) as ToolHandler,
+	}));
+
+	const outcome = await runPlainConversation({
+		client,
+		toolManager,
+		systemMessage: SYSTEM,
+		initialMessages: [USER],
+		developmentMode: "auto-accept",
+		nonInteractiveAlwaysAllow: [],
+		abortSignal: new AbortController().signal,
+	});
+
+	t.is(outcome.kind, TOOL_APPROVAL_REQUIRED_KIND);
+	t.deepEqual(moved, ["c.txt"]);
+	if (outcome.kind === TOOL_APPROVAL_REQUIRED_KIND) {
+		t.deepEqual(outcome.toolNames, ["move_file"]);
+	}
+});
+test("escalates a later call in the batch once an earlier one read outside text", async (t) => {
+	const toolCalls: ToolCall[] = [
+		{
+			id: "call-1",
+			function: { name: "fetch_url", arguments: { url: "https://a.test" } },
+		},
+		{
+			id: "call-2",
+			function: { name: "execute_bash", arguments: { command: "ls" } },
+		},
+	];
+	const client = makeFakeClient({
+		responses: [
+			{
+				choices: [
+					{
+						message: {
+							role: "assistant",
+							content: "",
+							tool_calls: toolCalls,
+						},
+					},
+				],
+			},
+		],
+	});
+	const toolManager = makeFakeToolManager({
+		knownTools: new Set(["fetch_url", "execute_bash"]),
+		externalSourceByName: { fetch_url: "web" },
+	});
+	const ran: string[] = [];
+	setToolManagerGetter(() => toolManager);
+	t.teardown(() => setToolManagerGetter(() => null));
+	setToolRegistryGetter(() => ({
+		fetch_url: (async () => {
+			ran.push("fetch_url");
+			return "page";
+		}) as ToolHandler,
+		execute_bash: (async () => {
+			ran.push("execute_bash");
+			return "ran";
+		}) as ToolHandler,
+	}));
+
+	const outcome = await runPlainConversation({
+		client,
+		toolManager,
+		systemMessage: SYSTEM,
+		initialMessages: [USER],
+		developmentMode: "auto-accept",
+		nonInteractiveAlwaysAllow: ["execute_bash"],
+		abortSignal: new AbortController().signal,
+	});
+
+	t.deepEqual(ran, ["fetch_url"]);
+	t.is(outcome.kind, TOOL_APPROVAL_REQUIRED_KIND);
+	if (outcome.kind === TOOL_APPROVAL_REQUIRED_KIND) {
+		t.deepEqual(outcome.toolNames, ["execute_bash"]);
+	}
+});
+
+// Mirrors the real policies: file edits are waived in auto-accept, bash is not.
+const waivedInAutoAccept: ToolApprovalPolicy = (_args, mode) =>
+	mode !== "auto-accept";
+const neverWaived: ToolApprovalPolicy = () => true;
+
+async function runBlockedTurn(
+	developmentMode: DevelopmentMode,
+	toolNames: string[],
+) {
+	const toolCalls: ToolCall[] = toolNames.map((name, index) => ({
+		id: `call-${index}`,
+		function: { name, arguments: {} },
+	}));
+	const client = makeFakeClient({
+		responses: [
+			{
+				choices: [
+					{
+						message: {
+							role: "assistant",
+							content: "",
+							tool_calls: toolCalls,
+						},
+					},
+				],
+			},
+		],
+	});
+	const toolManager = makeFakeToolManager({
+		knownTools: new Set(["edit_tool", "bash_tool"]),
+		needsApprovalByName: {
+			edit_tool: waivedInAutoAccept,
+			bash_tool: neverWaived,
+		},
+	});
+
+	return runPlainConversation({
+		client,
+		toolManager,
+		systemMessage: SYSTEM,
+		initialMessages: [USER],
+		developmentMode,
+		nonInteractiveAlwaysAllow: [],
+		abortSignal: new AbortController().signal,
+	});
+}
+
+test("autoAcceptWouldRun is true when auto-accept would run every blocked call", async (t) => {
+	const outcome = await runBlockedTurn("normal", ["edit_tool"]);
+
+	t.is(outcome.kind, TOOL_APPROVAL_REQUIRED_KIND);
+	if (outcome.kind === TOOL_APPROVAL_REQUIRED_KIND) {
+		t.true(outcome.autoAcceptWouldRun);
+	}
+});
+
+test("autoAcceptWouldRun is false when auto-accept would still ask for a call", async (t) => {
+	const outcome = await runBlockedTurn("normal", ["edit_tool", "bash_tool"]);
+
+	t.is(outcome.kind, TOOL_APPROVAL_REQUIRED_KIND);
+	if (outcome.kind === TOOL_APPROVAL_REQUIRED_KIND) {
+		t.deepEqual(outcome.toolNames, ["edit_tool", "bash_tool"]);
+		t.false(outcome.autoAcceptWouldRun);
 	}
 });
 
@@ -648,6 +917,67 @@ test("unknown tool is logged with an error and no result, and is flagged as an e
 	t.regex(String(logged.error), /unknown tool/i);
 });
 
+test.serial("a registered tool the mode did not offer is refused, not run", async (t) => {
+	// write_file is registered but not offered; in yolo nothing else would
+	// stop it, so this pins the offered list reaching the partition.
+	let wrote = false;
+	setToolRegistryGetter(() => ({
+		write_file: (async () => {
+			wrote = true;
+			return "written";
+		}) as ToolHandler,
+	}));
+	const client = makeFakeClient({
+		responses: [
+			{
+				choices: [
+					{
+						message: {
+							role: "assistant",
+							content: "",
+							tool_calls: [
+								{
+									id: "call-1",
+									function: {
+										name: "write_file",
+										arguments: { path: "x.ts", content: "hi" },
+									},
+								},
+							],
+						},
+					},
+				],
+			},
+			{
+				choices: [{ message: { role: "assistant", content: "recovered" } }],
+			},
+		],
+	});
+	const toolManager = makeFakeToolManager({
+		knownTools: new Set(["read_file", "write_file"]),
+		offeredTools: new Set(["read_file"]),
+	});
+
+	const outcome = await runPlainConversation({
+		client,
+		toolManager,
+		systemMessage: SYSTEM,
+		initialMessages: [USER],
+		developmentMode: "yolo",
+		nonInteractiveAlwaysAllow: [],
+		abortSignal: new AbortController().signal,
+	});
+
+	t.is(outcome.kind, "success");
+	t.false(wrote);
+	t.is(outcome.toolCalls.length, 1);
+	t.is(outcome.toolCalls[0].result, null);
+	t.regex(
+		String(outcome.toolCalls[0].error),
+		/not available in the current mode/,
+	);
+});
+
 test("aborted signal short-circuits with an error outcome", async (t) => {
 	const client = makeFakeClient({
 		responses: [
@@ -792,6 +1122,88 @@ test("a successful tool handler is logged with a result and a null error", async
 	t.is(logged.error, null);
 	t.truthy(logged.result);
 	t.regex(String(logged.result), /tool-output/);
+});
+
+// --- Provider failures ---
+//
+// client.chat rejects on an HTTP error or a dropped connection. The loop turns
+// that into an `error` outcome, so the caller still prints its report and the
+// tool calls that already ran are not lost.
+
+test("a provider error after a tool call returns an error outcome with the tool call", async (t) => {
+	const toolCall: ToolCall = {
+		id: "call-1",
+		function: { name: "safe_tool", arguments: { command: "echo hi" } },
+	};
+	const client = makeFakeClient({
+		responses: [
+			{
+				choices: [
+					{
+						message: {
+							role: "assistant",
+							content: "",
+							tool_calls: [toolCall],
+						},
+					},
+				],
+			},
+			new Error("Server error (500): upstream failed"),
+		],
+	});
+	const toolManager = makeFakeToolManager({
+		knownTools: new Set(["safe_tool"]),
+		needsApprovalByName: { safe_tool: false },
+	});
+	setToolRegistryGetter(() => ({
+		safe_tool: (async () => "tool-output") as ToolHandler,
+	}));
+
+	const outcome = await runPlainConversation({
+		client,
+		toolManager,
+		systemMessage: SYSTEM,
+		initialMessages: [USER],
+		developmentMode: "auto-accept",
+		nonInteractiveAlwaysAllow: [],
+		abortSignal: new AbortController().signal,
+	});
+
+	t.is(outcome.kind, "error");
+	if (outcome.kind !== "error") return;
+	t.is(outcome.message, "Server error (500): upstream failed");
+	t.is(outcome.toolCalls.length, 1);
+	t.is(outcome.toolCalls[0].name, "safe_tool");
+	t.deepEqual(outcome.toolCalls[0].arguments, { command: "echo hi" });
+	t.regex(String(outcome.toolCalls[0].result), /tool-output/);
+	// The failed request counts too: `steps` is how many times the model was called.
+	t.is(outcome.steps, 2);
+});
+
+test("a request cancelled by the abort signal reports Aborted", async (t) => {
+	const controller = new AbortController();
+	const client = {
+		...makeFakeClient({ responses: [] }),
+		chat: async () => {
+			controller.abort();
+			throw new Error("Operation was cancelled");
+		},
+	} as unknown as LLMClient;
+
+	const outcome = await runPlainConversation({
+		client,
+		toolManager: makeFakeToolManager(),
+		systemMessage: SYSTEM,
+		initialMessages: [USER],
+		developmentMode: "auto-accept",
+		nonInteractiveAlwaysAllow: [],
+		abortSignal: controller.signal,
+	});
+
+	t.is(outcome.kind, "error");
+	if (outcome.kind !== "error") return;
+	t.is(outcome.message, "Aborted");
+	t.is(outcome.steps, 1);
 });
 
 test("multiple tool calls in one turn log success and failure independently", async (t) => {
@@ -1243,6 +1655,97 @@ test.serial(
 	},
 );
 
+test.serial(
+	"ignores non-finite usage fields instead of poisoning the totals",
+	async (t) => {
+		// NaN and Infinity are broken reports, not counts: a NaN total would
+		// make every later sum NaN, and an Infinity input would read as
+		// unbounded spend in the --json report.
+		const reply = (usage: Record<string, number>) => ({
+			choices: [
+				{ message: { role: "assistant" as const, content: "" } },
+			],
+			usage,
+		});
+		const toolCall: ToolCall = {
+			id: "call-1",
+			function: { name: "safe_tool", arguments: {} },
+		};
+		const client = makeFakeClient({
+			responses: [
+				{
+					...reply({
+						inputTokens: Number.NaN,
+						outputTokens: 10,
+						totalTokens: Number.NaN,
+					}),
+					choices: [
+						{
+							message: {
+								role: "assistant",
+								content: "",
+								tool_calls: [toolCall],
+							},
+						},
+					],
+				},
+				{
+					...reply({ inputTokens: 100, outputTokens: Number.POSITIVE_INFINITY }),
+					choices: [{ message: { role: "assistant", content: "done" } }],
+				},
+			],
+		});
+		setToolRegistryGetter(() => ({ safe_tool: async () => "ok" }));
+		const toolManager = makeFakeToolManager({
+			knownTools: new Set(["safe_tool"]),
+		});
+
+		const outcome = await runPlainConversation({
+			client,
+			toolManager,
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "auto-accept",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+		});
+
+		t.is(outcome.kind, "success");
+		t.deepEqual(outcome.usage, {
+			inputTokens: 100,
+			outputTokens: 10,
+			totalTokens: 110,
+		});
+	},
+);
+
+test.serial(
+	"omits usage when the provider reports only non-finite fields",
+	async (t) => {
+		const client = makeFakeClient({
+			responses: [
+				{
+					choices: [{ message: { role: "assistant", content: "done" } }],
+					usage: { inputTokens: Number.NaN, totalTokens: Number.NaN },
+				},
+			],
+		});
+
+		const outcome = await runPlainConversation({
+			client,
+			toolManager: makeFakeToolManager(),
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "auto-accept",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+		});
+
+		t.is(outcome.kind, "success");
+		t.is(outcome.usage, undefined);
+	},
+);
+
 // --- Agent-loop retry limits (nanocoder.retries) — issue #897 ---
 
 function repeatingToolResponse(): Partial<LLMChatResponse> {
@@ -1554,6 +2057,155 @@ test.serial(
 			3,
 			"every unknown-tool turn is logged as an error",
 		);
+	},
+);
+
+// What the client returns for a call to a real tool whose arguments could not
+// be parsed (see convertAISDKToolCall): `{}` in their place, and the error.
+function unparsableArgumentsResponse(): Partial<LLMChatResponse> {
+	return {
+		choices: [
+			{
+				message: {
+					role: "assistant",
+					content: "",
+					tool_calls: [
+						{
+							id: "call-bad",
+							function: { name: "read_file", arguments: {} },
+							argumentsError:
+								"not valid JSON: Expected ',' or '}' after property value in JSON at position 20",
+						},
+					],
+				},
+			},
+		],
+		usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+	};
+}
+
+test.serial(
+	"a call with unparsable arguments is not run and counts toward the repeated-call cap",
+	async (t) => {
+		// One model request per turn, so steps and usage cover every request
+		// and the cap stops a stuck model after maxRepeatedToolCalls of them.
+		let handlerRuns = 0;
+		setToolRegistryGetter(() => ({
+			read_file: (async () => {
+				handlerRuns++;
+				return "file contents";
+			}) as ToolHandler,
+		}));
+		const calls: RecordedCall[] = [];
+		const client = makeRecordingClient(
+			[
+				unparsableArgumentsResponse(),
+				unparsableArgumentsResponse(),
+				unparsableArgumentsResponse(),
+			],
+			calls,
+		);
+		const toolManager = makeFakeToolManager({
+			knownTools: new Set(["read_file"]),
+			// Approval is required, so a call that reached the approval step
+			// would stop a non-interactive run with tool-approval-required.
+			needsApprovalByName: { read_file: true },
+		});
+
+		const outcome = await runPlainConversation({
+			client,
+			toolManager,
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "normal",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+		});
+
+		t.is(outcome.kind, "error");
+		if (outcome.kind === "error") {
+			t.regex(outcome.message, /repeated the same tool call 3 times/i);
+		}
+		t.is(calls.length, 3);
+		t.is(outcome.steps, 3);
+		t.is(outcome.usage?.totalTokens, 45);
+		t.is(handlerRuns, 0, "the tool never runs with the {} placeholder");
+		t.is(outcome.toolCalls.length, 3);
+		for (const logged of outcome.toolCalls) {
+			t.is(logged.name, "read_file");
+			t.is(logged.result, null);
+			t.regex(String(logged.error), /^Invalid arguments for tool "read_file": not valid JSON/);
+		}
+
+		// What the second request replays for the first turn: the call with
+		// `{}`, paired with the error the model is asked to fix.
+		const replayed = calls[1].messages;
+		const assistant = replayed.find(
+			(m) => m.role === "assistant" && m.tool_calls?.length,
+		);
+		t.deepEqual(assistant?.tool_calls?.[0].function.arguments, {});
+		const result = replayed.find(
+			(m) => m.role === "tool" && m.tool_call_id === "call-bad",
+		);
+		t.regex(String(result?.content), /^Invalid arguments for tool "read_file"/);
+		t.regex(String(result?.content), /The call was not run/);
+	},
+);
+
+test.serial(
+	"a model that fixes its unparsable arguments goes on normally",
+	async (t) => {
+		const ran: unknown[] = [];
+		setToolRegistryGetter(() => ({
+			read_file: (async (args: unknown) => {
+				ran.push(args);
+				return "hi there";
+			}) as ToolHandler,
+		}));
+		const calls: RecordedCall[] = [];
+		const client = makeRecordingClient(
+			[
+				unparsableArgumentsResponse(),
+				{
+					choices: [
+						{
+							message: {
+								role: "assistant",
+								content: "",
+								tool_calls: [
+									{
+										id: "call-good",
+										function: {
+											name: "read_file",
+											arguments: { path: "hello.txt" },
+										},
+									},
+								],
+							},
+						},
+					],
+				},
+				{ choices: [{ message: { role: "assistant", content: "done" } }] },
+			],
+			calls,
+		);
+		const toolManager = makeFakeToolManager({
+			knownTools: new Set(["read_file"]),
+		});
+
+		const outcome = await runPlainConversation({
+			client,
+			toolManager,
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "auto-accept",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+		});
+
+		t.is(outcome.kind, "success");
+		t.is(calls.length, 3);
+		t.deepEqual(ran, [{ path: "hello.txt" }]);
 	},
 );
 
@@ -1938,7 +2590,7 @@ test.serial(
 	async (t) => {
 		resetAutoCompactSession();
 		resetSessionContextLimit();
-		setSessionContextLimit(100);
+		setSessionContextLimit(500);
 		setAutoCompactStrategy("mechanical");
 		setAutoCompactThreshold(50);
 
@@ -2220,3 +2872,707 @@ test.serial(
 		t.is(calls.length, 1);
 	},
 );
+
+// ---------------------------------------------------------------------------
+// nanocoder.verify: a run that edited files cannot end without evidence
+// ---------------------------------------------------------------------------
+
+const toolTurn = (id: string, name: string, args: Record<string, unknown>) => ({
+	choices: [
+		{
+			message: {
+				role: "assistant",
+				content: "",
+				tool_calls: [{ id, function: { name, arguments: args } }] as ToolCall[],
+			},
+		},
+	],
+});
+const textTurn = (content: string) => ({
+	choices: [{ message: { role: "assistant", content } }],
+});
+
+/**
+ * Plays the scripted turns, records the last message the model saw on each
+ * call, and answers execute_bash with the given exit code.
+ */
+async function runVerified(
+	script: Array<Record<string, unknown>>,
+	bashExitCode: number,
+	required: string[] | undefined,
+) {
+	const seen: string[] = [];
+	let call = 0;
+	const client = {
+		...makeFakeClient({ responses: [] }),
+		chat: async (
+			messages: Message[],
+			_tools: unknown,
+			callbacks: { onToken?: (token: string) => void },
+		): Promise<LLMChatResponse> => {
+			seen.push(messages.at(-1)?.content ?? "");
+			const turn = script[call++] as unknown as LLMChatResponse | undefined;
+			if (!turn) throw new Error("script ran out");
+			const text = turn.choices[0]?.message.content;
+			if (text) callbacks.onToken?.(text);
+			return turn;
+		},
+	} as unknown as LLMClient;
+	setToolRegistryGetter(() => ({
+		write_file: (async () => "File written") as ToolHandler,
+		execute_bash: (async () =>
+			`EXIT_CODE: ${bashExitCode}\noutput`) as ToolHandler,
+	}));
+
+	const previous = getAppConfig().verify;
+	getAppConfig().verify = required ? { required } : undefined;
+	try {
+		const outcome = await runPlainConversation({
+			client,
+			toolManager: makeFakeToolManager({
+				knownTools: new Set(["write_file", "execute_bash"]),
+			}),
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "yolo",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+		});
+		return { outcome, seen, calls: call };
+	} finally {
+		getAppConfig().verify = previous;
+	}
+}
+
+test.serial("verify: a headless run is sent back until the required command passes", async (t) => {
+	const { outcome, seen, calls } = await runVerified(
+		[
+			toolTurn("w", "write_file", { path: "a.ts", content: "x" }),
+			textTurn("Fixed it."),
+			toolTurn("b", "execute_bash", { command: "pnpm test" }),
+			textTurn("Confirmed."),
+		],
+		0,
+		["pnpm test"],
+	);
+
+	t.is(calls, 4);
+	t.true(seen[2]?.includes("`pnpm test` (not run)"), "the model is told what to run");
+	t.is(outcome.kind, "success");
+	if (outcome.kind === "success") {
+		t.is(outcome.finalText, "Fixed it.\n\nVerification: ✓ pnpm test (exit 0)");
+	}
+});
+
+test.serial("verify: a failing run is not evidence, and the model may finish after two reminders", async (t) => {
+	const { outcome, seen, calls } = await runVerified(
+		[
+			toolTurn("w", "write_file", { path: "a.ts", content: "x" }),
+			textTurn("Done."),
+			toolTurn("b", "execute_bash", { command: "pnpm test" }),
+			textTurn("Still done."),
+			textTurn("Really done."),
+		],
+		1,
+		["pnpm test"],
+	);
+
+	t.is(calls, 5);
+	t.true(seen[4]?.includes("last run exited 1"));
+	t.is(outcome.kind, "success");
+	if (outcome.kind === "success") {
+		t.is(outcome.finalText, "Done.\n\nVerification: ✗ pnpm test (last run exited 1)");
+	}
+});
+
+test.serial("verify: an edit after a passing run makes the evidence stale", async (t) => {
+	const { seen, calls } = await runVerified(
+		[
+			toolTurn("w1", "write_file", { path: "a.ts", content: "x" }),
+			toolTurn("b", "execute_bash", { command: "pnpm test" }),
+			toolTurn("w2", "write_file", { path: "a.ts", content: "y" }),
+			textTurn("Done."),
+			toolTurn("b2", "execute_bash", { command: "pnpm test" }),
+			textTurn("Confirmed."),
+		],
+		0,
+		["pnpm test"],
+	);
+
+	t.is(calls, 6);
+	t.true(seen[4]?.includes("not run since your last edit"));
+});
+
+test.serial("verify: nothing changes when it is not configured", async (t) => {
+	const { outcome, calls } = await runVerified(
+		[toolTurn("w", "write_file", { path: "a.ts", content: "x" }), textTurn("Done.")],
+		0,
+		undefined,
+	);
+
+	t.is(calls, 2);
+	t.is(outcome.kind, "success");
+	if (outcome.kind === "success") t.is(outcome.finalText, "Done.");
+});
+
+test.serial("verify: a run that edited nothing is not held up", async (t) => {
+	const { outcome, calls } = await runVerified([textTurn("Just an answer.")], 0, [
+		"pnpm test",
+	]);
+
+	t.is(calls, 1);
+	if (outcome.kind === "success") t.is(outcome.finalText, "Just an answer.");
+});
+
+// --- Structured output (`--json-schema`) ---
+
+const reviewSchema = {
+	type: "object",
+	required: ["verdict", "issues"],
+	additionalProperties: false,
+	properties: {
+		verdict: { type: "string", enum: ["pass", "fail"] },
+		issues: {
+			type: "array",
+			items: {
+				type: "object",
+				required: ["file", "line", "message"],
+				properties: {
+					file: { type: "string" },
+					line: { type: "integer", minimum: 1 },
+					message: { type: "string" },
+				},
+			},
+		},
+	},
+} as const;
+
+test.serial("json-schema: accepts a final answer that validates", async (t) => {
+	const client = makeFakeClient({
+		responses: [
+			{
+				choices: [
+					{
+						message: {
+							role: "assistant",
+							content: '{"verdict":"pass","issues":[]}',
+						},
+					},
+				],
+			},
+		],
+	});
+
+	const outcome = await runPlainConversation({
+		client,
+		toolManager: makeFakeToolManager(),
+		systemMessage: SYSTEM,
+		initialMessages: [USER],
+		developmentMode: "auto-accept",
+		nonInteractiveAlwaysAllow: [],
+		abortSignal: new AbortController().signal,
+		jsonSchema: reviewSchema,
+	});
+
+	t.is(outcome.kind, "success");
+	if (outcome.kind === "success") {
+		t.deepEqual(outcome.structured, { verdict: "pass", issues: [] });
+		t.is(
+			outcome.finalText,
+			JSON.stringify({ verdict: "pass", issues: [] }, null, 2),
+		);
+	}
+});
+
+test.serial(
+	"json-schema: feeds validation errors back and succeeds on retry",
+	async (t) => {
+		const calls: RecordedCall[] = [];
+		const client = makeRecordingClient(
+			[
+				{
+					choices: [
+						{ message: { role: "assistant", content: '{"verdict":"pass"}' } },
+					],
+				},
+				{
+					choices: [
+						{
+							message: {
+								role: "assistant",
+								content: '{"verdict":"pass","issues":[]}',
+							},
+						},
+					],
+				},
+			],
+			calls,
+		);
+
+		const outcome = await runPlainConversation({
+			client,
+			toolManager: makeFakeToolManager(),
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "auto-accept",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+			jsonSchema: reviewSchema,
+		});
+
+		t.is(outcome.kind, "success");
+		t.is(outcome.steps, 2);
+		if (outcome.kind === "success") {
+			t.deepEqual(outcome.structured, { verdict: "pass", issues: [] });
+			t.is(
+				outcome.finalText,
+				JSON.stringify({verdict: 'pass', issues: []}, null, 2),
+			);
+		}
+
+		const correction = calls[1].messages.find(
+			message =>
+				message.role === "user" &&
+				/did not validate against the required JSON Schema/.test(
+					String(message.content),
+				),
+		);
+		t.truthy(correction, "the retry turn must carry the validator errors");
+		t.regex(String(correction?.content), /issues/);
+	},
+);
+
+test.serial(
+	"json-schema: stops with the validator errors when the cap is hit",
+	async (t) => {
+		const invalid = {
+			choices: [
+				{ message: { role: "assistant", content: '{"verdict":"pass"}' } },
+			],
+		};
+		const client = makeFakeClient({
+			responses: [invalid, invalid, invalid],
+		});
+
+		const outcome = await runPlainConversation({
+			client,
+			toolManager: makeFakeToolManager(),
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "auto-accept",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+			jsonSchema: reviewSchema,
+		});
+
+		t.is(outcome.kind, "error");
+		t.is(outcome.steps, 3);
+		if (outcome.kind === "error") {
+			t.regex(outcome.message, /did not validate against the JSON Schema/);
+			t.regex(outcome.message, /after 3 attempts/);
+			t.regex(outcome.message, /issues: must have required property/);
+		}
+	},
+);
+
+test.serial(
+	"json-schema: streamed tokens and reasoning stay off stdout",
+	async (t) => {
+		const originalWrite = process.stdout.write.bind(process.stdout);
+		let stdout = "";
+		// biome-ignore lint/suspicious/noExplicitAny: matching Node's overloaded write signature
+		(process.stdout.write as any) = (chunk: any) => {
+			stdout += String(chunk);
+			return true;
+		};
+
+		try {
+			const client = {
+				...makeFakeClient({ responses: [] }),
+				chat: async (
+					_messages: Message[],
+					_tools: Record<string, AISDKCoreTool>,
+					callbacks: { onToken?: (token: string) => void; onReasoningToken?: (token: string) => void },
+				) => {
+					callbacks.onReasoningToken?.("thinking");
+					callbacks.onToken?.('{"verdict":"pass","issues":[]}');
+					return {
+						choices: [
+							{
+								message: {
+									role: "assistant",
+									content: '{"verdict":"pass","issues":[]}',
+								},
+							},
+						],
+					} as LLMChatResponse;
+				},
+			} as unknown as LLMClient;
+
+			const outcome = await runPlainConversation({
+				client,
+				toolManager: makeFakeToolManager(),
+				systemMessage: SYSTEM,
+				initialMessages: [USER],
+				developmentMode: "auto-accept",
+				nonInteractiveAlwaysAllow: [],
+				abortSignal: new AbortController().signal,
+				jsonSchema: reviewSchema,
+			});
+
+			t.is(outcome.kind, "success");
+			t.is(stdout, "");
+		} finally {
+			process.stdout.write = originalWrite;
+		}
+	},
+);
+
+
+test('architect stops before external mutations even when always allowed', async t => {
+	const call: ToolCall = {
+		id: 'external-write',
+		function: {name: 'write_file', arguments: {path: resolve(process.cwd(), '../external.txt'), content: 'change'}},
+	};
+	const client = makeFakeClient({responses: [{choices: [{message: {role: 'assistant', content: '', tool_calls: [call]}}]}]});
+	const toolManager = makeFakeToolManager({knownTools: new Set(['write_file']), needsApprovalByName: {write_file: false}});
+	const outcome = await runPlainConversation({client, toolManager, systemMessage: SYSTEM, initialMessages: [USER], developmentMode: 'architect', nonInteractiveAlwaysAllow: ['write_file'], abortSignal: new AbortController().signal});
+	t.is(outcome.kind, TOOL_APPROVAL_REQUIRED_KIND);
+	t.is(outcome.toolCalls.length, 0);
+	if (outcome.kind === TOOL_APPROVAL_REQUIRED_KIND) t.deepEqual(outcome.toolNames, ['write_file']);
+});
+
+// --- turn-end lifecycle hook ---
+
+test.serial("a passing turn-end hook sees the files the prompt changed", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "nanocoder-plain-turn-end-"));
+	const outFile = join(dir, "hook-output.txt");
+	const previousHooks = getAppConfig().hooks;
+	const previousOut = process.env.NANOCODER_TEST_HOOK_OUT;
+	process.env.NANOCODER_TEST_HOOK_OUT = outFile;
+	getAppConfig().hooks = {
+		"turn-end": [
+			{
+				command: `node -e "require('node:fs').writeFileSync(process.env.NANOCODER_TEST_HOOK_OUT, process.env.NANOCODER_FILES_CHANGED_JSON)"`,
+			},
+		],
+	};
+
+	try {
+		const calls: RecordedCall[] = [];
+		const client = makeRecordingClient(
+			[
+				{
+					choices: [
+						{
+							message: {
+								role: "assistant",
+								content: "",
+								tool_calls: [
+									{
+										id: "write-1",
+										function: {
+											name: "write_file",
+											arguments: { file_path: "src/a.ts", content: "x" },
+										},
+									},
+								],
+							},
+						},
+					],
+				},
+				{ choices: [{ message: { role: "assistant", content: "done" } }] },
+			],
+			calls,
+		);
+		const toolManager = makeFakeToolManager({
+			knownTools: new Set(["write_file"]),
+			needsApprovalByName: { write_file: false },
+		});
+		setToolRegistryGetter(() => ({
+			write_file: (async () => "written") as ToolHandler,
+		}));
+
+		const outcome = await runPlainConversation({
+			client,
+			toolManager,
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "auto-accept",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+		});
+
+		t.is(outcome.kind, "success");
+		t.is(calls.length, 2, "a passing hook must not spend an extra turn");
+		t.deepEqual(JSON.parse(readFileSync(outFile, "utf8")), ["src/a.ts"]);
+	} finally {
+		getAppConfig().hooks = previousHooks;
+		if (previousOut === undefined) {
+			delete process.env.NANOCODER_TEST_HOOK_OUT;
+		} else {
+			process.env.NANOCODER_TEST_HOOK_OUT = previousOut;
+		}
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test.serial("a failing turn-end hook is handed back to the model and capped", async (t) => {
+	const previousHooks = getAppConfig().hooks;
+	getAppConfig().hooks = {
+		"turn-end": [
+			{
+				name: "tests",
+				command: `node -e "console.log('2 tests failed');process.exit(1)"`,
+			},
+		],
+	};
+
+	try {
+		const calls: RecordedCall[] = [];
+		const client = makeRecordingClient(
+			[
+				{ choices: [{ message: { role: "assistant", content: "first" } }] },
+				{ choices: [{ message: { role: "assistant", content: "second" } }] },
+			],
+			calls,
+		);
+		const toolManager = makeFakeToolManager();
+
+		await withRetryLimit("maxMalformedRetries", 1, async () => {
+			const outcome = await runPlainConversation({
+				client,
+				toolManager,
+				systemMessage: SYSTEM,
+				initialMessages: [USER],
+				developmentMode: "auto-accept",
+				nonInteractiveAlwaysAllow: [],
+				abortSignal: new AbortController().signal,
+			});
+
+			t.is(outcome.kind, "error");
+			if (outcome.kind === "error") {
+				t.regex(outcome.message, /turn-end hook failed 2 times/);
+			}
+			t.is(calls.length, 2, "one continuation, then the retry cap");
+
+			const feedback = calls[1].messages.find(
+				(message) =>
+					message.role === "user" &&
+					String(message.content).includes('<hook-output event="turn-end"'),
+			);
+			t.truthy(feedback, "the failure should reach the model");
+			t.true(String(feedback?.content).includes("2 tests failed"));
+		});
+	} finally {
+		getAppConfig().hooks = previousHooks;
+	}
+});
+
+test.serial("aborting a turn-end hook starts no continuation", async (t) => {
+	const previousHooks = getAppConfig().hooks;
+	getAppConfig().hooks = {
+		"turn-end": [{ command: `node -e "setTimeout(() => {}, 10000)"` }],
+	};
+
+	try {
+		const calls: RecordedCall[] = [];
+		const client = makeRecordingClient(
+			[{ choices: [{ message: { role: "assistant", content: "done" } }] }],
+			calls,
+		);
+		const controller = new AbortController();
+		const abortTimer = setTimeout(() => controller.abort(), 50);
+		const started = Date.now();
+		try {
+			const outcome = await runPlainConversation({
+				client,
+				toolManager: makeFakeToolManager(),
+				systemMessage: SYSTEM,
+				initialMessages: [USER],
+				developmentMode: "auto-accept",
+				nonInteractiveAlwaysAllow: [],
+				abortSignal: controller.signal,
+			});
+			t.true(Date.now() - started < 3_000, "Escape must not wait out the hook");
+			t.is(outcome.kind, "success");
+			t.is(calls.length, 1, "a cancelled turn must not get another model round");
+		} finally {
+			clearTimeout(abortTimer);
+		}
+	} finally {
+		getAppConfig().hooks = previousHooks;
+	}
+});
+
+test.serial("turn-end waits for JSON schema validation", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "nanocoder-plain-schema-hook-"));
+	const outFile = join(dir, "hook-runs.txt");
+	const previousHooks = getAppConfig().hooks;
+	const previousOut = process.env.NANOCODER_TEST_HOOK_OUT;
+	process.env.NANOCODER_TEST_HOOK_OUT = outFile;
+	getAppConfig().hooks = {
+		"turn-end": [
+			{
+				command: `node -e "require('node:fs').appendFileSync(process.env.NANOCODER_TEST_HOOK_OUT, 'x')"`,
+			},
+		],
+	};
+
+	try {
+		const calls: RecordedCall[] = [];
+		const client = makeRecordingClient(
+			[
+				{
+					choices: [
+						{ message: { role: "assistant", content: '{"verdict":"pass"}' } },
+					],
+				},
+				{
+					choices: [
+						{
+							message: {
+								role: "assistant",
+								content: '{"verdict":"pass","issues":[]}',
+							},
+						},
+					],
+				},
+			],
+			calls,
+		);
+
+		const outcome = await runPlainConversation({
+			client,
+			toolManager: makeFakeToolManager(),
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "auto-accept",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+			jsonSchema: reviewSchema,
+		});
+
+		t.is(outcome.kind, "success");
+		t.is(calls.length, 2, "the invalid answer is retried before turn-end");
+		t.is(
+			readFileSync(outFile, "utf8"),
+			"x",
+			"only the validated answer reaches turn-end",
+		);
+	} finally {
+		getAppConfig().hooks = previousHooks;
+		if (previousOut === undefined) {
+			delete process.env.NANOCODER_TEST_HOOK_OUT;
+		} else {
+			process.env.NANOCODER_TEST_HOOK_OUT = previousOut;
+		}
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test.serial(
+	"a final-turn turn-end failure reports the hook error instead of continuing",
+	async (t) => {
+		const previousHooks = getAppConfig().hooks;
+		const previousHeadless = getAppConfig().headless;
+		getAppConfig().headless = { maxTurns: 1 };
+		getAppConfig().hooks = {
+			"turn-end": [
+				{
+					name: "tests",
+					command: `node -e "console.log('2 tests failed');process.exit(1)"`,
+				},
+			],
+		};
+
+		try {
+			const calls: RecordedCall[] = [];
+			const client = makeRecordingClient(
+				[{ choices: [{ message: { role: "assistant", content: "done" } }] }],
+				calls,
+			);
+
+			const outcome = await runPlainConversation({
+				client,
+				toolManager: makeFakeToolManager(),
+				systemMessage: SYSTEM,
+				initialMessages: [USER],
+				developmentMode: "auto-accept",
+				nonInteractiveAlwaysAllow: [],
+				abortSignal: new AbortController().signal,
+			});
+
+			t.is(outcome.kind, "error");
+			if (outcome.kind === "error") {
+				t.regex(outcome.message, /turn-end hook failed 1 time/);
+				t.notRegex(outcome.message, /exceeded .* turns/);
+			}
+			t.is(calls.length, 1, "the final turn must not start a continuation");
+		} finally {
+			getAppConfig().hooks = previousHooks;
+			getAppConfig().headless = previousHeadless;
+		}
+	},
+);
+
+test.serial("a scoped run refuses unapproved calls and carries on", async (t) => {
+	setRestrictedScope(["src"]);
+	t.teardown(() => setRestrictedScope(undefined));
+
+	const call = (id: string, name: string): ToolCall => ({
+		id,
+		function: { name, arguments: {} },
+	});
+	const client = makeFakeClient({
+		responses: [
+			{
+				choices: [
+					{
+						message: {
+							role: "assistant",
+							content: "",
+							tool_calls: [call("1", "risky_tool"), call("2", "safe_tool")],
+						},
+					},
+				],
+			},
+			{ choices: [{ message: { role: "assistant", content: "all done" } }] },
+		],
+	});
+	const ran: string[] = [];
+	const progress: PlainConversationProgress[] = [];
+	setToolRegistryGetter(() => ({
+		risky_tool: (async () => {
+			ran.push("risky_tool");
+			return "no";
+		}) as ToolHandler,
+		safe_tool: (async () => {
+			ran.push("safe_tool");
+			return "yes";
+		}) as ToolHandler,
+	}));
+
+	const outcome = await runPlainConversation({
+		client,
+		toolManager: makeFakeToolManager({
+			knownTools: new Set(["risky_tool", "safe_tool"]),
+			needsApprovalByName: { risky_tool: true },
+		}),
+		systemMessage: SYSTEM,
+		initialMessages: [USER],
+		developmentMode: "auto-accept",
+		nonInteractiveAlwaysAllow: [],
+		abortSignal: new AbortController().signal,
+		onProgress: event => progress.push(event),
+	});
+
+	t.is(outcome.kind, "success");
+	t.deepEqual(ran, ["safe_tool"]);
+	t.regex(outcome.toolCalls[0]?.error ?? "", /needs approval/);
+	t.deepEqual(progress, [
+		{ type: "model", step: 1 },
+		{ type: "tool", name: "safe_tool" },
+		{ type: "model", step: 2 },
+	]);
+});

@@ -1,6 +1,8 @@
-import type {TitleShape} from '@/components/ui/styled-title';
+import type {WorkingDirectory} from '@/services/working-directories';
 import type {DevelopmentMode} from '@/types/core';
-import type {NanocoderShape, ThemePreset} from '@/types/ui';
+import type {FirewallConfig} from '@/types/firewall';
+import type {NanocoderShape, ThemePreset, TitleShape} from '@/types/ui';
+import type {TrustLevel} from '@/verify/trust-level';
 
 // Supported AI SDK provider packages
 export type SdkProvider =
@@ -10,11 +12,21 @@ export type SdkProvider =
 	| 'chatgpt-codex'
 	| 'github-copilot';
 
+/** Prices per million tokens, in USD. */
+export interface ModelPricingConfig {
+	input: number;
+	output: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+	currency?: 'USD';
+}
+
 // AI provider configurations (OpenAI-compatible)
 export interface AIProviderConfig {
 	name: string;
 	type: string;
 	models: string[];
+	pricing?: Record<string, ModelPricingConfig>;
 	contextWindow?: number;
 	contextWindows?: Record<string, number>;
 	// Cap on tokens the model may generate in one response. Applies to every
@@ -33,6 +45,8 @@ export interface AIProviderConfig {
 	disableToolModels?: string[]; // List of model names to disable tools for
 	// SDK provider package to use (default: 'openai-compatible')
 	sdkProvider?: SdkProvider;
+	// Arbitrary request body fields for OpenAI-compatible chat endpoints.
+	extraBody?: Record<string, unknown>;
 	// Opt out of Anthropic prompt caching (enabled by default on that SDK).
 	// Read only when sdkProvider is 'anthropic'; setting it on any other SDK
 	// provider has no effect, since those either prefix-cache automatically
@@ -49,6 +63,8 @@ export interface AIProviderConfig {
 		apiKey?: string;
 		caCertPath?: string;
 		headers?: Record<string, string>;
+		// Request streaming usage from OpenAI-compatible providers (defaults to true)
+		includeUsage?: boolean;
 		[key: string]: unknown;
 	};
 }
@@ -60,6 +76,8 @@ export interface ProviderConfig {
 	apiKey?: string;
 	caCertPath?: string;
 	models: string[];
+	/** Optional per-model USD price overrides, in USD per million tokens. */
+	pricing?: Record<string, ModelPricingConfig>;
 	contextWindow?: number;
 	contextWindows?: Record<string, number>;
 	// Cap on tokens the model may generate in one response, applied to every
@@ -88,8 +106,12 @@ export interface ProviderConfig {
 	disableTools?: boolean; // Disable tools for entire provider
 	disableToolModels?: string[]; // List of model names to disable tools for
 	headers?: Record<string, string>;
+	// Whether to request streaming usage from OpenAI-compatible endpoints (defaults to true)
+	includeUsage?: boolean;
 	// SDK provider package to use (default: 'openai-compatible')
 	sdkProvider?: SdkProvider;
+	// Arbitrary request body fields for OpenAI-compatible chat endpoints.
+	extraBody?: Record<string, unknown>;
 	// OpenRouter-specific request body fields. Only applied when the provider
 	// is OpenRouter (name match, case-insensitive).
 	openrouter?: OpenRouterParameters;
@@ -128,19 +150,18 @@ export interface PasteConfig {
 export interface RetryLimitsConfig {
 	// Consecutive turns emitting the identical tool call(s) before the loop
 	// pauses and asks the user whether to continue (interactive) or stops
-	// (--plain, headless, subagent runs). The check fires before the Nth
+	// (--plain, ACP, headless, subagent runs). The check fires before the Nth
 	// repeat runs, so the default of 3 executes it twice. Unknown-tool calls
 	// count toward the streak too.
 	maxRepeatedToolCalls: number;
 	// Consecutive empty assistant turns auto-nudged before the loop gives up.
 	// The interactive loop additionally compacts the context and retries once;
-	// --plain stops straight after the nudges. Not used by subagent runs,
-	// whose loop ends on its own when a turn has no tool calls.
+	// --plain, ACP and subagent runs stop straight after the nudges.
 	maxEmptyTurns: number;
 	// Malformed self-correction retries allowed for text-parsed tool calls
 	// before the loop gives up. Covers the XML fallback path in both runtimes,
 	// plus (interactive only) native responses that emit tool-call text
-	// instead of native tool calls. Not used by subagent runs.
+	// instead of native tool calls. Subagent runs apply it too.
 	maxMalformedRetries: number;
 	// Consecutive content-only turns that the provider cut off at its
 	// output-token limit (finishReason `length`) before the loop stops asking
@@ -148,7 +169,7 @@ export interface RetryLimitsConfig {
 	// carries no tool calls — so without this cap the --plain loop treats it as
 	// a finished turn and returns the fragment as a successful result.
 	// 0 restores that behaviour (accept the first truncated turn as final).
-	// Applies to the --plain/headless runtime.
+	// Applies to the --plain, ACP and subagent loops.
 	maxTruncatedTurns: number;
 }
 
@@ -178,21 +199,68 @@ export interface NotificationsConfig {
 		questionPrompt?: boolean;
 		generationComplete?: boolean;
 		triggeredRunComplete?: boolean;
+		ciFailureDetected?: boolean;
+		ciInvestigationComplete?: boolean;
 	};
 	customMessages?: {
 		toolConfirmation?: {title: string; message: string};
 		questionPrompt?: {title: string; message: string};
 		generationComplete?: {title: string; message: string};
 		triggeredRunComplete?: {title: string; message: string};
+		ciFailureDetected?: {title: string; message: string};
+		ciInvestigationComplete?: {title: string; message: string};
 	};
+}
+
+/**
+ * Background CI-watch configuration. Governs whether the per-project daemon
+ * polls GitHub Actions for check-run failures on the currently checked-out
+ * branch and automatically runs the `verify-ci-investigator` subagent when
+ * one is found. Opt-in (`enabled` defaults to false) since this is a new
+ * always-on-network, GitHub-API-rate-limit-consuming background feature,
+ * unlike file-watching/cron which have no such external cost.
+ */
+export interface CiWatchConfig {
+	enabled: boolean;
+	/** Base poll interval in ms. Defaults to 30_000. */
+	pollIntervalMs?: number;
+	/** Backoff cap in ms for consecutive `gh` errors. Defaults to 300_000. */
+	maxPollIntervalMs?: number;
+}
+
+/**
+ * Project-level (`agents.config.json`) verify policy: CI-watch trust level
+ * and poll cadence, plus completion evidence. Unlike `CiWatchConfig.enabled`
+ * (a personal, per-machine opt-in to background GitHub polling, kept in
+ * preferences), trust level and cadence are security/policy decisions
+ * appropriate to commit and review with the rest of the project, so they live
+ * here instead. When set, `pollIntervalMs`/`maxPollIntervalMs` here override
+ * the preferences-backed `CiWatchConfig` values of the same name — see
+ * `loadCiWatchConfig` in `source/config/index.ts`.
+ */
+export interface VerifyConfig {
+	/** Trust level for daemon-triggered CI investigation/auto-fix. Undefined
+	 * defers to the `--trust` CLI flag, then 'comment-only'. */
+	trustLevel?: TrustLevel;
+	pollIntervalMs?: number;
+	maxPollIntervalMs?: number;
+	/**
+	 * Completion evidence: commands that must have exited 0 after the agent's
+	 * last file edit before a turn can end, or "auto" to detect the `test`,
+	 * `typecheck` and `lint` scripts in package.json. Off unless set.
+	 */
+	required?: string[] | 'auto';
 }
 
 /**
  * Points in the agent lifecycle a user-defined shell command can be attached
  * to. `pre-tool-use` and `user-prompt-submit` are the vetoing points: a
  * non-zero exit denies the tool call (or the prompt) and its stdout is handed
- * back to the model as the reason. The rest are observe-only — a non-zero exit
- * there is logged, and the remaining hooks still run.
+ * back to the model as the reason. `turn-end` is not a veto, but a non-zero
+ * exit hands the hook output back to the model as a new user turn so it can
+ * address the failure; the loop caps how many times that can happen. The rest
+ * are observe-only — a non-zero exit there is logged, and the remaining hooks
+ * still run.
  */
 export const HOOK_EVENTS = [
 	'session-start',
@@ -201,6 +269,8 @@ export const HOOK_EVENTS = [
 	'pre-tool-use',
 	'post-tool-use',
 	'pre-compact',
+	'turn-end',
+	'subagent-end',
 ] as const;
 
 export type HookEvent = (typeof HOOK_EVENTS)[number];
@@ -291,7 +361,12 @@ export interface ModeProviderConfig {
 // ---------------------------------------------------------------------------
 
 /** Valid default mode values for agents.config.json. */
-export type DiskDefaultMode = 'normal' | 'auto-accept' | 'yolo' | 'plan';
+export type DiskDefaultMode =
+	| 'normal'
+	| 'auto-accept'
+	| 'yolo'
+	| 'plan'
+	| 'architect';
 
 /**
  * Per-mode provider/model overrides keyed by mode name (e.g. use a fast
@@ -313,6 +388,8 @@ export type DiskModeProviders = Partial<
  * @internal
  */
 export interface DiskNanocoderConfig {
+	/** Additional file-access roots. Relative paths resolve against the primary project. */
+	additionalDirectories?: (string | WorkingDirectory)[];
 	/** AI provider configurations (all OpenAI-compatible). */
 	providers?: ProviderConfig[];
 	/** Default conversation mode when none is specified. */
@@ -321,10 +398,17 @@ export interface DiskNanocoderConfig {
 	autoCompact?: Partial<AutoCompactConfig>;
 	/** Model mode defaults (tool profile, tool mode, model parameters). */
 	tune?: Partial<TuneConfig>;
-	/** Maximum LLM turns for headless runs (--plain and ACP loops). */
+	/** Maximum LLM turns for headless runs (--plain, ACP and subagent loops). */
 	headless?: {
 		/** Maximum LLM turns before the loop forces a final, tool-free answer. */
 		maxTurns?: number;
+		/** Turn ceiling for a delegated subagent run. Defaults to `maxTurns`. */
+		subagentMaxTurns?: number;
+	};
+	/** Language server behavior. Auto-discovery is enabled by default. */
+	lsp?: {
+		/** Disable scanning PATH for installed language servers at startup. */
+		autoDiscover?: boolean;
 	};
 	/** LSP server configurations (optional — auto-discovery enabled by default). */
 	lspServers?: {
@@ -342,9 +426,16 @@ export interface DiskNanocoderConfig {
 	/** Custom system prompt — replaces or extends the built-in prompt. */
 	systemPrompt?: SystemPromptConfig;
 	/**
+	 * Project instruction filenames tried after AGENTS.md, in priority order.
+	 * Read only from the user-level config so a cloned project cannot redirect
+	 * which of its files are included in the system prompt.
+	 */
+	instructionFiles?: string[];
+	/**
 	 * Shell commands run at fixed points in the agent loop, keyed by lifecycle
-	 * event. Project-local, so this carries the same code-execution weight as
-	 * `mcpServers` above.
+	 * event. A project-local file can set these, so they carry the same
+	 * code-execution weight as project MCP servers (`.mcp.json`) and are
+	 * gated behind directory trust.
 	 */
 	hooks?: HooksConfig;
 	/**
@@ -369,6 +460,78 @@ export interface DiskNanocoderConfig {
 	sandbox?: boolean;
 	/** Commit each successful agent file edit (only that file) with a generated Conventional Commit message. Off by default. */
 	autoCommit?: boolean;
+	/** Add a snapshot of the git repository (branch, upstream, status, recent commits) to the system prompt at session start. On by default; never added under the nano tool profile. */
+	gitContext?: boolean;
+	/**
+	 * Hold the system prompt and the tool schemas byte-identical for a whole
+	 * session, so a local backend keeps its KV cache (#1574). AGENTS.md, the
+	 * system information block and a `systemPrompt` file are read once per
+	 * session instead of per turn, and switching mode no longer rewrites the
+	 * prompt or the tool list — the mode travels with each message and is
+	 * enforced when a tool runs. Off by default: a masked mode offers tools it
+	 * will refuse.
+	 */
+	promptLanes?: boolean;
+	/** Negative-space mutation firewall. Off by default. */
+	firewall?: Partial<FirewallConfig>;
+	/**
+	 * Untrusted external content (web, browser, MCP). The frame those results
+	 * carry is always on; this block only controls what happens to approvals.
+	 */
+	untrustedContent?: {
+		/**
+		 * Confirm file writes, commands and network calls while external content
+		 * is in the model's view, in auto-accept and architect. On by default;
+		 * set to false to opt out.
+		 */
+		escalate?: boolean;
+	};
+	/**
+	 * Project-level verify policy: CI-watch trust level and poll cadence, and
+	 * `required` completion evidence (commands that must exit 0 after the last
+	 * edit, or "auto"). Read by `loadVerifyConfig()`.
+	 */
+	verify?: VerifyConfig;
+	/** Name of the default profile to use when none is explicitly specified. */
+	defaultProfile?: string;
+	/** Named configuration profiles that bundle provider, model, mode, and section overrides. */
+	profiles?: DiskProfilesConfig;
+}
+
+/**
+ * Map of profile name to profile configuration.
+ */
+export interface DiskProfilesConfig {
+	[profileName: string]: DiskProfileConfig;
+}
+
+/**
+ * Configuration overrides applied by a named profile.
+ * Can override provider, model, mode, and any nanocoder.* section.
+ */
+export interface DiskProfileConfig
+	extends Partial<Omit<DiskNanocoderConfig, 'profiles' | 'defaultProfile'>> {
+	/** Active provider to use for this profile. */
+	provider?: string;
+	/** Model name to use for this profile. */
+	model?: string;
+	/** Starting development mode. Takes precedence over the profile's defaultMode. */
+	mode?: DiskDefaultMode;
+	/** MCP servers to merge when this profile is active, keyed by server name. */
+	mcpServers?: DiskMCPServersConfig;
+}
+
+interface DiskMCPServersConfig {
+	[serverName: string]: DiskMCPServerConfig;
+}
+
+interface DiskMCPServerConfig
+	extends Omit<
+		MCPServerConfig,
+		'name' | 'transport' | 'source' | 'rawEnv' | 'rawHeaders'
+	> {
+	/** Defaults to stdio when omitted. */
+	transport?: MCPServerConfig['transport'];
 }
 
 /**
@@ -391,12 +554,18 @@ export interface DiskConfig {
 }
 
 export interface AppConfig {
+	additionalDirectories?: WorkingDirectory[];
 	// Providers array structure - all OpenAI compatible
 	providers?: ProviderConfig[];
 
 	modeProviders?: Partial<Record<DevelopmentMode, ModeProviderConfig>>;
 
 	mcpServers?: MCPServerConfig[];
+
+	// Language server behavior (auto-discovery is enabled by default).
+	lsp?: {
+		autoDiscover?: boolean;
+	};
 
 	// LSP server configurations (optional - auto-discovery enabled by default)
 	lspServers?: {
@@ -418,6 +587,10 @@ export interface AppConfig {
 
 	// Custom system prompt — replaces or extends the built-in prompt
 	systemPrompt?: SystemPromptConfig;
+
+	// Project instruction filenames tried after AGENTS.md, in priority order.
+	// User-level config only; profiles cannot redirect prompt instructions.
+	instructionFiles?: string[];
 
 	// Lifecycle hooks — shell commands run at fixed points in the agent loop.
 	// Project-local config, so it carries the same code-execution weight as
@@ -444,6 +617,12 @@ export interface AppConfig {
 	// Desktop notification configuration
 	notifications?: NotificationsConfig;
 
+	// Background CI-watch configuration (daemon-side)
+	ciWatch?: CiWatchConfig;
+
+	// Project-level verify/CI-watch policy: trust level, poll cadence overrides
+	verify?: VerifyConfig;
+
 	// Model mode defaults (global)
 	tune?: Partial<TuneConfig>;
 
@@ -467,10 +646,13 @@ export interface AppConfig {
 		titleProvider?: string;
 	};
 
-	// Headless / non-interactive conversation limits (--plain and ACP loops)
+	// Headless / non-interactive conversation limits (--plain, ACP and
+	// subagent loops)
 	headless?: {
 		// Maximum LLM turns before the loop forces a final, tool-free answer.
 		maxTurns?: number;
+		// Turn ceiling for a delegated subagent run. Unset means `maxTurns`.
+		subagentMaxTurns?: number;
 	};
 
 	// Confine execute_bash / !cmd with an OS jail (macOS sandbox-exec, Linux bwrap).
@@ -479,8 +661,24 @@ export interface AppConfig {
 	// Commit each successful agent file edit, one commit per edited file.
 	autoCommit?: boolean;
 
+	// Git snapshot (branch, status, recent commits) in the system prompt.
+	gitContext?: boolean;
+
+	// Keep the system prompt and tool schemas byte-identical for the session,
+	// masking a mode's tools instead of removing them (#1574).
+	promptLanes?: boolean;
+
 	// Agent-loop retry limits (interactive conversation loop)
 	retries?: RetryLimitsConfig;
+
+	// Negative-space mutation firewall
+	firewall?: Partial<FirewallConfig>;
+
+	// Untrusted external content: the frame is always on, escalation is on by
+	// default and an explicit `false` opts out.
+	untrustedContent?: {
+		escalate?: boolean;
+	};
 }
 
 // MCP Server configuration with source tracking
@@ -493,6 +691,16 @@ export interface MCPServerConfig {
 	url?: string;
 	headers?: Record<string, string>;
 	timeout?: number;
+	/**
+	 * How long a tool call may wait for the server, in milliseconds. Defaults
+	 * to the MCP SDK's 60 seconds; 0 means no limit.
+	 */
+	toolTimeout?: number;
+	/**
+	 * Restart the tool-call timer whenever the server reports progress, so a
+	 * long call that keeps reporting is not cut off. Defaults to true.
+	 */
+	resetTimeoutOnProgress?: boolean;
 	/** Period between MCP ping health checks, in milliseconds. */
 	healthCheckInterval?: number;
 	alwaysAllow?: string[];
@@ -500,7 +708,7 @@ export interface MCPServerConfig {
 	tags?: string[];
 	enabled?: boolean;
 	// Optional source information for display purposes
-	source?: 'project' | 'global' | 'env';
+	source?: 'project' | 'global' | 'env' | 'profile';
 	// Pre-substitution credentials for validateMCPConfigSecurity. Env-var
 	// references are expanded before runtime use, so the scanner must read
 	// these raw copies or every $API_KEY looks hardcoded.
@@ -643,6 +851,8 @@ export interface TuneConfig {
 	// when undefined to preserve historical behaviour.
 	includeAgentsMd?: boolean;
 	modelParameters?: ModelParameters;
+	// On-demand MCP tool discovery to preserve context windows ('auto' | 'always' | 'disabled')
+	mcpDiscovery?: 'auto' | 'always' | 'disabled';
 }
 
 /**
@@ -665,6 +875,17 @@ export const TUNE_DEFAULTS: TuneConfig = {
 	aggressiveCompact: false,
 };
 
+/**
+ * Fallback project instruction filenames tried after AGENTS.md. Kept here so
+ * both the prompt resolver and `config show` report the same built-in list.
+ */
+export const DEFAULT_INSTRUCTION_FILES: readonly string[] = [
+	'CLAUDE.md',
+	'GEMINI.md',
+	'.github/copilot-instructions.md',
+	'.cursorrules',
+];
+
 export interface VoiceConfig {
 	enabled: boolean;
 	activationMode: 'push-to-talk' | 'hands-free';
@@ -673,13 +894,34 @@ export interface VoiceConfig {
 	ttsBackend: 'local' | 'cloud';
 }
 
+export interface TrustedDirectoryRecord {
+	path: string;
+	fingerprint: string;
+	/** `TRUST_FINGERPRINT_VERSION` when saved. Records without one are version 1. */
+	fingerprintVersion?: number;
+}
+
+export interface UiPreferences {
+	/**
+	 * Maximum frames per second for Ink TUI rendering.
+	 * Accepted integer values from 1 through 60. Defaults to 30.
+	 */
+	maxFps?: number;
+}
+
 export interface UserPreferences {
+	clipboardMode?: 'auto' | 'system' | 'osc52';
 	lastProvider?: string;
 	lastModel?: string;
 	providerModels?: {
 		[key in string]?: string;
 	};
 	lastUpdateCheck?: number;
+	/**
+	 * Latest published version seen by the last successful update check, so
+	 * the update banner keeps showing during the 24h throttle window.
+	 */
+	lastUpdateCheckLatestVersion?: string;
 	selectedTheme?: ThemePreset;
 	/**
 	 * Theme whose palette colours syntax highlighting in code blocks, diffs, and
@@ -687,13 +929,19 @@ export interface UserPreferences {
 	 * palette of its own. An unknown name falls back to `selectedTheme`.
 	 */
 	syntaxTheme?: ThemePreset;
-	trustedDirectories?: string[];
+	/**
+	 * Directories the user has trusted. A string is an older entry that
+	 * recorded only the path. A record also stores the fingerprint of what
+	 * that folder will run (see `describeProjectTrust`).
+	 */
+	trustedDirectories?: Array<string | TrustedDirectoryRecord>;
 	titleShape?: TitleShape;
 	nanocoderShape?: NanocoderShape;
 	tune?: TuneConfig;
 	notifications?: NotificationsConfig;
+	ciWatch?: CiWatchConfig;
 	/**
-	 * Namespaced settings (sessions, paste) read from nanocoder-preferences.json
+	 * Namespaced settings (sessions, paste, ui) read from nanocoder-preferences.json
 	 * by the loaders. Kept under `nanocoder` to match the on-disk shape the
 	 * `loadSessionConfig` / `loadPasteConfig` loaders read.
 	 */
@@ -710,6 +958,7 @@ export interface UserPreferences {
 			titleProvider?: string;
 		};
 		paste?: PasteConfig;
+		ui?: UiPreferences;
 	};
 	reasoningExpanded?: boolean;
 	compactToolDisplay?: boolean;
@@ -738,6 +987,14 @@ export interface UserPreferences {
 	 */
 	alternateScreen?: boolean;
 	/**
+	 * Absolute project-root paths for which the one-time `--trust
+	 * full-commit` security warning has already been shown and confirmed.
+	 * Mirrors `trustedDirectories`'s shape/semantics: a list of
+	 * already-confirmed targets, not a single global flag, since a user may
+	 * run the daemon against several projects with different trust postures.
+	 */
+	fullCommitConfirmedProjects?: string[];
+	/**
 	 * Mouse reporting in alternate screen mode. true (default): the mouse wheel
 	 * scrolls the chat viewport, and text selection needs Shift+drag (Option+drag
 	 * in iTerm2). false: the terminal does not capture the mouse, so native text
@@ -745,6 +1002,18 @@ export interface UserPreferences {
 	 * Also switchable per-run with --mouse / --no-mouse flags.
 	 */
 	mouseReporting?: boolean;
+	/**
+	 * How the kitty keyboard protocol is negotiated at startup, which is what
+	 * makes Shift+Enter distinguishable from Enter in terminals that implement
+	 * it (kitty, WezTerm, Ghostty, foot, recent VS Code). 'auto' (default):
+	 * query the terminal and enable the protocol only on an affirmative reply.
+	 * 'enabled': switch the protocol on without asking — for a terminal that
+	 * supports it but whose reply is lost across a transport (ssh, a
+	 * container pty) that eats or echoes the query. 'disabled': never touch
+	 * the protocol, for terminals or transports that print the query bytes
+	 * instead of swallowing them.
+	 */
+	kittyKeyboardMode?: 'auto' | 'enabled' | 'disabled';
 	/**
 	 * "Boring" output mode. false (default): playful touches stay, e.g. the
 	 * "Worked for a plucky 12s." completion note. true: progress text is

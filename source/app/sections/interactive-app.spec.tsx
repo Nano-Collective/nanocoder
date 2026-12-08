@@ -1,12 +1,16 @@
 import test from 'ava';
-import {Text} from 'ink';
+import {Text, useInput} from 'ink';
 import React from 'react';
 import {DELAY_COMMAND_COMPLETE_MS} from '@/constants';
 import {useUserMessageQueue} from '@/hooks/useUserMessageQueue';
 import stripAnsi from 'strip-ansi';
+import {KEYBOARD_SHORTCUTS} from '@/components/composer/keymap';
+import {SHORTCUTS_OVERHEAD_ROWS} from '@/components/composer/useShortcutsOverlay';
+import type {Task} from '@/tools/tasks/types';
 import type {Message} from '@/types';
 import {renderWithTheme} from '../../test-utils/render-with-theme.js';
-import {InteractiveApp} from './interactive-app.js';
+import {isExitKeyPress} from '../utils/exit-keys.js';
+import {InteractiveApp, type InteractiveAppHandle} from './interactive-app.js';
 
 console.log(`\ninteractive-app.spec.tsx – ${React.version}`);
 
@@ -55,6 +59,7 @@ interface Overrides {
 	currentSessionId?: string | null;
 	toolManager?: unknown;
 	queuedMessages?: Array<{id: string; message: string; displayValue: string}>;
+	liveTaskList?: Task[] | null;
 	handleUserSubmit?: (message: string) => Promise<void>;
 	drainNextMessage?: (
 		dispatch: (message: {id: string; message: string; displayValue: string}) =>
@@ -66,7 +71,7 @@ function makeProps(o: Overrides = {}) {
 	const noop = () => {};
 	const noopAsync = async () => {};
 
-	const appState = {
+	const baseAppState = {
 		client: o.client ?? null,
 		toolManager: o.toolManager ?? null,
 		messages: o.messages ?? [],
@@ -105,7 +110,7 @@ function makeProps(o: Overrides = {}) {
 		sessionName: '',
 		compactToolCounts: null,
 		compactToolDisplay: false,
-		liveTaskList: null,
+		liveTaskList: o.liveTaskList ?? null,
 		showTaskList: true,
 		taskListHasUnread: false,
 		toggleTaskList: noop,
@@ -121,6 +126,21 @@ function makeProps(o: Overrides = {}) {
 		setChatComponents: o.setChatComponents ?? noop,
 		setIsCancelling: o.setIsCancelling ?? noop,
 		setAbortController: o.setAbortController ?? noop,
+	};
+	// As in useAppState, the input surfaces are also exposed as one value,
+	// which resolveInputOwnership reads.
+	const appState = {
+		...baseAppState,
+		inputSurfaces: {
+			activeMode: baseAppState.activeMode,
+			isSettingsMode: baseAppState.isSettingsMode,
+			settingsActiveTab: undefined,
+			planReviewState: baseAppState.planReviewState,
+			architectReviewState: baseAppState.architectReviewState,
+			isToolConfirmationMode: baseAppState.isToolConfirmationMode,
+			isQuestionMode: baseAppState.isQuestionMode,
+			liveComponentCapturesInput: baseAppState.liveComponentCapturesInput,
+		},
 	};
 
 	return {
@@ -786,6 +806,10 @@ test('Escape recalls an in-flight user message before assistant streaming starts
 // altScreenActive: false branch.
 
 test('Escape recall in fullscreen mode pops the bubble from React (altScreenActive branch)', async t => {
+	// This test mounts the full fullscreen composer and is also run during the
+	// coverage suite, where React/Ink startup can be substantially slower than
+	// the lightweight inline-mode render above.
+	t.timeout(15000);
 	let latestChatComponents: React.ReactNode[] = [];
 
 	const RecallHarness = () => {
@@ -836,7 +860,7 @@ test('Escape recall in fullscreen mode pops the bubble from React (altScreenActi
 	await new Promise(r => setTimeout(r, 50));
 
 	stdin.write('fix the typo');
-	await waitForCondition(() => /fix the typo/.test(lastFrame() ?? ''), 3000);
+	await waitForCondition(() => /fix the typo/.test(lastFrame() ?? ''), 10000);
 	stdin.write('\r');
 	await waitForCondition(() => latestChatComponents.length === 1, 3000);
 
@@ -1000,6 +1024,189 @@ test('Escape does NOT hijack tool confirmation (decline owns it)', async t => {
 
 	await pressEscape(stdin);
 	t.is(cancelled, 0);
+});
+
+// ============================================================================
+// Ctrl+C: cancel, then clear the prompt, then a second press exits
+// ============================================================================
+
+// Real keypresses through the same routing App.tsx uses (isExitKeyPress), so
+// every useInput listener sees each key as it does in the app.
+const renderForCtrlKeys = async (
+	t: {teardown: (fn: () => void) => void},
+	overrides: Overrides,
+) => {
+	const ref = React.createRef<InteractiveAppHandle>();
+	let exits = 0;
+	const AppKeys = () => {
+		useInput((input, key) => {
+			if (
+				isExitKeyPress(input, key, {
+					exiting: false,
+					subagentAttached: false,
+					chat: ref.current,
+				})
+			) {
+				exits++;
+			}
+		});
+		return <InteractiveApp ref={ref} {...makeProps(overrides)} />;
+	};
+	const rendered = renderWithTheme(<AppKeys />);
+	t.teardown(rendered.unmount);
+	await waitForCondition(() => ref.current !== null);
+	const press = async (sequence: string) => {
+		rendered.stdin.write(sequence);
+		await tickInteractive();
+	};
+	const frameHas = (pattern: RegExp) => pattern.test(rendered.lastFrame() ?? '');
+	return {...rendered, press, frameHas, exits: () => exits};
+};
+
+const CTRL_C = '\u0003';
+const CTRL_D = '\u0004';
+const EXIT_HINT = /Press Ctrl\+C again to exit/;
+
+test('Ctrl+C cancels in-flight generation like Escape and does not exit', async t => {
+	let cancelled = 0;
+	const {press, frameHas, exits} = await renderForCtrlKeys(t, {
+		startChat: true,
+		isGenerating: true,
+		handleCancel: () => {
+			cancelled++;
+		},
+	});
+
+	await press(CTRL_C);
+	t.is(cancelled, 1);
+	t.is(exits(), 0);
+	t.false(frameHas(EXIT_HINT));
+});
+
+test('Ctrl+C cancels the turn behind a tool confirmation, where Escape only declines', async t => {
+	let cancelled = 0;
+	const {press, exits} = await renderForCtrlKeys(t, {
+		startChat: true,
+		isToolConfirmationMode: true,
+		abortController: new AbortController(),
+		pendingToolCalls: [{id: 't1', function: {name: 'write_file', arguments: {}}}],
+		handleCancel: () => {
+			cancelled++;
+		},
+	});
+
+	await press(CTRL_C);
+	t.is(cancelled, 1);
+	t.is(exits(), 0);
+});
+
+test('Ctrl+C while a cancel is already in flight asks for a second press instead of cancelling again', async t => {
+	// A turn that ignores the abort (e.g. a hung tool) must not trap the user.
+	let cancelled = 0;
+	const {press, frameHas, exits} = await renderForCtrlKeys(t, {
+		startChat: true,
+		client: {},
+		isCancelling: true,
+		abortController: new AbortController(),
+		handleCancel: () => {
+			cancelled++;
+		},
+	});
+
+	await press(CTRL_C);
+	await waitForCondition(() => frameHas(EXIT_HINT));
+	await press(CTRL_C);
+	t.is(cancelled, 0);
+	t.is(exits(), 1);
+});
+
+test('Ctrl+C clears a typed prompt, Ctrl+Z brings it back, and nothing exits', async t => {
+	const {press, frameHas, exits} = await renderForCtrlKeys(t, {
+		startChat: true,
+		client: {},
+	});
+	await press('half-written prompt');
+	await waitForCondition(() => frameHas(/half-written prompt/));
+
+	await press(CTRL_C);
+	await waitForCondition(() => !frameHas(/half-written prompt/));
+	t.false(frameHas(EXIT_HINT));
+
+	await press('\u001A'); // Ctrl+Z
+	await waitForCondition(() => frameHas(/half-written prompt/));
+	t.is(exits(), 0);
+});
+
+test('Ctrl+C on an empty idle prompt shows the hint, and only a second press exits', async t => {
+	const {press, frameHas, exits} = await renderForCtrlKeys(t, {
+		startChat: true,
+		client: {},
+	});
+
+	await press(CTRL_C);
+	await waitForCondition(() => frameHas(EXIT_HINT));
+	t.is(exits(), 0);
+	await press(CTRL_C);
+	t.is(exits(), 1);
+});
+
+test('another key between Ctrl+C presses resets the exit window', async t => {
+	const {press, frameHas, exits} = await renderForCtrlKeys(t, {
+		startChat: true,
+		client: {},
+	});
+
+	await press(CTRL_C);
+	await waitForCondition(() => frameHas(EXIT_HINT));
+	await press('\u000F'); // Ctrl+O: not text, so the prompt stays empty
+	await waitForCondition(() => !frameHas(EXIT_HINT));
+
+	await press(CTRL_C);
+	await waitForCondition(() => frameHas(EXIT_HINT));
+	t.is(exits(), 0);
+});
+
+test('the exit hint expires, so a late second Ctrl+C is a first press again', async t => {
+	const {press, frameHas, exits} = await renderForCtrlKeys(t, {
+		startChat: true,
+		client: {},
+	});
+
+	await press(CTRL_C);
+	await waitForCondition(() => frameHas(EXIT_HINT));
+	await waitForCondition(() => !frameHas(EXIT_HINT), 3000);
+	await press(CTRL_C);
+	await waitForCondition(() => frameHas(EXIT_HINT));
+	t.is(exits(), 0);
+});
+
+test('Ctrl+D exits from an empty prompt but not from one with text', async t => {
+	const {press, frameHas, exits} = await renderForCtrlKeys(t, {
+		startChat: true,
+		client: {},
+	});
+
+	await press('not done yet');
+	await waitForCondition(() => frameHas(/not done yet/));
+	await press(CTRL_D);
+	t.is(exits(), 0);
+	t.true(frameHas(/not done yet/));
+
+	await press(CTRL_C); // clears the text
+	await waitForCondition(() => !frameHas(/not done yet/));
+	await press(CTRL_D);
+	t.is(exits(), 1);
+});
+
+test('Ctrl+D does not exit while no prompt is on screen', async t => {
+	// startChat false hides the composer (see 'does not render ChatInput...').
+	const {press, exits} = await renderForCtrlKeys(t, {
+		startChat: false,
+		client: {},
+	});
+
+	await press(CTRL_D);
+	t.is(exits(), 0);
 });
 
 // ============================================================================
@@ -1191,6 +1398,106 @@ test('ChatInput is NOT rendered while plan review bar is showing', t => {
 	// The ChatInput prompt line should be absent — both inputs must not be
 	// active at the same time (double-input blocker).
 	t.notRegex(output, /What now\?/);
+});
+
+// ============================================================================
+// Shortcuts overlay
+// ============================================================================
+
+// The overlay sizes itself from process.stdout.rows; restore it afterwards so
+// a later test never renders for this test's terminal size.
+const withTerminalRows = async (rows: number, run: () => Promise<void>) => {
+	const originalRows = process.stdout.rows;
+	process.stdout.rows = rows;
+	try {
+		await run();
+	} finally {
+		process.stdout.rows = originalRows;
+	}
+};
+
+const frameText = (lastFrame: () => string | undefined) =>
+	stripAnsi(lastFrame() ?? '');
+
+const makeTask = (n: number): Task => ({
+	id: `task-${n}`,
+	title: `Live task ${n}`,
+	status: 'pending',
+	createdAt: '2026-01-01T00:00:00.000Z',
+	updatedAt: '2026-01-01T00:00:00.000Z',
+});
+
+test.serial('shortcuts overlay keeps its close hint on screen above a live task list', async t => {
+	await withTerminalRows(18, async () => {
+		const {stdin, lastFrame, unmount} = renderWithTheme(
+			<InteractiveApp
+				{...makeProps({
+					startChat: true,
+					client: {},
+					altScreenActive: true,
+					liveTaskList: [1, 2, 3].map(makeTask),
+				})}
+			/>,
+		);
+		await waitForCondition(() => /Live task 3/.test(frameText(lastFrame)));
+
+		stdin.write('?');
+		await waitForCondition(() =>
+			/Keyboard Shortcuts/.test(frameText(lastFrame)),
+		);
+		const frame = frameText(lastFrame);
+		t.regex(frame, /\? or Esc to close/);
+		t.regex(frame, /╰─+╯/);
+		t.regex(frame, /▶ normal/);
+		t.notRegex(frame, /Live task/);
+
+		stdin.write('?');
+		await waitForCondition(() => /Live task 3/.test(frameText(lastFrame)));
+		unmount();
+	});
+});
+
+test.serial('PgUp/PgDn scroll the shortcuts overlay but not the transcript behind it', async t => {
+	await withTerminalRows(18, async () => {
+		const transcript = Array.from({length: 40}, (_, i) => (
+			<Text key={`line-${i}`}>{`transcript line ${i}`}</Text>
+		));
+		const {stdin, lastFrame, unmount} = renderWithTheme(
+			<InteractiveApp
+				{...makeProps({
+					startChat: true,
+					client: {},
+					altScreenActive: true,
+					chatComponents: transcript,
+				})}
+			/>,
+		);
+		await waitForCondition(() =>
+			/transcript line 39/.test(frameText(lastFrame)),
+		);
+
+		// Derived from the legend so adding a shortcut does not break this.
+		const total = KEYBOARD_SHORTCUTS.length;
+		const page = 18 - SHORTCUTS_OVERHEAD_ROWS;
+		const firstPage = `1-${page} of ${total}`;
+		const secondPage = `${page + 1}-${page * 2} of ${total}`;
+
+		stdin.write('?');
+		await waitForCondition(() => frameText(lastFrame).includes(firstPage));
+		stdin.write('\x1B[6~');
+		await waitForCondition(() => frameText(lastFrame).includes(secondPage));
+		stdin.write('\x1B[5~');
+		await waitForCondition(() => frameText(lastFrame).includes(firstPage));
+
+		stdin.write('?');
+		await waitForCondition(
+			() => !/Keyboard Shortcuts/.test(frameText(lastFrame)),
+		);
+		const frame = frameText(lastFrame);
+		t.notRegex(frame, /new output returns to bottom/);
+		t.regex(frame, /transcript line 39/);
+		unmount();
+	});
 });
 
 // FileExplorer/IdeSelector start watchers that keep the event loop alive

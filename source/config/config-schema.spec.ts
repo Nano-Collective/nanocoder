@@ -80,6 +80,18 @@ test('unknown key inside nanocoder namespace is rejected', t => {
 	assertInvalid(t, 'bogus namespace key', {nanocoder: {bogus: 1}});
 });
 
+test('instructionFiles accepts filenames and rejects other shapes', t => {
+	assertValid(t, 'instructionFiles list', {
+		nanocoder: {instructionFiles: ['CLAUDE.md', '.cursorrules']},
+	});
+	assertInvalid(t, 'instructionFiles must be an array', {
+		nanocoder: {instructionFiles: 'CLAUDE.md'},
+	});
+	assertInvalid(t, 'instructionFiles entries must be strings', {
+		nanocoder: {instructionFiles: [42]},
+	});
+});
+
 test('unknown key deep inside a sub-object is rejected (headless)', t => {
 	assertInvalid(t, 'headless bogus', {
 		nanocoder: {headless: {bogus: 1}},
@@ -116,7 +128,7 @@ test('all documented nanocoder fields are accepted together', t => {
 // ---------------------------------------------------------------------------
 
 test('defaultMode accepts every valid mode', t => {
-	for (const mode of ['normal', 'auto-accept', 'yolo', 'plan']) {
+	for (const mode of ['normal', 'auto-accept', 'yolo', 'plan', 'architect']) {
 		assertValid(t, `defaultMode ${mode}`, {nanocoder: {defaultMode: mode}});
 	}
 });
@@ -187,6 +199,40 @@ test('provider accepts headers/timeout/orgId used by the loader', t => {
 	});
 });
 
+test('provider accepts per-model pricing overrides and validates their shape', t => {
+	assertValid(t, 'provider pricing', {
+		nanocoder: {
+			providers: [{
+				name: 'gateway',
+				models: ['team-model'],
+				pricing: {
+					'team-model': {
+						input: 1.2,
+						output: 4,
+						cacheRead: 0.12,
+						cacheWrite: 1.5,
+						currency: 'USD',
+					},
+				},
+			}],
+		},
+	});
+	assertInvalid(t, 'provider pricing missing output', {
+		nanocoder: {
+			providers: [{name: 'gateway', models: ['team-model'], pricing: {
+				'team-model': {input: 1},
+			}}],
+		},
+	});
+	assertInvalid(t, 'provider pricing unsupported currency', {
+		nanocoder: {
+			providers: [{name: 'gateway', models: ['team-model'], pricing: {
+				'team-model': {input: 1, output: 2, currency: 'EUR'},
+			}}],
+		},
+	});
+});
+
 test('provider contextWindows must map to numbers', t => {
 	assertInvalid(t, 'contextWindows bad value', {
 		nanocoder: {
@@ -199,14 +245,14 @@ test('provider contextWindows must map to numbers', t => {
 // OpenRouter / RecordStringUnknown
 // ---------------------------------------------------------------------------
 
-test('RecordStringUnknown (extraBody) accepts arbitrary keys', t => {
-	// OpenRouterParameters.extraBody is Record<string, unknown>: any key/value.
+test('provider and OpenRouter extraBody accept arbitrary keys', t => {
 	assertValid(t, 'extraBody with content', {
 		nanocoder: {
 			providers: [
 				{
 					name: 'openrouter',
 					models: ['a'],
+					extraBody: {top_k: 20, nested: {ok: true}},
 					openrouter: {extraBody: {custom_field: 'value', nested: {ok: true}}},
 				},
 			],
@@ -258,14 +304,98 @@ test('lspServers requires name, command, languages', t => {
 	});
 });
 
+test('lsp auto-discovery setting is optional and boolean', t => {
+	assertValid(t, 'lsp auto-discovery enabled', {
+		nanocoder: {lsp: {autoDiscover: true}},
+	});
+	assertValid(t, 'lsp auto-discovery disabled', {
+		nanocoder: {lsp: {autoDiscover: false}},
+	});
+	assertInvalid(t, 'lsp auto-discovery must be boolean', {
+		nanocoder: {lsp: {autoDiscover: 'off'}},
+	});
+	assertInvalid(t, 'lsp rejects unknown keys', {
+		nanocoder: {lsp: {unknown: true}},
+	});
+});
+
 // ---------------------------------------------------------------------------
-// mcpServers belong in .mcp.json, not agents.config.json
+// mcpServers: profile-only within agents.config.json
 // ---------------------------------------------------------------------------
 
-test('mcpServers is rejected in agents.config.json (the loader never reads it)', t => {
-	assertInvalid(t, 'mcpServers in agents.config.json', {
-		nanocoder: {mcpServers: [{name: 'm', transport: 'stdio'}]},
+const withProfileServers = (mcpServers: unknown) => ({
+	nanocoder: {profiles: {review: {mcpServers}}},
+});
+
+test('mcpServers is rejected outside a profile in agents.config.json', t => {
+	assertInvalid(t, 'mcpServers at nanocoder level', {
+		nanocoder: {mcpServers: {local: {command: 'node'}}},
 	});
+});
+
+test('profile mcpServers accepts .mcp.json-style server definitions keyed by name', t => {
+	assertValid(t, 'named profile with MCP servers', {
+		nanocoder: {
+			defaultProfile: 'review',
+			profiles: {
+				review: {
+					mode: 'architect',
+					retries: {maxEmptyTurns: 3},
+					mcpServers: {
+						local: {command: 'node', args: ['server.js']},
+						worker: {transport: 'stdio', command: 'node'},
+						docs: {
+							transport: 'http',
+							url: 'https://example.com/mcp',
+							headers: {Authorization: '$DOCS_TOKEN'},
+						},
+						stream: {transport: 'websocket', url: 'wss://example.com/mcp'},
+					},
+				},
+			},
+		},
+	});
+});
+
+for (const [label, server] of Object.entries({
+	'default stdio without command': {},
+	'default stdio with only a URL': {url: 'https://example.com/mcp'},
+	'explicit stdio without command': {transport: 'stdio'},
+	'http with a command but no URL': {transport: 'http', command: 'node'},
+	'websocket without URL': {transport: 'websocket'},
+	'default stdio with empty command': {command: ''},
+	'explicit stdio with empty command': {transport: 'stdio', command: ''},
+	'http with empty URL': {transport: 'http', url: ''},
+	'websocket with empty URL': {transport: 'websocket', url: ''},
+})) {
+	test(`profile mcpServers rejects ${label}`, t => {
+		assertInvalid(t, label, withProfileServers({example: server}));
+	});
+}
+
+test('profile mcpServers rejects arrays and runtime-only server fields', t => {
+	assertInvalid(
+		t,
+		'array',
+		withProfileServers([{name: 'local', command: 'node'}]),
+	);
+	assertInvalid(
+		t,
+		'invalid transport',
+		withProfileServers({local: {transport: 'sse', command: 'node'}}),
+	);
+	for (const [key, value] of Object.entries({
+		name: 'local',
+		source: 'profile',
+		rawEnv: {},
+		rawHeaders: {},
+	})) {
+		assertInvalid(
+			t,
+			`runtime-only field ${key}`,
+			withProfileServers({local: {command: 'node', [key]: value}}),
+		);
+	}
 });
 
 // ---------------------------------------------------------------------------
@@ -358,6 +488,8 @@ test('hooks event list matches HOOK_EVENTS', t => {
 		'pre-tool-use',
 		'session-end',
 		'session-start',
+		'subagent-end',
+		'turn-end',
 		'user-prompt-submit',
 	]);
 });
@@ -481,6 +613,7 @@ test('DiskNanocoderConfig exposes every on-disk key', t => {
 		'autoCompact',
 		'tune',
 		'headless',
+		'lsp',
 		'lspServers',
 		'alwaysAllow',
 		'disabledTools',
@@ -491,6 +624,8 @@ test('DiskNanocoderConfig exposes every on-disk key', t => {
 		'hooks',
 		'sandbox',
 		'autoCommit',
+		'firewall',
+		'verify',
 	];
 	for (const key of expected) {
 		t.true(
@@ -498,14 +633,94 @@ test('DiskNanocoderConfig exposes every on-disk key', t => {
 			`DiskNanocoderConfig should expose "${key}" (added to the on-disk type but missing from the schema?)`,
 		);
 	}
-	// Preferences-only keys must NOT be advertised on the agents.config.json schema.
-	for (const absent of ['notifications', 'sessions', 'paste', 'mcpServers']) {
+	// Preferences-only keys are outside the agents.config.json schema.
+	for (const absent of ['notifications', 'sessions', 'paste']) {
 		t.false(
 			props.includes(absent),
 			`"${absent}" lives in nanocoder-preferences.json and should not appear in the agents.config.json schema`,
 		);
 	}
 	t.is(schema.definitions.DiskNanocoderConfig.additionalProperties, false);
+});
+
+// The loader is the real contract: a key it reads from agents.config.json but
+// the DiskNanocoderConfig type lacks gets `additionalProperties: false` in the
+// generated schema, so editors flag a documented, working key as an error.
+// Enumerate what the loader actually reads, straight from its source, so a new
+// loader key fails here until the type (and the regenerated schema) catches up.
+function loaderReadKeys(): Map<string, Set<string>> {
+	const loaderSource = readFileSync(
+		join(process.cwd(), 'source/config/index.ts'),
+		'utf-8',
+	);
+	const blocks = loaderSource
+		.split(/loadHierarchicalConfig\(/)
+		.slice(1)
+		.filter(block => /^\s*cwd,\s*'agents\.config\.json'/.test(block));
+	const keys = new Map<string, Set<string>>();
+	for (const block of blocks) {
+		for (const match of block.matchAll(
+			/const (\w+) = config\.nanocoder\?\.(\w+);/g,
+		)) {
+			const [, variable, key] = match;
+			const subKeys = keys.get(key) ?? new Set<string>();
+			for (const sub of block.matchAll(
+				new RegExp(`\\b${variable}\\.(\\w+)`, 'g'),
+			)) {
+				subKeys.add(sub[1]);
+			}
+			keys.set(key, subKeys);
+		}
+	}
+	return keys;
+}
+
+function resolveRef(node: {$ref?: string}): Record<string, unknown> {
+	if (node.$ref) {
+		return schema.definitions[node.$ref.replace('#/definitions/', '')];
+	}
+	return node as Record<string, unknown>;
+}
+
+test('every agents.config.json key the loader reads is in the schema', t => {
+	const keys = loaderReadKeys();
+	// Sanity check the scraper itself, so a refactor of the loader cannot
+	// quietly turn this test into a no-op.
+	for (const known of ['autoCompact', 'retries', 'sandbox', 'verify']) {
+		t.true(keys.has(known), `loader scrape should find "${known}"`);
+	}
+	const props = schema.definitions.DiskNanocoderConfig.properties;
+	for (const [key, subKeys] of keys) {
+		t.truthy(
+			props[key],
+			`the loader reads nanocoder.${key} but DiskNanocoderConfig does not declare it (add it to source/types/config.ts and run pnpm generate:schema)`,
+		);
+		if (!props[key]) continue;
+		const sub = resolveRef(props[key]);
+		if (sub.type !== 'object' || !sub.properties) continue;
+		const subProps = sub.properties as Record<string, unknown>;
+		for (const subKey of subKeys) {
+			t.truthy(
+				subProps[subKey],
+				`the loader reads nanocoder.${key}.${subKey} but the schema does not declare it`,
+			);
+		}
+	}
+});
+
+test('verify policy validates, and rejects an unknown trust level', t => {
+	assertValid(t, 'verify policy', {
+		nanocoder: {
+			verify: {
+				trustLevel: 'auto-fix',
+				pollIntervalMs: 30000,
+				maxPollIntervalMs: 300000,
+			},
+		},
+	});
+	assertInvalid(t, 'verify trustLevel typo', {
+		nanocoder: {verify: {trustLevel: 'yolo'}},
+	});
 });
 
 test('definition names are clean (no TypeScript generics)', t => {
@@ -532,4 +747,10 @@ test('MCPServerConfig is not in the agents.config.json schema', t => {
 test('RecordStringString maps to additionalProperties of type string', t => {
 	const def = schema.definitions.RecordStringString;
 	t.deepEqual(def.additionalProperties, {type: 'string'});
+});
+
+test('additional directories accept paths and read-only modes and reject malformed entries', t => {
+ assertValid(t, 'additional directories', {nanocoder: {additionalDirectories: ['../lib', {path: '../docs', mode: 'read-only'}]}});
+ assertInvalid(t, 'unknown directory mode', {nanocoder: {additionalDirectories: [{path: '../docs', mode: 'write'}]}});
+ assertInvalid(t, 'missing directory path', {nanocoder: {additionalDirectories: [{mode: 'read-only'}]}});
 });

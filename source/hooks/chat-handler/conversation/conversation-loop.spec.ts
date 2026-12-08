@@ -1,4 +1,4 @@
-import {mkdirSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
@@ -9,11 +9,16 @@ import {
 	reloadAppConfig,
 } from '@/config/index.js';
 import {loadPlugins, resetPluginsForTests} from '@/plugins/host.js';
-import {resetSessionCwd, setProjectRoot} from '@/services/session-cwd.js';
+import {resetSessionCwd, setProjectRoot, setSessionCwd} from '@/services/session-cwd.js';
+import {setToolRegistryGetter} from '@/message-handler.js';
+import {fileOpTool} from '@/tools/file-ops/file-op.js';
+import '@/tools/file-ops/write-file';
+import {ToolRegistry} from '@/tools/tool-registry.js';
 import type {HooksConfig} from '@/types/config';
 import {resetShutdownManager} from '@/utils/shutdown/shutdown-manager.js';
 import {processAssistantResponse, resetFallbackNotice, resetLastTurnHadReasoning} from './conversation-loop.js';
 import type {
+	ApiCallRecord,
 	ApiUsageSnapshot,
 	LLMChatResponse,
 	Message,
@@ -26,13 +31,13 @@ import {
 	setAutoCompactEnabled,
 	setAutoCompactStrategy,
 	setAutoCompactThreshold,
-} from '@/utils/auto-compact.js';
+} from '@/conversation/compaction/auto-compact.js';
 import {
 	resetSessionContextLimit,
 	setSessionContextLimit,
 } from '@/models/models-dev-client.js';
-import {setGlobalQuestionHandler} from '@/utils/question-queue.js';
-import {setGlobalToolConfirmHandler} from '@/utils/tool-confirm-queue.js';
+import {setGlobalQuestionHandler} from '@/tools/runtime/question-queue.js';
+import {setGlobalToolConfirmHandler} from '@/tools/runtime/tool-confirm-queue.js';
 
 // The ShutdownManager singleton is created as a side effect of transitive
 // imports (via @/utils/logging). Its uncaughtException/unhandledRejection
@@ -58,6 +63,7 @@ const createMockClient = (response: {
 	reasoning?: string;
 	usage?: {inputTokens?: number; outputTokens?: number; totalTokens?: number};
 }) => ({
+	getProviderConfig: () => ({config: {}}),
 	chat: async (): Promise<LLMChatResponse> => ({
 		choices: [
 			{
@@ -116,6 +122,215 @@ const createMockToolManager = (config: {
 	isReadOnly: () => false,
 });
 
+for (const scenario of [
+	{label: 'denied', approved: false, mode: 'auto-accept', nonInteractive: false, expected: 'first file', prompts: 1},
+	{label: 'approved', approved: true, mode: 'auto-accept', nonInteractive: false, expected: 'second file', prompts: 1},
+	{label: 'non-interactive', approved: false, mode: 'auto-accept', nonInteractive: true, expected: 'first file', prompts: 0},
+	{label: 'yolo', approved: false, mode: 'yolo', nonInteractive: false, expected: 'second file', prompts: 0},
+	{label: 'headless', approved: false, mode: 'headless', nonInteractive: false, expected: 'second file', prompts: 0},
+	{label: 'architect', approved: false, mode: 'architect', nonInteractive: false, expected: 'second file', prompts: 0},
+	{label: 'alwaysAllow', approved: false, mode: 'auto-accept', nonInteractive: false, expected: 'second file', prompts: 0},
+] as const) {
+	test.serial(`batched file_op overwrite is ${scenario.label} at execution time`, async t => {
+		const cwd = mkdtempSync(join(tmpdir(), 'file-op-batch-'));
+		const configDir = process.env.NANOCODER_CONFIG_DIR;
+		process.env.NANOCODER_CONFIG_DIR = cwd;
+		writeFileSync(join(cwd, 'agents.config.json'), JSON.stringify({nanocoder: {
+			alwaysAllow: scenario.label === 'alwaysAllow' ? ['file_op'] : [],
+		}}));
+		setProjectRoot(cwd);
+		setSessionCwd(cwd);
+		reloadAppConfig();
+		writeFileSync(join(cwd, 'first.txt'), 'first file');
+		writeFileSync(join(cwd, 'second.txt'), 'second file');
+		const registry = ToolRegistry.fromToolExports([fileOpTool]);
+		setToolRegistryGetter(() => registry.getHandlers());
+		let prompts = 0;
+		setGlobalToolConfirmHandler(async () => {
+			prompts++;
+			return scenario.approved;
+		});
+		let calls = 0;
+		const client = {getProviderConfig: () => ({config: {}}), chat: async () => {
+			calls++;
+			return {choices: [{message: calls === 1 ? {
+				role: 'assistant', content: '', tool_calls: ['first.txt', 'second.txt'].map((path, index) => ({
+					id: `copy-${index}`, function: {name: 'file_op', arguments: JSON.stringify({operation: 'copy', path, destination: 'target.txt'})},
+				})),
+			} : {role: 'assistant', content: 'done'}}]};
+		}};
+		try {
+			await processAssistantResponse(createDefaultParams({
+				client,
+				toolManager: {
+					...createMockToolManager({tools: ['file_op']}),
+					getToolEntry: (name: string) => registry.getEntry(name),
+					getToolFormatter: () => undefined,
+				},
+				developmentMode: scenario.mode,
+				nonInteractiveMode: scenario.nonInteractive,
+			}) as never);
+			t.is(prompts, scenario.prompts);
+			t.is(readFileSync(join(cwd, 'target.txt'), 'utf8'), scenario.expected);
+		} finally {
+			if (configDir === undefined) delete process.env.NANOCODER_CONFIG_DIR;
+			else process.env.NANOCODER_CONFIG_DIR = configDir;
+			clearAppConfig();
+			setGlobalToolConfirmHandler(async () => true);
+			resetSessionCwd();
+			rmSync(cwd, {recursive: true, force: true});
+		}
+	});
+}
+
+// Shift+Tab can switch to plan mode at any point in a turn. The tool list the
+// model was offered is a snapshot, so a call it already made must be checked
+// against the mode as it is now, even when alwaysAllow would skip the prompt.
+const runMidTurnSwitch = async (
+	flipAt: 'response' | 'executed' | 'prompt',
+	mode: 'yolo' | 'auto-accept',
+	operations: Array<{operation: 'copy' | 'delete'; path: string; destination?: string}>,
+	// Under `nanocoder.promptLanes` the request offers the same tools in every
+	// mode, so the switch no longer narrows what the model was shown. The mode
+	// is then carried only by `getAvailableToolNames`, which is what every
+	// refusal path reads — if that split were wrong, these runs would execute
+	// the call instead of refusing it (#1574).
+	promptLanes = false,
+) => {
+	const cwd = mkdtempSync(join(tmpdir(), 'mode-switch-'));
+	const configDir = process.env.NANOCODER_CONFIG_DIR;
+	process.env.NANOCODER_CONFIG_DIR = cwd;
+	writeFileSync(join(cwd, 'agents.config.json'), JSON.stringify({nanocoder: {
+		alwaysAllow: mode === 'yolo' ? ['file_op'] : [],
+		promptLanes,
+	}}));
+	setProjectRoot(cwd);
+	setSessionCwd(cwd);
+	reloadAppConfig();
+	writeFileSync(join(cwd, 'first.txt'), 'first file');
+	writeFileSync(join(cwd, 'second.txt'), 'second file');
+	const registry = ToolRegistry.fromToolExports([fileOpTool]);
+	setToolRegistryGetter(() => registry.getHandlers());
+	let prompts = 0;
+	setGlobalToolConfirmHandler(async () => {
+		prompts++;
+		return true;
+	});
+	const modeRef = {current: mode as string};
+	let calls = 0;
+	const client = {getProviderConfig: () => ({config: {}}), chat: async () => {
+		calls++;
+		if (calls === 1 && flipAt === 'response') modeRef.current = 'plan';
+		return {choices: [{message: calls === 1 ? {
+			role: 'assistant', content: '', tool_calls: operations.map((args, index) => ({
+				id: `op-${index}`, function: {name: 'file_op', arguments: JSON.stringify(args)},
+			})),
+		} : {role: 'assistant', content: 'done'}}]};
+	}};
+	try {
+		await processAssistantResponse(createDefaultParams({
+			client,
+			toolManager: {
+				...createMockToolManager({tools: ['file_op']}),
+				getAvailableToolNames: (_tune: unknown, current: string) =>
+					current === 'plan' ? ['read_file'] : ['file_op'],
+				// Mode-independent, as the real one is.
+				getOfferedToolNames: () => ['file_op', 'read_file'],
+				getToolEntry: (name: string) => registry.getEntry(name),
+				getToolFormatter: () => undefined,
+			},
+			developmentMode: mode,
+			developmentModeRef: modeRef,
+			setIsGenerating: (generating: boolean) => {
+				if (flipAt === 'prompt' && !generating) modeRef.current = 'plan';
+			},
+			conversationStateManager: {current: {
+				updateAssistantMessage: () => {},
+				updateAfterToolExecution: () => {
+					if (flipAt === 'executed') modeRef.current = 'plan';
+				},
+			}},
+		}) as never);
+		return {cwd, prompts, exists: (name: string) => existsSync(join(cwd, name))};
+	} finally {
+		if (configDir === undefined) delete process.env.NANOCODER_CONFIG_DIR;
+		else process.env.NANOCODER_CONFIG_DIR = configDir;
+		clearAppConfig();
+		setGlobalToolConfirmHandler(async () => true);
+		resetSessionCwd();
+	}
+};
+
+test.serial('a switch to plan while the model answers refuses a call alwaysAllow would skip the prompt for', async t => {
+	const run = await runMidTurnSwitch('response', 'yolo', [
+		{operation: 'copy', path: 'first.txt', destination: 'target.txt'},
+	]);
+	t.false(run.exists('target.txt'));
+	rmSync(run.cwd, {recursive: true, force: true});
+});
+
+test.serial('a switch to plan between two tools of a batch stops the second one', async t => {
+	const run = await runMidTurnSwitch('executed', 'yolo', [
+		{operation: 'copy', path: 'first.txt', destination: 'one.txt'},
+		{operation: 'copy', path: 'second.txt', destination: 'two.txt'},
+	]);
+	t.true(run.exists('one.txt'), 'the call before the switch ran');
+	t.false(run.exists('two.txt'), 'the call after the switch did not');
+	rmSync(run.cwd, {recursive: true, force: true});
+});
+
+test.serial('a switch to plan before a confirmation prompt means the tool is not asked about', async t => {
+	const run = await runMidTurnSwitch('prompt', 'auto-accept', [
+		{operation: 'delete', path: 'first.txt'},
+	]);
+	t.is(run.prompts, 0);
+	t.true(run.exists('first.txt'));
+	rmSync(run.cwd, {recursive: true, force: true});
+});
+
+// The same three runs with promptLanes on. The request now offers file_op in
+// plan mode too, so nothing but the enforcement list stands between a yolo
+// alwaysAllow and a write in plan mode. These are the tests that fail if
+// `offeredNames` is ever allowed to stand in for `availableNames`.
+
+test.serial('promptLanes: a switch to plan still refuses a call alwaysAllow would skip the prompt for', async t => {
+	const run = await runMidTurnSwitch(
+		'response',
+		'yolo',
+		[{operation: 'copy', path: 'first.txt', destination: 'target.txt'}],
+		true,
+	);
+	t.false(run.exists('target.txt'));
+	rmSync(run.cwd, {recursive: true, force: true});
+});
+
+test.serial('promptLanes: a switch to plan between two tools of a batch still stops the second one', async t => {
+	const run = await runMidTurnSwitch(
+		'executed',
+		'yolo',
+		[
+			{operation: 'copy', path: 'first.txt', destination: 'one.txt'},
+			{operation: 'copy', path: 'second.txt', destination: 'two.txt'},
+		],
+		true,
+	);
+	t.true(run.exists('one.txt'), 'the call before the switch ran');
+	t.false(run.exists('two.txt'), 'the call after the switch did not');
+	rmSync(run.cwd, {recursive: true, force: true});
+});
+
+test.serial('promptLanes: a switch to plan still means the tool is not asked about', async t => {
+	const run = await runMidTurnSwitch(
+		'prompt',
+		'auto-accept',
+		[{operation: 'delete', path: 'first.txt'}],
+		true,
+	);
+	t.is(run.prompts, 0);
+	t.true(run.exists('first.txt'));
+	rmSync(run.cwd, {recursive: true, force: true});
+});
+
 // Mock parseToolCalls function - imported from tool-parsing
 const mockParseToolCalls = (result: {
 	success: boolean;
@@ -159,95 +374,325 @@ const createDefaultParams = (overrides = {}) => ({
 	...overrides,
 });
 
+// A client that answers each request with the next scripted reply and keeps
+// the history it was sent, so a test can assert what the model saw.
+const scriptedClient = (
+	replies: Array<{
+		content?: string;
+		toolCalls?: ToolCall[];
+		toolsDisabled?: boolean;
+		usage?: LLMChatResponse['usage'];
+	}>,
+) => {
+	const requests: Message[][] = [];
+	return {
+		requests,
+		client: {
+			getProviderConfig: () => ({config: {}}),
+			chat: async (messages: Message[]): Promise<LLMChatResponse> => {
+				requests.push(messages);
+				const reply = replies[requests.length - 1] ?? {content: 'done'};
+				return {
+					choices: [
+						{
+							message: {
+								role: 'assistant',
+								content: reply.content ?? '',
+								tool_calls: reply.toolCalls,
+							},
+						},
+					],
+					toolsDisabled: reply.toolsDisabled ?? false,
+					usage: reply.usage,
+				};
+			},
+		},
+	};
+};
+
+const toolCall = (name: string, id = `call_${name}`): ToolCall => ({
+	id,
+	function: {name, arguments: '{}'},
+});
+
+// The `message` prop of every chat-queue item, for asserting what the user saw.
+const queuedMessages = (queue: unknown[]) =>
+	queue.map(item => String((item as {props?: {message?: unknown}})?.props?.message ?? ''));
+
 // ============================================================================
-// Malformed Tool Recovery Tests (lines 127-169)
+// Malformed Tool Recovery Tests
 // ============================================================================
 
 test.serial('processAssistantResponse - handles malformed tool call recovery', async t => {
-	// This test simulates the parseToolCalls returning success: false
-	// The function should display an error and recurse with corrected messages
+	// '[tool_use: name]' is a shape the text parser rejects as malformed.
+	const {client, requests} = scriptedClient([
+		{content: '[tool_use: read_file]', toolsDisabled: true},
+		{content: 'Recovered answer'},
+	]);
+	const queue: unknown[] = [];
+	let completions = 0;
+	await processAssistantResponse(
+		createDefaultParams({
+			client,
+			toolManager: createMockToolManager({tools: ['read_file']}),
+			addToChatQueue: (item: unknown) => queue.push(item),
+			onConversationComplete: () => {
+				completions++;
+			},
+		}),
+	);
 
-	// Note: Since parseToolCalls is an internal import, we can't easily mock it
-	// This test documents the expected behavior but would require refactoring
-	// to make parseToolCalls injectable for proper testing
-
-	t.pass('Malformed tool recovery requires injectable parseToolCalls');
+	t.is(requests.length, 2, 'the malformed turn is retried once');
+	const [assistant, nudge] = requests[1].slice(-2);
+	t.deepEqual(assistant, {role: 'assistant', content: '[tool_use: read_file]'});
+	t.is(nudge.role, 'user');
+	t.regex(String(nudge.content), /malformed tool call/);
+	t.true(
+		queuedMessages(queue).some(
+			message => message.length > 0 && String(nudge.content).includes(message),
+		),
+		'the parse error the model is sent is also shown to the user',
+	);
+	t.is(completions, 1);
 });
 
 // ============================================================================
-// Unknown Tool Handling Tests (lines 236-261)
+// Unknown Tool Handling Tests
 // ============================================================================
 
 test.serial('processAssistantResponse - handles unknown tool errors', async t => {
-	// This requires mocking filterValidToolCalls to return error results
-	// The function should display errors and recurse with error context
+	let ran = false;
+	setToolRegistryGetter(() => ({
+		nope: async () => {
+			ran = true;
+			return 'should not run';
+		},
+	}));
+	const {client, requests} = scriptedClient([
+		{toolCalls: [toolCall('nope')]},
+		{content: 'Sorry, done.'},
+	]);
+	const queue: unknown[] = [];
+	try {
+		await processAssistantResponse(
+			createDefaultParams({
+				client,
+				toolManager: createMockToolManager({tools: ['read_file']}),
+				addToChatQueue: (item: unknown) => queue.push(item),
+			}),
+		);
+	} finally {
+		setToolRegistryGetter(() => ({}));
+	}
 
-	t.pass('Unknown tool handling requires injectable filterValidToolCalls');
+	t.false(ran, 'an unknown tool never runs');
+	t.is(requests.length, 2, 'the model is asked to retry with a valid tool');
+	const result = requests[1][requests[1].length - 1];
+	t.is(result.role, 'tool');
+	t.is(result.tool_call_id, 'call_nope');
+	t.regex(String(result.content), /nope/);
+	t.true(
+		queuedMessages(queue).some(message => message.includes('unavailable tool ("nope")')),
+		'the user sees a concise notice',
+	);
 });
 
 // ============================================================================
-// Plan Mode Blocking Tests (lines 265-310)
+// Plan Mode Blocking Tests
 // ============================================================================
 
 test.serial('processAssistantResponse - blocks file modification tools in plan mode', async t => {
-	// This test would require:
-	// 1. Mock client.chat() to return file modification tool calls
-	// 2. Set developmentMode to 'plan'
-	// 3. Verify error messages are displayed
-	// 4. Verify recursion with error results
+	let wrote = false;
+	setToolRegistryGetter(() => ({
+		write_file: async () => {
+			wrote = true;
+			return 'written';
+		},
+	}));
+	const {client, requests} = scriptedClient([
+		{toolCalls: [toolCall('write_file')]},
+		{content: 'Here is the plan instead.'},
+	]);
+	try {
+		await processAssistantResponse(
+			createDefaultParams({
+				client,
+				toolManager: {
+					...createMockToolManager({
+						tools: ['read_file', 'write_file'],
+						needsApproval: false,
+					}),
+					// Plan mode does not offer write_file, though it is registered.
+					getAvailableToolNames: () => ['read_file'],
+				},
+				developmentMode: 'plan' as const,
+			}),
+		);
+	} finally {
+		setToolRegistryGetter(() => ({}));
+	}
 
-	t.pass('Plan mode blocking requires injectable dependencies');
+	t.false(wrote, 'a mutating tool plan mode did not offer never runs');
+	const result = requests[1][requests[1].length - 1];
+	t.is(result.role, 'tool');
+	t.regex(String(result.content), /not available in the current mode/);
 });
 
 // ============================================================================
-// Tool Categorization Tests (lines 314-391)
+// Tool Categorization Tests
 // ============================================================================
 
 test.serial('processAssistantResponse - categorizes tools by needsApproval', async t => {
-	// This test requires:
-	// 1. Mock client.chat() to return multiple tool calls
-	// 2. Mock toolManager.getToolEntry() to return different needsApproval values
-	// 3. Verify tools are correctly separated into confirmation vs direct execution
+	const ran: string[] = [];
+	setToolRegistryGetter(() => ({
+		auto_tool: async () => {
+			ran.push('auto_tool');
+			return 'auto done';
+		},
+		guarded_tool: async () => {
+			ran.push('guarded_tool');
+			return 'guarded done';
+		},
+	}));
+	const prompted: string[] = [];
+	setGlobalToolConfirmHandler(async (request: {toolCall: ToolCall}) => {
+		prompted.push(request.toolCall.function.name);
+		return true;
+	});
+	const {client} = scriptedClient([
+		{toolCalls: [toolCall('auto_tool'), toolCall('guarded_tool')]},
+		{content: 'Both done.'},
+	]);
+	try {
+		await processAssistantResponse(
+			createDefaultParams({
+				client,
+				toolManager: {
+					...createMockToolManager({tools: ['auto_tool', 'guarded_tool']}),
+					getToolFormatter: () => undefined,
+					getToolEntry: (name: string) => ({
+						name,
+						approval: name === 'guarded_tool',
+					}),
+				},
+			}),
+		);
+	} finally {
+		setToolRegistryGetter(() => ({}));
+		setGlobalToolConfirmHandler(async () => true);
+	}
 
-	t.pass('Tool categorization requires injectable toolManager');
+	t.deepEqual(prompted, ['guarded_tool'], 'only the tool needing approval asks');
+	t.deepEqual(ran, ['auto_tool', 'guarded_tool']);
 });
 
 // ============================================================================
-// Direct Execution Tests (lines 394-418)
+// Direct Execution Tests
 // ============================================================================
 
 test.serial('processAssistantResponse - executes tools directly when no approval needed', async t => {
-	// This test requires:
-	// 1. Mock client.chat() to return tool calls with needsApproval: false
-	// 2. Mock executeToolsDirectly to return results
-	// 3. Verify recursion with tool results
+	let ran = 0;
+	setToolRegistryGetter(() => ({
+		safe_tool: async () => {
+			ran++;
+			return 'safe output';
+		},
+	}));
+	let prompts = 0;
+	setGlobalToolConfirmHandler(async () => {
+		prompts++;
+		return true;
+	});
+	const {client, requests} = scriptedClient([
+		{toolCalls: [toolCall('safe_tool')]},
+		{content: 'All done.'},
+	]);
+	let completions = 0;
+	try {
+		await processAssistantResponse(
+			createDefaultParams({
+				client,
+				toolManager: {
+					...createMockToolManager({
+						tools: ['safe_tool'],
+						needsApproval: false,
+					}),
+					getToolFormatter: () => undefined,
+				},
+				onConversationComplete: () => {
+					completions++;
+				},
+			}),
+		);
+	} finally {
+		setToolRegistryGetter(() => ({}));
+		setGlobalToolConfirmHandler(async () => true);
+	}
 
-	t.pass('Direct execution requires injectable executeToolsDirectly');
+	t.is(ran, 1);
+	t.is(prompts, 0, 'no confirmation for a tool that needs none');
+	const result = requests[1][requests[1].length - 1];
+	t.is(result.role, 'tool');
+	t.is(result.tool_call_id, 'call_safe_tool');
+	t.regex(String(result.content), /safe output/);
+	t.is(completions, 1);
 });
 
 // ============================================================================
-// Non-Interactive Exit Tests (lines 422-453)
+// Non-Interactive Exit Tests
 // ============================================================================
 
 test.serial('processAssistantResponse - exits in non-interactive mode when approval needed', async t => {
-	let conversationCompleteCalled = false;
-	const addToChatQueue = () => {};
-	const setMessages = () => {};
-
-	const params = createDefaultParams({
-		developmentMode: 'normal',
-		nonInteractiveMode: true,
-		onConversationComplete: () => {
-			conversationCompleteCalled = true;
+	let ran = false;
+	setToolRegistryGetter(() => ({
+		guarded_tool: async () => {
+			ran = true;
+			return 'should not run';
 		},
-		addToChatQueue,
-		setMessages,
+	}));
+	let prompts = 0;
+	setGlobalToolConfirmHandler(async () => {
+		prompts++;
+		return true;
 	});
+	const {client, requests} = scriptedClient([
+		{toolCalls: [toolCall('guarded_tool')]},
+	]);
+	const snapshots: Message[][] = [];
+	const generating: boolean[] = [];
+	let completions = 0;
+	try {
+		await processAssistantResponse(
+			createDefaultParams({
+				client,
+				toolManager: createMockToolManager({
+					tools: ['guarded_tool'],
+					needsApproval: true,
+				}),
+				nonInteractiveMode: true,
+				setMessages: (messages: Message[]) => snapshots.push(messages),
+				setIsGenerating: (value: boolean) => generating.push(value),
+				onConversationComplete: () => {
+					completions++;
+				},
+			}),
+		);
+	} finally {
+		setToolRegistryGetter(() => ({}));
+		setGlobalToolConfirmHandler(async () => true);
+	}
 
-	// Create a mock client that returns a tool requiring approval
-	// (We can't easily test this without injectable dependencies)
-
-	t.pass('Non-interactive exit requires proper mock setup');
+	t.false(ran);
+	t.is(prompts, 0, 'nobody is asked in a non-interactive run');
+	t.is(requests.length, 1, 'the run exits instead of re-prompting');
+	t.is(completions, 1);
+	t.is(generating[generating.length - 1], false);
+	const final = snapshots[snapshots.length - 1];
+	const result = final.find(
+		m => m.role === 'tool' && m.tool_call_id === 'call_guarded_tool',
+	);
+	t.truthy(result, 'the blocked call still gets a result');
+	t.regex(String(final[final.length - 1].content), /^Tool approval required for: guarded_tool/);
 });
 
 test.serial('processAssistantResponse - marks the non-interactive approval notice display-only', async t => {
@@ -403,6 +848,7 @@ test.serial('processAssistantResponse - auto-nudges on empty response without to
 	const liveComponents: any[] = [];
 
 	const trackingClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (msgs: Message[]): Promise<LLMChatResponse> => {
 			chatCallCount += 1;
 			if (chatCallCount === 1) {
@@ -449,6 +895,7 @@ test.serial('processAssistantResponse - auto-nudges on empty response with recen
 	const messagesSeenByRecursiveCall: Message[][] = [];
 
 	const trackingClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (msgs: Message[]): Promise<LLMChatResponse> => {
 			chatCallCount += 1;
 			if (chatCallCount === 1) {
@@ -493,6 +940,7 @@ test.serial('processAssistantResponse - reasoning-only empty turn uses reasoning
 	const messagesSeenByRecursiveCall: Message[][] = [];
 
 	const trackingClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (msgs: Message[]): Promise<LLMChatResponse> => {
 			chatCallCount += 1;
 			if (chatCallCount === 1) {
@@ -543,6 +991,7 @@ test.serial('processAssistantResponse - strips <think> tags on the native path b
 	// Native path (toolsDisabled:false). Content has a <think> block that
 	// would leak into the UI and conversation history without the strip.
 	const thinkLeakingClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (): Promise<LLMChatResponse> => ({
 			choices: [
 				{
@@ -644,6 +1093,7 @@ test.serial('processAssistantResponse - strips JSON ghost-echo on the native pat
 	// Native path with native tool calls AND the same call echoed in text content
 	// (open-weights "Ghost Echo" failure mode).
 	const ghostEchoClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (): Promise<LLMChatResponse> => ({
 			choices: [
 				{
@@ -716,6 +1166,7 @@ test.serial('processAssistantResponse - extracts JSON tool call hallucination on
 	// marketed as native-tool-capable. The fallback parser should catch it
 	// and treat it as a real tool call so the agent doesn't stall.
 	const hallucinatingClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (): Promise<LLMChatResponse> => ({
 			choices: [
 				{
@@ -759,6 +1210,7 @@ test.serial('processAssistantResponse - extracts XML tool call hallucination on 
 	const messagesSetCalls: Message[][] = [];
 
 	const xmlHallucinatingClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (): Promise<LLMChatResponse> => ({
 			choices: [
 				{
@@ -805,6 +1257,7 @@ test.serial('processAssistantResponse - malformed JSON on native path drives sel
 	// loop should display the error and recurse with the error feedback.
 	// Verifies row 8 of the Post-Fix Reality table on the Native column.
 	const malformedJSONClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (): Promise<LLMChatResponse> => {
 			chatCallCount += 1;
 			return {
@@ -855,6 +1308,7 @@ test.serial('processAssistantResponse - leaves prose without a tool-call shape a
 	// Native path with no tool calls and content that has no JSON/XML
 	// tool-call shape — should pass through as a regular assistant message.
 	const proseClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (): Promise<LLMChatResponse> => ({
 			choices: [
 				{
@@ -901,6 +1355,7 @@ test.serial('processAssistantResponse - malformed-XML cap stops the loop after M
 	// Combined with toolsDisabled:true, the real parseToolCalls drives the
 	// loop into the malformed branch on every turn.
 	const alwaysMalformedClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (): Promise<LLMChatResponse> => {
 			chatCallCount += 1;
 			return {
@@ -940,6 +1395,7 @@ test.serial('processAssistantResponse - empty-turn cap stops the loop after MAX_
 	const queuedComponents: any[] = [];
 
 	const alwaysEmptyClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (): Promise<LLMChatResponse> => {
 			chatCallCount += 1;
 			return {
@@ -990,6 +1446,7 @@ test.serial('processAssistantResponse - attempts compact-and-retry after exhaust
 	const queuedComponents: any[] = [];
 
 	const alwaysEmptyClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (): Promise<LLMChatResponse> => {
 			chatCallCount += 1;
 			return {
@@ -1027,6 +1484,7 @@ test.serial('processAssistantResponse - error message includes total attempts in
 	const queuedComponents: any[] = [];
 
 	const alwaysEmptyClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (): Promise<LLMChatResponse> => {
 			chatCallCount += 1;
 			return {
@@ -1072,6 +1530,7 @@ test.serial('processAssistantResponse - compact-and-retry resets emptyTurnCount 
 	const queuedComponents: any[] = [];
 
 	const alwaysEmptyClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (): Promise<LLMChatResponse> => {
 			chatCallCount += 1;
 			return {
@@ -1107,6 +1566,7 @@ test.serial('processAssistantResponse - falls through to error when compression 
 	const queuedComponents: any[] = [];
 
 	const alwaysEmptyClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (): Promise<LLMChatResponse> => {
 			chatCallCount += 1;
 			return {
@@ -1145,6 +1605,7 @@ test.serial('processAssistantResponse - compact-and-retry shows info message wit
 	];
 
 	const alwaysEmptyClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (): Promise<LLMChatResponse> => {
 			chatCallCount += 1;
 			return {
@@ -1198,6 +1659,7 @@ test.serial('processAssistantResponse - compact-and-retry adds nudge message to 
 	];
 
 	const alwaysEmptyClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (): Promise<LLMChatResponse> => {
 			chatCallCount += 1;
 			return {
@@ -1235,6 +1697,44 @@ test.serial('processAssistantResponse - compact-and-retry adds nudge message to 
 	}
 });
 
+test.serial('processAssistantResponse - compact-and-retry invalidates read_file stubs', async t => {
+	const {clearReadTracker, matchReadContent, rememberReadContent} = await import(
+		'@/tools/runtime/read-tracker.js'
+	);
+	clearReadTracker();
+	const stats = {mtimeMs: 1, size: 10};
+	rememberReadContent('/tmp/compact-retry/app.ts', stats, 3);
+
+	const messagesSetCalls: Message[][] = [];
+	const longContent = 'Verbose conversation content that exceeds thresholds for mechanical compression. '.repeat(30);
+	const params = createDefaultParams({
+		client: {
+			getProviderConfig: () => ({config: {}}),
+			chat: async (): Promise<LLMChatResponse> => ({
+				choices: [{message: {role: 'assistant', content: '', tool_calls: undefined}}],
+				toolsDisabled: false,
+			}),
+		},
+		messages: [
+			{role: 'user', content: longContent},
+			{role: 'assistant', content: 'Prior response.'},
+		],
+		setMessages: (msgs: Message[]) => messagesSetCalls.push(msgs),
+		addToChatQueue: () => {},
+	});
+
+	await processAssistantResponse(params);
+
+	t.true(
+		messagesSetCalls.some(msgs =>
+			msgs.some(m => m.role === 'user' && m.content.includes('Context has been compacted')),
+		),
+		'compact-and-retry should have run',
+	);
+	t.is(matchReadContent('/tmp/compact-retry/app.ts', stats), undefined);
+	clearReadTracker();
+});
+
 test.serial('processAssistantResponse - MAX_COMPACT_RETRIES constant limits retry cycles', async t => {
 	// Verify that the total number of chat calls is bounded even when the model
 	// keeps returning empty responses. With MAX_EMPTY_TURNS=2 and MAX_COMPACT_RETRIES=1,
@@ -1243,6 +1743,7 @@ test.serial('processAssistantResponse - MAX_COMPACT_RETRIES constant limits retr
 	const queuedComponents: any[] = [];
 
 	const alwaysEmptyClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (): Promise<LLMChatResponse> => {
 			chatCallCount += 1;
 			return {
@@ -1282,6 +1783,7 @@ test.serial('processAssistantResponse - compactRetryCount parameter is passed th
 	const queuedComponents: any[] = [];
 
 	const alwaysEmptyClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (): Promise<LLMChatResponse> => {
 			chatCallCount += 1;
 			return {
@@ -1328,6 +1830,7 @@ test.serial('processAssistantResponse - nudges once for an approved plan without
 	let nudge = '';
 	let completionCount = 0;
 	const client = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (messages: Message[]): Promise<LLMChatResponse> => {
 			chatCallCount++;
 			if (chatCallCount === 2) {
@@ -1372,21 +1875,104 @@ test.serial('processAssistantResponse - nudges once for an approved plan without
 test.serial('processAssistantResponse - calls onConversationComplete when done', async t => {
 	let conversationCompleteCalled = false;
 
+	const generating: boolean[] = [];
+	let chatCalls = 0;
+	const client = createMockClient({
+		content: 'Here is my response!',
+		toolCalls: undefined,
+	});
 	const params = createDefaultParams({
 		onConversationComplete: () => {
 			conversationCompleteCalled = true;
 		},
-		// Mock client to return content with no tool calls
-		client: createMockClient({
-			content: 'Here is my response!',
-			toolCalls: undefined,
-		}),
+		setIsGenerating: (value: boolean) => generating.push(value),
+		client: {
+			getProviderConfig: () => ({config: {}}),
+			chat: async () => {
+				chatCalls++;
+				return client.chat();
+			},
+		},
 	});
 
-	// This would complete the conversation without errors
-	// if all dependencies are properly mocked
+	await processAssistantResponse(params);
 
-	t.pass('Conversation complete requires proper mock setup');
+	t.true(conversationCompleteCalled);
+	t.is(chatCalls, 1);
+	t.is(generating[generating.length - 1], false, 'generation ends');
+});
+
+// #2048: declining a confirmation ends the turn. Every call the decline
+// skipped is paired with a cancellation result, the model is not asked
+// again, and completion is signalled exactly once so queued messages drain.
+test.serial('#2048 a declined confirmation records cancellations and signals completion once', async t => {
+	const ran: string[] = [];
+	setToolRegistryGetter(() => ({
+		first_tool: async () => {
+			ran.push('first_tool');
+			return 'first';
+		},
+		second_tool: async () => {
+			ran.push('second_tool');
+			return 'second';
+		},
+	}));
+	setGlobalToolConfirmHandler(async () => false);
+	const snapshots: Message[][] = [];
+	const queue: unknown[] = [];
+	let completions = 0;
+	let chatCalls = 0;
+	try {
+		await processAssistantResponse(
+			createDefaultParams({
+				client: {
+					getProviderConfig: () => ({config: {}}),
+					chat: async (): Promise<LLMChatResponse> => {
+						chatCalls++;
+						return {
+							choices: [
+								{
+									message: {
+										role: 'assistant',
+										content: '',
+										tool_calls: [
+											{id: 'call_first', function: {name: 'first_tool', arguments: '{}'}},
+											{id: 'call_second', function: {name: 'second_tool', arguments: '{}'}},
+										],
+									},
+								},
+							],
+							toolsDisabled: false,
+						};
+					},
+				},
+				toolManager: createMockToolManager({
+					tools: ['first_tool', 'second_tool'],
+					needsApproval: true,
+				}),
+				setMessages: (messages: Message[]) => snapshots.push(messages),
+				addToChatQueue: (item: unknown) => queue.push(item),
+				onConversationComplete: () => {
+					completions++;
+				},
+			}),
+		);
+	} finally {
+		setToolRegistryGetter(() => ({}));
+		setGlobalToolConfirmHandler(async () => true);
+	}
+
+	t.deepEqual(ran, [], 'nothing declined runs');
+	t.is(chatCalls, 1, 'a decline does not re-prompt the model');
+	t.is(completions, 1);
+	const final = snapshots[snapshots.length - 1];
+	for (const id of ['call_first', 'call_second']) {
+		const result = final.find(m => m.role === 'tool' && m.tool_call_id === id);
+		t.regex(String(result?.content), /cancelled/i, `${id} is paired with a cancellation`);
+	}
+	t.true(
+		queuedMessages(queue).includes('Tool execution cancelled by user.'),
+	);
 });
 
 // ============================================================================
@@ -1770,6 +2356,7 @@ test.serial('processAssistantResponse - compressed messages persist when loop re
 	const messagesSeenByRecursiveCall: Message[][] = [];
 
 	const trackingClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (msgs: Message[]): Promise<LLMChatResponse> => {
 			chatCallCount += 1;
 			if (chatCallCount === 1) {
@@ -1912,9 +2499,10 @@ test.serial('processAssistantResponse - final messages are compacted when no too
 });
 
 test.serial('processAssistantResponse - confirmation gate operates on compacted messages after auto-compact', async t => {
-	// Context limit high enough that first turn compresses but second turn doesn't
-	// re-trigger (prevents infinite LLM summarization loop).
-	setSessionContextLimit(200);
+	// Context limit high enough that fixed overhead (system prompt + mock tool
+	// definition) stays under the 50% threshold and the second turn does not
+	// re-trigger compaction.
+	setSessionContextLimit(600);
 
 	const oldVerboseContent = 'old verbose context sentence. '.repeat(60);
 	// Multiple old messages so some are outside keepRecent=2 window.
@@ -1971,9 +2559,10 @@ test.serial('processAssistantResponse - confirmation gate operates on compacted 
 });
 
 test.serial('processAssistantResponse - tool execution result appends to compacted messages (not original)', async t => {
-	// Context limit high enough that first turn compresses but subsequent turns don't
-	// re-trigger (prevents infinite LLM summarization loop during recursion).
-	setSessionContextLimit(200);
+	// Context limit high enough that fixed overhead (system prompt + mock tool
+	// definition) stays under the 50% threshold and subsequent turns do not
+	// re-trigger compaction.
+	setSessionContextLimit(600);
 
 	const oldVerboseContent = 'old verbose context sentence. '.repeat(60);
 	// Multiple old messages so some are outside keepRecent=2 window.
@@ -2121,6 +2710,7 @@ test.serial('processAssistantResponse - maxMessages caps history sent to the mod
 
 	let messagesSentToClient: Message[] = [];
 	const mockClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (msgs: Message[]): Promise<LLMChatResponse> => {
 			messagesSentToClient = msgs;
 			return {
@@ -2166,6 +2756,7 @@ test.serial('processAssistantResponse - does not start request on orphaned tool 
 
 	let messagesSentToClient: Message[] = [];
 	const mockClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (msgs: Message[]): Promise<LLMChatResponse> => {
 			messagesSentToClient = msgs;
 			return {
@@ -2214,6 +2805,7 @@ test.serial('processAssistantResponse - a synthetic diagnostics prompt does not 
 	let chatCallCount = 0;
 	let nudge = '';
 	const client = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (messages: Message[]): Promise<LLMChatResponse> => {
 			chatCallCount++;
 			if (chatCallCount === 1) {
@@ -2298,6 +2890,7 @@ test.serial('processAssistantResponse - a synthetic diagnostics prompt does not 
 // Client that returns the identical tool call on every turn — the signature
 // the repeated-call loop detector keys on.
 const createRepeatingToolClient = (onChat?: () => void) => ({
+	getProviderConfig: () => ({config: {}}),
 	chat: async (): Promise<LLMChatResponse> => {
 		onChat?.();
 		return {
@@ -2378,6 +2971,85 @@ test.serial('repeated-tool-call limit pauses and stops when the user declines', 
 	t.truthy(stopMessage, 'Should queue the loop-detected ErrorMessage');
 });
 
+test.serial('a call with unparsable arguments is answered with the error and counts toward the limit', async t => {
+	// What the client returns for a call whose arguments could not be parsed
+	// (see convertAISDKToolCall): `{}` in their place, and the parse error.
+	let chatCallCount = 0;
+	let confirmPrompts = 0;
+	let questionCount = 0;
+	const queuedComponents: any[] = [];
+	const savedMessages: Message[][] = [];
+	setGlobalToolConfirmHandler(async () => {
+		confirmPrompts++;
+		return true;
+	});
+	setGlobalQuestionHandler(async question => {
+		questionCount += 1;
+		return question.options[0];
+	});
+
+	try {
+		await withRetryLimits({maxRepeatedToolCalls: 3}, async () => {
+			await processAssistantResponse(
+				createDefaultParams({
+					client: {
+						getProviderConfig: () => ({config: {}}),
+						chat: async (): Promise<LLMChatResponse> => {
+							chatCallCount++;
+							return {
+								choices: [
+									{
+										message: {
+											role: 'assistant',
+											content: '',
+											tool_calls: [
+												{
+													id: 'call_bad',
+													function: {name: 'read_file', arguments: {}},
+													argumentsError:
+														'not valid JSON: Unexpected end of JSON input',
+												},
+											],
+										},
+									},
+								],
+								toolsDisabled: false,
+							};
+						},
+					},
+					toolManager: createMockToolManager({
+						tools: ['read_file'],
+						needsApproval: true,
+					}),
+					addToChatQueue: (component: any) => queuedComponents.push(component),
+					setMessages: (messages: Message[]) => savedMessages.push(messages),
+				}),
+			);
+		});
+	} finally {
+		setGlobalToolConfirmHandler(async () => true);
+	}
+
+	// One model request per turn, and the third identical turn trips the limit.
+	t.is(chatCallCount, 3);
+	t.is(questionCount, 1);
+	t.is(confirmPrompts, 0, 'the user is never asked to approve a broken call');
+	t.truthy(
+		queuedComponents.find(
+			(c: any) =>
+				c.props?.message ===
+				'Model sent invalid arguments for "read_file" (not valid JSON: Unexpected end of JSON input) — asking it to retry.',
+		),
+	);
+	const result = savedMessages
+		.at(-1)
+		?.find(m => m.role === 'tool' && m.tool_call_id === 'call_bad');
+	t.regex(
+		String(result?.content),
+		/^Invalid arguments for tool "read_file": not valid JSON: Unexpected end of JSON input\. The call was not run\./,
+	);
+});
+
 test.serial('repeated-tool-call limit grants another window when the user continues', async t => {
 	let chatCallCount = 0;
 	let questionCount = 0;
@@ -2439,6 +3111,7 @@ test.serial('repeated-tool-call limit does not fire one call under the limit', a
 	// Two identical tool turns (one under the default limit of 3), then a
 	// terminal text-only response.
 	const client = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (): Promise<LLMChatResponse> => {
 			chatCallCount += 1;
 			if (chatCallCount <= 2) {
@@ -2539,6 +3212,7 @@ test.serial('repeated-tool-call limit hard-stops without prompting in non-intera
 // Client that always calls a tool the tool manager does not know — this goes
 // through the unknown-tool error branch rather than tool execution.
 const createUnknownToolClient = (onChat?: () => void) => ({
+	getProviderConfig: () => ({config: {}}),
 	chat: async (): Promise<LLMChatResponse> => {
 		onChat?.();
 		return {
@@ -2659,6 +3333,7 @@ test.serial('non-interactive approval exit pairs unconfirmed tools with cancella
 
 	const params = createDefaultParams({
 		client: {
+			getProviderConfig: () => ({config: {}}),
 			chat: async (): Promise<LLMChatResponse> => ({
 				choices: [
 					{
@@ -2720,6 +3395,7 @@ test.serial('escape mid-execution pairs the tools the confirm loop never reached
 	let chatCallCount = 0;
 	const params = createDefaultParams({
 		client: {
+			getProviderConfig: () => ({config: {}}),
 			chat: async (): Promise<LLMChatResponse> => {
 				chatCallCount += 1;
 				if (chatCallCount > 1) {
@@ -2820,6 +3496,7 @@ test.serial('malformed-retry limit honors a custom configured value', async t =>
 	const queuedComponents: any[] = [];
 
 	const alwaysMalformedClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (): Promise<LLMChatResponse> => {
 			chatCallCount += 1;
 			return {
@@ -2860,6 +3537,7 @@ test.serial('empty-turn limit honors a custom configured value', async t => {
 	const queuedComponents: any[] = [];
 
 	const alwaysEmptyClient = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (): Promise<LLMChatResponse> => {
 			chatCallCount += 1;
 			return {
@@ -3229,3 +3907,853 @@ for (const [listed, expectedPrompts] of [
 		},
 	);
 }
+
+test.serial('escape during an auto-approved tool stops the rest of the batch', async t => {
+	const controller = new AbortController();
+	const messageSnapshots: Message[][] = [];
+	const ran: string[] = [];
+	setToolRegistryGetter(() => ({
+		slow_bash: async () => {
+			ran.push('slow_bash');
+			controller.abort();
+			return 'bash done';
+		},
+		write_tool: async () => {
+			ran.push('write_tool');
+			return 'written';
+		},
+	}));
+
+	let chatCallCount = 0;
+	const params = createDefaultParams({
+		client: {
+			getProviderConfig: () => ({config: {}}),
+			chat: async (): Promise<LLMChatResponse> => {
+				chatCallCount += 1;
+				if (chatCallCount > 1) {
+					throw new Error('Operation was cancelled');
+				}
+				return {
+					choices: [
+						{
+							message: {
+								role: 'assistant',
+								content: '',
+								tool_calls: [
+									{id: 'call_bash', function: {name: 'slow_bash', arguments: '{}'}},
+									{id: 'call_write', function: {name: 'write_tool', arguments: '{}'}},
+								],
+							},
+						},
+					],
+					toolsDisabled: false,
+				};
+			},
+		},
+		toolManager: {
+			...createMockToolManager({
+				tools: ['slow_bash', 'write_tool'],
+				needsApproval: false,
+			}),
+			getToolFormatter: () => undefined,
+		},
+		developmentMode: 'yolo' as const,
+		abortController: controller,
+		setMessages: (msgs: Message[]) => messageSnapshots.push(msgs),
+	});
+
+	try {
+		await t.throwsAsync(processAssistantResponse(params), {
+			message: 'Operation was cancelled',
+		});
+	} finally {
+		setToolRegistryGetter(() => ({}));
+	}
+
+	t.deepEqual(ran, ['slow_bash'], 'the tool queued behind the cancel must not run');
+	const latest = messageSnapshots[messageSnapshots.length - 1];
+	const skipped = latest.find(
+		m => m.role === 'tool' && m.tool_call_id === 'call_write',
+	);
+	t.regex(String(skipped?.content), /cancelled by the user/i);
+	t.truthy(
+		latest.find(m => m.role === 'tool' && m.tool_call_id === 'call_bash'),
+	);
+});
+
+test.serial('escape while the reply finishes does not execute its tool calls', async t => {
+	const controller = new AbortController();
+	const messageSnapshots: Message[][] = [];
+	let ran = false;
+	setToolRegistryGetter(() => ({
+		write_tool: async () => {
+			ran = true;
+			return 'written';
+		},
+	}));
+
+	const params = createDefaultParams({
+		client: {
+			// The provider returns a complete reply even though the user pressed
+			// Escape before it finished.
+			getProviderConfig: () => ({config: {}}),
+			chat: async (): Promise<LLMChatResponse> => {
+				controller.abort();
+				return {
+					choices: [
+						{
+							message: {
+								role: 'assistant',
+								content: '',
+								tool_calls: [
+									{id: 'call_write', function: {name: 'write_tool', arguments: '{}'}},
+								],
+							},
+						},
+					],
+					toolsDisabled: false,
+				};
+			},
+		},
+		toolManager: createMockToolManager({
+			tools: ['write_tool'],
+			needsApproval: false,
+		}),
+		developmentMode: 'yolo' as const,
+		abortController: controller,
+		setMessages: (msgs: Message[]) => messageSnapshots.push(msgs),
+	});
+
+	try {
+		await t.throwsAsync(processAssistantResponse(params), {
+			message: 'Operation was cancelled',
+		});
+	} finally {
+		setToolRegistryGetter(() => ({}));
+	}
+
+	t.false(ran);
+	const latest = messageSnapshots[messageSnapshots.length - 1];
+	const paired = latest.find(
+		m => m.role === 'tool' && m.tool_call_id === 'call_write',
+	);
+	t.regex(String(paired?.content), /cancelled by the user/i);
+});
+
+// Declining a tool ends the turn. The app only drains messages the user
+// queued while the prompt was up once the loop reports completion.
+for (const scenario of [
+	{label: 'the user declines', abort: false},
+	{label: 'an abort settles the prompt', abort: true},
+] as const) {
+	test.serial(`a declined tool signals conversation completion when ${scenario.label}`, async t => {
+		const controller = new AbortController();
+		setGlobalToolConfirmHandler(async () => {
+			if (scenario.abort) controller.abort();
+			return false;
+		});
+		let completions = 0;
+		let chatCalls = 0;
+		const params = createDefaultParams({
+			client: {
+				getProviderConfig: () => ({config: {}}),
+				chat: async (): Promise<LLMChatResponse> => {
+					chatCalls++;
+					return {
+						choices: [
+							{
+								message: {
+									role: 'assistant',
+									content: '',
+									tool_calls: [
+										{id: 'call_guarded', function: {name: 'guarded_tool', arguments: '{}'}},
+									],
+								},
+							},
+						],
+						toolsDisabled: false,
+					};
+				},
+			},
+			toolManager: createMockToolManager({
+				tools: ['guarded_tool'],
+				needsApproval: true,
+			}),
+			abortController: controller,
+			onConversationComplete: () => {
+				completions++;
+			},
+		});
+
+		try {
+			await processAssistantResponse(params);
+		} finally {
+			setGlobalToolConfirmHandler(async () => true);
+		}
+
+		t.is(chatCalls, 1, 'a decline does not re-prompt the model');
+		t.is(completions, 1);
+	});
+}
+
+test.serial('compact-and-retry keeps the turn controller, a single history write and a restore point', async t => {
+	const {compressionBackup} = await import('@/conversation/compaction/compression-backup.js');
+	compressionBackup.clearBackup();
+	const signals: (AbortSignal | undefined)[] = [];
+	const messageSnapshots: Message[][] = [];
+	const longContent =
+		'Verbose conversation content that exceeds thresholds for mechanical compression. '.repeat(30);
+	const history: Message[] = [
+		{role: 'user', content: longContent},
+		{role: 'assistant', content: 'Prior response.'},
+		{role: 'user', content: 'Continue'},
+	];
+	let created = 0;
+
+	await withRetryLimits({maxEmptyTurns: 0}, async () => {
+		await processAssistantResponse(
+			createDefaultParams({
+				client: {
+					getProviderConfig: () => ({config: {}}),
+					chat: async (
+						_messages: Message[],
+						_tools: unknown,
+						_callbacks: unknown,
+						signal?: AbortSignal,
+					): Promise<LLMChatResponse> => {
+						signals.push(signal);
+						return {
+							choices: [{message: {role: 'assistant', content: ''}}],
+							toolsDisabled: false,
+						};
+					},
+				},
+				messages: history,
+				// The prop is stale (null) on the first call, as in the app.
+				abortController: null,
+				setAbortController: (next: AbortController | null) => {
+					if (next) created++;
+				},
+				setMessages: (msgs: Message[]) => messageSnapshots.push(msgs),
+			}) as never,
+		);
+	});
+
+	t.is(signals.length, 2, 'the initial turn plus one compact-and-retry');
+	t.is(created, 1, 'the retry must reuse the turn controller');
+	t.is(signals[1], signals[0]);
+
+	// The empty turns add nothing to history, so the compaction is the only
+	// write: the compressed history together with its nudge, in one update.
+	t.is(messageSnapshots.length, 1);
+	t.is(
+		messageSnapshots[0]?.at(-1)?.content,
+		'Context has been compacted. Please continue with the task.',
+	);
+	t.deepEqual(
+		compressionBackup.getBackup()?.map(m => m.content),
+		history.map(m => m.content),
+		'/compact --restore must be able to undo this compaction',
+	);
+	compressionBackup.clearBackup();
+});
+
+test.serial('auto-compact gates on the capped history the request sends, not the full history', async t => {
+	setupAutoCompactTestEnv();
+	setAutoCompactStrategy('mechanical');
+	// Large enough for the capped view, far too small for the full history.
+	setSessionContextLimit(2000);
+	const config = getAppConfig();
+	const originalSessions = config.sessions;
+	config.sessions = {...originalSessions, maxMessages: 2} as typeof config.sessions;
+
+	// Old rows the cap already drops from every request.
+	const oldVerboseContent = 'old context sentence. '.repeat(400);
+	const history: Message[] = [
+		{role: 'user', content: oldVerboseContent},
+		{role: 'assistant', content: oldVerboseContent},
+		{role: 'user', content: 'Recent request'},
+	];
+	const snapshots: Message[][] = [];
+	const notices: unknown[] = [];
+
+	try {
+		await processAssistantResponse(
+			createDefaultParams({
+				client: createMockClient({content: 'Done.'}),
+				messages: history,
+				currentProvider: 'openai',
+				currentModel: 'gpt-4',
+				setMessages: (msgs: Message[]) => snapshots.push(msgs),
+				addToChatQueue: (component: any) => notices.push(component),
+			}) as never,
+		);
+	} finally {
+		config.sessions = originalSessions;
+	}
+
+	const compactNotice = notices.find(
+		(c: any) => c?.props?.message && String(c.props.message).includes('compact'),
+	);
+	t.falsy(compactNotice, 'the request was well under the limit, so nothing compacts');
+	// The full history (old rows included) is kept, plus the reply.
+	t.is(snapshots.at(-1)?.length, history.length + 1);
+	t.is(snapshots.at(-1)?.[0]?.content, oldVerboseContent);
+});
+
+test.serial('a thinking turn does not indent tool summaries for a later non-thinking conversation', async t => {
+	resetLastTurnHadReasoning();
+	// A conversation with a thinking model.
+	await processAssistantResponse(
+		createDefaultParams({
+			client: createMockClient({content: 'Thought it through.', reasoning: 'Hmm.'}),
+		}) as never,
+	);
+
+	// Then a non-thinking model runs a tool and answers.
+	setToolRegistryGetter(() => ({some_tool: async () => 'ok'}));
+	const queued: any[] = [];
+	const compactToolCountsRef = {current: {} as Record<string, number>};
+	let calls = 0;
+	try {
+		await processAssistantResponse(
+			createDefaultParams({
+				client: {
+					getProviderConfig: () => ({config: {}}),
+					chat: async (): Promise<LLMChatResponse> => {
+						calls++;
+						return {
+							choices: [
+								{
+									message:
+										calls === 1
+											? {
+													role: 'assistant',
+													content: '',
+													tool_calls: [
+														{id: 'call_1', function: {name: 'some_tool', arguments: '{}'}},
+													],
+												}
+											: {role: 'assistant', content: 'Done.'},
+								},
+							],
+							toolsDisabled: false,
+						};
+					},
+				},
+				toolManager: {
+					...createMockToolManager({tools: ['some_tool'], needsApproval: false}),
+					getToolFormatter: () => undefined,
+				},
+				developmentMode: 'yolo' as const,
+				compactToolDisplayRef: {current: true},
+				compactToolCountsRef,
+				onSetCompactToolCounts: () => {},
+				addToChatQueue: (component: any) => queued.push(component),
+			}) as never,
+		);
+	} finally {
+		setToolRegistryGetter(() => ({}));
+	}
+
+	const summary = queued.find((c: any) =>
+		String(c?.key).includes('tool-compact-summary'),
+	);
+	t.truthy(summary, 'the tool run is summarised');
+	t.is(summary?.props.marginLeft, 0, 'no Thought to group under, so render flat');
+});
+
+// ============================================================================
+// nanocoder.verify: a turn that edited files cannot end without evidence
+// ============================================================================
+
+const verifyTurns = (bashCommand: string) => [
+	{role: 'assistant', content: '', tool_calls: [{id: 'w', function: {name: 'write_file', arguments: {path: 'a.ts', content: 'x'}}}]},
+	{role: 'assistant', content: 'Done.'},
+	{role: 'assistant', content: '', tool_calls: [{id: 'b', function: {name: 'execute_bash', arguments: {command: bashCommand}}}]},
+	{role: 'assistant', content: 'Confirmed.'},
+	{role: 'assistant', content: 'Fine.'},
+];
+
+// `confirm` runs the tools through the user-confirmation path instead of yolo.
+async function runVerifiedTurn(
+	bashOutput: string,
+	bashCommand = 'pnpm test',
+	confirm = false,
+) {
+	let prompts = 0;
+	setGlobalToolConfirmHandler(async () => {
+		prompts++;
+		return true;
+	});
+	setToolRegistryGetter(() => ({
+		write_file: (async () => 'File written') as never,
+		execute_bash: (async () => bashOutput) as never,
+	}));
+	const previous = getAppConfig().verify;
+	getAppConfig().verify = {required: ['pnpm test']};
+	let calls = 0;
+	const seen: string[] = [];
+	const notes: string[] = [];
+	let completed = 0;
+	const turns = verifyTurns(bashCommand);
+	const client = {
+		getProviderConfig: () => ({config: {}}),
+		chat: async (messages: Message[]): Promise<LLMChatResponse> => {
+			seen.push(messages.at(-1)?.content ?? '');
+			return {choices: [{message: turns[calls++]}], toolsDisabled: false} as never;
+		},
+	};
+	try {
+		await processAssistantResponse(createDefaultParams({
+			client,
+			toolManager: {
+				...createMockToolManager({tools: ['write_file', 'execute_bash'], needsApproval: confirm}),
+				getToolFormatter: () => undefined,
+			},
+			developmentMode: confirm ? 'normal' : 'yolo',
+			addToChatQueue: (node: {props?: {message?: string}}) => {
+				notes.push(String(node?.props?.message ?? ''));
+			},
+			onConversationComplete: () => {
+				completed++;
+			},
+		}) as never);
+	} finally {
+		getAppConfig().verify = previous;
+		setToolRegistryGetter(() => ({}));
+	}
+	return {calls, seen, notes, completed, prompts};
+}
+
+test.serial('processAssistantResponse - nanocoder.verify sends the model back until the required command passes', async t => {
+	const {calls, seen, notes, completed} = await runVerifiedTurn('EXIT_CODE: 0\nok');
+
+	t.is(calls, 4);
+	t.true(seen[2]?.includes('`pnpm test` (not run)'), 'the model is told what to run');
+	t.is(completed, 1);
+	t.true(notes.some(note => note.includes('not verified yet')), 'the user sees why it continues');
+	t.true(notes.includes('Verification: ✓ pnpm test (exit 0)'));
+});
+
+test.serial('processAssistantResponse - nanocoder.verify does not accept a failing run', async t => {
+	const {calls, seen, notes, completed} = await runVerifiedTurn('EXIT_CODE: 1\nFAIL');
+
+	t.is(calls, 5, 'reminded again after the failure, then allowed to finish');
+	t.true(seen[4]?.includes('last run exited 1'));
+	t.is(completed, 1);
+	t.true(notes.includes('Verification: ✗ pnpm test (last run exited 1)'));
+});
+
+test.serial('processAssistantResponse - nanocoder.verify ignores a piped run', async t => {
+	const {seen} = await runVerifiedTurn('EXIT_CODE: 0\nok', 'pnpm test | tail -5');
+
+	t.true(seen[4]?.includes('hidden by a pipe'));
+});
+
+test.serial('processAssistantResponse - nanocoder.verify also counts tools the user confirmed', async t => {
+	const {calls, seen, notes, prompts} = await runVerifiedTurn('EXIT_CODE: 0\nok', 'pnpm test', true);
+
+	t.is(prompts, 2, 'both tools went through the confirmation path');
+	t.is(calls, 4);
+	t.true(seen[2]?.includes('`pnpm test` (not run)'));
+	t.true(notes.includes('Verification: ✓ pnpm test (exit 0)'));
+});
+
+test.serial('processAssistantResponse - records api call usage for malformed tool-call retries', async t => {
+	const usage = {inputTokens: 1000, outputTokens: 100, totalTokens: 1100};
+	const {client, requests} = scriptedClient([
+		{content: '[tool_use: read_file]', toolsDisabled: true, usage},
+		{content: 'Recovered answer', usage},
+	]);
+	const records: ApiCallRecord[] = [];
+
+	await processAssistantResponse(
+		createDefaultParams({
+			client,
+			toolManager: createMockToolManager({tools: ['read_file']}),
+			onApiCallComplete: (record: ApiCallRecord) => {
+				records.push(record);
+			},
+		}),
+	);
+
+	t.is(requests.length, 2, 'the malformed turn is retried once');
+	t.is(records.length, 2, 'both the malformed attempt and retry are recorded');
+	t.is(records[0]?.totalTokens, 1100);
+	t.is(records[1]?.totalTokens, 1100);
+});
+
+test.serial('processAssistantResponse - records api call usage when auto-compaction runs while clearing lastApiUsage', async t => {
+	setSessionContextLimit(100);
+	const usage = {inputTokens: 1000, outputTokens: 100, totalTokens: 1100};
+	const {client} = scriptedClient([{content: 'Done.', usage}]);
+	const records: ApiCallRecord[] = [];
+	const lastUsages: Array<ApiUsageSnapshot | null> = [];
+	const oldContent = 'old context sentence. '.repeat(120);
+
+	try {
+		await processAssistantResponse(
+			createDefaultParams({
+				client,
+				messages: [
+					{role: 'user', content: oldContent},
+					{role: 'assistant', content: 'Understood.'},
+					{role: 'user', content: 'Another earlier turn.'},
+					{role: 'assistant', content: 'Acknowledged.'},
+					{role: 'user', content: 'Finish up.'},
+				],
+				setLastApiUsage: (snapshot: ApiUsageSnapshot | null) => {
+					lastUsages.push(snapshot);
+				},
+				onApiCallComplete: (record: ApiCallRecord) => {
+					records.push(record);
+				},
+			}),
+		);
+	} finally {
+		resetSessionContextLimit();
+		resetAutoCompactSession();
+	}
+
+	t.is(records.length, 1, 'the billed call that triggered compaction is still recorded');
+	t.is(records[0]?.totalTokens, 1100);
+	t.is(lastUsages.at(-1), null, 'lastApiUsage snapshot is cleared after compaction');
+});
+
+test.serial('an interrupt keeps the text already streamed in history', async t => {
+	const snapshots: Message[][] = [];
+	const controller = new AbortController();
+	const queued: string[] = [];
+
+	await processAssistantResponse(
+		createDefaultParams({
+			client: {
+				chat: async (
+					_messages: Message[],
+					_tools: unknown,
+					callbacks: {onToken?: (token: string) => void},
+				) => {
+					callbacks.onToken?.('Hello ');
+					callbacks.onToken?.('world');
+					controller.abort();
+					throw new Error('The operation was aborted');
+				},
+			} as never,
+			messages: [{role: 'user', content: 'Hi'}] as Message[],
+			abortController: controller,
+			setMessages: (next: Message[]) => {
+				snapshots.push(next);
+			},
+			addToChatQueue: (node: never) => {
+				queued.push(JSON.stringify(node));
+			},
+		}) as never,
+	).catch(() => {});
+
+	const last = snapshots.at(-1) ?? [];
+	t.is(last.at(-1)?.role, 'assistant', 'the partial reply is kept');
+	t.is(last.at(-1)?.content, 'Hello world');
+	t.true(
+		queued.some(entry => entry.includes('Hello world')),
+		'the partial reply is shown too',
+	);
+});
+
+test.serial('a cancel after the reply was recorded keeps its text once and the result right after the call', async t => {
+	const controller = new AbortController();
+	const snapshots: Message[][] = [];
+	const queued: string[] = [];
+	const ran: string[] = [];
+	setToolRegistryGetter(() => ({
+		write_tool: async () => {
+			ran.push('write_tool');
+			return 'written';
+		},
+	}));
+
+	const params = createDefaultParams({
+		client: {
+			getProviderConfig: () => ({config: {}}),
+			chat: async (
+				_messages: Message[],
+				_tools: unknown,
+				callbacks: {onToken?: (token: string) => void},
+			): Promise<LLMChatResponse> => {
+				callbacks.onToken?.('Checking ');
+				callbacks.onToken?.('the build');
+				// Escape lands after the provider returned but before the tool
+				// runs: the turn is recorded, then the loop unwinds.
+				controller.abort();
+				return {
+					choices: [
+						{
+							message: {
+								role: 'assistant',
+								content: 'Checking the build',
+								tool_calls: [
+									{id: 'call_write', function: {name: 'write_tool', arguments: '{}'}},
+								],
+							},
+						},
+					],
+					toolsDisabled: false,
+				};
+			},
+		} as never,
+		toolManager: createMockToolManager({
+			tools: ['write_tool'],
+			needsApproval: false,
+		}),
+		developmentMode: 'yolo' as const,
+		abortController: controller,
+		setMessages: (msgs: Message[]) => snapshots.push(msgs),
+		addToChatQueue: (node: never) => queued.push(JSON.stringify(node)),
+	});
+
+	try {
+		await t.throwsAsync(processAssistantResponse(params), {
+			message: 'Operation was cancelled',
+		});
+	} finally {
+		setToolRegistryGetter(() => ({}));
+	}
+
+	t.deepEqual(ran, [], 'the cancelled tool must not run');
+	const latest = snapshots.at(-1) ?? [];
+	const assistantIndex = latest.findIndex(
+		m => m.role === 'assistant' && m.content === 'Checking the build',
+	);
+	t.true(assistantIndex >= 0, 'the reply is in history');
+	t.is(
+		latest.filter(
+			m => m.role === 'assistant' && String(m.content).includes('Checking the build'),
+		).length,
+		1,
+		'the text is kept once',
+	);
+	const next = latest[assistantIndex + 1];
+	t.is(next?.role, 'tool', 'the cancellation result follows its call');
+	t.is(next?.tool_call_id, 'call_write');
+	t.is(
+		queued.filter(entry => entry.includes('Checking the build')).length,
+		1,
+		'the text is shown once',
+	);
+});
+
+// ============================================================================
+// turn-end lifecycle hook
+//
+// The hook lives in the frontend's onFinalAnswer adapter, not the shared turn
+// engine, so ACP and subagents keep their own hook surfaces. It reports the
+// files the whole prompt changed and a failure reopens the turn under the same
+// cap as the other self-correction retries.
+// ============================================================================
+
+test.serial('a passing turn-end hook sees the files the prompt changed', async t => {
+	const leave = enterHookFixture();
+	const queued: any[] = [];
+	let chatCalls = 0;
+
+	try {
+		withLoopHooks({
+			'turn-end': [
+				{
+					command: hookNode(
+						"console.log(JSON.stringify([process.env.NANOCODER_MESSAGE_COUNT,process.env.NANOCODER_FILES_CHANGED_JSON]))",
+					),
+				},
+			],
+		});
+
+		setSessionCwd(HOOK_GATE_DIR);
+		writeFileSync(join(HOOK_GATE_DIR, 'source.txt'), 'first file');
+		const registry = ToolRegistry.fromToolExports([fileOpTool]);
+		setToolRegistryGetter(() => registry.getHandlers());
+
+		const client = createMockClient({content: '', toolCalls: []});
+		client.chat = async () => {
+			chatCalls++;
+			if (chatCalls === 1) {
+				return {
+					choices: [
+						{
+							message: {
+								role: 'assistant',
+								content: '',
+								tool_calls: [
+									{
+										id: 'copy-1',
+										function: {
+											name: 'file_op',
+											arguments: {
+												operation: 'copy',
+												path: 'source.txt',
+												destination: 'target.txt',
+											},
+										},
+									},
+								],
+							},
+						},
+					],
+					toolsDisabled: false,
+				} as never;
+			}
+			return {
+				choices: [{message: {role: 'assistant', content: 'done'}}],
+				toolsDisabled: false,
+			} as never;
+		};
+
+		await processAssistantResponse(
+			createDefaultParams({
+				client,
+				toolManager: {
+					...createMockToolManager({
+						tools: ['file_op'],
+						needsApproval: false,
+					}),
+					getToolEntry: (name: string) => registry.getEntry(name),
+					getToolFormatter: () => undefined,
+				} as never,
+				developmentMode: 'auto-accept' as const,
+				addToChatQueue: (component: any) => queued.push(component),
+			}) as never,
+		);
+	} finally {
+		setToolRegistryGetter(() => ({}));
+		resetSessionCwd();
+		leave();
+	}
+
+	t.is(chatCalls, 2, 'a passing hook must not spend an extra model turn');
+	t.is(
+		readFileSync(join(HOOK_GATE_DIR, 'target.txt'), 'utf8'),
+		'first file',
+		'the tool copied the file before turn-end fired',
+	);
+
+	const hookMessage = queued.find(
+		(component: any) =>
+			typeof component.props?.message === 'string' &&
+			component.props.message.startsWith('['),
+	);
+	t.truthy(hookMessage, 'the hook output should be shown to the user');
+	const [messageCount, filesChanged] = JSON.parse(hookMessage.props.message);
+	t.true(Number(messageCount) > 0);
+	t.deepEqual(
+		JSON.parse(filesChanged),
+		['target.txt'],
+		'copy reports its destination, not its source',
+	);
+});
+
+test.serial('a failing turn-end hook is fed back to the model and capped', async t => {
+	const leave = enterHookFixture();
+	const queued: any[] = [];
+	const setMessagesCalls: Message[][] = [];
+	let chatCalls = 0;
+	let completions = 0;
+
+	try {
+		withLoopHooks({
+			'turn-end': [
+				{
+					name: 'tests',
+					command: hookNode(
+						"console.log('2 tests failed');process.exit(1)",
+					),
+				},
+			],
+		});
+
+		const client = createMockClient({content: '', toolCalls: []});
+		client.chat = async () => {
+			chatCalls++;
+			return {
+				choices: [
+					{message: {role: 'assistant', content: `attempt ${chatCalls}`}},
+				],
+				toolsDisabled: false,
+			} as never;
+		};
+
+		await withRetryLimits({maxMalformedRetries: 1}, async () => {
+			await processAssistantResponse(
+				createDefaultParams({
+					client,
+					toolManager: createMockToolManager({tools: []}) as never,
+					addToChatQueue: (component: any) => queued.push(component),
+					setMessages: (messages: Message[]) => setMessagesCalls.push(messages),
+					onConversationComplete: () => {
+						completions++;
+					},
+				}) as never,
+			);
+		});
+	} finally {
+		leave();
+	}
+
+	t.is(chatCalls, 2, 'one continuation, then the retry cap stops the loop');
+	const feedbackSnapshots = setMessagesCalls.filter(snapshot =>
+		snapshot.some(
+			message =>
+				message.role === 'user' &&
+				String(message.content).includes('<hook-output event="turn-end"'),
+		),
+	);
+	t.true(feedbackSnapshots.length > 0, 'the failure should reach the model');
+	const feedback = feedbackSnapshots[0].filter(
+		message =>
+			message.role === 'user' &&
+			String(message.content).includes('<hook-output event="turn-end"'),
+	);
+	t.is(feedback.length, 1, 'exactly one feedback turn per failure');
+	t.true(String(feedback[0].content).includes('2 tests failed'));
+	t.true(
+		queuedMessages(queued).some(message => message.includes('turn-end hook failed')),
+		'exhausting the cap should surface a stop message',
+	);
+	t.is(completions, 1, 'the give-up path must not complete the conversation twice');
+});
+
+test.serial('Escape during a turn-end hook starts no continuation', async t => {
+	const leave = enterHookFixture();
+	let chatCalls = 0;
+
+	try {
+		withLoopHooks({
+			'turn-end': [{command: hookNode('setTimeout(() => {}, 10000)')}],
+		});
+		const client = createMockClient({content: 'done'});
+		client.chat = async () => {
+			chatCalls++;
+			return {
+				choices: [{message: {role: 'assistant', content: 'done'}}],
+				toolsDisabled: false,
+			} as never;
+		};
+		const controller = new AbortController();
+		const abortTimer = setTimeout(() => controller.abort(), 50);
+		const started = Date.now();
+		try {
+			await processAssistantResponse(
+				createDefaultParams({
+					client,
+					toolManager: createMockToolManager({tools: []}) as never,
+					abortController: controller as never,
+				}) as never,
+			);
+			t.true(Date.now() - started < 3_000, 'Escape must not wait out the hook');
+		} finally {
+			clearTimeout(abortTimer);
+		}
+	} finally {
+		leave();
+	}
+
+	t.is(chatCalls, 1, 'a cancelled turn must not get another model round');
+});

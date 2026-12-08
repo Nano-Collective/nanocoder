@@ -1,7 +1,7 @@
-import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
-import test from 'ava';
+import {dirname, join} from 'node:path';
+import test, {type ExecutionContext} from 'ava';
 import type {TextEdit} from '@/lsp/protocol';
 import {
 	resetSessionCwd,
@@ -13,7 +13,8 @@ import {
 	formatDocumentTool,
 	formatFileWithLsp,
 	type FormatLspManager,
-	parseEditorConfigIndent,
+	indentFromEditorConfig,
+	parseEditorConfig,
 	positionToOffset,
 	resolveFormatOptions,
 } from './lsp-format-document.js';
@@ -118,24 +119,35 @@ test('applyTextEdits: works with CRLF line endings', t => {
 // editorconfig / format options
 // ============================================================================
 
-test('parseEditorConfigIndent: [*] tab style', t => {
-	const parsed = parseEditorConfigIndent(
+/** Indent options from one .editorconfig body for `path`. */
+function indentFor(content: string, path: string) {
+	return indentFromEditorConfig(parseEditorConfig(content, path).properties);
+}
+
+test('parseEditorConfig: [*] tab style', t => {
+	const parsed = indentFor(
 		'root = true\n\n[*]\nindent_style = tab\n',
 		'foo.ts',
 	);
 	t.deepEqual(parsed, {insertSpaces: false, tabSize: 4});
 });
 
-test('parseEditorConfigIndent: later section overrides for matching file', t => {
-	const parsed = parseEditorConfigIndent(
+test('parseEditorConfig: later section overrides for matching file', t => {
+	const parsed = indentFor(
 		'[*]\nindent_style = tab\n\n[*.yml]\nindent_style = space\nindent_size = 2\n',
 		'ci.yml',
 	);
 	t.deepEqual(parsed, {insertSpaces: true, tabSize: 2});
 });
 
-test('parseEditorConfigIndent: brace glob matches', t => {
-	const parsed = parseEditorConfigIndent(
+test('parseEditorConfig: a section with a path matches from its own directory only', t => {
+	const content = '[b/*.ts]\nindent_size = 8\n';
+	t.is(parseEditorConfig(content, 'b/c.ts').properties.get('indent_size'), '8');
+	t.false(parseEditorConfig(content, 'a/b/c.ts').properties.has('indent_size'));
+});
+
+test('parseEditorConfig: brace glob matches', t => {
+	const parsed = indentFor(
 		'[*.{ts,tsx}]\nindent_style = space\nindent_size = 4\n',
 		'App.tsx',
 	);
@@ -183,6 +195,112 @@ test('resolveFormatOptions: reads nearest editorconfig tabs', async t => {
 
 	const options = await resolveFormatOptions(filePath);
 	t.deepEqual(options, {tabSize: 4, insertSpaces: false});
+});
+
+/** Write `files` (path from the project root → content) into a new project. */
+async function editorConfigProject(
+	t: ExecutionContext,
+	files: Record<string, string>,
+): Promise<string> {
+	const dir = await mkdtemp(join(tmpdir(), 'nc-fmt-ec-'));
+	t.teardown(async () => {
+		resetSessionCwd();
+		await rm(dir, {recursive: true, force: true});
+	});
+	for (const [path, content] of Object.entries(files)) {
+		await mkdir(dirname(join(dir, path)), {recursive: true});
+		await writeFile(join(dir, path), content, 'utf-8');
+	}
+	setProjectRoot(dir);
+	setSessionCwd(dir);
+	return dir;
+}
+
+const TABS = {tabSize: 4, insertSpaces: false};
+const DEFAULTS = {tabSize: 2, insertSpaces: true};
+
+test('resolveFormatOptions: a section with a path is relative to its .editorconfig', async t => {
+	const dir = await editorConfigProject(t, {
+		'.editorconfig': 'root = true\n[src/*.ts]\nindent_style = tab\n',
+		'lib/.editorconfig': '[/a.ts]\nindent_size = 3\n',
+	});
+	t.deepEqual(await resolveFormatOptions(join(dir, 'src/a.ts')), TABS);
+	// `*` stays inside one directory, and `src/` means the project's own src.
+	t.deepEqual(await resolveFormatOptions(join(dir, 'src/x/a.ts')), DEFAULTS);
+	t.deepEqual(await resolveFormatOptions(join(dir, 'lib/src/a.ts')), DEFAULTS);
+	// A leading `/` anchors the pattern to the directory of its .editorconfig.
+	t.deepEqual(await resolveFormatOptions(join(dir, 'lib/a.ts')), {
+		tabSize: 3,
+		insertSpaces: true,
+	});
+	t.deepEqual(await resolveFormatOptions(join(dir, 'lib/x/a.ts')), DEFAULTS);
+});
+
+test('resolveFormatOptions: ** in a section matches across directories', async t => {
+	for (const section of ['src/**.ts', '**/*.ts']) {
+		const dir = await editorConfigProject(t, {
+			'.editorconfig': `root = true\n[${section}]\nindent_style = tab\n`,
+		});
+		t.deepEqual(await resolveFormatOptions(join(dir, 'src/a.ts')), TABS, section);
+		t.deepEqual(
+			await resolveFormatOptions(join(dir, 'src/x/y/a.ts')),
+			TABS,
+			section,
+		);
+	}
+});
+
+test('resolveFormatOptions: a section without a path matches at any depth', async t => {
+	const dir = await editorConfigProject(t, {
+		'.editorconfig': 'root = true\n[*.{ts,tsx}]\nindent_style = tab\n',
+	});
+	t.deepEqual(await resolveFormatOptions(join(dir, 'a.ts')), TABS);
+	t.deepEqual(await resolveFormatOptions(join(dir, 'src/x/A.tsx')), TABS);
+	t.deepEqual(await resolveFormatOptions(join(dir, 'src/a.js')), DEFAULTS);
+});
+
+test('resolveFormatOptions: a nested .editorconfig overrides only the keys it sets', async t => {
+	const dir = await editorConfigProject(t, {
+		'.editorconfig': 'root = true\n[*]\nindent_style = tab\nindent_size = 8\n',
+		'src/.editorconfig': '[*.ts]\nindent_size = 4\n',
+		'lib/.editorconfig': '[*]\nindent_style = space\n',
+		'old/.editorconfig': '[*]\nindent_style = unset\n',
+	});
+	t.deepEqual(await resolveFormatOptions(join(dir, 'src/a.ts')), TABS);
+	t.deepEqual(await resolveFormatOptions(join(dir, 'lib/a.ts')), {
+		tabSize: 8,
+		insertSpaces: true,
+	});
+	// `unset` drops the parent's value instead of being ignored.
+	t.deepEqual(await resolveFormatOptions(join(dir, 'old/a.ts')), {
+		tabSize: 8,
+		insertSpaces: true,
+	});
+});
+
+test('resolveFormatOptions: only root = true before any section stops the walk', async t => {
+	const dir = await editorConfigProject(t, {
+		'.editorconfig': '[*]\nindent_style = tab\n',
+		'src/.editorconfig': 'root = true\n[*.ts]\nindent_size = 4\n',
+		'lib/.editorconfig': '[*.ts]\nroot = true\nindent_size = 4\n',
+	});
+	t.deepEqual(await resolveFormatOptions(join(dir, 'src/a.ts')), {
+		tabSize: 4,
+		insertSpaces: true,
+	});
+	t.deepEqual(await resolveFormatOptions(join(dir, 'lib/a.ts')), TABS);
+});
+
+test('resolveFormatOptions: spaces use indent_size and tabs use tab_width', async t => {
+	const dir = await editorConfigProject(t, {
+		'.editorconfig':
+			'root = true\n[*]\nindent_size = 2\ntab_width = 8\n[*.go]\nindent_style = tab\n[*.ts]\nindent_style = space\n',
+	});
+	t.deepEqual(await resolveFormatOptions(join(dir, 'a.ts')), DEFAULTS);
+	t.deepEqual(await resolveFormatOptions(join(dir, 'a.go')), {
+		tabSize: 8,
+		insertSpaces: false,
+	});
 });
 
 // ============================================================================
@@ -344,6 +462,71 @@ test('formatFileWithLsp: no-op when applied edits leave content unchanged', asyn
 	t.is(await readFile(filePath, 'utf-8'), 'same\n');
 });
 
+// The file from #1867: line 1 is "café" in Latin-1 (a single E9 byte), line 2
+// is what the language server's one edit replaces.
+const LATIN1_FILE = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a, ...Buffer.from('old\n')]);
+const REPLACE_OLD_ON_LINE_2 = [edit(1, 0, 1, 3, 'new')];
+
+test('formatFileWithLsp: refuses a file that is not valid UTF-8 and leaves its bytes alone', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'nc-fmt-'));
+	t.teardown(async () => {
+		await rm(dir, {recursive: true, force: true});
+	});
+	const filePath = join(dir, 'legacy.legacy');
+	await writeFile(filePath, LATIN1_FILE);
+
+	const serverCalls: string[] = [];
+	const error = await t.throwsAsync(
+		formatFileWithLsp(
+			filePath,
+			'legacy.legacy',
+			mockManager({
+				openDocument: async () => {
+					serverCalls.push('openDocument');
+					return true;
+				},
+				formatDocument: async () => {
+					serverCalls.push('formatDocument');
+					return REPLACE_OLD_ON_LINE_2;
+				},
+				updateDocument: () => {
+					serverCalls.push('updateDocument');
+					return true;
+				},
+			}),
+		),
+	);
+
+	t.regex(error?.message ?? '', /Cannot edit "legacy\.legacy": it is not valid UTF-8/);
+	// Every byte stays, including the E9 on line 1 that U+FFFD used to replace.
+	t.deepEqual(await readFile(filePath), LATIN1_FILE);
+	// Refused before the language server is asked for edits, so nothing is
+	// formatted or written and the server's copy is never updated.
+	t.deepEqual(serverCalls, ['openDocument']);
+});
+
+test('formatFileWithLsp: still formats a UTF-8 file with non-ASCII text', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'nc-fmt-'));
+	t.teardown(async () => {
+		await rm(dir, {recursive: true, force: true});
+	});
+	const filePath = join(dir, 'legacy.legacy');
+	await writeFile(filePath, 'café\nold\n', 'utf-8');
+
+	const message = await formatFileWithLsp(
+		filePath,
+		'legacy.legacy',
+		mockManager({formatDocument: async () => REPLACE_OLD_ON_LINE_2}),
+	);
+
+	t.is(message, 'Formatted legacy.legacy (1 edit applied).');
+	// Line 1 keeps its UTF-8 bytes (C3 A9); only line 2 changes.
+	t.deepEqual(
+		await readFile(filePath),
+		Buffer.from([0x63, 0x61, 0x66, 0xc3, 0xa9, ...Buffer.from('\nnew\n')]),
+	);
+});
+
 // ============================================================================
 // Tool metadata / schema / formatter / validator
 // ============================================================================
@@ -407,6 +590,23 @@ test('lsp_format_document validator: rejects nonexistent file', async t => {
 	t.false(result?.valid);
 	if (result && !result.valid) {
 		t.regex(result.error, /does not exist/i);
+	}
+});
+
+test('lsp_format_document validator: refuses a file that is not valid UTF-8', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'nc-fmt-val-'));
+	t.teardown(async () => {
+		resetSessionCwd();
+		await rm(dir, {recursive: true, force: true});
+	});
+	await writeFile(join(dir, 'legacy.legacy'), LATIN1_FILE);
+	setProjectRoot(dir);
+	setSessionCwd(dir);
+
+	const result = await formatDocumentTool.validator?.({path: 'legacy.legacy'});
+	t.false(result?.valid);
+	if (result && !result.valid) {
+		t.regex(result.error, /Cannot edit "legacy\.legacy": it is not valid UTF-8/);
 	}
 });
 

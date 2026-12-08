@@ -31,6 +31,8 @@ export interface CompletionSubcommand {
 	description: string;
 	/** Nested positional tokens, e.g. `daemon` → `start|stop|…`. */
 	children?: readonly string[];
+	/** Flags only this subcommand accepts, offered after it and nowhere else. */
+	flags?: readonly CompletionFlag[];
 }
 
 export const COMPLETION_SHELLS = ['bash', 'zsh', 'fish'] as const;
@@ -46,8 +48,34 @@ export const COMPLETION_SUBCOMMANDS: readonly CompletionSubcommand[] = [
 		description: 'Run in non-interactive mode',
 	},
 	{
+		name: 'review',
+		description: 'Review a branch or PR diff',
+	},
+	{
+		name: 'worktree',
+		description: 'Start in a new worktree for a GitHub PR',
+	},
+	{
+		name: 'swarm',
+		description: 'Split a goal across parallel agents in Git worktrees',
+	},
+	{
+		name: 'verify',
+		description: 'Headless, read-only PR review (--pr <n>)',
+	},
+	{
+		name: 'skills',
+		description: 'Install a skill bundle from a git repository',
+		children: ['add'],
+	},
+	{
 		name: 'storage',
 		description: 'Inspect storage (read-only; --format json for scripts)',
+	},
+	{
+		name: 'mcp',
+		description: 'Run Nanocoder as an MCP server over stdio',
+		children: ['serve'],
 	},
 	{
 		name: 'daemon',
@@ -58,6 +86,39 @@ export const COMPLETION_SUBCOMMANDS: readonly CompletionSubcommand[] = [
 		name: 'config',
 		description: 'Inspect the resolved configuration',
 		children: ['list', 'show', 'diff'],
+	},
+	{
+		name: 'trust',
+		description:
+			'Check, grant or remove trust (--status, --grant, --revoke, --list)',
+		flags: [
+			{
+				name: 'status',
+				takesValue: false,
+				description: 'Show whether this folder is trusted',
+			},
+			{
+				name: 'grant',
+				takesValue: true,
+				valueName: 'fingerprint',
+				description: 'Trust this folder if its fingerprint still matches',
+			},
+			{
+				name: 'revoke',
+				takesValue: false,
+				description: 'Remove the saved trust for this folder or a path',
+			},
+			{
+				name: 'list',
+				takesValue: false,
+				description: 'List the folders that have saved trust',
+			},
+			{
+				name: 'json',
+				takesValue: false,
+				description: 'Print --status or --list as JSON',
+			},
+		],
 	},
 	{
 		name: 'codex',
@@ -78,6 +139,24 @@ export const COMPLETION_SUBCOMMANDS: readonly CompletionSubcommand[] = [
 
 export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
 	{
+		name: 'add-dir',
+		takesValue: true,
+		valueName: 'path',
+		description: 'Add a trusted working directory (repeatable)',
+	},
+	{
+		name: 'add-dir-ro',
+		takesValue: true,
+		valueName: 'path',
+		description: 'Add a trusted read-only directory (repeatable)',
+	},
+	{
+		name: 'profile',
+		takesValue: true,
+		valueName: 'name',
+		description: 'Use a named configuration profile from agents.config.json',
+	},
+	{
 		name: 'provider',
 		takesValue: true,
 		valueName: 'provider',
@@ -95,7 +174,7 @@ export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
 		takesValue: true,
 		valueName: 'limit',
 		description:
-			'Set maximum context length in tokens (supports k/K suffix, e.g. 128k)',
+			'Set maximum context length in tokens (supports k/K and m/M suffixes, e.g. 128k or 1m)',
 	},
 	{
 		name: 'mode',
@@ -110,7 +189,19 @@ export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
 	{
 		name: 'trust-directory',
 		takesValue: false,
-		description: 'Skip the first-run directory trust prompt (run mode only)',
+		description:
+			'Skip the first-run directory trust prompt (run, review, daemon start)',
+	},
+	{
+		name: 'restricted-scope',
+		takesValue: true,
+		valueName: 'paths',
+		description: 'Limit file editing tools to these paths (run)',
+	},
+	{
+		name: 'telemetry',
+		takesValue: false,
+		description: 'Print turn and tool events to stderr (plain run)',
 	},
 	{
 		name: 'plain',
@@ -133,16 +224,59 @@ export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
 		description: 'Force inline mode (main screen + native scrollback)',
 	},
 	{
+		name: 'mouse',
+		takesValue: false,
+		description: 'Mouse wheel scrolls the chat viewport in fullscreen mode',
+	},
+	{
+		name: 'no-mouse',
+		takesValue: false,
+		description: 'Disable mouse reporting in fullscreen mode',
+	},
+	{
+		name: 'no-color',
+		takesValue: false,
+		description: 'Disable colour in the TUI (NO_COLOR=1 does the same)',
+	},
+	{
+		name: 'prompt-file',
+		takesValue: true,
+		valueName: 'file',
+		description: 'Read the run prompt from a file (run mode only)',
+	},
+	{
+		name: 'allowed-tools',
+		takesValue: true,
+		valueName: 'tools',
+		description:
+			'Only offer these comma-separated tools for this run (* globs allowed)',
+	},
+	{
+		name: 'disallowed-tools',
+		takesValue: true,
+		valueName: 'tools',
+		description:
+			'Remove these comma-separated tools for this run (deny wins over allow)',
+	},
+	{
 		name: 'json',
 		takesValue: false,
-		description: 'Output execution results as JSON (run mode only)',
+		description: 'Output execution results as JSON (run and review only)',
 	},
 	{
 		name: 'output-format',
 		takesValue: true,
 		valueName: 'format',
 		values: ['text', 'json'],
-		description: "Specify stdout format ('text' or 'json', run mode only)",
+		description:
+			"Specify stdout format ('text' or 'json', run and review only)",
+	},
+	{
+		name: 'json-schema',
+		takesValue: true,
+		valueName: 'file|json',
+		description:
+			'Validate the run answer against a JSON Schema (file or inline JSON)',
 	},
 	{
 		name: 'acp',
@@ -150,9 +284,15 @@ export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
 		description: 'Run as an ACP (Agent Client Protocol) server',
 	},
 	{
+		name: 'wait-for-trust',
+		takesValue: false,
+		description: 'With --acp, wait for an untrusted folder to be trusted',
+	},
+
+	{
 		name: 'vscode',
 		takesValue: false,
-		description: 'Run in VS Code mode',
+		description: 'Start the legacy VS Code companion (deprecated)',
 	},
 	{
 		name: 'vscode-port',
@@ -165,6 +305,11 @@ export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
 		short: 'c',
 		takesValue: false,
 		description: 'Resume the most recent session for this directory',
+	},
+	{
+		name: 'save-session',
+		takesValue: false,
+		description: 'Save this run session for later continuation',
 	},
 	{
 		name: 'resume',

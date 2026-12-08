@@ -1,30 +1,69 @@
 import {Box, Text} from 'ink';
+import {errorMsg, infoMsg, successMsg} from '@/components/message-factory';
 import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
 import {useTerminalWidth} from '@/hooks/useTerminalWidth';
 import {useTheme} from '@/hooks/useTheme';
 import {ProposalStore, sharedProposalStore} from '@/memory/proposal-store';
-import type {SemanticMemory} from '@/memory/semantic-memory-manager';
-import {SemanticMemoryManager} from '@/memory/semantic-memory-manager';
+import {
+	findMatchingMemory,
+	type SaveMemoryResult,
+	type SemanticMemory,
+	SemanticMemoryManager,
+} from '@/memory/semantic-memory-manager';
 import type {MemoryProposal} from '@/memory/summarizer-service';
 import {SummarizerService} from '@/memory/summarizer-service';
 import type {Command} from '@/types/commands';
 import {formatError} from '@/utils/error-formatter';
-import {errorMsg, infoMsg, successMsg} from '@/utils/message-factory';
 
 interface MemoryCommandOptions {
 	memoryManager?: Pick<
 		SemanticMemoryManager,
-		'listMemories' | 'deleteMemory' | 'clearMemories'
+		'listMemories' | 'deleteMemory' | 'clearMemories' | 'saveMemory'
 	>;
 	summarizerService?: Pick<
 		SummarizerService,
-		'proposeMemoriesFromMessages' | 'acceptProposal'
+		'proposeMemoriesFromMessages' | 'acceptProposal' | 'remember'
 	>;
 	proposalStore?: ProposalStore;
 }
 
 const USAGE =
-	'Usage: /memory list | /memory delete <id> | /memory clear | /memory propose | /memory accept <n>';
+	'Usage: /memory list | /memory add [--category <name>] <text> | /memory delete <id> | /memory clear | /memory propose | /memory accept <n>';
+
+const ADD_USAGE = 'Usage: /memory add [--category <name>] <project memory>';
+
+interface ParsedAddArgs {
+	content: string;
+	category?: string;
+	error?: string;
+}
+
+/** Parses `/memory add` (and the old `/remember`) arguments. */
+function parseAddArgs(args: string[]): ParsedAddArgs {
+	let category: string | undefined;
+	const contentParts: string[] = [];
+
+	for (let index = 0; index < args.length; index++) {
+		const arg = args[index];
+		if (arg === '--category' || arg === '-c') {
+			const value = args[index + 1];
+			if (!value) {
+				return {content: '', error: ADD_USAGE};
+			}
+
+			category = value;
+			index++;
+			continue;
+		}
+
+		contentParts.push(arg);
+	}
+
+	const content = contentParts.join(' ').trim();
+	if (!content) return {content: '', error: ADD_USAGE};
+
+	return {content, category};
+}
 
 /** Length of the display id. Long enough to stay unique in a realistic pool,
  * short enough to retype without copying out of wrapped terminal output. */
@@ -32,6 +71,31 @@ const SHORT_ID_LENGTH = 8;
 
 export function shortMemoryId(id: string): string {
 	return id.replaceAll('-', '').slice(0, SHORT_ID_LENGTH);
+}
+
+/** Reports a fresh save and an already-saved refresh differently. */
+function savedMemoryMessage(
+	result: SaveMemoryResult,
+	verb: 'Remembered' | 'Saved',
+	keyHint: string,
+) {
+	const {memory, created, updated} = result;
+	if (created) {
+		return successMsg(
+			verb === 'Remembered'
+				? `Remembered ${memory.category} memory.`
+				: `Saved ${memory.category} memory: ${memory.content}`,
+			keyHint,
+		);
+	}
+
+	const status = updated ? 'updated' : 'unchanged';
+	return infoMsg(
+		verb === 'Remembered'
+			? `Memory ${shortMemoryId(memory.id)} (${memory.category}) was already saved (${status}).`
+			: `Already saved as memory ${shortMemoryId(memory.id)} (${memory.category}; ${status}).`,
+		keyHint,
+	);
 }
 
 type IdLookup =
@@ -185,15 +249,9 @@ function MemoryProposals({proposals}: {proposals: readonly MemoryProposal[]}) {
 export function createMemoryCommand(
 	options: MemoryCommandOptions = {},
 ): Command {
-	let memoryManager = options.memoryManager;
-	let summarizerService = options.summarizerService;
-	if (!memoryManager) {
-		const manager = new SemanticMemoryManager();
-		memoryManager = manager;
-		summarizerService ??= new SummarizerService(manager);
-	} else {
-		summarizerService ??= new SummarizerService();
-	}
+	const memoryManager = options.memoryManager ?? new SemanticMemoryManager();
+	const summarizerService =
+		options.summarizerService ?? new SummarizerService(memoryManager);
 	// Defaults to a private store; only the exported singleton binds the shared
 	// one, so tests and any ad-hoc instance can't clobber each other's state.
 	const proposalStore = options.proposalStore ?? new ProposalStore();
@@ -212,6 +270,26 @@ export function createMemoryCommand(
 					}
 
 					return <MemoryList memories={memories} />;
+				}
+
+				if (subcommand === 'add') {
+					const parsed = parseAddArgs(args.slice(1));
+					if (parsed.error) {
+						return errorMsg(parsed.error, 'memory-error');
+					}
+
+					try {
+						const result = await summarizerService.remember({
+							content: parsed.content,
+							category: parsed.category,
+						});
+						return savedMemoryMessage(result, 'Remembered', 'memory-add');
+					} catch (error) {
+						return errorMsg(
+							`Failed to save memory: ${formatError(error)}`,
+							'memory-error',
+						);
+					}
 				}
 
 				if (subcommand === 'delete' || subcommand === 'rm') {
@@ -253,8 +331,15 @@ export function createMemoryCommand(
 				}
 
 				if (subcommand === 'propose') {
-					const proposals =
-						summarizerService.proposeMemoriesFromMessages(messages);
+					// Recalled memories can be repeated in the assistant's reply.
+					// Use the manager's own comparison so an already saved line is
+					// never offered as a new proposal.
+					const memories = await memoryManager.listMemories();
+					const proposals = summarizerService
+						.proposeMemoriesFromMessages(messages)
+						.filter(
+							proposal => !findMatchingMemory(memories, proposal.content),
+						);
 					if (proposals.length === 0) {
 						proposalStore.clear();
 						return infoMsg(
@@ -284,11 +369,18 @@ export function createMemoryCommand(
 						);
 					}
 
-					const index = Number.parseInt(args[1] ?? '', 10);
-					const proposal = proposalStore.at(index);
+					const indexText = args[1] ?? '';
+					const index = Number(indexText);
+					const usage = `Usage: /memory accept <1-${proposalStore.size}>`;
+					const proposal =
+						/^\d+$/.test(indexText) && Number.isSafeInteger(index)
+							? proposalStore.at(index)
+							: undefined;
 					if (!proposal) {
 						return errorMsg(
-							`Usage: /memory accept <1-${proposalStore.size}>`,
+							indexText
+								? `${usage}\nInvalid proposal number "${indexText}". Use a whole number from 1 to ${proposalStore.size}.`
+								: usage,
 							'memory-error',
 						);
 					}
@@ -299,16 +391,13 @@ export function createMemoryCommand(
 						);
 					}
 
-					const memory = await summarizerService.acceptProposal(
+					const result = await summarizerService.acceptProposal(
 						proposal,
 						metadata.sessionId,
 					);
 					proposalStore.markAccepted(index);
 
-					return successMsg(
-						`Saved ${memory.category} memory: ${memory.content}`,
-						'memory-accept',
-					);
+					return savedMemoryMessage(result, 'Saved', 'memory-accept');
 				}
 
 				return errorMsg(USAGE, 'memory-error');

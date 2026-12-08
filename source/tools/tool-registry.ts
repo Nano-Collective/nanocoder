@@ -1,3 +1,5 @@
+import {getToolJsonSchema} from '@/tools/runtime/schema-validate';
+import {withValidation} from '@/tools/runtime/tool-validation';
 import type {
 	AISDKCoreTool,
 	NanocoderToolExport,
@@ -6,10 +8,74 @@ import type {
 	ToolExecutionContext,
 	ToolFormatter,
 	ToolHandler,
+	ToolSource,
 	ToolValidator,
 } from '@/types/index';
-import {getToolJsonSchema} from '@/utils/schema-validate';
-import {withValidation} from '@/utils/tool-validation';
+
+/**
+ * Group order for the tools a request offers. Built-ins come first and keep
+ * the order they were authored in, so the prompt and the schema array look the
+ * way they always have; the groups that load unpredictably follow, each sorted
+ * by name. See `ToolSource`.
+ */
+const SOURCE_RANK: Record<ToolSource, number> = {
+	builtin: 0,
+	custom: 1,
+	skill: 2,
+	mcp: 3,
+};
+
+/**
+ * Code-unit comparison, not `localeCompare`: the order has to be the same on
+ * every machine that runs this, and `localeCompare` is locale-dependent — the
+ * one thing a deterministic order cannot afford.
+ */
+function compare(a: string, b: string): number {
+	if (a === b) return 0;
+	return a < b ? -1 : 1;
+}
+
+/**
+ * The visible entries in a stable order: groups by `SOURCE_RANK`, built-ins
+ * left in the order they registered, and everything else sorted — skill tools
+ * grouped by the skill that owns them, the rest by name.
+ *
+ * Returns the map unchanged when nothing but built-ins is registered, which is
+ * the common case and already in its final order.
+ */
+function orderBySource(
+	entries: Map<string, ToolEntry>,
+): Map<string, ToolEntry> {
+	let needsOrdering = false;
+	for (const entry of entries.values()) {
+		if (entry.source && entry.source !== 'builtin') {
+			needsOrdering = true;
+			break;
+		}
+	}
+	if (!needsOrdering) return entries;
+
+	const indexed = [...entries].map(([name, entry], index) => ({
+		name,
+		entry,
+		index,
+		rank: SOURCE_RANK[entry.source ?? 'builtin'],
+	}));
+
+	// `sort` is stable, so built-ins — which compare equal below — keep their
+	// registration order without needing the index as a tiebreak.
+	indexed.sort((a, b) => {
+		if (a.rank !== b.rank) return a.rank - b.rank;
+		if (a.rank === SOURCE_RANK.builtin) return a.index - b.index;
+		if (a.rank === SOURCE_RANK.skill) {
+			const owner = compare(a.entry.ownerSkill ?? '', b.entry.ownerSkill ?? '');
+			if (owner !== 0) return owner;
+		}
+		return compare(a.name, b.name);
+	});
+
+	return new Map(indexed.map(item => [item.name, item.entry]));
+}
 
 /**
  * Helper class to encapsulate tool registry management
@@ -25,6 +91,34 @@ import {withValidation} from '@/utils/tool-validation';
  */
 export class ToolRegistry {
 	private tools: Map<string, ToolEntry> = new Map();
+
+	/**
+	 * A registry layered over another one: it reads what the parent has, live,
+	 * plus its own tools, and its own tools win. Registering and unregistering
+	 * only ever touch this layer, never the parent.
+	 */
+	constructor(private readonly parent?: ToolRegistry) {}
+
+	private lookup(name: string): ToolEntry | undefined {
+		return this.tools.get(name) ?? this.parent?.lookup(name);
+	}
+
+	/**
+	 * Every entry visible here: the parent's, then this layer's on top, in the
+	 * stable order described on `ToolSource`.
+	 *
+	 * Ordering lives here because every accessor that hands tools to a model
+	 * reads it: `getNativeTools` (the schema array), `getToolNames` (the names
+	 * the system prompt lists) and `getAllEntries`. Sorting at those call sites
+	 * instead would leave whichever one was missed free to reorder the request
+	 * and cost the whole prefill.
+	 */
+	private visible(): Map<string, ToolEntry> {
+		const merged = this.parent
+			? new Map([...this.parent.visible(), ...this.tools])
+			: this.tools;
+		return orderBySource(merged);
+	}
 
 	/**
 	 * Register a complete tool entry
@@ -68,7 +162,7 @@ export class ToolRegistry {
 	 * @returns The ToolEntry or undefined if not found
 	 */
 	getEntry(name: string): ToolEntry | undefined {
-		return this.tools.get(name);
+		return this.lookup(name);
 	}
 
 	/**
@@ -77,7 +171,7 @@ export class ToolRegistry {
 	 * @returns The ToolHandler or undefined if not found
 	 */
 	getHandler(name: string): ToolHandler | undefined {
-		return this.tools.get(name)?.handler;
+		return this.lookup(name)?.handler;
 	}
 
 	/**
@@ -86,7 +180,7 @@ export class ToolRegistry {
 	 * @returns The ToolFormatter or undefined if not found
 	 */
 	getFormatter(name: string): ToolFormatter | undefined {
-		return this.tools.get(name)?.formatter;
+		return this.lookup(name)?.formatter;
 	}
 
 	/**
@@ -95,7 +189,7 @@ export class ToolRegistry {
 	 * @returns The ToolValidator or undefined if not found
 	 */
 	getValidator(name: string): ToolValidator | undefined {
-		return this.tools.get(name)?.validator;
+		return this.lookup(name)?.validator;
 	}
 
 	/**
@@ -104,7 +198,7 @@ export class ToolRegistry {
 	 * @returns The StreamingFormatter or undefined if not found
 	 */
 	getStreamingFormatter(name: string): StreamingFormatter | undefined {
-		return this.tools.get(name)?.streamingFormatter;
+		return this.lookup(name)?.streamingFormatter;
 	}
 
 	/**
@@ -113,7 +207,7 @@ export class ToolRegistry {
 	 * @returns The AISDKCoreTool or undefined if not found
 	 */
 	getTool(name: string): AISDKCoreTool | undefined {
-		return this.tools.get(name)?.tool;
+		return this.lookup(name)?.tool;
 	}
 
 	/**
@@ -122,7 +216,7 @@ export class ToolRegistry {
 	 */
 	getHandlers(): Record<string, ToolHandler> {
 		const handlers: Record<string, ToolHandler> = {};
-		for (const [name, entry] of this.tools) {
+		for (const [name, entry] of this.visible()) {
 			handlers[name] = entry.handler;
 		}
 		return handlers;
@@ -137,7 +231,7 @@ export class ToolRegistry {
 	 */
 	getNativeTools(): Record<string, AISDKCoreTool> {
 		const nativeTools: Record<string, AISDKCoreTool> = {};
-		for (const [name, entry] of this.tools) {
+		for (const [name, entry] of this.visible()) {
 			const {execute: _, ...toolWithoutExecute} = entry.tool;
 			nativeTools[name] = toolWithoutExecute as AISDKCoreTool;
 		}
@@ -149,7 +243,7 @@ export class ToolRegistry {
 	 * @returns Array of all ToolEntry objects
 	 */
 	getAllEntries(): ToolEntry[] {
-		return Array.from(this.tools.values());
+		return Array.from(this.visible().values());
 	}
 
 	/**
@@ -157,7 +251,7 @@ export class ToolRegistry {
 	 * @returns Array of all registered tool names
 	 */
 	getToolNames(): string[] {
-		return Array.from(this.tools.keys());
+		return Array.from(this.visible().keys());
 	}
 
 	/**
@@ -166,7 +260,7 @@ export class ToolRegistry {
 	 * @returns True if the tool exists, false otherwise
 	 */
 	hasTool(name: string): boolean {
-		return this.tools.has(name);
+		return this.lookup(name) !== undefined;
 	}
 
 	/**
@@ -174,7 +268,7 @@ export class ToolRegistry {
 	 * @returns The count of registered tools
 	 */
 	getToolCount(): number {
-		return this.tools.size;
+		return this.visible().size;
 	}
 
 	/**
@@ -222,6 +316,39 @@ export class ToolRegistry {
 	}
 
 	/**
+	 * Register a complete tool entry directly from a NanocoderToolExport.
+	 */
+	registerToolExport(t: NanocoderToolExport): void {
+		const rawHandler = async (
+			// biome-ignore lint/suspicious/noExplicitAny: Dynamic typing required
+			args: any,
+			options?: ToolExecutionContext,
+		) =>
+			// biome-ignore lint/suspicious/noExplicitAny: Dynamic typing required
+			await (t.tool as any).execute(args, {
+				toolCallId: 'manual',
+				messages: [],
+				...options,
+			});
+		this.register({
+			name: t.name,
+			handler: withValidation(
+				rawHandler,
+				t.validator,
+				getToolJsonSchema(t.tool),
+			),
+			tool: t.tool,
+			formatter: t.formatter,
+			validator: t.validator,
+			streamingFormatter: t.streamingFormatter,
+			readOnly: t.readOnly,
+			approval: t.approval,
+			externalSource: t.externalSource,
+			escalateWithExternalContent: t.escalateWithExternalContent,
+		});
+	}
+
+	/**
 	 * Create a new registry directly from NanocoderToolExport array.
 	 * Extracts handlers from tool.execute() and builds ToolEntry objects
 	 * without intermediate map decomposition.
@@ -230,31 +357,7 @@ export class ToolRegistry {
 		const registry = new ToolRegistry();
 
 		for (const t of toolExports) {
-			const rawHandler = async (
-				// biome-ignore lint/suspicious/noExplicitAny: Dynamic typing required
-				args: any,
-				options?: ToolExecutionContext,
-			) =>
-				// biome-ignore lint/suspicious/noExplicitAny: Dynamic typing required
-				await (t.tool as any).execute(args, {
-					toolCallId: 'manual',
-					messages: [],
-					...options,
-				});
-			registry.register({
-				name: t.name,
-				handler: withValidation(
-					rawHandler,
-					t.validator,
-					getToolJsonSchema(t.tool),
-				),
-				tool: t.tool,
-				formatter: t.formatter,
-				validator: t.validator,
-				streamingFormatter: t.streamingFormatter,
-				readOnly: t.readOnly,
-				approval: t.approval,
-			});
+			registry.registerToolExport(t);
 		}
 
 		return registry;

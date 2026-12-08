@@ -6,6 +6,7 @@ import type {
 } from '@agentclientprotocol/sdk';
 import type {AcpSession} from '@/acp/acp-session';
 import type {AcpToolCallMeta} from '@/acp/acp-tool-call';
+import {getFileMutationCheckpointWarning} from '@/tools/approval-policy';
 import type {ToolCall} from '@/types/core';
 
 const ALLOW_OPTION: PermissionOption = {
@@ -26,14 +27,33 @@ export async function requestToolPermission(
 	conn: AgentSideConnection,
 	meta?: AcpToolCallMeta,
 	abortSignal?: AbortSignal,
+	requestMeta?: Record<string, unknown>,
+	/**
+	 * Why this prompt is up, when the answer is not self-evident - reading
+	 * external content escalated the call. Appended to the card title, which is
+	 * the only text this protocol lets a server attach to a permission request.
+	 */
+	escalationReason?: string,
 ): Promise<'approved' | 'denied' | 'cancelled'> {
+	const title = meta?.title ?? toolCall.function.name;
+	const checkpointWarning = getFileMutationCheckpointWarning(
+		toolCall.function.name,
+		toolCall.function.arguments,
+	);
+	const content = [...(meta?.content ?? [])];
+	if (checkpointWarning) {
+		content.push({
+			type: 'content',
+			content: {type: 'text', text: checkpointWarning},
+		});
+	}
 	const toolCallUpdate: ToolCallUpdate = {
 		toolCallId: toolCall.id,
-		title: meta?.title ?? toolCall.function.name,
+		title: escalationReason ? `${title} (${escalationReason})` : title,
 		kind: meta?.kind,
 		rawInput: toolCall.function.arguments,
 		status: 'pending',
-		content: meta && meta.content.length > 0 ? meta.content : undefined,
+		content: content.length > 0 ? content : undefined,
 		locations: meta && meta.locations.length > 0 ? meta.locations : undefined,
 	};
 
@@ -41,6 +61,7 @@ export async function requestToolPermission(
 		sessionId: session.sessionId,
 		options: [ALLOW_OPTION, DENY_OPTION],
 		toolCall: toolCallUpdate,
+		...(requestMeta ? {_meta: requestMeta} : {}),
 	});
 
 	let response: RequestPermissionResponse;
