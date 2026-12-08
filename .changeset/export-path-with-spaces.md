@@ -2,4 +2,4 @@
 "@nanocollective/nanocoder": patch
 ---
 
-Fix `/export` ignoring everything after the first space in a file name. Slash-command arguments now honour double quotes, single quotes and backslash-escaped spaces, so `/export "my notes.md"` and `/export ~/Documents/Work\ Notes/chat.md` write to the intended path, and `/export my notes.md` joins the unquoted words back into one file name instead of silently writing to `my`. Closes #2635.
+Fix `/export` ignoring everything after the first space in a file name. The words after the command (and after `--json`) are joined back into one path, and one pair of quotes around it is dropped, so `/export my notes.md` and `/export "my notes.md"` both write `my notes.md` instead of silently writing to `my` or to a file with quotes in its name. Closes #2635.
