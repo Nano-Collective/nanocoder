@@ -293,7 +293,16 @@ function escapeRegExp(value: string): string {
 /**
  * Replace template variables in command content.
  *
- * Two things here are deliberate and easy to undo by accident.
+ * Three things here are deliberate and easy to undo by accident.
+ *
+ * Substitution runs in a SINGLE pass over the original template, not one
+ * `replace` per variable. Looping over variables rescans text that an
+ * earlier variable just inserted, so `{{...}}` typed by the user in
+ * `{{args}}` or a named parameter gets expanded by later passes - turning
+ * literal template examples into substituted values and leaking built-in
+ * context like `{{cwd}}` and `{{command}}`. Keys are sorted longest-first
+ * before building the alternation and looked up in a `Map` so prefix keys
+ * do not shadow longer ones and `Object.prototype` properties cannot leak.
  *
  * The replacement is passed as a FUNCTION, not a string. `String.prototype
  * .replace` treats a string replacement as a substitution template, so `$&`
@@ -304,7 +313,7 @@ function escapeRegExp(value: string): string {
  * class of bug as #1057 in `string_replace`; `custom-tools/template.ts`
  * already uses a replacer function for the identical reason.
  *
- * The key is escaped before it goes into the pattern. A parameter name is
+ * Each key is escaped before it goes into the pattern. A parameter name is
  * author-supplied frontmatter, so it can contain a regex metacharacter -
  * `a(b` used to throw `Invalid regular expression` and take the command
  * down with it.
@@ -313,13 +322,18 @@ export function substituteTemplateVariables(
 	content: string,
 	variables: Record<string, string>,
 ): string {
-	let result = content;
+	const entries = Object.entries(variables);
+	if (entries.length === 0) return content;
 
-	// Replace {{variable}} patterns
-	for (const [key, value] of Object.entries(variables)) {
-		const pattern = new RegExp(`\\{\\{\\s*${escapeRegExp(key)}\\s*\\}\\}`, 'g');
-		result = result.replace(pattern, () => value);
-	}
+	const lookup = new Map(entries);
+	const alternation = [...lookup.keys()]
+		.sort((a, b) => b.length - a.length)
+		.map(escapeRegExp)
+		.join('|');
+	const pattern = new RegExp(`\\{\\{\\s*(${alternation})\\s*\\}\\}`, 'g');
 
-	return result;
+	return content.replace(
+		pattern,
+		(match, key: string) => lookup.get(key) ?? match,
+	);
 }
