@@ -1263,6 +1263,14 @@ export class SubagentExecutor {
 			approvalMode,
 			externalContentTouched,
 		);
+		if (permission.decision === 'deny') {
+			return finish(
+				{
+					content: `Error: ${permission.reason ?? 'Denied by nanocoder.permissions.'}`,
+				},
+				true,
+			);
+		}
 		if (permission.decision === 'ask') {
 			const vote = await consultPluginPermission(toolName, parsedArgs);
 			if (vote.decision === 'deny') {
