@@ -94,6 +94,7 @@ export const lazyCommands: LazyCommand[] = [
 		name: 'doctor',
 		description:
 			'Show environment health report; use --probe for provider checks',
+		progressLabel: 'Checking provider health',
 		load: () => import('@/commands/doctor').then(m => m.doctorCommand),
 	},
 	{

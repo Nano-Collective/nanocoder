@@ -1,4 +1,6 @@
 import test from 'ava';
+import {createServer} from 'node:http';
+import {createDispatcher} from '@/utils/proxy-dispatcher';
 import type {Dispatcher} from 'undici';
 import {
 	fetchModels,
@@ -51,12 +53,47 @@ test('fetchModels forwards a custom dispatcher to fetch', async t => {
 			'https://provider.example/v1',
 			'openai-compatible',
 			undefined,
-			{dispatcher},
+			{dispatcher, request: globalThis.fetch},
 		);
 		t.true(result.success);
 		t.is(requestDispatcher, dispatcher);
 	} finally {
 		globalThis.fetch = originalFetch;
+	}
+});
+
+test('fetchModels pairs a real dispatcher with undici fetch by default', async t => {
+	const server = createServer((_request, response) => {
+		response.writeHead(200, {'content-type': 'application/json'});
+		response.end(JSON.stringify({data: [{id: 'local-model'}]}));
+	});
+	await new Promise<void>((resolve, reject) => {
+		server.once('error', reject);
+		server.listen(0, '127.0.0.1', resolve);
+	});
+	t.teardown(() => {
+		server.closeAllConnections();
+		server.close();
+	});
+	const address = server.address();
+	if (!address || typeof address === 'string')
+		throw new Error('Expected a TCP server');
+
+	const dispatcher = createDispatcher();
+	try {
+		const result = await fetchModels(
+			`http://127.0.0.1:${address.port}`,
+			'openai-compatible',
+			undefined,
+			{dispatcher},
+		);
+		t.deepEqual(result, {
+			success: true,
+			statusCode: 200,
+			models: [{id: 'local-model', name: 'local-model'}],
+		});
+	} finally {
+		await dispatcher.close();
 	}
 });
 

@@ -416,6 +416,7 @@ test('doctorCommand has expected shape', async t => {
 		doctorCommand.description,
 		'Show environment health report; use --probe for provider checks',
 	);
+	t.is(doctorCommand.progressLabel, 'Checking provider health');
 
 	const element = await doctorCommand.handler([], [], {});
 	t.true(React.isValidElement(element));

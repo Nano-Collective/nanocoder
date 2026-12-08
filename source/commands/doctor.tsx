@@ -701,6 +701,7 @@ export function createDoctorCommand(
 		name: 'doctor',
 		description:
 			'Show environment health report; use --probe for provider checks',
+		progressLabel: 'Checking provider health',
 		handler: async args => {
 			const report = await loadReport(undefined, {
 				probe: args.includes('--probe'),

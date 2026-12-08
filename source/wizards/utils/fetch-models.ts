@@ -10,6 +10,7 @@
  */
 
 import type {Dispatcher} from 'undici';
+import {fetch as undiciFetch} from 'undici';
 import {formatError} from '@/utils/error-formatter';
 
 export interface FetchedModel {
@@ -59,7 +60,8 @@ export async function fetchModels(
 	apiKey?: string,
 	options: FetchModelsOptions = {},
 ): Promise<FetchModelsResult> {
-	const {timeoutMs = 5000, signal, request = fetch} = options;
+	const {timeoutMs = 5000, signal} = options;
+	const request = options.request ?? (options.dispatcher ? undiciFetch : fetch);
 	let statusCode: number | undefined;
 
 	try {
