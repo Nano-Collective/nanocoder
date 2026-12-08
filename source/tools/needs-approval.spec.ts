@@ -1,4 +1,13 @@
+import {mkdtempSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import test from 'ava';
+import {
+	getProjectRoot,
+	getSessionCwd,
+	setProjectRoot,
+	setSessionCwd,
+} from '@/services/session-cwd';
 import type {DevelopmentMode, NanocoderToolExport} from '../types/core.js';
 import {
 	escalatedByExternalContent,
