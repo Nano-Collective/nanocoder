@@ -29,6 +29,7 @@ import {
 	buildTurnEndFeedback,
 	runLifecycleHooks,
 } from '@/services/lifecycle-hooks';
+import {stripThinkTags} from '@/tool-calling/index';
 import {
 	type ExternalContentApproval,
 	getFileMutationCheckpointWarning,
@@ -348,6 +349,8 @@ async function runPlainConversationBody(
 		maxTurns,
 		retryLimits,
 		sessionId,
+		// Reasoning streamed as plain text is not part of the answer.
+		policy: {stripThinkTags: true},
 		adapter: {
 			history: {
 				get: () => messages,
@@ -410,6 +413,12 @@ async function runPlainConversationBody(
 					},
 					reasoning: () => streamedReasoning || undefined,
 					end: () => {
+						// Per turn, so an unclosed tag cannot swallow a later answer.
+						accumulatedFinalText =
+							finalTextBeforeTurn +
+							stripThinkTags(
+								accumulatedFinalText.slice(finalTextBeforeTurn.length),
+							);
 						if (streamToStdout && (reasoningPrinted || contentStarted)) {
 							writeLine();
 						}

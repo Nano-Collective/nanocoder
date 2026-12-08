@@ -865,6 +865,8 @@ export class SubagentExecutor {
 			// with an error naming the setting.
 			retryLimits: getRetryLimits(),
 			sessionId: executionContext?.sessionId,
+			// Reasoning streamed as plain text is not part of the answer.
+			policy: {stripThinkTags: true},
 			// A delegated run starts marked when the parent had read outside
 			// text: the task string it was handed was written by a model looking
 			// at that text, so delegation must not clear the escalation.

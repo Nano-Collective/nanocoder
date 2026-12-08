@@ -3843,3 +3843,17 @@ test.serial('a subagent frames a per-call source the tool declared', async t => 
 		'and this run reports the mark upward',
 	);
 });
+
+test.serial('leaves think blocks out of the answer handed to the parent', async t => {
+	const executor = new SubagentExecutor(
+		createMockToolManager(),
+		createMockClient([{content: '<think>hmm</think>Here are the results'}]),
+	);
+
+	const result = await executor.execute({
+		subagent_type: 'explore',
+		description: 'Find all test files',
+	});
+
+	t.is(result.output, 'Here are the results');
+});
