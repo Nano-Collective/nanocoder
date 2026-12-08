@@ -36,9 +36,12 @@ export function detectFromPath(modulePath: string): InstallationMethod | null {
 	// Strategy 2: Check for pnpm / bun global installs before the generic
 	// node_modules check: their global paths contain `node_modules` too,
 	// so a plain node_modules match would misreport them as npm.
+	// pnpm 11 links global packages into the shared store
+	// (`pnpm/store/v11/links/`), so the resolved path has neither segment
+	// pnpm 10 used.
 	if (
 		modulePath.includes(`${sep}.pnpm${sep}`) ||
-		modulePath.includes(`${sep}pnpm${sep}global${sep}`)
+		/[\\/]pnpm[\\/](global|store[\\/]v\d+[\\/]links)[\\/]/.test(modulePath)
 	) {
 		return 'pnpm';
 	}

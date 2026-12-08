@@ -159,6 +159,21 @@ test('detectFromPath: detects pnpm from pnpm global path', t => {
 	t.is(detectFromPath(path), 'pnpm');
 });
 
+test('detectFromPath: detects pnpm 11 global installs in the shared store', t => {
+	t.is(
+		detectFromPath(
+			'/Users/user/Library/pnpm/store/v11/links/@nanocollective/nanocoder/1.0.0/abc123/node_modules/@nanocollective/nanocoder/dist',
+		),
+		'pnpm',
+	);
+	t.is(
+		detectFromPath(
+			'C:\\Users\\user\\AppData\\Local\\pnpm\\store\\v11\\links\\@nanocollective\\nanocoder\\1.0.0\\abc123\\node_modules\\@nanocollective\\nanocoder\\dist',
+		),
+		'pnpm',
+	);
+});
+
 test('detectFromPath: detects bun from bun global path', t => {
 	const path =
 		'/home/user/.bun/install/global/node_modules/@nanocollective/nanocoder/dist';
