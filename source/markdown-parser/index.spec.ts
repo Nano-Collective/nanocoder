@@ -574,3 +574,84 @@ test('parseMarkdownParts preserves namespaced literal markers after entity decod
 	t.true(codeContent.includes('real code'));
 	t.false(`${textContent}${codeContent}`.includes('__NANOCODER_MD_2__'));
 });
+
+test('parseMarkdown leaves spaced multiplication asterisks unchanged', t => {
+	const previousLevel = chalk.level;
+	chalk.level = 3;
+	try {
+		const text = 'volume = width * height * depth';
+		t.is(parseMarkdown(text, mockColors), text);
+	} finally {
+		chalk.level = previousLevel;
+	}
+});
+
+test('parseMarkdown italicizes emphasis adjacent to punctuation', t => {
+	const previousLevel = chalk.level;
+	chalk.level = 3;
+	try {
+		const result = parseMarkdown('This is *important*. (*note*) here', mockColors);
+		t.true(result.includes(chalk.hex(mockColors.text).italic('important')));
+		t.true(result.includes(chalk.hex(mockColors.text).italic('note')));
+		t.is(stripAnsi(result), 'This is important. (note) here');
+
+		const listResult = parseMarkdown('- *item*.', mockColors);
+		t.true(listResult.includes(chalk.hex(mockColors.text).italic('item')));
+		t.is(stripAnsi(listResult), '• item.');
+	} finally {
+		chalk.level = previousLevel;
+	}
+});
+
+test('parseMarkdown renders thematic breaks instead of bullet lists', t => {
+	for (const divider of ['* * *', '***', '- - -', '---', '___']) {
+		const plain = stripAnsi(parseMarkdown(divider, mockColors, 40));
+		t.false(plain.includes('•'), divider);
+		t.true(plain.includes('─'), divider);
+	}
+});
+
+test('parseMarkdown preserves intraword asterisks like exponentiation and pointers', t => {
+	const previousLevel = chalk.level;
+	chalk.level = 3;
+	try {
+		t.is(parseMarkdown('2**10 and 3**4', mockColors), '2**10 and 3**4');
+		t.is(parseMarkdown('char*ptr and int*val', mockColors), 'char*ptr and int*val');
+	} finally {
+		chalk.level = previousLevel;
+	}
+});
+
+test('parseMarkdown handles nested emphasis and punctuation-adjacent bold', t => {
+	const previousLevel = chalk.level;
+	chalk.level = 3;
+	try {
+		const punctResult = parseMarkdown('**critical**. (**check**)', mockColors);
+		t.true(punctResult.includes(chalk.hex(mockColors.text).bold('critical')));
+		t.true(punctResult.includes(chalk.hex(mockColors.text).bold('check')));
+		t.is(stripAnsi(punctResult), 'critical. (check)');
+
+		const nested = parseMarkdown('**bold with *italic* inside** and ***both***', mockColors);
+		t.is(stripAnsi(nested), 'bold with italic inside and both');
+
+		const mixedGlob = parseMarkdown('Match *.tsx or **/*.js and **real**!', mockColors);
+		const plainMixed = stripAnsi(mixedGlob);
+		t.true(plainMixed.includes('*.tsx'));
+		t.true(plainMixed.includes('**/*.js'));
+		t.true(mixedGlob.includes(chalk.hex(mockColors.text).bold('real')));
+
+		// Escaped asterisks, unmatched closers, inline code next to *, list emphasis, and CommonMark rule of 3
+		t.is(parseMarkdown('literal \\*not italic\\*', mockColors), 'literal \\*not italic\\*');
+		t.is(parseMarkdown('foo* bar', mockColors), 'foo* bar');
+		const codeItalic = parseMarkdown('*`code`*', mockColors);
+		t.true(codeItalic.includes(chalk.italic(chalk.hex(mockColors.tool)('code'))));
+		t.is(stripAnsi(codeItalic), 'code');
+		const listItalic = parseMarkdown('- *item*', mockColors);
+		t.true(listItalic.includes(chalk.hex(mockColors.text).italic('item')));
+		t.is(stripAnsi(listItalic), '• item');
+		const ruleOfThreeText = parseMarkdown('(*(a)**', mockColors);
+		t.is(ruleOfThreeText, '(*(a)**');
+	} finally {
+		chalk.level = previousLevel;
+	}
+});

@@ -68,3 +68,10 @@ test('stripMarkdown handles incomplete markdown gracefully', t => {
 	// Should leave incomplete markdown as-is
 	t.true(result.includes('**incomplete') || result.includes('incomplete'));
 });
+
+test('stripMarkdown follows CommonMark flanking rules for asterisks', t => {
+	t.is(stripMarkdown('volume = width * height * depth'), 'volume = width * height * depth');
+	t.is(stripMarkdown('2**10 and 3**4'), '2**10 and 3**4');
+	t.is(stripMarkdown('This is *important*. (*note*)'), 'This is important. (note)');
+	t.is(stripMarkdown('***both***'), 'both');
+});
