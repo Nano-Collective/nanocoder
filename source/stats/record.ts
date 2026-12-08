@@ -9,18 +9,24 @@
  * ShutdownManager, and plain/headless paths call `finalizeStatsForExit()`.
  */
 
+import * as path from 'node:path';
 import type {ModelInfo} from '@/models/models-types';
 import type {ModelPricingConfig} from '@/types/config';
+import {notifyWarning} from '@/utils/message-queue-core';
 import {getShutdownManager} from '@/utils/shutdown';
 import {toLocalDateKey} from './date-utils';
 import {
 	applyPromptIncrement,
 	applySessionIncrement,
 	applyTokenIncrement,
+	backupStatsLedgerFile,
 	clearStatsLedger,
 	createEmptyLedger,
 	readStatsLedger,
-	readStatsLedgerAsync,
+	readStatsLedgerAsyncResult,
+	readStatsLedgerResult,
+	STATS_FILE_NAME,
+	type StatsLedgerReadResult,
 	writeStatsLedger,
 	writeStatsLedgerAsync,
 } from './storage';
@@ -36,6 +42,8 @@ let dirty = false;
 let shutdownRegistered = false;
 let resetGeneration = 0;
 let inFlight: Promise<void> | null = null;
+/** A blocked ledger (corrupt or newer version) was already reported once. */
+let blockedLedgerReported = false;
 
 /** Test/helpers: reset module state. */
 export function _resetStatsRecorderForTests(): void {
@@ -47,6 +55,7 @@ export function _resetStatsRecorderForTests(): void {
 	cached = null;
 	pending = null;
 	dirty = false;
+	blockedLedgerReported = false;
 	if (shutdownRegistered) {
 		try {
 			getShutdownManager().unregister(STATS_SHUTDOWN_HANDLER_NAME);
@@ -132,12 +141,46 @@ function applyBatch(target: StatsLedger, batch: StatsLedger): void {
 	}
 }
 
+/**
+ * A read was blocked: do not write an empty ledger over the unreadable
+ * file. Back the original up once and warn once, telling the user how to
+ * recover.
+ */
+function handleBlockedLedger(read: StatsLedgerReadResult): void {
+	if (blockedLedgerReported) return;
+	blockedLedgerReported = true;
+	let backupNote = '';
+	if (read.sourcePath) {
+		const backupPath = backupStatsLedgerFile(read.sourcePath);
+		if (backupPath) {
+			backupNote = ` (backup: ${path.basename(backupPath)})`;
+		}
+	}
+	const reason =
+		read.blockedBy === 'unsupported-version'
+			? 'was written by a newer version of Nanocoder and cannot be read'
+			: 'could not be read';
+	const fileName = read.sourcePath
+		? path.basename(read.sourcePath)
+		: STATS_FILE_NAME;
+	notifyWarning(
+		`Stats ledger ${reason}; leaving it untouched${backupNote}. To start a fresh ledger, move or delete ${fileName}.`,
+	);
+}
+
 /** Force a synchronous flush (tests / shutdown). */
 export function flushStatsLedgerSync(): void {
 	if (inFlight) return;
 	if (!dirty || !pending) return;
 
-	const merged = readStatsLedger();
+	const read = readStatsLedgerResult();
+	if (!read.writable) {
+		handleBlockedLedger(read);
+		pending = null;
+		dirty = false;
+		return;
+	}
+	const merged = read.ledger;
 	applyBatch(merged, pending);
 	if (!writeStatsLedger(merged)) {
 		return;
@@ -181,8 +224,17 @@ async function runAsyncFlush(): Promise<void> {
 	};
 
 	try {
-		const merged = await readStatsLedgerAsync();
+		const read = await readStatsLedgerAsyncResult();
 		if (generation !== resetGeneration) return;
+		if (!read.writable) {
+			handleBlockedLedger(read);
+			// The file was left untouched, so keep the batch alive (as the
+			// normal write-failure path does) instead of dropping it.
+			restoreBatch();
+			if (generation === resetGeneration) scheduleFlush();
+			return;
+		}
+		const merged = read.ledger;
 		applyBatch(merged, batch);
 		const written = await writeStatsLedgerAsync(
 			merged,
@@ -231,6 +283,8 @@ export function resetStatsLedger(): void {
 	cached = null;
 	pending = null;
 	dirty = false;
+	// The ledger file is gone; warn again if a future read is blocked.
+	blockedLedgerReported = false;
 	if (shutdownRegistered) {
 		try {
 			getShutdownManager().unregister(STATS_SHUTDOWN_HANDLER_NAME);
