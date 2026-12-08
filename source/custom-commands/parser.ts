@@ -50,7 +50,7 @@ function parseEnhancedFrontmatter(frontmatter: string): CustomCommandMetadata {
 	let currentKey: string | null = null;
 	let currentValue: string[] = [];
 	let isMultiline = false;
-	let indentLevel = 0;
+	let indentLevel = -1;
 
 	const storeValue = (key: string, value: string) => {
 		const trimmedValue = value.trim();
@@ -67,10 +67,41 @@ function parseEnhancedFrontmatter(frontmatter: string): CustomCommandMetadata {
 		}
 	};
 
+	const flushMultiline = () => {
+		if (currentKey && currentValue.length > 0) {
+			storeValue(currentKey, currentValue.join('\n').trim());
+		}
+		isMultiline = false;
+		currentKey = null;
+		currentValue = [];
+		indentLevel = -1;
+	};
+
 	for (let i = 0; i < lines.length; i++) {
-		const line = lines[i];
-		if (!line) continue; // Skip if line is undefined
+		const line = lines[i] ?? '';
 		const trimmedLine = line.trim();
+
+		// Block scalar content comes first: inside a | or > block, blank lines
+		// and lines starting with # are content, not comments.
+		if (isMultiline && currentKey) {
+			if (!trimmedLine) {
+				currentValue.push('');
+				continue;
+			}
+
+			const lineIndent = line.length - line.trimStart().length;
+			if (indentLevel === -1 && lineIndent > 0) {
+				indentLevel = lineIndent;
+			}
+
+			if (indentLevel !== -1 && lineIndent >= indentLevel) {
+				currentValue.push(line.slice(indentLevel));
+				continue;
+			}
+
+			// Less indented line ends the block; reprocess it as a regular line
+			flushMultiline();
+		}
 
 		// Skip empty lines and comments
 		if (!trimmedLine || trimmedLine.startsWith('#')) {
@@ -101,44 +132,10 @@ function parseEnhancedFrontmatter(frontmatter: string): CustomCommandMetadata {
 					currentKey = line.slice(0, colonIndex).trim();
 					isMultiline = true;
 					currentValue = [];
-					indentLevel = 0;
+					indentLevel = -1;
 					continue;
 				}
 			}
-		}
-
-		// Handle multi-line content
-		if (isMultiline && currentKey) {
-			const lineIndent = line.length - line.trimStart().length;
-
-			if (trimmedLine && indentLevel === 0) {
-				indentLevel = lineIndent;
-			}
-
-			if (trimmedLine && lineIndent >= indentLevel) {
-				currentValue.push(line.slice(indentLevel));
-			} else if (trimmedLine && lineIndent < indentLevel) {
-				// End of multi-line block
-				const multilineContent = currentValue.join('\n').trim();
-				storeValue(currentKey, multilineContent);
-				isMultiline = false;
-				currentKey = null;
-				currentValue = [];
-				indentLevel = 0;
-				// Re-process this line as a regular key-value pair
-				i--; // Reprocess current line
-				continue;
-			} else if (!trimmedLine) {
-				currentValue.push('');
-			}
-
-			// If this is the last line, process the accumulated multi-line value
-			if (i === lines.length - 1 && currentValue.length > 0) {
-				const multilineContent = currentValue.join('\n').trim();
-				storeValue(currentKey, multilineContent);
-			}
-
-			continue;
 		}
 
 		// Handle regular key-value pairs — find colon outside quotes
@@ -155,6 +152,8 @@ function parseEnhancedFrontmatter(frontmatter: string): CustomCommandMetadata {
 			currentKey = key; // Key with no immediate value, might have array items below
 		}
 	}
+
+	if (isMultiline) flushMultiline();
 
 	return mapRawToMetadata(raw);
 }
