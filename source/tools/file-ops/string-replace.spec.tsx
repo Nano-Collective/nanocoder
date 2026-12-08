@@ -1831,8 +1831,9 @@ test('string_replace formatter: previews overlapping matches as ambiguous', asyn
 });
 
 // ============================================================================
-// Indentation-only edits (#2661)
+// Whitespace-only edits (#2661)
 // ============================================================================
+
 async function renderIndentationPreview(
 	fileName: string,
 	content: string,
@@ -1983,7 +1984,8 @@ test('string_replace formatter: leaves whitespace inside a line unmarked', async
 		'    return x  + 1;',
 	);
 
-	// Not a whitespace-only edit at the edges: the normal inline diff is used and no whitespace is drawn as marks.
+	// Not a whitespace-only edit at the edges: the normal inline diff is used 
+	// and no whitespace is drawn as marks.
 	t.false(output.includes('·'), output);
 	t.false(output.includes('→'), output);
 });

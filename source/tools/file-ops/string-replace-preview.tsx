@@ -43,9 +43,9 @@ const truncateLine = (line: string, maxWidth: number): string =>
 	truncateText(line, maxWidth, {unit: 'code-units'});
 
 /**
- * Draw a line's leading whitespace as visible marks (· for a space, → for a
- * tab). Used for rows whose only change is indentation, which the normalized
- * display would otherwise draw as two identical lines.
+ * Draw a line's leading and trailing whitespace as visible marks (· for a
+ * space, → for a tab). Used for rows whose only change is whitespace at the
+ * start or end, which would otherwise draw as two identical lines.
  */
 const showEdgeWhitespace = (line: string): string =>
 	line.replace(/^[ \t]+|[ \t]+$/g, whitespace =>
