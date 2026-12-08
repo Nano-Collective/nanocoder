@@ -76,7 +76,7 @@ export function assistantToolCallIndex(messages: Message[]): number {
 interface OpaqueCaptureContext {
 	mode: 'opaque';
 	beforeKeys: Set<string>;
-	files: Map<string, string | null>;
+	files: Map<string, Buffer | null>;
 	/** The HEAD commit the call started from; see `finishTimelineCapture`. */
 	headCommit: string | null;
 	toolCallId: string;
@@ -176,6 +176,23 @@ export async function beginTimelineCapture(
 	}
 }
 
+/**
+ * Whether two snapshots of a path hold the same bytes. `null` (missing) only
+ * matches `null`, and `undefined` (not snapshotted) matches nothing.
+ */
+function sameSnapshot(
+	a: Buffer | null | undefined,
+	b: Buffer | null | undefined,
+): boolean {
+	if (a === undefined || b === undefined) {
+		return false;
+	}
+	if (a === null || b === null) {
+		return a === b;
+	}
+	return a.equals(b);
+}
+
 export async function finishTimelineCapture(
 	session: TimelineCaptureSource,
 	context: TimelineCaptureContext,
@@ -211,7 +228,7 @@ export async function finishTimelineCapture(
 			for (const relative of context.beforeKeys) {
 				if (
 					now.has(relative) &&
-					now.get(relative) === context.files.get(relative)
+					sameSnapshot(now.get(relative), context.files.get(relative))
 				) {
 					context.files.delete(relative);
 				}

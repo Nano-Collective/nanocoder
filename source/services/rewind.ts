@@ -80,7 +80,7 @@ export async function recordPromptStart(
 		turnId,
 		promptText,
 		messageId,
-		files: new Map<string, string | null>(),
+		files: new Map<string, Buffer | null>(),
 	});
 }
 

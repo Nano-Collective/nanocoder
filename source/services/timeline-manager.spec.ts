@@ -1,3 +1,4 @@
+import {execFileSync} from 'child_process';
 import {existsSync} from 'fs';
 import * as path from 'path';
 import test from 'ava';
@@ -35,8 +36,13 @@ async function writeFile(
 
 function filesMap(
 	entries: Array<[string, string | null]>,
-): Map<string, string | null> {
-	return new Map(entries);
+): Map<string, Buffer | null> {
+	return new Map(
+		entries.map(([relative, content]) => [
+			relative,
+			content === null ? null : Buffer.from(content),
+		]),
+	);
 }
 
 test.serial('TimelineManager captures existing file before-images', async t => {
@@ -1177,3 +1183,118 @@ test.serial(
 		}
 	},
 );
+
+// #2653: before-images used to be decoded as UTF-8, so any byte sequence that
+// is not valid UTF-8 (Latin-1, Shift-JIS, a stray invalid byte) came back as
+// U+FFFD on revert, and capture runs before the tool, so even a refused edit
+// was corrupted by a rewind.
+const LATIN1_BYTES = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x20, 0x3d, 0x20, 0x31, 0x0a]);
+const INVALID_UTF8_BYTES = Buffer.from([0x61, 0xff, 0xfe, 0x62, 0xc3, 0x28, 0x0a]);
+
+for (const [label, original] of [
+	['a Latin-1', LATIN1_BYTES],
+	['an invalid UTF-8', INVALID_UTF8_BYTES],
+] as const) {
+	test.serial(`TimelineManager restores ${label} file byte for byte`, async t => {
+		const tempDir = await createTempDir();
+		try {
+			const filePath = path.join(tempDir, 'legacy.txt');
+			await fs.writeFile(filePath, original);
+			const manager = new TimelineManager(tempDir, 'session-bytes');
+			const entry = await manager.capture({
+				toolCallId: 'call-1',
+				toolName: 'string_replace',
+				title: 'string_replace: legacy.txt',
+				truncateToMessageIndex: 1,
+				files: await manager.snapshotPaths(['legacy.txt']),
+			});
+			await fs.writeFile(filePath, 'rewritten by the agent\n');
+
+			await manager.revertTo(entry!.id);
+
+			t.is((await fs.readFile(filePath)).toString('hex'), original.toString('hex'));
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	});
+}
+
+test.serial('TimelineManager leaves a non-UTF-8 file untouched when the edit was refused', async t => {
+	const tempDir = await createTempDir();
+	try {
+		const filePath = path.join(tempDir, 'legacy.txt');
+		await fs.writeFile(filePath, LATIN1_BYTES);
+		const manager = new TimelineManager(tempDir, 'session-refused');
+		// Capture runs before the tool, so it happens even when the tool then
+		// refuses and never writes. The rewind still restores the path.
+		const entry = await manager.capture({
+			toolCallId: 'call-1',
+			toolName: 'string_replace',
+			title: 'string_replace: legacy.txt',
+			truncateToMessageIndex: 1,
+			files: await manager.snapshotPaths(['legacy.txt']),
+		});
+
+		await manager.revertTo(entry!.id);
+
+		t.is((await fs.readFile(filePath)).toString('hex'), LATIN1_BYTES.toString('hex'));
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
+
+test.serial('TimelineManager readBefore reports a non-UTF-8 before-image as unavailable', async t => {
+	const tempDir = await createTempDir();
+	try {
+		await fs.writeFile(path.join(tempDir, 'legacy.txt'), LATIN1_BYTES);
+		await writeFile(tempDir, 'utf8.txt', 'café = 1\n');
+		const manager = new TimelineManager(tempDir, 'session-read-bytes');
+		const entry = await manager.capture({
+			toolCallId: 'call-1',
+			toolName: 'execute_bash',
+			title: 'execute_bash',
+			truncateToMessageIndex: 1,
+			files: await manager.snapshotPaths(['legacy.txt', 'utf8.txt']),
+		});
+		const id = entry?.id ?? '';
+
+		// A client handed U+FFFD in place of the original bytes would write
+		// that back, so no text is better than lossy text.
+		t.is((await manager.readBefore(id, 'legacy.txt')).kind, 'unavailable');
+		t.deepEqual(await manager.readBefore(id, 'utf8.txt'), {
+			kind: 'text',
+			content: 'café = 1\n',
+		});
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
+
+test.serial('TimelineManager reads a HEAD before-image as bytes', async t => {
+	const tempDir = await createTempDir();
+	try {
+		// Keep the contributor's global git config out of the nested repo; see
+		// initGitRepo in file-snapshot.spec.ts.
+		const git = (...args: string[]) =>
+			execFileSync('git', args, {
+				cwd: tempDir,
+				stdio: 'pipe',
+				env: {...process.env, GIT_CONFIG_GLOBAL: '/dev/null'},
+			});
+		git('init');
+		await fs.writeFile(path.join(tempDir, 'legacy.txt'), LATIN1_BYTES);
+		git('add', 'legacy.txt');
+		git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'init');
+
+		const manager = new TimelineManager(tempDir, 'session-head');
+		const head = manager.readHeadSnapshot('legacy.txt');
+
+		t.is(head.kind, 'text');
+		t.is(
+			head.kind === 'text' ? Buffer.from(head.content).toString('hex') : '',
+			LATIN1_BYTES.toString('hex'),
+		);
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
