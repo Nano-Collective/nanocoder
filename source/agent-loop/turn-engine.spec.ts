@@ -972,7 +972,7 @@ test('postCompactionContext is restated into history when a compaction ran (#157
 			compactOptions: () => ({provider: 'openai', model: 'fake-model'}),
 			postCompactionContext: () => {
 				hookCalls++;
-				return MODE_BLOCK;
+				return [MODE_BLOCK];
 			},
 		},
 		{maxTurns: 3, policy: {capHistory: false}},

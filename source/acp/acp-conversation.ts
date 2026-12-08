@@ -29,6 +29,7 @@ import {isUntrustedContentEscalationEnabled} from '@/config/untrusted-content';
 import {modeTurnContext} from '@/conversation/prompt-builder';
 import {partitionUnknownToolCalls} from '@/hooks/chat-handler/utils/tool-filters';
 import {processToolUse} from '@/message-handler';
+import {planTurnContext} from '@/plans/context';
 import {
 	consultPluginPermission,
 	withTrustedProjectPlugins,
@@ -472,7 +473,7 @@ async function runTurn(
 			compactOptions: () => ({aggressiveCompact: session.aggressiveCompact}),
 			// See the TUI adapter: compaction takes the mode block with it, and
 			// the turn has to keep being told which mode it is in (#1574).
-			postCompactionContext: () =>
+			postCompactionContext: async () => [
 				modeTurnContext(
 					session.developmentMode,
 					undefined,
@@ -483,6 +484,8 @@ async function runTurn(
 					),
 					session.model,
 				),
+				await planTurnContext(),
+			],
 			onFinalAnswer: async ({content, finalTurn, turn, prepared}) => {
 				if (
 					session.developmentMode === 'plan' &&

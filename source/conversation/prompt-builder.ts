@@ -85,7 +85,7 @@ export function setLastBuiltPrompt(prompt: string): void {
  * Read per call rather than captured once: config is resolved per project
  * root, and an ACP session's folder is not the launch folder's.
  */
-function promptLanesEnabled(): boolean {
+export function promptLanesEnabled(): boolean {
 	return getAppConfig().promptLanes === true;
 }
 

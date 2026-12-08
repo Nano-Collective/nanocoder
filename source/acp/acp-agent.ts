@@ -92,7 +92,7 @@ import {
 import {settleUnansweredToolCalls} from '@/conversation/settle-tool-calls';
 import {resolveStartupProvider} from '@/hooks/startup-provider';
 import {buildProjectContextSection} from '@/memory/project-context';
-import {appendActivePlanContext} from '@/plans/context';
+import {appendActivePlanContext, planTurnContext} from '@/plans/context';
 import {withTrustedProjectPlugins} from '@/plugins/host';
 import {bashExecutor} from '@/services/bash-executor';
 import {type HookContext, runLifecycleHooks} from '@/services/lifecycle-hooks';
@@ -538,6 +538,10 @@ export class AcpAgent implements Agent {
 				// in the system prompt, so session/set_mode adds to the cached
 				// prefix instead of rewriting it (#1574). Empty without the flag.
 				this.modeContextForSession(session),
+				// The plan block travels with the message too under the flag, so an
+				// `update_plan_node` no longer rewrites the system prompt and every
+				// schema after it (#1574). Empty without the flag.
+				await planTurnContext(),
 				formatWorkingDirectoriesContext(),
 				projectContext.content,
 			]);
