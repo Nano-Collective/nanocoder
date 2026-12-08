@@ -447,10 +447,62 @@ Content`;
 
 	const result = parseCommandFile(filePath);
 
-	// Blank lines within multi-line blocks are preserved by the parser
-	// The regex needs to match literal newlines in the string
-	t.true(result.metadata.description!.includes('Line 1'));
-	t.true(result.metadata.description!.includes('Line 2'));
+	t.is(result.metadata.description, 'Line 1\n\nLine 2');
+});
+
+test('parseEnhancedFrontmatter preserves # lines in middle and end of | blocks', t => {
+	const midFile = join(testDir, 'multiline-hash-mid.md');
+	writeFileSync(
+		midFile,
+		`---
+description: |
+  Runs the tests.
+  # Then fixes failures
+  Reports back.
+---
+Content`,
+		'utf-8',
+	);
+	t.is(
+		parseCommandFile(midFile).metadata.description,
+		'Runs the tests.\n# Then fixes failures\nReports back.',
+	);
+
+	const lastFile = join(testDir, 'multiline-hash-last.md');
+	writeFileSync(
+		lastFile,
+		`---
+description: |
+  Run the release.
+  #1 rule: never skip CI
+---
+Do the release.`,
+		'utf-8',
+	);
+	t.is(
+		parseCommandFile(lastFile).metadata.description,
+		'Run the release.\n#1 rule: never skip CI',
+	);
+
+	const commentAfterBlock = join(testDir, 'multiline-hash-then-key.md');
+	writeFileSync(
+		commentAfterBlock,
+		`---
+description: |
+  # Leading heading line
+  Body line
+# Top-level comment outside block
+aliases: [rel]
+---
+Content`,
+		'utf-8',
+	);
+	const afterResult = parseCommandFile(commentAfterBlock);
+	t.is(
+		afterResult.metadata.description,
+		'# Leading heading line\nBody line',
+	);
+	t.deepEqual(afterResult.metadata.aliases, ['rel']);
 });
 
 // ============================================================================
