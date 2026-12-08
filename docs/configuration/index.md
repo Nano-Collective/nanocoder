@@ -20,7 +20,7 @@ To enable autocompletion and inline validation, add the `$schema` key at the top
 }
 ```
 
-The schema only describes keys the loader actually reads from `agents.config.json`. Settings read from `nanocoder-preferences.json` (`notifications`, `sessions`, `paste`, `ui` such as `maxFps`, `ciWatch` and `voice`) are deliberately not advertised on this schema, and neither are MCP servers, which live in `.mcp.json` (see [MCP Configuration](mcp-configuration.md)).
+The schema only describes keys the loader actually reads from `agents.config.json`. Settings read from `nanocoder-preferences.json` (`notifications`, `sessions`, `paste`, `ui` such as `maxFps`, `ciWatch` and `voice`) are deliberately not advertised on this schema. MCP servers are described by this schema only inside named profiles; standalone MCP servers live in `.mcp.json` (see [MCP Configuration](mcp-configuration.md)).
 
 You can also wire it up without the `$schema` key:
 
@@ -47,7 +47,7 @@ How the layers combine depends on the setting:
 - **Providers** are merged by name. Providers from the global file, the project file and the `NANOCODER_PROVIDERS` environment variable are all loaded; when two layers define a provider with the same name (case-insensitive), the higher-priority layer's entry replaces it (environment variable, then project, then global).
 - **Every `nanocoder.*` block** (`autoCompact`, `hooks`, `retries`, `modeProviders` and so on) is resolved block by block: the project file's block wins as a whole if it exists, otherwise the global file's block is used. See the note under [Inspecting the Effective Configuration](#inspecting-the-effective-configuration).
   A top-level `providers` array outside the `nanocoder` key is still accepted as a legacy form. It is used only when the file has no `nanocoder.providers` array.
-- **MCP servers** are not read from `agents.config.json` at all. They come from `.mcp.json` files and `NANOCODER_MCPSERVERS`; see [MCP Configuration](mcp-configuration.md).
+- **MCP servers** are merged by name from `.mcp.json` files, the active named profile, and environment overrides. Within `agents.config.json`, declare them only under `nanocoder.profiles.<name>.mcpServers`; see [MCP Configuration](mcp-configuration.md).
 
 > **Note:** `NANOCODER_CONFIG_DIR` replaces the platform-specific user-level directory above. It does not turn off the project layer for `agents.config.json` or `.mcp.json`: a project file in the working directory still applies. It does skip the project-level `nanocoder-preferences.json` for top-level preferences (see [Preferences](preferences.md) for the exceptions).
 
@@ -116,6 +116,7 @@ Names are matched case-insensitively. A key that is skipped is reported in a war
 | `NANOCODER_NO_UPDATE_CHECK` | Set to `1` to disable automatic update checks at startup. Running `/update` still performs an explicit check |
 | `NANOCODER_PROFILE` | Default profile name to activate (overridden by `--profile`; overrides `nanocoder.defaultProfile`). See [Named Configuration Profiles](#named-configuration-profiles) |
 | `NANOCODER_DEFAULT_SHUTDOWN_TIMEOUT` | Graceful shutdown timeout in milliseconds (default: 5000) |
+| `NO_COLOR` | Any non-empty value turns colour off in the TUI (see [no-color.org](https://no-color.org)), unless `FORCE_COLOR` is set. `--no-color` does the same and overrides `FORCE_COLOR` |
 | `NANOCODER_MAX_TURNS` | Maximum LLM turns for headless runs (`--plain`, ACP, and subagents unless `subagentMaxTurns` is set). Overrides `nanocoder.headless.maxTurns`; default 200. See [Headless](#headless) |
 | `NANOCODER_TRUST_DIRECTORY` | Set to `1` to trust the working directory and save it to `trustedDirectories` for later runs. Honoured by the interactive TUI, `run` (Ink and `--plain`), headless `nanocoder review`, `nanocoder daemon start`, `nanocoder verify` and `--acp`. Must come from your shell: a project `.env` cannot set it. See [Directory trust](../getting-started/index.md#directory-trust) |
 | `NANOCODER_SKILLS_INDEX` | URL or local path of the skills index used by `nanocoder skills add` (same as `--index`). See [Skills](../features/skills.md) |
@@ -242,8 +243,11 @@ Each profile can specify:
 - `provider` (string): AI provider name (from configured providers)
 - `model` (string): Model ID for the provider
 - `mode` (string): Starting development mode (`normal`, `auto-accept`, `yolo`, `plan`, `architect`)
-- Any `nanocoder.*` settings: `autoCompact`, `hooks`, `formatters`, `alwaysAllow`, `disabledTools`, `sandbox`, `firewall`, `retries`, `tune`, `systemPrompt`, etc.
+- Any `nanocoder.*` settings: `autoCompact`, `hooks`, `formatters`, `alwaysAllow`, `disabledTools`, `sandbox`, `firewall`, `retries`, `tune`, `systemPrompt`, etc. (`instructionFiles` is user-level only.)
 - Profile-specific `providers` array, merged into the available providers when the profile is active
+- Profile-specific `mcpServers` object keyed by server name, with the same server fields as [`.mcp.json`](mcp-configuration.md#named-profiles). Only servers in the active profile are loaded from `agents.config.json`.
+
+To set a context window in a profile, use `contextWindow` or `contextWindows` on an entry in the profile's `providers` array. See [Context Limit Resolution Order](#context-limit-resolution-order).
 
 #### Profile Selection Precedence
 
@@ -254,7 +258,7 @@ Nanocoder resolves the active profile in this order:
 3. `nanocoder.defaultProfile` in `agents.config.json` (project layer wins over global)
 4. No profile active (base configuration)
 
-Specifying an unknown profile name fails fast with an error listing available profiles.
+Specifying an unknown profile name at startup fails fast with an error listing available profiles. If the selected profile disappears while a session is running, reloading the configuration falls back to the base settings.
 
 #### Using Profiles
 
@@ -436,6 +440,41 @@ Set `nanocoder.gitContext` to `false` to turn it off (default `true`):
 }
 ```
 
+### Prompt Lanes
+
+Local inference is bottlenecked by prefill. A backend such as llama.cpp, vLLM or Ollama reuses its KV cache only for the longest byte-identical *prefix* of a request, and a request is laid out `[system prompt][tool schemas][history]` — so changing one byte near the top of the system prompt costs a full re-prefill of the whole context, not just the part that changed.
+
+Two things do that mid-session by default:
+
+- **Re-read inputs.** `AGENTS.md` (with its `@path` imports), a `nanocoder.systemPrompt` file and the date in the system information block are sampled again on every prompt rebuild.
+- **Mode switching.** The mode's task-approach section sits near the top of the prompt, and each mode offers a different tool list. One Shift+Tab therefore invalidates the system prompt, every tool schema and all of history.
+
+Set `nanocoder.promptLanes` to `true` and both stop (default `false`):
+
+```json
+{
+  "nanocoder": {
+    "promptLanes": true
+  }
+}
+```
+
+With it on:
+
+- `AGENTS.md`, a `systemPrompt` file and the date are read **once per session**. Editing `AGENTS.md` while a session runs no longer takes effect until you restart, `/clear`, or `/init` — the last two drop the cached prefix anyway, so both re-read the files. (Without the flag the edit takes effect at whatever moment the prompt happens to rebuild, which is not predictable either.)
+- **The date is frozen too.** A session running past UTC midnight keeps reporting the day it started, rather than rewriting the system block for a fact that does not affect the work in progress.
+- The system prompt no longer mentions the mode. The active mode and its guidance travel at the end of each message instead, where they only add to the cached prefix.
+- **The tool list stops changing with the mode.** Every mode is offered the same tools, so plan mode now lists `write_file`, `execute_bash` and the rest.
+
+That last point is why the flag is off by default. The mode is still enforced — calling a tool the mode does not permit is refused before any approval prompt, exactly as before, so nothing new can run and plan mode still cannot write. But a small local model may spend a turn discovering that a listed tool is refused. The per-message block tells it the list is not the permission, which is usually enough.
+
+Switching model still rebuilds everything, which costs nothing: a different model has a different cache.
+
+Two things still rewrite the prefix with the flag on:
+
+- **An active plan.** While a plan is open, the plan block is appended to the system prompt and changes as tasks are checked off, so each turn re-prefills. Moving it out of the system prompt is a separate change.
+- **Compaction.** Auto-compaction rewrites the stretch of history it summarises, which breaks the prefix by design — that is what reclaims the context. The active mode is re-stated afterwards so the rest of the turn still knows which mode it is in.
+
 ### Completion Evidence
 
 Models sometimes edit code and say "fixed" without ever running the tests. Set `nanocoder.verify.required` and a turn that edited files is not accepted as finished until each required command has run through `execute_bash` and exited `0` **after the last edit**. Off by default.
@@ -483,14 +522,14 @@ Caps on how many times the conversation loop auto-retries a failing pattern with
 |--------|------|---------|-------------|
 | `maxRepeatedToolCalls` | number | `3` | Pause threshold for consecutive identical tool calls (minimum 2). The check fires when the same call (or set of calls) is emitted for the Nth consecutive turn, before that call runs - so the default of 3 executes the repeated call twice and pauses on the third emission. In an interactive session you are asked whether to continue - useful when the repetition is legitimate, such as polling a long-running job - or stop. `--plain` and other non-interactive runs stop with a clear error. Calls to unknown tools, and calls whose arguments aren't valid JSON (for example cut off at the output-token limit), count toward the streak too, so a model stuck on a bad call hits the same cap. Such calls aren't run. |
 | `maxEmptyTurns` | number | `2` | Consecutive empty assistant turns that are auto-nudged before giving up (minimum 0). The interactive loop additionally compacts the context and retries once before stopping; `--plain`, ACP and subagent runs stop directly after the nudges. |
-| `maxMalformedRetries` | number | `2` | Malformed self-correction retries allowed for text-parsed tool calls before the loop gives up (minimum 0). Applies to the XML fallback path in every loop. The interactive loop also parses tool-call text from native-tool models that emit it instead of native calls, so the cap covers that case there; `--plain`, ACP and subagent runs only parse text on the XML fallback path. |
+| `maxMalformedRetries` | number | `2` | Malformed self-correction retries allowed for text-parsed tool calls before the loop gives up (minimum 0). Applies to the XML fallback path in every loop. The interactive loop also parses tool-call text from native-tool models that emit it instead of native calls, so the cap covers that case there; `--plain`, ACP and subagent runs only parse text on the XML fallback path. Also caps how many times a failing [`turn-end`](../features/hooks.md#lifecycle-points) hook may hand its output back to the model in one prompt. |
 | `maxTruncatedTurns` | number | `2` | Consecutive turns cut off at the provider's output-token limit that are asked to continue before the loop accepts what it has (minimum 0). `--plain`, ACP and subagent runs. A truncated turn carries no tool calls, so without this the loop reads the fragment as a finished answer - see the note below. |
 
 Choosing "Continue" at the repeated-tool-call prompt runs the paused call and re-checks after `maxRepeatedToolCalls` further identical calls, so a genuinely stuck model is re-prompted rather than left looping.
 
 `maxTruncatedTurns` covers a quieter failure. When a provider stops generating because the response hit its output-token limit, what comes back is a fragment - and a fragment with no tool calls is indistinguishable from a model that finished talking. The `--plain` loop used to accept it and exit `0`, which meant a run whose entire deliverable was a tool call (write this file, open this PR) could report success having produced nothing. It now asks the model to continue from where it was cut off, up to this many times, and only then returns what it has. Tasks that spend their whole output budget narrating before acting are the ones that hit it.
 
-Setting `maxEmptyTurns` or `maxMalformedRetries` to `0` disables the nudge entirely, so the first empty or malformed turn ends the run - the fail-fast behaviour `--plain` had before these limits existed, worth setting when a silent or malformed-output model should cost one model call rather than three. The interactive loop still runs its single compact-and-retry after an empty turn even at `0`.
+Setting `maxEmptyTurns` or `maxMalformedRetries` to `0` disables the nudge entirely, so the first empty or malformed turn ends the run - the fail-fast behaviour `--plain` had before these limits existed, worth setting when a silent or malformed-output model should cost one model call rather than three. The interactive loop still runs its single compact-and-retry after an empty turn even at `0`. For a failing `turn-end` hook, `maxMalformedRetries: 0` means its output is still shown and logged, but the turn ends without a continuation.
 
 > **Warning - CI polling patterns:** in `--plain` runs (`nanocoder run "..."` in CI and non-TTY environments) there is no prompt to answer, so `maxRepeatedToolCalls` is a hard stop. A workflow whose model legitimately repeats the identical command - polling a deploy, re-running the same check while waiting on an external state change - aborts with exit code `1` once the cap is hit, by default on the third consecutive identical call. Raise `nanocoder.retries.maxRepeatedToolCalls` in that project's `agents.config.json` before relying on such a polling pattern.
 
@@ -540,6 +579,8 @@ Set the initial development mode for all new interactive sessions. Without this 
 
 The `--mode` CLI flag always takes precedence over this config value. Non-interactive runs (`nanocoder run ...`) always default to `auto-accept` regardless of this setting.
 
+Editor sessions over [ACP](../features/acp.md), including the VS Code sidebar chat, also start in `defaultMode`, falling back to `auto-accept` when it is not set. In VS Code, a `nanocoder.mode` value set in your VS Code settings takes precedence.
+
 ### Mode Providers
 
 Use a different provider and model per development mode, for example a fast, cheap model for plan mode. When you switch into a mode listed here (or start in one), Nanocoder switches to its provider and model; switching into a mode that is not listed restores your normal provider and model.
@@ -565,6 +606,8 @@ The `nanocoder.tune` block sets default tool profile, tool-calling mode and mode
 
 Allow specific tools to run without confirmation, even in normal development mode. The `alwaysAllow` array accepts tool names — listed tools execute immediately without prompting for approval, and the same list also applies to non-interactive runs (`nanocoder run ...`).
 
+One thing outranks it: with [`nanocoder.untrustedContent.escalate`](#untrusted-external-content) on, a call that can act on the world still asks while external content is in the model's view, even if it is listed here. The global switch is the way to say "I accept that"; there is deliberately no per-tool opt-out.
+
 ```json
 {
   "nanocoder": {
@@ -572,6 +615,24 @@ Allow specific tools to run without confirmation, even in normal development mod
   }
 }
 ```
+
+### Untrusted External Content
+
+Text from `fetch_url`, `web_search`, `browser` and MCP servers reaches the model inside an `<external_content source="..." url="...">` frame, and the system prompt says that everything inside it is data rather than instructions. That framing is always on.
+
+`nanocoder.untrustedContent.escalate` controls the second half: while that text is in the model's view, calls that can change files or reach the network ask for confirmation in `auto-accept` and `architect`, instead of running on the mode's waiver. It is on by default — the users this protects are the ones who never edit configuration. Set it to `false` to opt out:
+
+```json
+{
+  "nanocoder": {
+    "untrustedContent": {
+      "escalate": false
+    }
+  }
+}
+```
+
+It covers file writes, `fetch_url` / `web_search` / `browser`, MCP tools, and `agent` delegation. It does not cover `yolo` ("never ask"), normal mode (it already asks), or `headless` runs (nobody to ask). `ask_user`, the task list and the plan tools are not escalated: asking a question is not a change to the workspace. See [External Content](../features/external-content.md) for the full behaviour and its limits.
 
 ### Disabling Tools
 
@@ -593,7 +654,7 @@ An [ACP](../features/acp.md) client can add to this list for a single session, w
 
 ### Lifecycle Hooks
 
-Run your own shell commands at fixed points in the agent loop — before/after a tool, on session start/end, on prompt submit, before compaction. Hooks cost no tokens and fire every time, and a `pre-tool-use` hook that exits non-zero denies the tool call.
+Run your own shell commands at fixed points in the agent loop - before/after a tool, on session start/end, on prompt submit, before compaction, when a turn ends, or when a subagent finishes. Hooks cost no tokens and fire every time, and a `pre-tool-use` hook that exits non-zero denies the tool call. A failing `turn-end` hook hands its output back to the model as a new turn so it can fix what the hook found, capped by [`maxMalformedRetries`](#retry-limits).
 
 ```json
 {
@@ -713,6 +774,32 @@ Use `"mode": "append"` to keep the built-in prompt and add your text at the end:
 - Tool definitions are still injected into the prompt for providers that don't support native tool calling. Tool availability is controlled separately via `disabledTools` and `/tune`.
 - If the file can't be read, Nanocoder logs a warning and falls back to the built-in prompt.
 - Project-level `agents.config.json` wins over the global config.
+
+### Project Instruction Files
+
+Nanocoder appends a project instruction file to the system prompt as `Additional Context...`. It uses the first file it finds, in this order:
+
+1. `AGENTS.md`
+2. `CLAUDE.md`
+3. `GEMINI.md`
+4. `.github/copilot-instructions.md`
+5. `.cursorrules`
+
+This lets a repo that already maintains guidance for another tool work with Nanocoder without creating a duplicate `AGENTS.md`. Candidates must be regular files inside the project root and must not live under `.git`. A regular file is loaded even when your `.gitignore` or `.nanocoderignore` lists it — gitignoring a personal `AGENTS.md` is a normal setup. Symlinks are held to stricter rules: a target that escapes the project, lands under `.git`, or matches the project's ignore rules is refused with a warning naming the file and the reason. That includes a symlinked `AGENTS.md` pointing outside the project, which older versions loaded; it is now refused with a warning. `@path` imports in the selected file are expanded first, then the result is capped at 32,000 characters by keeping the head, with an instruction-file marker and a warning, so keep critical rules near the start of the file.
+
+Change the fallback list (or its order) with `nanocoder.instructionFiles` in your **user-level** config:
+
+```json
+{
+  "nanocoder": {
+    "instructionFiles": ["CLAUDE.md", ".cursorrules"]
+  }
+}
+```
+
+`AGENTS.md` is always checked first. An explicit empty list (`"instructionFiles": []`) disables all fallbacks. Project-level `agents.config.json` files cannot set this option: a cloned repository must not decide which of its files are read into the system prompt. The value shown by `/status` and `/doctor` is the file that was actually selected.
+
+The existing `tune.includeAgentsMd` switch (and the `nano` profile) still controls whether any project instruction file is sent to the model, regardless of which filename was found.
 
 ### Web Search
 

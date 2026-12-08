@@ -1,8 +1,10 @@
 import {readFile, stat} from 'node:fs/promises';
-import {extname, join} from 'node:path';
-import {type FSWatcher, watch} from 'chokidar';
+import {extname, isAbsolute, join, relative} from 'node:path';
+import {type FSWatcher, type MatchFunction, watch} from 'chokidar';
+import ignore from 'ignore';
 import {type EventRouter, toPosixPath} from '@/events/event-router';
 import type {FileChangeEventKind} from '@/types/skills';
+import {loadGitignore} from '@/utils/fs/gitignore-loader';
 
 export interface FileWatcherOptions {
 	root: string;
@@ -20,6 +22,24 @@ const DEFAULT_IGNORED: Array<string | RegExp> = [
 	/(^|[\\/])node_modules([\\/]|$)/,
 	/(^|[\\/])\.nanocoder([\\/]|$)/,
 ];
+
+function createGitignoreMatcher(root: string): MatchFunction {
+	const ig = loadGitignore(root);
+
+	return (filePath, stats) => {
+		const rel = relative(root, filePath);
+		if (isAbsolute(rel)) {
+			return false;
+		}
+		const posixRel = toPosixPath(rel);
+		if (!ignore.isPathValid(posixRel)) {
+			return false;
+		}
+		return stats
+			? ig.ignores(stats.isDirectory() ? `${posixRel}/` : posixRel)
+			: ig.ignores(posixRel) && ig.ignores(`${posixRel}/`);
+	};
+}
 
 /**
  * An AI marker ends a code comment: `// fix this AI!`, `# add retry AI?`,
@@ -97,7 +117,10 @@ export class FileWatcherSource {
 		// to root — no manual relativization needed in emit().
 		const watcher = watchFn('.', {
 			cwd: this.options.root,
-			ignored: this.options.ignored ?? DEFAULT_IGNORED,
+			ignored: this.options.ignored ?? [
+				...DEFAULT_IGNORED,
+				createGitignoreMatcher(this.options.root),
+			],
 			ignoreInitial: true,
 			persistent: true,
 			usePolling: this.options.usePolling ?? false,

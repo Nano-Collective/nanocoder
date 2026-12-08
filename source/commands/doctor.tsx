@@ -7,6 +7,7 @@ import type {Dispatcher} from 'undici';
 import {getTlsConnectOptions} from '@/ai-sdk-client/tls-config';
 import {loadProviderConfigs} from '@/client-factory';
 import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
+import {findProjectInstructionFile} from '@/conversation/instruction-files';
 import {
 	type DaemonLock,
 	readLiveLockfile,
@@ -18,6 +19,7 @@ import {getLSPManager} from '@/lsp/lsp-manager';
 import {getToolManager} from '@/message-handler';
 import {getConfiguredFormatters} from '@/services/formatters';
 import {getConfiguredHooks} from '@/services/lifecycle-hooks';
+import {getProjectRoot} from '@/services/session-cwd';
 import type {ToolManager} from '@/tools/tool-manager';
 import {HOOK_EVENTS, type HookEvent} from '@/types/config';
 import type {AIProviderConfig, Command} from '@/types/index';
@@ -94,6 +96,7 @@ export interface DoctorReport {
 		arch: string;
 	};
 	nanocoder: Section<{version: string}>;
+	instructions: Section<{name: string; path: string} | null>;
 	providers: Section<DoctorProvider[]>;
 	lsp: Section<{
 		initialized: boolean;
@@ -431,6 +434,7 @@ export async function collectDoctorReport(
 ): Promise<DoctorReport> {
 	const [
 		nanocoder,
+		instructions,
 		providers,
 		lsp,
 		mcp,
@@ -440,6 +444,7 @@ export async function collectDoctorReport(
 		deepChecks,
 	] = await Promise.all([
 		settle(() => dependencies.getVersion().then(version => ({version}))),
+		settle(() => findProjectInstructionFile(getProjectRoot())),
 		settle(() => collectProviders(dependencies, options.probe === true)),
 		settle(() => dependencies.getLspStatus()),
 		settle(() => collectMcp(dependencies.getToolManager())),
@@ -458,6 +463,7 @@ export async function collectDoctorReport(
 			arch: process.arch,
 		},
 		nanocoder,
+		instructions,
 		providers,
 		lsp,
 		mcp,
@@ -529,6 +535,22 @@ export function Doctor({report}: {report: DoctorReport}) {
 				</Text>
 			) : (
 				<SectionError message={report.nanocoder.error} />
+			)}
+
+			<SectionTitle>Instructions</SectionTitle>
+			{report.instructions.status === 'error' ? (
+				<SectionError message={report.instructions.error} />
+			) : report.instructions.data ? (
+				<>
+					<Text color={colors.text}>• {report.instructions.data.name}</Text>
+					<Text color={colors.secondary}>
+						• {report.instructions.data.path}
+					</Text>
+				</>
+			) : (
+				<Text color={colors.secondary}>
+					• No project instruction file found
+				</Text>
 			)}
 
 			{report.deepChecks ? (

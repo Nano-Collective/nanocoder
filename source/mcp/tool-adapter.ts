@@ -3,6 +3,7 @@ import {getToolJsonSchema} from '@/tools/runtime/schema-validate';
 import {withValidation} from '@/tools/runtime/tool-validation';
 import type {
 	AISDKCoreTool,
+	ExternalToolSource,
 	MCPTool,
 	StructuredToolOutput,
 	Tool,
@@ -20,6 +21,7 @@ import {ensureString} from '@/utils/type-helpers';
 
 export type MCPToolHandler = (
 	args: Record<string, unknown>,
+	options?: {abortSignal?: AbortSignal},
 ) => Promise<string | StructuredToolOutput>;
 
 export interface MCPToolEntry {
@@ -27,6 +29,13 @@ export interface MCPToolEntry {
 	tool: AISDKCoreTool;
 	handler: MCPToolHandler;
 	approval: ToolApprovalPolicy;
+	/**
+	 * Set by `getToolEntries` on every entry it builds: a tool's output is the
+	 * server's text, so every MCP result is framed for the model and every MCP
+	 * call reaches outside the workspace. Optional in the type because callers
+	 * construct entries structurally, but the client always fills it in.
+	 */
+	externalSource?: ExternalToolSource;
 }
 
 function describeTool(serverName: string, mcpTool: MCPTool): string {
@@ -73,9 +82,11 @@ export function toNativeTool(
 		inputSchema: jsonSchema<Record<string, unknown>>(
 			mcpTool.inputSchema || {type: 'object'},
 		),
-		execute: async (input, _options) => {
+		execute: async (input, options) => {
 			// dynamicTool passes 'input' as unknown, validate at runtime
-			const output = await callTool(input as Record<string, unknown>);
+			const output = await callTool(input as Record<string, unknown>, {
+				abortSignal: options?.abortSignal,
+			});
 			return typeof output === 'string' ? output : output.llmContent;
 		},
 	});

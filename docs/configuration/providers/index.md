@@ -81,6 +81,7 @@ Use dedicated AI SDK packages for native API support, enabled via the `sdkProvid
 | `models` | Available model list for `/model` command |
 | `contextWindow` | Default context window in tokens for all models on this provider (optional) |
 | `contextWindows` | Per-model context window overrides in tokens, keyed by model name (optional) |
+| `pricing` | Per-model USD rates per million tokens, keyed by model ID; overrides models.dev rates and supports local endpoints (optional; see [Pricing Overrides](#pricing-overrides)) |
 | `maxOutputTokens` | Cap on tokens the model may generate in one response, for all models on this provider (optional, see [Output Token Ceiling](#output-token-ceiling)) |
 | `sdkProvider` | AI SDK provider to use (see below, defaults to `openai-compatible`) |
 | `extraBody` | Additional JSON request fields for OpenAI-compatible chat endpoints (optional); `model`, `messages`, `tools`, and `stream` remain client-controlled |
@@ -142,6 +143,31 @@ A `/tune` max-tokens value, where one is set, takes priority. Headless runs (`na
         }
       }
     ]
+  }
+}
+```
+
+### Pricing Overrides
+
+Use `pricing` to set the USD price per million tokens for exact model IDs. The required `input` and `output` rates and optional `cacheRead` and `cacheWrite` rates are applied to usage costs, including local endpoints. Configured rates take precedence over models.dev; without a valid override, catalogue rates are estimates and a model without a known rate remains unpriced. `currency` is optional and currently only `USD` is supported.
+
+```json
+{
+  "nanocoder": {
+    "providers": [{
+      "name": "gateway",
+      "baseUrl": "https://gateway.example/v1",
+      "models": ["team-model"],
+      "pricing": {
+        "team-model": {
+          "input": 1.2,
+          "output": 4.0,
+          "cacheRead": 0.12,
+          "cacheWrite": 1.5,
+          "currency": "USD"
+        }
+      }
+    }]
   }
 }
 ```

@@ -34,6 +34,16 @@ export interface FetchModelsOptions {
 	timeoutMs?: number;
 	headers?: Record<string, string>;
 	dispatcher?: Dispatcher;
+	signal?: AbortSignal;
+	request?: (
+		url: string,
+		options: {
+			method: 'GET';
+			signal: AbortSignal;
+			headers: Record<string, string>;
+			dispatcher?: Dispatcher;
+		},
+	) => Promise<Pick<Response, 'ok' | 'status' | 'statusText' | 'json'>>;
 }
 
 /**
@@ -49,7 +59,7 @@ export async function fetchModels(
 	apiKey?: string,
 	options: FetchModelsOptions = {},
 ): Promise<FetchModelsResult> {
-	const {timeoutMs = 5000} = options;
+	const {timeoutMs = 5000, signal, request = fetch} = options;
 	let statusCode: number | undefined;
 
 	try {
@@ -57,8 +67,9 @@ export async function fetchModels(
 
 		// Build endpoint URL and headers based on API type
 		let endpoint: string;
-		const headers = new Headers(options.headers);
-		headers.set('Accept', 'application/json');
+		const normalizedHeaders = new Headers(options.headers);
+		normalizedHeaders.set('Accept', 'application/json');
+		const headers = Object.fromEntries(normalizedHeaders.entries());
 
 		switch (apiCompatibility) {
 			case 'ollama': {
@@ -71,8 +82,8 @@ export async function fetchModels(
 				// Anthropic: GET {baseUrl}/models with X-Api-Key
 				endpoint = `${normalizedUrl}/models`;
 				if (apiKey) {
-					headers.set('X-Api-Key', apiKey);
-					headers.set('anthropic-version', '2023-06-01');
+					headers['x-api-key'] = apiKey;
+					headers['anthropic-version'] = '2023-06-01';
 				}
 				break;
 			}
@@ -80,7 +91,7 @@ export async function fetchModels(
 				// Google: GET {baseUrl}/models with x-goog-api-key
 				endpoint = `${normalizedUrl}/models`;
 				if (apiKey) {
-					headers.set('x-goog-api-key', apiKey);
+					headers['x-goog-api-key'] = apiKey;
 				}
 				break;
 			}
@@ -88,7 +99,7 @@ export async function fetchModels(
 				// OpenAI-compatible: GET {baseUrl}/models with Bearer auth
 				endpoint = resolveOpenAICompatibleModelsEndpoint(normalizedUrl);
 				if (apiKey) {
-					headers.set('Authorization', `Bearer ${apiKey}`);
+					headers.authorization = `Bearer ${apiKey}`;
 				}
 				break;
 			}
@@ -99,9 +110,11 @@ export async function fetchModels(
 
 		let data: unknown;
 		try {
-			const response = await fetch(endpoint, {
+			const response = await request(endpoint, {
 				method: 'GET',
-				signal: controller.signal,
+				signal: signal
+					? AbortSignal.any([signal, controller.signal])
+					: controller.signal,
 				headers,
 				...(options.dispatcher ? {dispatcher: options.dispatcher} : {}),
 			});

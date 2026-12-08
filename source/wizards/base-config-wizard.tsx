@@ -1,12 +1,5 @@
-import {spawnSync} from 'node:child_process';
-import {
-	existsSync,
-	mkdirSync,
-	readFileSync,
-	unlinkSync,
-	writeFileSync,
-} from 'node:fs';
-import {dirname, join} from 'node:path';
+import {existsSync, readFileSync, unlinkSync} from 'node:fs';
+import {join} from 'node:path';
 import {Box, Text, useFocus, useInput} from 'ink';
 import Spinner from 'ink-spinner';
 import React, {useCallback, useEffect, useState} from 'react';
@@ -15,7 +8,9 @@ import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
 import {getColors} from '@/config/index';
 import {getConfigPath} from '@/config/paths';
 import {useResponsiveTerminal} from '@/hooks/useTerminalWidth';
+import {EditorExitError, openInEditor as launchEditor} from '@/utils/editor';
 import {formatError} from '@/utils/error-formatter';
+import {atomicWritePrivateJson} from '@/utils/fs/atomic-write';
 import {notifyError, notifyInfo} from '@/utils/message-queue-core';
 import {stripUtf8Bom} from '@/utils/strip-utf8-bom';
 import {type ConfigLocation, LocationStep} from './steps/location-step';
@@ -67,14 +62,6 @@ export interface BaseConfigWizardProps<T> {
 	onCancel?: () => void;
 }
 
-function detectEditor(): string {
-	return (
-		process.env.EDITOR ||
-		process.env.VISUAL ||
-		(process.platform === 'win32' ? 'notepad' : 'nano')
-	);
-}
-
 export function BaseConfigWizard<T>({
 	title,
 	focusId,
@@ -93,6 +80,7 @@ export function BaseConfigWizard<T>({
 	const colors = getColors();
 	const [step, setStep] = useState<BaseWizardStep>('location');
 	const [configPath, setConfigPath] = useState('');
+	const [isProjectConfig, setIsProjectConfig] = useState(false);
 	const [items, setItems] = useState<T>(initialItems);
 	const [error, setError] = useState<string | null>(null);
 	const [configCorrupted, setConfigCorrupted] = useState(false);
@@ -151,17 +139,17 @@ export function BaseConfigWizard<T>({
 			);
 		}
 		const config = buildConfig(data);
-		const configDir = dirname(configPath);
-		if (!existsSync(configDir)) {
-			mkdirSync(configDir, {recursive: true});
-		}
-		writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf-8');
+		// Config files can contain plaintext API keys and bearer tokens, so new
+		// files are created owner-only (0600) and existing modes are preserved.
+		// Atomic so an interrupted save cannot truncate the file.
+		atomicWritePrivateJson(configPath, config);
 	};
 
 	const handleLocationComplete = (location: ConfigLocation) => {
 		const baseDir = location === 'project' ? projectDir : getConfigPath();
 		const nextPath = join(baseDir, configFileName);
 		setConfigPath(nextPath);
+		setIsProjectConfig(location === 'project');
 		// Synchronous load before the configure step mounts — see
 		// loadExistingConfig for why deferring this loses existing entries.
 		loadExistingConfig(nextPath);
@@ -214,48 +202,33 @@ export function BaseConfigWizard<T>({
 				writeConfigToDisk(items);
 			}
 
-			const editor = detectEditor();
+			launchEditor(configPath);
 
-			process.stdout.write('\x1B[?25h');
-			process.stdin.setRawMode?.(false);
-
-			const result = spawnSync(editor, [configPath], {stdio: 'inherit'});
-
-			process.stdin.setRawMode?.(true);
-			process.stdout.write('\x1B[?25l');
-
-			if (result.status === 0) {
-				if (existsSync(configPath)) {
-					try {
-						const editedContent = stripUtf8Bom(
-							readFileSync(configPath, 'utf-8'),
-						);
-						const editedRaw = JSON.parse(editedContent) as unknown;
-						setItems(parseConfig(editedRaw));
-						setConfigCorrupted(false);
-					} catch (parseErr) {
-						setError(
-							parseErr instanceof Error
-								? `Invalid JSON: ${parseErr.message}`
-								: 'Failed to parse edited configuration',
-						);
-						setStep('summary');
-						return;
-					}
+			if (existsSync(configPath)) {
+				try {
+					const editedContent = stripUtf8Bom(readFileSync(configPath, 'utf-8'));
+					const editedRaw = JSON.parse(editedContent) as unknown;
+					setItems(parseConfig(editedRaw));
+					setConfigCorrupted(false);
+				} catch (parseErr) {
+					setError(
+						parseErr instanceof Error
+							? `Invalid JSON: ${parseErr.message}`
+							: 'Failed to parse edited configuration',
+					);
+					setStep('summary');
+					return;
 				}
-				setStep('summary');
-				setError(null);
-			} else {
-				setError('Editor exited with an error. Changes may not be saved.');
-				setStep('summary');
 			}
+			setStep('summary');
+			setError(null);
 		} catch (err) {
-			process.stdin.setRawMode?.(true);
-			process.stdout.write('\x1B[?25l');
 			setError(
-				err instanceof Error
-					? `Failed to open editor: ${err.message}`
-					: 'Failed to open editor',
+				err instanceof EditorExitError
+					? err.message
+					: err instanceof Error
+						? `Failed to open editor: ${err.message}`
+						: 'Failed to open editor',
 			);
 			setStep('summary');
 		}
@@ -315,6 +288,14 @@ export function BaseConfigWizard<T>({
 							<Text color={colors.secondary}>Config file:</Text>
 							<Text color={colors.success}>{configPath}</Text>
 						</Box>
+						{isProjectConfig && (
+							<Box marginBottom={1}>
+								<Text color={colors.warning}>
+									This file lives inside your project. Add it to .gitignore and
+									avoid committing API keys. Prefer $VAR references.
+								</Text>
+							</Box>
+						)}
 						{renderSummaryItems(items)}
 						<Box marginTop={1} flexDirection="column">
 							<Text color={colors.secondary}>• Enter: Save configuration</Text>
