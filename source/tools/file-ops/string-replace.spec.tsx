@@ -1829,3 +1829,88 @@ test('string_replace formatter: previews overlapping matches as ambiguous', asyn
 
 	t.regex(lastFrame() ?? '', /Found 2 matches/);
 });
+
+// ============================================================================
+// Indentation-only edits (#2661)
+// ============================================================================
+async function renderIndentationPreview(
+	fileName: string,
+	content: string,
+	oldStr: string,
+	newStr: string,
+): Promise<string> {
+	const filePath = await createTestFile(fileName, content);
+	const formatter = stringReplaceTool.formatter;
+	if (!formatter) {
+		throw new Error('Formatter not defined');
+	}
+
+	const element = await formatter({
+		path: filePath,
+		old_str: oldStr,
+		new_str: newStr,
+	});
+	const {lastFrame} = render(<TestThemeProvider>{element}</TestThemeProvider>);
+	return stripAnsi(lastFrame() ?? '');
+}
+
+const indentationOnlyCases = [
+	{
+		name: '4 to 5 spaces',
+		fileName: 'spaces.ts',
+		content: 'function f(x) {\n    return x;\n}\n',
+		oldStr: '    return x;',
+		newStr: '     return x;',
+		oldIndent: '····',
+		newIndent: '·····',
+	},
+	{
+		name: 'a tab to 2 spaces',
+		fileName: 'tabs.ts',
+		content: 'function f(x) {\n\treturn x;\n}\n',
+		oldStr: '\treturn x;',
+		newStr: '  return x;',
+		oldIndent: '→',
+		newIndent: '··',
+	},
+	{
+		name: '2 to 3 spaces in YAML',
+		fileName: 'config.yaml',
+		content: 'server:\n  port: 8080\n  host: localhost\n',
+		oldStr: '  port: 8080',
+		newStr: '   port: 8080',
+		oldIndent: '··',
+		newIndent: '···',
+	},
+];
+
+for (const c of indentationOnlyCases) {
+	test(`string_replace formatter: shows an indentation-only edit (${c.name}) as removed and added`, async t => {
+		const output = await renderIndentationPreview(
+			c.fileName,
+			c.content,
+			c.oldStr,
+			c.newStr,
+		);
+
+		t.regex(output, /Replacing 1 line with 1 line/);
+		// The edited line is drawn as a -/+ pair, not as an unchanged context line,
+		// and each row shows its real leading whitespace.
+		t.true(output.includes(`2 -${c.oldIndent}`), output);
+		t.true(output.includes(`2 +${c.newIndent}`), output);
+	});
+}
+
+test('string_replace formatter: keeps lines with unchanged indentation as context', async t => {
+	const output = await renderIndentationPreview(
+		'mixed.ts',
+		'function f(x) {\n    const y = x;\n    return y;\n}\n',
+		'    const y = x;\n    return y;',
+		'    const y = x;\n     return y;',
+	);
+
+	t.regex(output, /Replacing 2 lines with 2 lines/);
+	t.false(/2 [-+]/.test(output), output);
+	t.true(output.includes('3 -····return y;'), output);
+	t.true(output.includes('3 +·····return y;'), output);
+});
