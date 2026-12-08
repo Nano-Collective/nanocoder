@@ -127,6 +127,7 @@ function createCommandContext(
 		setIsToolExecuting: options.setIsToolExecuting,
 		clearMessages: options.onClearMessages,
 		notifyCleared: () => options.onClearCounterIncrement?.(),
+		currentSessionId: options.sessionId,
 		renameSession: options.onRenameSession,
 		showStatus: options.onShowStatus,
 		enterModelSelectionMode: options.onEnterModelSelectionMode,
@@ -138,13 +139,15 @@ function createCommandContext(
 		enterCheckpointLoadMode: options.onEnterCheckpointLoadMode,
 		enterSessionSelectorMode: options.onEnterSessionSelectorMode,
 		resumeSession: options.onResumeSession,
+		deleteSession: options.onDeleteSession,
+		setSessionPinned: options.onSetSessionPinned,
 		switchModel: options.onSwitchModel,
 		switchMode: options.onSwitchMode,
 		onApiCallComplete: options.onApiCallComplete,
 		// Whatever a command sends here becomes a user turn the model receives
 		// (/retry's past prompt, the name in a `/... create` design prompt), so
 		// it passes user-prompt-submit like a typed prompt.
-		submitChatMessage: async (message, displayValue) => {
+		submitChatMessage: async (message, displayValue, submission) => {
 			const prompt = options.gateExpandedPrompt
 				? await options.gateExpandedPrompt(message)
 				: message;
@@ -153,10 +156,19 @@ function createCommandContext(
 				return;
 			}
 			// Hook context rides with the model's copy only.
-			await options.onHandleChatMessage(
-				prompt,
-				prompt === message ? displayValue : (displayValue ?? message),
-			);
+			const display =
+				prompt === message ? displayValue : (displayValue ?? message);
+			if (submission) {
+				await options.onHandleChatMessage(
+					prompt,
+					display,
+					submission.images,
+					undefined,
+					submission.replaceFrom,
+				);
+				return;
+			}
+			await options.onHandleChatMessage(prompt, display);
 		},
 	};
 }

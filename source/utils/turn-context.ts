@@ -1,3 +1,5 @@
+import type {Message} from '@/types/core';
+
 /**
  * Per-turn context carried inside the user's own message (#1574).
  *
@@ -130,4 +132,54 @@ export function stripHookContext(content: string): string {
 		current = current.slice(end + HOOK_CONTEXT_CLOSE.length);
 	}
 	return current;
+}
+
+/**
+ * Re-state a turn-context section after compaction rewrote history (#1574).
+ *
+ * Compaction strips these blocks from the stretch it rewrites, which is right
+ * for per-request context — the skills and memories were chosen for a request
+ * the model has already acted on. It is wrong for anything that is *live
+ * state*, such as the active mode: under `nanocoder.promptLanes` the mode and
+ * its guidance live here instead of in the system prompt, so stripping them
+ * mid-turn leaves the model with no statement of the mode it is in while the
+ * tools it may not use are still offered.
+ *
+ * The section is re-attached to the last user message rather than preserved
+ * where it was, because the mode is only true *now*: an old block names
+ * whatever mode that turn ran in, and keeping several would leave history
+ * contradicting itself. Attaching to an existing message also keeps the
+ * assistant/tool-result pairing intact, and costs nothing — compaction has
+ * already broken the prefix over this range.
+ *
+ * Returns `messages` untouched when there is no section, when no user message
+ * is there to carry it, or when the last one still has its own block — the
+ * mode is already stated in that case, and a second copy would only repeat it.
+ */
+export function restateTurnContext(
+	messages: readonly Message[],
+	section: string | undefined | null,
+): Message[] {
+	const list = [...messages];
+	if (!section?.trim()) {
+		return list;
+	}
+	for (let i = list.length - 1; i >= 0; i--) {
+		const msg = list[i];
+		if (msg.role !== 'user') continue;
+		const content = msg.content || '';
+		// Compaction leaves the most recent messages untouched, so this one may
+		// still carry the block the turn built. It already states the mode;
+		// appending would state it twice, and again on every later compaction in
+		// the same turn.
+		if (stripTurnContext(content) !== content) {
+			return list;
+		}
+		list[i] = {
+			...msg,
+			content: appendTurnContext(content, [section]),
+		};
+		return list;
+	}
+	return list;
 }

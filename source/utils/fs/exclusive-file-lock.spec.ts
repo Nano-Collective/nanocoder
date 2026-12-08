@@ -51,6 +51,17 @@ for (const code of ['EPERM', 'EACCES', 'EBUSY']) {
 	});
 }
 
+test.serial('lock files are owner-only while held', async t => {
+	const lockPath = join(dir, 'owner-only.lock');
+	await withExclusiveLock(lockPath, async () => {
+		t.true(existsSync(lockPath));
+		if (process.platform !== 'win32') {
+			t.is((await fs.stat(lockPath)).mode & 0o777, 0o600);
+		}
+	});
+	t.false(existsSync(lockPath), 'the lock is released');
+});
+
 test.serial('an error thrown by the operation is not retried as contention', async t => {
 	const lockPath = join(dir, 'index.json.lock');
 	let runs = 0;

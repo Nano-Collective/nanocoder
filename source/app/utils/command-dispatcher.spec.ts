@@ -94,6 +94,31 @@ function wait(ms: number): Promise<void> {
 	return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+test.serial('/retry forwards the replacement boundary and attachments to chat', async t => {
+	const images = [{data: 'aW1hZ2U=', mediaType: 'image/png'}];
+	const messages: Message[] = [
+		{role: 'user', content: 'Previous prompt'},
+		{role: 'assistant', content: 'Previous response'},
+		{role: 'user', content: 'Describe this image', images},
+		{role: 'assistant', content: 'Old attempt'},
+	];
+	const calls: Parameters<MessageSubmissionOptions['onHandleChatMessage']>[] = [];
+
+	await dispatchSlashCommand(
+		'/retry',
+		createOptions({
+			messages,
+			onHandleChatMessage: async (...args) => {
+				calls.push(args);
+			},
+		}),
+	);
+
+	t.deepEqual(calls, [
+		['Describe this image', 'Describe this image', images, undefined, 2],
+	]);
+});
+
 test.serial('a stateful command gets its args and the app state in a context', async t => {
 	const messages: Message[] = [{role: 'user', content: 'hi'}];
 	let completed = 0;
@@ -802,7 +827,9 @@ test.serial('MCP prompts and custom commands complete through the dispatcher', a
 		// A prompt that becomes a chat turn leaves completion to that turn.
 		await dispatchSlashCommand('/mcp:docs:greet', options);
 		await wait(DELAY_COMMAND_COMPLETE_MS + 25);
-		t.deepEqual(sent, ['hi']);
+		t.is(sent.length, 1);
+		t.regex(String(sent[0]), /<external_content source="mcp:docs">/);
+		t.regex(String(sent[0]), /\nhi\n/);
 		t.is(completed, 1);
 
 		// A custom command that renders nothing completes at once.

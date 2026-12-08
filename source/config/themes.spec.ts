@@ -91,6 +91,34 @@ test('text contrasts at least 4.5:1 against base in every theme', t => {
 	t.deepEqual(failures, [], `low-contrast body text: ${failures.join(', ')}`);
 });
 
+// The status, secondary and diff colours are read on their own too: as status
+// lines, muted hints, code comments, and the lines of a diff on its own
+// background. 3:1 is the same floor as primary's (issue #2488).
+const foregroundPairs = [
+	['secondary', 'base'],
+	['success', 'base'],
+	['error', 'base'],
+	['warning', 'base'],
+	['info', 'base'],
+	['tool', 'base'],
+	['diffAddedText', 'diffAdded'],
+	['diffRemovedText', 'diffRemoved'],
+] as const;
+
+test('every other foreground colour contrasts at least 3:1 against its background', t => {
+	const failures = entries.flatMap(([name, theme]) =>
+		foregroundPairs
+			.map(([fg, bg]) => ({
+				pair: `${name} ${fg} on ${bg}`,
+				ratio: contrastRatio(theme.colors[fg], theme.colors[bg]),
+			}))
+			.filter(({ratio}) => ratio < 3)
+			.map(({pair, ratio}) => `${pair} (${ratio.toFixed(2)}:1)`),
+	);
+
+	t.deepEqual(failures, [], `low-contrast colours: ${failures.join(', ')}`);
+});
+
 test('themeType matches whether base is actually light or dark', t => {
 	for (const [name, theme] of entries) {
 		const isLight = luminance(theme.colors.base) > 0.5;

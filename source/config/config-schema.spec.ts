@@ -80,6 +80,18 @@ test('unknown key inside nanocoder namespace is rejected', t => {
 	assertInvalid(t, 'bogus namespace key', {nanocoder: {bogus: 1}});
 });
 
+test('instructionFiles accepts filenames and rejects other shapes', t => {
+	assertValid(t, 'instructionFiles list', {
+		nanocoder: {instructionFiles: ['CLAUDE.md', '.cursorrules']},
+	});
+	assertInvalid(t, 'instructionFiles must be an array', {
+		nanocoder: {instructionFiles: 'CLAUDE.md'},
+	});
+	assertInvalid(t, 'instructionFiles entries must be strings', {
+		nanocoder: {instructionFiles: [42]},
+	});
+});
+
 test('unknown key deep inside a sub-object is rejected (headless)', t => {
 	assertInvalid(t, 'headless bogus', {
 		nanocoder: {headless: {bogus: 1}},
@@ -183,6 +195,40 @@ test('provider accepts headers/timeout/orgId used by the loader', t => {
 					apiKey: '${API_KEY}',
 				},
 			],
+		},
+	});
+});
+
+test('provider accepts per-model pricing overrides and validates their shape', t => {
+	assertValid(t, 'provider pricing', {
+		nanocoder: {
+			providers: [{
+				name: 'gateway',
+				models: ['team-model'],
+				pricing: {
+					'team-model': {
+						input: 1.2,
+						output: 4,
+						cacheRead: 0.12,
+						cacheWrite: 1.5,
+						currency: 'USD',
+					},
+				},
+			}],
+		},
+	});
+	assertInvalid(t, 'provider pricing missing output', {
+		nanocoder: {
+			providers: [{name: 'gateway', models: ['team-model'], pricing: {
+				'team-model': {input: 1},
+			}}],
+		},
+	});
+	assertInvalid(t, 'provider pricing unsupported currency', {
+		nanocoder: {
+			providers: [{name: 'gateway', models: ['team-model'], pricing: {
+				'team-model': {input: 1, output: 2, currency: 'EUR'},
+			}}],
 		},
 	});
 });
@@ -442,6 +488,8 @@ test('hooks event list matches HOOK_EVENTS', t => {
 		'pre-tool-use',
 		'session-end',
 		'session-start',
+		'subagent-end',
+		'turn-end',
 		'user-prompt-submit',
 	]);
 });

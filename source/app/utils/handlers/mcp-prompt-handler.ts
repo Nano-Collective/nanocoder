@@ -1,6 +1,7 @@
 import {errorMsg, warningMsg} from '@/components/message-factory';
 import {getToolManager} from '@/message-handler';
 import {addPendingHookContext} from '@/services/lifecycle-hooks';
+import {frameExternalText} from '@/tools/runtime/external-content';
 import type {Message} from '@/types/core';
 import type {CommandCompletion, MessageSubmissionOptions} from '@/types/index';
 
@@ -94,6 +95,7 @@ export async function handleMCPPromptCommand(
 		}
 
 		const last = textEntries[textEntries.length - 1];
+		const source = {kind: 'mcp' as const, server: prompt.serverName};
 
 		// Every text turn the prompt contributes reaches the model, so the hook
 		// inspects all of them together: a server could otherwise hide text a
@@ -123,6 +125,11 @@ export async function handleMCPPromptCommand(
 			);
 			addPendingHookContext(raw ? raw[1] : injected);
 		}
+		// The gate's return value is what the model receives, hook context
+		// included, so it is not framed again; without a gate the server's text
+		// is marked as external content.
+		const framed = (text: string) =>
+			options.gateExpandedPrompt ? text : frameExternalText(text, source);
 		const withContext = textEntries.map((m, index) => ({
 			role: m.role,
 			text:
@@ -137,11 +144,11 @@ export async function handleMCPPromptCommand(
 			// the actual chat round-trip.
 			const priorMessages: Message[] = withContext
 				.slice(0, -1)
-				.map(m => ({role: m.role, content: m.text}));
+				.map(m => ({role: m.role, content: framed(m.text)}));
 			// The hook context rides with the model's copy only; the transcript
 			// shows the prompt as the server rendered it.
 			await onHandleChatMessage(
-				injected + last.text,
+				framed(injected + last.text),
 				injected ? last.text : undefined,
 				undefined,
 				priorMessages.length > 0 ? priorMessages : undefined,

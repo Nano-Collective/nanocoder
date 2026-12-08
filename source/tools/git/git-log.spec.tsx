@@ -157,11 +157,34 @@ test('git_log formatter shows file filter', t => {
 	t.regex(output!, /file.*src\/index\.ts/i);
 });
 
+test('git_log formatter shows follow filter', t => {
+	const formatter = gitLogTool.formatter;
+	if (!formatter) {
+		t.fail('Formatter is not defined');
+		return;
+	}
+
+	const element = formatter(
+		{file: 'src/index.ts', follow: true},
+		'Showing 5 commit(s) on main:',
+	);
+	const {lastFrame} = render(<TestThemeProvider>{element}</TestThemeProvider>);
+
+	const output = lastFrame();
+	t.truthy(output);
+	t.regex(output!, /file: src\/index\.ts.*follow: true/i);
+});
+
 // ============================================================================
 // Execution Tests
 // ============================================================================
 
-type GitLogArgs = {branch?: string; count?: number | string; file?: string};
+type GitLogArgs = {
+	branch?: string;
+	count?: number | string;
+	file?: string;
+	follow?: boolean;
+};
 
 // biome-ignore lint/suspicious/noExplicitAny: Test accesses the AI SDK execute function.
 const executeGitLog = (gitLogTool.tool as any).execute as (
@@ -417,3 +440,76 @@ test('git_log input schema requires a count of at least 1', t => {
 	const schema = (gitLogTool.tool as any).inputSchema.jsonSchema;
 	t.is(schema.properties.count.minimum, 1);
 });
+
+test('git_log input schema defines follow as a boolean', t => {
+	// biome-ignore lint/suspicious/noExplicitAny: Test accessing internal tool structure
+	const schema = (gitLogTool.tool as any).inputSchema.jsonSchema;
+	t.is(schema.properties.follow.type, 'boolean');
+});
+
+test.serial(
+	'git_log follows file history past renames when follow is true',
+	async t => {
+		const dir = mkdtempSync(join(tmpdir(), 'nanocoder-git-log-follow-'));
+		const originalCwd = process.cwd();
+		try {
+			git(dir, 'init', '-q', '-b', 'main');
+			commit(dir, 'old-name.txt', 'create original file');
+			git(dir, 'mv', 'old-name.txt', 'new-name.txt');
+			git(
+				dir,
+				'-c',
+				'user.email=test@example.com',
+				'-c',
+				'user.name=Test',
+				'-c',
+				'commit.gpgsign=false',
+				'commit',
+				'-q',
+				'-m',
+				'rename file to new-name.txt',
+			);
+
+			process.chdir(dir);
+
+			const withoutFollow = await executeGitLog({file: 'new-name.txt'});
+			t.regex(withoutFollow, /^Showing 1 commit\(s\) on main:/);
+			t.regex(withoutFollow, /rename file to new-name\.txt/);
+			t.false(withoutFollow.includes('create original file'));
+
+			const withFollow = await executeGitLog({
+				file: 'new-name.txt',
+				follow: true,
+			});
+			t.regex(withFollow, /^Showing 2 commit\(s\) on main:/);
+			t.regex(withFollow, /rename file to new-name\.txt/);
+			t.regex(withFollow, /create original file/);
+		} finally {
+			process.chdir(originalCwd);
+			rmSync(dir, {recursive: true, force: true});
+		}
+	},
+);
+
+test.serial('git_log returns an error when follow is set without file', async t => {
+	const result = await executeGitLog({follow: true});
+	t.is(result, 'Error: The "follow" option requires a "file" parameter.');
+
+	const blankResult = await executeGitLog({file: '   ', follow: true});
+	t.is(blankResult, 'Error: The "follow" option requires a "file" parameter.');
+});
+
+test.serial(
+	'git_log includes follow in the empty-result filter summary',
+	async t => {
+		const result = await runInRepoWithFeatureBranch({
+			file: 'does-not-exist.txt',
+			follow: true,
+		});
+
+		t.is(
+			result,
+			'No commits found matching filters: file: does-not-exist.txt, follow: true',
+		);
+	},
+);

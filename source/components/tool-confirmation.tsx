@@ -21,6 +21,11 @@ interface ToolConfirmationProps {
 	toolCall: ToolCall;
 	onConfirm: (confirmed: boolean) => void;
 	onCancel: () => void;
+	/**
+	 * Why this call is being confirmed, when the answer is not self-evident -
+	 * reading external content escalated it. Shown above the question.
+	 */
+	reason?: string;
 }
 
 interface ConfirmationOption {
@@ -32,6 +37,7 @@ export default function ToolConfirmation({
 	toolCall,
 	onConfirm,
 	onCancel,
+	reason,
 }: ToolConfirmationProps) {
 	const boxWidth = useTerminalWidth();
 	const {colors} = useTheme();
@@ -104,6 +110,7 @@ export default function ToolConfirmation({
 					// Leave as {} — the schema/validator will surface the real problem.
 				}
 
+				// runToolTurn prechecks interactive calls; subagents still use this.
 				// 1. Schema type-check — the same check the executed handler runs, so a
 				// wrong-typed argument shows red here and is fed back to the model.
 				const schema = getToolJsonSchema(
@@ -279,6 +286,12 @@ export default function ToolConfirmation({
 					before deciding. */}
 				{!isChecking && !hasFormatterError && (
 					<>
+						{reason !== undefined && (
+							<Box marginBottom={1}>
+								<Text color={colors.warning}>{`⚠ ${reason}`}</Text>
+							</Box>
+						)}
+
 						<Box marginBottom={1}>
 							<Text color={colors.tool}>
 								{`Do you want to execute ${

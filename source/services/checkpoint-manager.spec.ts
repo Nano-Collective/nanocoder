@@ -4,6 +4,11 @@ import type {Message} from '@/types/core';
 import test from 'ava';
 import * as fs from 'fs/promises';
 import {describeCheckpointGaps} from '@/services/checkpoint-utils';
+import {
+	resetSessionCwd,
+	setProjectRoot,
+	setSessionCwd,
+} from '@/services/session-cwd';
 import {appendTurnContext} from '@/utils/turn-context';
 import {CheckpointManager} from './checkpoint-manager';
 import {execFileSync} from 'node:child_process';
@@ -1176,6 +1181,192 @@ test.serial(
 			);
 
 			t.is(metadata.description, 'Refactor the auth module');
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
+	'CheckpointManager.extendCheckpoint does not overwrite original snapshot across relative, dot-relative, and absolute path spellings',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			const fileA = path.join(tempDir, 'src', 'a.ts');
+			const fileB = path.join(tempDir, 'src', 'b.ts');
+			await fs.mkdir(path.dirname(fileA), {recursive: true});
+			await fs.writeFile(fileA, 'ORIGINAL A\n', 'utf-8');
+			await fs.writeFile(fileB, 'ORIGINAL B\n', 'utf-8');
+
+			const manager = new CheckpointManager(tempDir);
+			const messages = createMockMessages(2);
+
+			await manager.saveCheckpoint(
+				'architect-turn',
+				messages,
+				'Provider',
+				'model',
+				['src/a.ts'],
+			);
+
+			await fs.writeFile(fileA, 'EDIT 1\n', 'utf-8');
+
+			const extended = await manager.extendCheckpoint('architect-turn', [
+				'./src/a.ts',
+				fileA,
+				'src/b.ts',
+				'./src/b.ts',
+			]);
+
+			await fs.writeFile(fileA, 'EDIT 2\n', 'utf-8');
+			await fs.writeFile(fileB, 'EDIT B\n', 'utf-8');
+
+			t.deepEqual(extended.filesChanged, ['src/a.ts', 'src/b.ts']);
+
+			const loaded = await manager.loadCheckpoint('architect-turn');
+			const gaps = await manager.restoreFiles(loaded);
+
+			t.deepEqual(gaps, []);
+			t.is(await fs.readFile(fileA, 'utf-8'), 'ORIGINAL A\n');
+			t.is(await fs.readFile(fileB, 'utf-8'), 'ORIGINAL B\n');
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
+	'CheckpointManager resolves paths against session cwd after cd without duplicating snapshots',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			const srcDir = path.join(tempDir, 'src');
+			const fileA = path.join(srcDir, 'a.ts');
+			const fileC = path.join(srcDir, 'c.ts');
+			await fs.mkdir(srcDir, {recursive: true});
+			await fs.writeFile(fileA, 'ORIGINAL A\n', 'utf-8');
+			await fs.writeFile(fileC, 'ORIGINAL C\n', 'utf-8');
+
+			setProjectRoot(tempDir);
+			const manager = new CheckpointManager(tempDir);
+			const messages = createMockMessages(2);
+
+			await manager.saveCheckpoint(
+				'cd-architect-turn',
+				messages,
+				'Provider',
+				'model',
+				['src/a.ts'],
+			);
+
+			await fs.writeFile(fileA, 'EDIT 1\n', 'utf-8');
+
+			// Simulate `cd src` in bash before the next tool step.
+			setSessionCwd(srcDir);
+
+			const extended = await manager.extendCheckpoint('cd-architect-turn', [
+				'a.ts',
+				'c.ts',
+			]);
+
+			await fs.writeFile(fileA, 'EDIT 2\n', 'utf-8');
+			await fs.writeFile(fileC, 'EDIT C\n', 'utf-8');
+
+			t.deepEqual(extended.filesChanged, ['src/a.ts', 'src/c.ts']);
+
+			const loaded = await manager.loadCheckpoint('cd-architect-turn');
+			await manager.restoreFiles(loaded);
+
+			t.is(await fs.readFile(fileA, 'utf-8'), 'ORIGINAL A\n');
+			t.is(await fs.readFile(fileC, 'utf-8'), 'ORIGINAL C\n');
+		} finally {
+			resetSessionCwd();
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
+	'CheckpointManager matches physical sessionCwd paths when workspaceRoot is accessed via a symlink',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			const realRoot = path.join(tempDir, 'real-repo');
+			const linkRoot = path.join(tempDir, 'link-repo');
+			const realSrcDir = path.join(realRoot, 'src');
+			const fileA = path.join(realSrcDir, 'a.ts');
+			await fs.mkdir(realSrcDir, {recursive: true});
+			await fs.writeFile(fileA, 'ORIGINAL\n', 'utf-8');
+			await fs.symlink(realRoot, linkRoot, 'dir');
+
+			const manager = new CheckpointManager(linkRoot);
+			const messages = createMockMessages(2);
+
+			await manager.saveCheckpoint(
+				'symlink-turn',
+				messages,
+				'Provider',
+				'model',
+				['src/a.ts'],
+			);
+
+			await fs.writeFile(fileA, 'EDIT 1\n', 'utf-8');
+
+			const extended = await manager.extendCheckpoint(
+				'symlink-turn',
+				['a.ts', path.join(realSrcDir, 'a.ts')],
+				realSrcDir,
+			);
+
+			await fs.writeFile(fileA, 'EDIT 2\n', 'utf-8');
+
+			t.deepEqual(extended.filesChanged, ['src/a.ts']);
+			t.deepEqual(extended.skippedFiles ?? [], []);
+
+			const loaded = await manager.loadCheckpoint('symlink-turn');
+			await manager.restoreFiles(loaded);
+
+			t.is(await fs.readFile(fileA, 'utf-8'), 'ORIGINAL\n');
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
+	'CheckpointManager.extendCheckpoint does not snapshot a newly created file from filesMissing under another spelling',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			const newFile = path.join(tempDir, 'src', 'new.ts');
+			await fs.mkdir(path.dirname(newFile), {recursive: true});
+
+			const manager = new CheckpointManager(tempDir);
+			const messages = createMockMessages(2);
+
+			const initial = await manager.saveCheckpoint(
+				'missing-file-turn',
+				messages,
+				'Provider',
+				'model',
+				['./src/new.ts'],
+			);
+			t.deepEqual(initial.filesMissing, ['src/new.ts']);
+
+			// Step 1 creates the file; step 2 edits it using a plain relative path.
+			await fs.writeFile(newFile, 'CREATED\n', 'utf-8');
+			const extended = await manager.extendCheckpoint('missing-file-turn', [
+				'src/new.ts',
+			]);
+			await fs.writeFile(newFile, 'EDITED\n', 'utf-8');
+
+			t.deepEqual(extended.filesChanged, []);
+			t.deepEqual(extended.filesMissing, ['src/new.ts']);
+
+			const loaded = await manager.loadCheckpoint('missing-file-turn');
+			await manager.restoreFiles(loaded);
+
+			t.false(existsSync(newFile));
 		} finally {
 			await cleanupTempDir(tempDir);
 		}
