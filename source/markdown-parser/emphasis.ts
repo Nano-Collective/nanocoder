@@ -19,10 +19,6 @@ type Segment =
 			canClose: boolean;
 	  };
 
-function escapeRegExp(value: string): string {
-	return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 function collectSpans(text: string, regex: RegExp): CharSpan[] {
 	const spans: CharSpan[] = [];
 	regex.lastIndex = 0;
@@ -32,6 +28,31 @@ function collectSpans(text: string, regex: RegExp): CharSpan[] {
 		match = regex.exec(text);
 	}
 	return spans;
+}
+
+function collectPlaceholderSpans(
+	text: string,
+	prefixes: readonly string[],
+): CharSpan[] {
+	const spans: CharSpan[] = [];
+	for (const prefix of prefixes) {
+		let pos = text.indexOf(prefix);
+		while (pos !== -1) {
+			let digitEnd = pos + prefix.length;
+			while (digitEnd < text.length) {
+				const code = text.charCodeAt(digitEnd);
+				if (code < 48 || code > 57) break;
+				digitEnd++;
+			}
+			if (digitEnd > pos + prefix.length && text.startsWith('__', digitEnd)) {
+				spans.push({start: pos, end: digitEnd + 2});
+				pos = text.indexOf(prefix, digitEnd + 2);
+			} else {
+				pos = text.indexOf(prefix, pos + prefix.length);
+			}
+		}
+	}
+	return spans.sort((a, b) => a.start - b.start);
 }
 
 function findSpanContaining(spans: CharSpan[], index: number): CharSpan | null {
@@ -120,12 +141,10 @@ function classifyDelimiterRun(
 
 function tokenizeLine(
 	line: string,
-	placeholderRegex: RegExp | null,
+	placeholderPrefixes: readonly string[],
 ): Segment[] {
 	const ansiSpans = collectSpans(line, ANSI_SGR_RE);
-	const placeholderSpans = placeholderRegex
-		? collectSpans(line, placeholderRegex)
-		: [];
+	const placeholderSpans = collectPlaceholderSpans(line, placeholderPrefixes);
 	const segments: Segment[] = [];
 	let plainStart = 0;
 	let index = 0;
@@ -210,13 +229,13 @@ function renderLine(
 	line: string,
 	onBold: (inner: string) => string,
 	onItalic: (inner: string) => string,
-	placeholderRegex: RegExp | null,
+	placeholderPrefixes: readonly string[],
 ): string {
 	if (!line.includes('*')) {
 		return line;
 	}
 
-	const segments = tokenizeLine(line, placeholderRegex);
+	const segments = tokenizeLine(line, placeholderPrefixes);
 	let closerIndex = 0;
 
 	while (closerIndex < segments.length) {
@@ -279,20 +298,13 @@ export function renderAsteriskEmphasis(
 	text: string,
 	onBold: (inner: string) => string,
 	onItalic: (inner: string) => string,
-	placeholderPrefixes: string[] = [],
+	placeholderPrefixes: readonly string[] = [],
 ): string {
 	if (!text.includes('*')) {
 		return text;
 	}
-	const placeholderRegex =
-		placeholderPrefixes.length > 0
-			? new RegExp(
-					`(?:${placeholderPrefixes.map(escapeRegExp).join('|')})\\d+__`,
-					'g',
-				)
-			: null;
 	return text
 		.split('\n')
-		.map(line => renderLine(line, onBold, onItalic, placeholderRegex))
+		.map(line => renderLine(line, onBold, onItalic, placeholderPrefixes))
 		.join('\n');
 }
