@@ -468,8 +468,8 @@ export interface DiskNanocoderConfig {
 	 * system information block and a `systemPrompt` file are read once per
 	 * session instead of per turn, and switching mode no longer rewrites the
 	 * prompt or the tool list — the mode travels with each message and is
-	 * enforced when a tool runs. Off by default: a masked mode offers tools it
-	 * will refuse.
+	 * enforced when a tool runs. On by default; set it to `false` to have
+	 * each mode offer only the tools it permits, at the cost of the cache.
 	 */
 	promptLanes?: boolean;
 	/** Negative-space mutation firewall. Off by default. */

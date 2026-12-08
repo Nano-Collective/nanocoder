@@ -503,12 +503,12 @@ function loadPromptLanesConfig(cwd: string): boolean {
 			if (value === false) return false;
 			if (value !== undefined) {
 				notifyWarning(
-					`nanocoder.promptLanes must be true or false (got ${JSON.stringify(value)}); treating as off`,
+					`nanocoder.promptLanes must be true or false (got ${JSON.stringify(value)}); treating as on`,
 				);
-				return false;
+				return true;
 			}
 			return null;
-		}) ?? false
+		}) ?? true
 	);
 }
 

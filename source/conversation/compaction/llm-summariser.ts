@@ -23,12 +23,21 @@ export interface SummariseWithLLMParams {
 	 * the whole prefix at every compaction. Once they no longer fit the budget
 	 * the anchor is rebuilt from scratch — one expensive compaction instead of
 	 * an unbounded stack of summaries.
-	 *
-	 * Automatic compaction passes a budget; `/compact` deliberately does not.
-	 * Typing it is asking to reclaim what can be reclaimed, and folding the
-	 * summaries into one reclaims them too. It costs that one request's prefill.
 	 */
 	anchorTokenBudget?: number;
+}
+
+/**
+ * Whether a message is a compaction's summary. The content checks cover
+ * sessions saved before `compactionSummary` existed.
+ */
+export function isCompactionSummary(message: Message): boolean {
+	if (message.compactionSummary) return true;
+	const content = typeof message.content === 'string' ? message.content : '';
+	return (
+		content.startsWith('<conversation-summary>\n') ||
+		content.startsWith('<external_content source="compaction">\n')
+	);
 }
 
 /** Why no summary was produced, so callers can tell the user what happened. */

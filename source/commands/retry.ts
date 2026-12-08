@@ -5,6 +5,7 @@ import {
 	BASH_OUTPUT_PREFIX,
 	COMPACTION_RETRY_NOTICE,
 } from '@/constants';
+import {isCompactionSummary} from '@/conversation/compaction/llm-summariser';
 import {parseCustomCommandArgs} from '@/custom-commands/args';
 import {isAutoDiagnosticsMessage} from '@/hooks/chat-handler/conversation/auto-diagnostics';
 import {isTurnRecoveryNotice} from '@/hooks/chat-handler/utils/headless-retry-guards';
@@ -28,8 +29,7 @@ function findRetryTarget(messages: Message[]) {
 			message.content.startsWith(BASH_OUTPUT_PREFIX + '\n```\n$ ') ||
 			message.content.startsWith(ARCHITECT_REVERT_NOTICE_PREFIX) ||
 			message.content === COMPACTION_RETRY_NOTICE ||
-			// Summaries are formatted in source/conversation/compaction/llm-summariser.ts.
-			message.content.startsWith('<conversation-summary>\n') ||
+			isCompactionSummary(message) ||
 			isTurnRecoveryNotice(message.content) ||
 			isInternalWalkthroughMessage(message) ||
 			isAutoDiagnosticsMessage(message) ||

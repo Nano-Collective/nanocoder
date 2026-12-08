@@ -60,6 +60,17 @@ const warnedFixedOverheadKey = defineSessionValue<string>();
  */
 const SUMMARY_ANCHOR_BUDGET_FRACTION = 0.1;
 
+/**
+ * The `anchorTokenBudget` both automatic compaction and `/compact` pass to the
+ * summariser. Undefined with the flag off, so every earlier summary is folded
+ * into the new one exactly as before.
+ */
+export function summaryAnchorBudget(contextLimit: number): number | undefined {
+	return getAppConfig().promptLanes === true
+		? Math.floor(contextLimit * SUMMARY_ANCHOR_BUDGET_FRACTION)
+		: undefined;
+}
+
 /** Threshold used by tune's aggressive compact (the lowest supported value). */
 export const AGGRESSIVE_COMPACT_THRESHOLD =
 	COMPRESSION_CONSTANTS.MIN_THRESHOLD_PERCENT;
@@ -276,12 +287,7 @@ export async function performAutoCompact(
 					client,
 					tokenizer,
 					signal,
-					// Flag off: undefined, so every earlier summary is folded into
-					// the new one exactly as before (#1574).
-					anchorTokenBudget:
-						getAppConfig().promptLanes === true
-							? Math.floor(contextLimit * SUMMARY_ANCHOR_BUDGET_FRACTION)
-							: undefined,
+					anchorTokenBudget: summaryAnchorBudget(contextLimit),
 				});
 
 				if (signal?.aborted) {
