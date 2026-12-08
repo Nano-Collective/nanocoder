@@ -174,7 +174,9 @@ Event kinds:
   file) and `eventKinds` (any of `add`, `change`, `unlink`; omit it to
   match all three). Globs support `*`, `**`, `?`, `{a,b}` and character
   classes such as `[jt]`, `[a-z]` and `[!a]`; negation of a whole pattern
-  (`!`) is not supported. Changes under `.git/`, `node_modules/`,
+  (`!`) is not supported. A closed `[...]` is always a class, so to match
+  a literal `[` (for example the folder `app/[id]/`), write `[[]`:
+  `app/[[]id]/page.tsx`. Changes under `.git/`, `node_modules/`,
   `.nanocoder/`, default build output directories, and patterns from the
   root `.gitignore` / `.nanocoderignore` (loaded once at daemon startup via
   standalone pattern matching, without querying Git's tracked-file index)
