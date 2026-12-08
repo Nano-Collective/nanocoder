@@ -5,6 +5,7 @@ import {join} from 'path';
 import {loadAllMCPConfigs, loadGlobalMCPConfig, loadProjectMCPConfig, loadAllProviderConfigs, mergeMCPConfigs} from '@/config/mcp-config-loader';
 import {TransportFactory} from '@/mcp/transport-factory';
 import {isProtectedEnvKey} from '@/config/project-dotenv';
+import {setMessageQueueSink} from '@/utils/message-queue-core';
 
 test.beforeEach(t => {
     // Create a temporary directory for testing
@@ -924,6 +925,76 @@ test('loadEnvProviderConfigs - handles invalid JSON from environment', t => {
         }
         if (originalFile !== undefined) {
             process.env.NANOCODER_PROVIDERS_FILE = originalFile;
+        }
+    }
+});
+
+test('loadEnvProviderConfigs - warns when NANOCODER_PROVIDERS_FILE does not exist', t => {
+    const testDir = t.context.testDir as string;
+    const originalFile = process.env.NANOCODER_PROVIDERS_FILE;
+    const originalRaw = process.env.NANOCODER_PROVIDERS;
+    delete process.env.NANOCODER_PROVIDERS;
+
+    const warnings: string[] = [];
+    setMessageQueueSink((type, message) => {
+        if (type === 'warning') {
+            warnings.push(message);
+        }
+    });
+
+    try {
+        const missingFile = join(testDir, 'does-not-exist.json');
+        process.env.NANOCODER_PROVIDERS_FILE = missingFile;
+
+        const allProviders = loadAllProviderConfigs();
+        t.deepEqual(allProviders, []);
+        t.true(warnings.some(msg => msg.includes(missingFile)));
+    } finally {
+        setMessageQueueSink(null);
+        if (originalFile !== undefined) {
+            process.env.NANOCODER_PROVIDERS_FILE = originalFile;
+        } else {
+            delete process.env.NANOCODER_PROVIDERS_FILE;
+        }
+        if (originalRaw !== undefined) {
+            process.env.NANOCODER_PROVIDERS = originalRaw;
+        }
+    }
+});
+
+test('loadEnvProviderConfigs - warns when NANOCODER_PROVIDERS_FILE has no providers list', t => {
+    const testDir = t.context.testDir as string;
+    const originalFile = process.env.NANOCODER_PROVIDERS_FILE;
+    const originalRaw = process.env.NANOCODER_PROVIDERS;
+    delete process.env.NANOCODER_PROVIDERS;
+
+    const warnings: string[] = [];
+    setMessageQueueSink((type, message) => {
+        if (type === 'warning') {
+            warnings.push(message);
+        }
+    });
+
+    try {
+        const badFile = join(testDir, 'bad-providers.json');
+        writeFileSync(
+            badFile,
+            JSON.stringify({provider: [{name: 'x', models: ['m']}]}),
+        );
+        process.env.NANOCODER_PROVIDERS_FILE = badFile;
+
+        const allProviders = loadAllProviderConfigs();
+        t.deepEqual(allProviders, []);
+        t.true(warnings.some(msg => msg.includes(badFile)));
+    } finally {
+        setMessageQueueSink(null);
+        if (originalFile !== undefined) {
+            process.env.NANOCODER_PROVIDERS_FILE = originalFile;
+        } else {
+            delete process.env.NANOCODER_PROVIDERS_FILE;
+        }
+        if (originalRaw !== undefined) {
+            process.env.NANOCODER_PROVIDERS = originalRaw;
         }
     }
 });

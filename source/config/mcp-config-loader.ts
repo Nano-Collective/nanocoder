@@ -6,7 +6,7 @@ import {getConfigPath} from '@/config/paths';
 import {getActiveProfile} from '@/config/profile';
 import {getConfigRoot} from '@/services/session-context';
 import type {MCPServerConfig, ProviderConfig} from '@/types/config';
-import {notifyError} from '@/utils/message-queue-core';
+import {notifyError, notifyWarning} from '@/utils/message-queue-core';
 import {stripUtf8Bom} from '@/utils/strip-utf8-bom';
 
 /** Read and parse a JSON config file, tolerating a leading UTF-8 BOM. */
@@ -391,16 +391,23 @@ function loadProviderConfigFromFile(filePath: string): ProviderConfig[] {
  */
 function loadEnvProviderConfigs(): ProviderConfig[] {
 	let rawData = process.env.NANOCODER_PROVIDERS;
+	const providersFile = process.env.NANOCODER_PROVIDERS_FILE;
+	let fromFile: string | undefined;
 
-	if (!rawData && process.env.NANOCODER_PROVIDERS_FILE) {
-		if (existsSync(process.env.NANOCODER_PROVIDERS_FILE)) {
+	if (!rawData && providersFile) {
+		if (existsSync(providersFile)) {
 			try {
-				rawData = readFileSync(process.env.NANOCODER_PROVIDERS_FILE, 'utf-8');
+				rawData = readFileSync(providersFile, 'utf-8');
+				fromFile = providersFile;
 			} catch (error) {
 				notifyError(
-					`Failed to read NANOCODER_PROVIDERS_FILE at ${process.env.NANOCODER_PROVIDERS_FILE}: ${String(error)}`,
+					`Failed to read NANOCODER_PROVIDERS_FILE at ${providersFile}: ${String(error)}`,
 				);
 			}
+		} else {
+			notifyWarning(
+				`NANOCODER_PROVIDERS_FILE at ${providersFile} does not exist`,
+			);
 		}
 	}
 
@@ -414,11 +421,22 @@ function loadEnvProviderConfigs(): ProviderConfig[] {
 		// Accept direct array format or standard agents.config.json wrapper format
 		if (Array.isArray(config)) {
 			return substituteEnvVars(config);
-		} else if (config.nanocoder && Array.isArray(config.nanocoder.providers)) {
-			return substituteEnvVars(config.nanocoder.providers);
-		} else if (Array.isArray(config.providers)) {
-			return substituteEnvVars(config.providers);
 		}
+		if (config && typeof config === 'object') {
+			if (config.nanocoder && Array.isArray(config.nanocoder.providers)) {
+				return substituteEnvVars(config.nanocoder.providers);
+			}
+			if (Array.isArray(config.providers)) {
+				return substituteEnvVars(config.providers);
+			}
+		}
+
+		const sourceLabel = fromFile
+			? `NANOCODER_PROVIDERS_FILE at ${fromFile}`
+			: 'NANOCODER_PROVIDERS';
+		notifyWarning(
+			`No providers list found in ${sourceLabel} (expected a top-level array, nanocoder.providers, or providers)`,
+		);
 	} catch (error) {
 		notifyError(
 			`Failed to parse provider configs from environment: ${String(error)}`,
