@@ -376,7 +376,7 @@ test('checkForUpdates: returns correct update command', async t => {
 
 	const result = await checkForUpdates();
 
-	t.is(result.updateCommand, 'npm update -g @nanocollective/nanocoder');
+	t.is(result.updateCommand, 'npm i -g @nanocollective/nanocoder@latest');
 });
 
 test('checkForUpdates: returns correct Homebrew command when installed via Homebrew', async t => {
@@ -393,6 +393,32 @@ test('checkForUpdates: returns correct Homebrew command when installed via Homeb
 		result.updateCommand,
 		'brew list nanocoder >/dev/null 2>&1 && brew upgrade nanocoder || (echo "Error: nanocoder not found in Homebrew. Please install it first with: brew install nanocoder" && exit 1)',
 	);
+});
+
+test('checkForUpdates: returns correct pnpm command when installed via pnpm', async t => {
+	globalThis.fetch = createMockFetch(200, {
+		version: '2.0.0',
+		name: '@nanocollective/nanocoder',
+	});
+
+	process.env.NANOCODER_INSTALL_METHOD = 'pnpm';
+
+	const result = await checkForUpdates();
+
+	t.is(result.updateCommand, 'pnpm add -g @nanocollective/nanocoder@latest');
+});
+
+test('checkForUpdates: returns correct bun command when installed via bun', async t => {
+	globalThis.fetch = createMockFetch(200, {
+		version: '2.0.0',
+		name: '@nanocollective/nanocoder',
+	});
+
+	process.env.NANOCODER_INSTALL_METHOD = 'bun';
+
+	const result = await checkForUpdates();
+
+	t.is(result.updateCommand, 'bun add -g @nanocollective/nanocoder@latest');
 });
 
 test('checkForUpdates: returns message for Nix installations (no executable command)', async t => {
@@ -501,7 +527,7 @@ test('checkForUpdates: complete workflow for update available', async t => {
 	t.true(result.hasUpdate);
 	t.truthy(result.currentVersion);
 	t.is(result.latestVersion, '99.99.99');
-	t.is(result.updateCommand, 'npm update -g @nanocollective/nanocoder');
+	t.is(result.updateCommand, 'npm i -g @nanocollective/nanocoder@latest');
 });
 
 test('checkForUpdates: complete workflow for no update', async t => {
