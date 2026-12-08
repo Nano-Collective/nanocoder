@@ -172,7 +172,8 @@ Event kinds:
 
 - `file.changed` - filters: `paths` (glob list; omit it to match every
   file) and `eventKinds` (any of `add`, `change`, `unlink`; omit it to
-  match all three). Globs support `*`, `**`, `?` and `{a,b}`; negation
+  match all three). Globs support `*`, `**`, `?`, `{a,b}` and character
+  classes such as `[jt]`, `[a-z]` and `[!a]`; negation of a whole pattern
   (`!`) is not supported. Changes under `.git/`, `node_modules/`,
   `.nanocoder/`, default build output directories, and patterns from the
   root `.gitignore` / `.nanocoderignore` (loaded once at daemon startup via

@@ -138,9 +138,9 @@ function splitSectionPatterns(header: string): string[] {
  * Whether one section pattern covers `relativePath`, the file's path from the
  * .editorconfig's directory. As the EditorConfig spec says, a pattern without
  * a `/` matches the file name at any depth, and one with a `/` is relative to
- * that directory (a leading `/` only anchors it). `*`, `**`, `?` and `{a,b}`
- * mean what they mean everywhere else in nanocoder (`utils/fs/glob-match`);
- * `[abc]` classes and `{1..3}` ranges are not supported.
+ * that directory (a leading `/` only anchors it). `*`, `**`, `?`, `{a,b}`
+ * and `[abc]` mean what they mean everywhere else in nanocoder
+ * (`utils/fs/glob-match`); `{1..3}` ranges are not supported.
  */
 function sectionMatches(pattern: string, relativePath: string): boolean {
 	let glob = pattern;
