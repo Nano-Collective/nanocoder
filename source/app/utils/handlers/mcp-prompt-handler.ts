@@ -130,19 +130,20 @@ export async function handleMCPPromptCommand(
 		// content, whether or not a user-prompt-submit gate also ran.
 		const withContext = textEntries.map((m, index) => ({
 			role: m.role,
-			text:
-				index === firstUser && last.role !== 'user'
-					? injected + m.text
-					: m.text,
+			text: m.text,
+			// Only the inert-history path carries the context itself; the user
+			// path below puts it on the final message instead.
+			prefix: index === firstUser && last.role !== 'user' ? injected : '',
 		}));
 
 		if (last.role === 'user') {
 			// The common shape: any earlier turns (e.g. few-shot examples) are
 			// spliced into history as-is, and only the final user turn triggers
 			// the actual chat round-trip.
-			const priorMessages: Message[] = withContext
-				.slice(0, -1)
-				.map(m => ({role: m.role, content: frameExternalText(m.text, source)}));
+			const priorMessages: Message[] = withContext.slice(0, -1).map(m => ({
+				role: m.role,
+				content: m.prefix + frameExternalText(m.text, source),
+			}));
 			// The hook context rides with the model's copy only; the transcript
 			// shows the prompt as the server rendered it.
 			await onHandleChatMessage(
@@ -164,7 +165,7 @@ export async function handleMCPPromptCommand(
 				m =>
 					({
 						role: m.role,
-						content: frameExternalText(m.text, source),
+						content: m.prefix + frameExternalText(m.text, source),
 					}) as Message,
 			),
 		]);

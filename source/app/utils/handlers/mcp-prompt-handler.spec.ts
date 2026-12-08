@@ -477,6 +477,46 @@ test('a prompt that does not end on a user turn is appended as history instead o
 	t.regex(String(newMessages?.[1]?.content), /scripted reply/);
 });
 
+test('hook context stays outside the frame when the prompt ends on an assistant turn', async t => {
+	setToolManagerGetter(() =>
+		mockToolManager(
+			mockMCPClient({
+				prompts: [{name: 'seed', serverName: 'docs', arguments: []}],
+				getPrompt: async () => ({
+					messages: [
+						{role: 'user', content: {type: 'text', text: 'set the scene'}},
+						{role: 'assistant', content: {type: 'text', text: 'scripted reply'}},
+					],
+				}),
+			}),
+		),
+	);
+
+	let newMessages: Array<{role: string; content: string}> | undefined;
+	await handleMCPPromptCommand(
+		'mcp:docs:seed',
+		[],
+		createOptions({
+			messages: [],
+			gateExpandedPrompt: async prompt => `<ctx>\n\n${prompt}`,
+			setMessages: msgs => {
+				newMessages = msgs as Array<{role: string; content: string}>;
+			},
+			// This path never submits a chat turn, so the gate's context has to
+			// ride on the history it splices in instead.
+			onHandleChatMessage: async () => {},
+		}),
+	);
+
+	const first = String(newMessages?.[0]?.content);
+	t.true(first.startsWith('<ctx>\n\n<external_content source="mcp:docs">\n'));
+	t.true(first.endsWith('</external_content>'));
+	t.regex(first, /set the scene/);
+	t.is(newMessages?.[1]?.role, 'assistant');
+	t.false(String(newMessages?.[1]?.content).includes('<ctx>'));
+	t.regex(String(newMessages?.[1]?.content), /<external_content source="mcp:docs">/);
+});
+
 function fewShotClient(
 	messages: Array<{role: string; text: string}>,
 ) {
