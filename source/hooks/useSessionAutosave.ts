@@ -502,5 +502,5 @@ export function useSessionAutosave({
 		[runSave],
 	);
 
-	return {isSaving, renameSession, cancelPending};
+	return {isSaving, renameSession, cancelPending, flush};
 }
