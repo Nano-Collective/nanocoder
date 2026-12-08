@@ -125,11 +125,9 @@ export async function handleMCPPromptCommand(
 			);
 			addPendingHookContext(raw ? raw[1] : injected);
 		}
-		// The gate's return value is what the model receives, hook context
-		// included, so it is not framed again; without a gate the server's text
-		// is marked as external content.
-		const framed = (text: string) =>
-			options.gateExpandedPrompt ? text : frameExternalText(text, source);
+		// Hook context is local policy, not text the server produced, so it stays
+		// outside the frame; the server's own text is always marked as external
+		// content, whether or not a user-prompt-submit gate also ran.
 		const withContext = textEntries.map((m, index) => ({
 			role: m.role,
 			text:
@@ -144,11 +142,11 @@ export async function handleMCPPromptCommand(
 			// the actual chat round-trip.
 			const priorMessages: Message[] = withContext
 				.slice(0, -1)
-				.map(m => ({role: m.role, content: framed(m.text)}));
+				.map(m => ({role: m.role, content: frameExternalText(m.text, source)}));
 			// The hook context rides with the model's copy only; the transcript
 			// shows the prompt as the server rendered it.
 			await onHandleChatMessage(
-				framed(injected + last.text),
+				injected + frameExternalText(last.text, source),
 				injected ? last.text : undefined,
 				undefined,
 				priorMessages.length > 0 ? priorMessages : undefined,
@@ -162,7 +160,13 @@ export async function handleMCPPromptCommand(
 		// history instead of fabricating a user message out of it.
 		setMessages([
 			...messages,
-			...withContext.map(m => ({role: m.role, content: m.text}) as Message),
+			...withContext.map(
+				m =>
+					({
+						role: m.role,
+						content: frameExternalText(m.text, source),
+					}) as Message,
+			),
 		]);
 		return 'done';
 	} catch (error) {

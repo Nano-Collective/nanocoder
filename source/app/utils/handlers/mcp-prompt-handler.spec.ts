@@ -131,7 +131,10 @@ test('runs the prompt through gateExpandedPrompt and sends what it returns', asy
 		}),
 	);
 
-	t.is(sentPrompt, 'gated: hello there');
+	// The gate's output is what reaches the model; the server's text is framed.
+	t.regex(String(sentPrompt), /^gated: /);
+	t.regex(String(sentPrompt), /<external_content source="mcp:docs">/);
+	t.regex(String(sentPrompt), /hello there/);
 });
 
 test('a blocked MCP prompt never reaches the model', async t => {
@@ -464,10 +467,14 @@ test('a prompt that does not end on a user turn is appended as history instead o
 		onHandleChatMessageCalled,
 		'there is no next user turn to submit, so no chat round-trip is triggered',
 	);
-	t.deepEqual(newMessages, [
-		{role: 'user', content: 'set the scene'},
-		{role: 'assistant', content: 'scripted reply'},
-	]);
+	// Each turn keeps its role and is framed, because the server produced it.
+	t.is(newMessages?.length, 2);
+	t.is(newMessages?.[0]?.role, 'user');
+	t.regex(String(newMessages?.[0]?.content), /<external_content source="mcp:docs">/);
+	t.regex(String(newMessages?.[0]?.content), /set the scene/);
+	t.is(newMessages?.[1]?.role, 'assistant');
+	t.regex(String(newMessages?.[1]?.content), /<external_content source="mcp:docs">/);
+	t.regex(String(newMessages?.[1]?.content), /scripted reply/);
 });
 
 function fewShotClient(
@@ -565,12 +572,20 @@ test('hook context rides with the sent message but not the displayed one, and as
 		}),
 	);
 	t.true(gated.includes('example output'));
-	t.is(sent, '<ctx>\n\nreal question');
+	// Hook context is local policy, so it stays outside the frame the server's
+	// own text is wrapped in.
+	t.true(
+		String(sent).startsWith('<ctx>\n\n<external_content source="mcp:docs">\n'),
+	);
+	t.true(String(sent).endsWith('</external_content>'));
+	t.regex(String(sent), /real question/);
 	t.is(displayed, 'real question');
-	t.deepEqual(history, [
-		{role: 'user', content: 'example input'},
-		{role: 'assistant', content: 'example output'},
-	]);
+	t.is(history?.length, 2);
+	t.is(history?.[0]?.role, 'user');
+	t.regex(String(history?.[0]?.content), /example input/);
+	t.regex(String(history?.[0]?.content), /<external_content source="mcp:docs">/);
+	t.is(history?.[1]?.role, 'assistant');
+	t.regex(String(history?.[1]?.content), /example output/);
 });
 
 test('text in an assistant turn is inspected by the hook and can block the prompt', async t => {
