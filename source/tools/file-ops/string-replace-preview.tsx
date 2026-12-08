@@ -47,9 +47,9 @@ const truncateLine = (line: string, maxWidth: number): string =>
  * tab). Used for rows whose only change is indentation, which the normalized
  * display would otherwise draw as two identical lines.
  */
-const showLeadingWhitespace = (line: string): string =>
-	line.replace(/^[ \t]+/, indent =>
-		indent.replace(/ /g, '·').replace(/\t/g, '→'),
+const showEdgeWhitespace = (line: string): string =>
+	line.replace(/^[ \t]+|[ \t]+$/g, whitespace =>
+		whitespace.replace(/ /g, '·').replace(/\t/g, '→'),
 	);
 
 export async function formatStringReplacePreview(
@@ -281,12 +281,16 @@ export async function formatStringReplacePreview(
 				newLine !== null &&
 				areLinesSimilar(oldLine, newLine)
 			) {
-				const indentationOnly = oldLine === newLine;
-				const shownOldLine = indentationOnly
-					? showLeadingWhitespace(rawOldLine ?? oldLine)
+				// Only whitespace at the start or end changed, so show it.
+				const whitespaceOnly =
+					rawOldLine !== null &&
+					rawNewLine !== null &&
+					rawOldLine.trim() === rawNewLine.trim();
+				const shownOldLine = whitespaceOnly
+					? showEdgeWhitespace(rawOldLine)
 					: oldLine;
-				const shownNewLine = indentationOnly
-					? showLeadingWhitespace(rawNewLine ?? newLine)
+				const shownNewLine = whitespaceOnly
+					? showEdgeWhitespace(rawNewLine)
 					: newLine;
 				const truncatedOldLine = truncateLine(shownOldLine, availableWidth);
 				const truncatedNewLine = truncateLine(shownNewLine, availableWidth);
