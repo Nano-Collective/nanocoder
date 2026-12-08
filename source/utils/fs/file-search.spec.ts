@@ -143,6 +143,16 @@ test('matchesGlob supports [...] character classes', t => {
 	t.true(matchesGlob('a.md', '*.{[jt]s,md}', true));
 });
 
+test('matchesGlob matches a literal [ written as [[]', t => {
+	// Next.js-style route folders: a closed `[id]` is a class, so the literal
+	// folder name needs `[[]`.
+	t.true(matchesGlob('app/[id]/page.tsx', 'app/[[]id]/page.tsx'));
+	t.false(matchesGlob('app/[id]/page.tsx', 'app/[id]/page.tsx'));
+	t.true(matchesGlob('app/i/page.tsx', 'app/[id]/page.tsx'));
+	t.false(matchesGlob('app/i/page.tsx', 'app/[[]id]/page.tsx'));
+	t.true(matchesGlob('app/[...slug]/page.tsx', 'app/**/page.tsx'));
+});
+
 test('matchesGlob keeps an unclosed [ literal', t => {
 	t.true(matchesGlob('a[b', 'a[b'));
 	t.false(matchesGlob('ab', 'a[b'));

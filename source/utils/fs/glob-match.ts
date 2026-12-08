@@ -243,7 +243,11 @@ function compileGlob(pattern: string): GlobToken[][] {
  *   combinations; whitespace around each alternative is trimmed
  * - `[abc]` matches one listed character other than `/`; `[a-z]` is a
  *   range, `[!a]` or `[^a]` negates, and a `]` first in the class is a
- *   member; a `[` that is never closed is literal
+ *   member; a `[` that is never closed is literal, and `[[]` matches a
+ *   literal `[` (so `app/[[]id]` matches the path `app/[id]`)
+ * - brace expansion runs first and does not know about classes, so a comma
+ *   inside a class within braces splits the alternative: `{[a,b]x,y}` does
+ *   not match `ax` or `bx`
  * - everything else is literal; there is no `!` pattern negation
  *
  * Throws when the pattern is longer than MAX_GLOB_PATTERN_LENGTH or expands

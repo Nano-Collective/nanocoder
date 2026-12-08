@@ -93,7 +93,7 @@ Entries without a usable `command` string are dropped with an error in the log r
 
 For plain formatting, [`nanocoder.formatters`](../configuration/index.md#formatters) is the shorter form: it runs only after a successful write, runs before these hooks, and tells the model when the file changed under it.
 
-The patterns use the same dialect as [skill subscriptions](skills.md#event-subscriptions) — `**` across directories, `*` within one, `?` for a single character, `[abc]` / `[a-z]` / `[!a]` for one character from (or not from) a set, and `{a,b}` alternation. The file is whichever of `path`, `file_path`, or `filePath` the tool was called with, which is every file tool.
+The patterns use the same dialect as [skill subscriptions](skills.md#event-subscriptions) — `**` across directories, `*` within one, `?` for a single character, `[abc]` / `[a-z]` / `[!a]` for one character from (or not from) a set, and `{a,b}` alternation. Because a closed `[...]` is a class, match a literal `[` with `[[]`: `app/[[]id]/page.tsx` matches the path `app/[id]/page.tsx`, while `app/[id]/page.tsx` would only match `app/i/page.tsx` or `app/d/page.tsx`. The file is whichever of `path`, `file_path`, or `filePath` the tool was called with, which is every file tool.
 
 Two behaviours are worth knowing:
 
