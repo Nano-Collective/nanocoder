@@ -1361,22 +1361,36 @@ test.serial(
 );
 
 test.serial(
-	'/fork keeps the compact state of the conversation it continues',
-	t => {
+	'/fork keeps the compact state of the conversation it continues, and --restore brings back that conversation',
+	async t => {
 		try {
 			compactInPreviousConversation();
-			const {handlers} = setup({messages: previousConversation});
+			// What /compact left on screen: the compacted form of the same
+			// conversation. /fork copies exactly this into the new session
+			// (fork.ts forks the session on screen, never another one).
+			const compacted: Message[] = [
+				{role: 'user', content: 'A: summary of the earlier conversation'},
+			];
+			const {handlers, spies} = setup({messages: compacted});
 
 			handlers.applySession(
-				{...nextSession, messages: previousConversation} as Session,
+				{...nextSession, messages: compacted} as Session,
 				'fork',
 			);
 
-			// A fork is a copy of the conversation on screen, so its backup is
-			// still that conversation's own pre-compaction history.
 			t.true(compressionBackup.hasBackup());
 			t.is(autoCompactSessionOverrides.enabled, false);
 			t.is(autoCompactSessionOverrides.threshold, 80);
+
+			// The backup is the pre-compaction history of the conversation the
+			// fork continues, so restoring it in the fork is that conversation's
+			// own history, the same answer --restore gives in the original.
+			const {messages, restoredUpdates} = await restoreFromBackup(spies);
+			t.deepEqual(
+				messages.filter(message => message.includes('backup')),
+				[`Restored ${previousConversation.length} messages from backup.`],
+			);
+			t.deepEqual(restoredUpdates.at(-1), [previousConversation]);
 		} finally {
 			resetCompactState();
 		}
