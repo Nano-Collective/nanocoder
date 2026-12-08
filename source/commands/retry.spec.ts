@@ -98,6 +98,33 @@ test('retry strips the stored per-turn context block before resubmitting', async
 	t.is(submitted[0]?.display, 'refactor the auth module');
 });
 
+for (const summary of [
+	'<conversation-summary>\nEarlier work.\n</conversation-summary>',
+	'<external_content source="compaction">\nEarlier work.\n</external_content>',
+]) {
+	test(`retry skips a compaction summary: ${summary.slice(0, 22)}`, async t => {
+		const {context, submitted} = contextFor([
+			{role: 'user', content: 'fix the parser'},
+			{role: 'assistant', content: 'Done.'},
+			{role: 'user', content: summary},
+		]);
+
+		t.is(await retryCommand.run(context), 'handed-off');
+		t.is(submitted[0]?.message, 'fix the parser');
+	});
+}
+
+test('retry skips a message marked as a compaction summary', async t => {
+	const {context, submitted} = contextFor([
+		{role: 'user', content: 'fix the parser'},
+		{role: 'assistant', content: 'Done.'},
+		{role: 'user', content: 'Earlier work.', compactionSummary: true},
+	]);
+
+	t.is(await retryCommand.run(context), 'handed-off');
+	t.is(submitted[0]?.message, 'fix the parser');
+});
+
 test('retry reports when there is no user message yet', async t => {
 	const {context, submitted, queued} = contextFor([
 		{role: 'assistant', content: 'Hello.'},

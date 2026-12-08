@@ -196,6 +196,13 @@
 					"$ref": "#/definitions/HooksConfig",
 					"description": "Shell commands run at fixed points in the agent loop, keyed by lifecycle\nevent. A project-local file can set these, so they carry the same\ncode-execution weight as project MCP servers (`.mcp.json`) and are\ngated behind directory trust."
 				},
+				"instructionFiles": {
+					"description": "Project instruction filenames tried after AGENTS.md, in priority order.\nRead only from the user-level config so a cloned project cannot redirect\nwhich of its files are included in the system prompt.",
+					"items": {
+						"type": "string"
+					},
+					"type": "array"
+				},
 				"lsp": {
 					"description": "Language server behavior. Auto-discovery is enabled by default.",
 					"properties": {
@@ -265,7 +272,7 @@
 					"description": "Named configuration profiles that bundle provider, model, mode, and section overrides."
 				},
 				"promptLanes": {
-					"description": "Hold the system prompt and the tool schemas byte-identical for a whole\nsession, so a local backend keeps its KV cache (#1574). AGENTS.md, the\nsystem information block and a `systemPrompt` file are read once per\nsession instead of per turn, and switching mode no longer rewrites the\nprompt or the tool list — the mode travels with each message and is\nenforced when a tool runs. Off by default: a masked mode offers tools it\nwill refuse.",
+					"description": "Hold the system prompt and the tool schemas byte-identical for a whole\nsession, so a local backend keeps its KV cache (#1574). AGENTS.md, the\nsystem information block and a `systemPrompt` file are read once per\nsession instead of per turn, and switching mode no longer rewrites the\nprompt or the tool list — the mode travels with each message and is\nenforced when a tool runs. On by default; set it to `false` to have\neach mode offer only the tools it permits, at the cost of the cache.",
 					"type": "boolean"
 				},
 				"providers": {
@@ -290,6 +297,17 @@
 				"tune": {
 					"$ref": "#/definitions/TuneConfig",
 					"description": "Model mode defaults (tool profile, tool mode, model parameters)."
+				},
+				"untrustedContent": {
+					"description": "Untrusted external content (web, browser, MCP). The frame those results\ncarry is always on; this block only controls what happens to approvals.",
+					"properties": {
+						"escalate": {
+							"description": "Confirm file writes, commands and network calls while external content\nis in the model's view, in auto-accept and architect. On by default;\nset to false to opt out.",
+							"type": "boolean"
+						}
+					},
+					"type": "object",
+					"additionalProperties": false
 				},
 				"verify": {
 					"$ref": "#/definitions/VerifyConfig",
@@ -377,6 +395,13 @@
 					"$ref": "#/definitions/HooksConfig",
 					"description": "Shell commands run at fixed points in the agent loop, keyed by lifecycle\nevent. A project-local file can set these, so they carry the same\ncode-execution weight as project MCP servers (`.mcp.json`) and are\ngated behind directory trust."
 				},
+				"instructionFiles": {
+					"description": "Project instruction filenames tried after AGENTS.md, in priority order.\nRead only from the user-level config so a cloned project cannot redirect\nwhich of its files are included in the system prompt.",
+					"items": {
+						"type": "string"
+					},
+					"type": "array"
+				},
 				"lsp": {
 					"description": "Language server behavior. Auto-discovery is enabled by default.",
 					"properties": {
@@ -454,7 +479,7 @@
 					"additionalProperties": false
 				},
 				"promptLanes": {
-					"description": "Hold the system prompt and the tool schemas byte-identical for a whole\nsession, so a local backend keeps its KV cache (#1574). AGENTS.md, the\nsystem information block and a `systemPrompt` file are read once per\nsession instead of per turn, and switching mode no longer rewrites the\nprompt or the tool list — the mode travels with each message and is\nenforced when a tool runs. Off by default: a masked mode offers tools it\nwill refuse.",
+					"description": "Hold the system prompt and the tool schemas byte-identical for a whole\nsession, so a local backend keeps its KV cache (#1574). AGENTS.md, the\nsystem information block and a `systemPrompt` file are read once per\nsession instead of per turn, and switching mode no longer rewrites the\nprompt or the tool list — the mode travels with each message and is\nenforced when a tool runs. On by default; set it to `false` to have\neach mode offer only the tools it permits, at the cost of the cache.",
 					"type": "boolean"
 				},
 				"provider": {
@@ -483,6 +508,17 @@
 				"tune": {
 					"$ref": "#/definitions/TuneConfig",
 					"description": "Model mode defaults (tool profile, tool mode, model parameters)."
+				},
+				"untrustedContent": {
+					"description": "Untrusted external content (web, browser, MCP). The frame those results\ncarry is always on; this block only controls what happens to approvals.",
+					"properties": {
+						"escalate": {
+							"description": "Confirm file writes, commands and network calls while external content\nis in the model's view, in auto-accept and architect. On by default;\nset to false to opt out.",
+							"type": "boolean"
+						}
+					},
+					"type": "object",
+					"additionalProperties": false
 				},
 				"verify": {
 					"$ref": "#/definitions/VerifyConfig",

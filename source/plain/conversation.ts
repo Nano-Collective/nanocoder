@@ -9,6 +9,7 @@ import {
 	getAppConfig,
 	getRetryLimits,
 } from '@/config/index';
+import {isUntrustedContentEscalationEnabled} from '@/config/untrusted-content';
 import {TOOL_APPROVAL_REQUIRED_KIND} from '@/constants';
 import {modeTurnContext} from '@/conversation/prompt-builder';
 import {partitionUnknownToolCalls} from '@/hooks/chat-handler/utils/tool-filters';
@@ -19,6 +20,7 @@ import {
 	validateStructuredOutput,
 } from '@/plain/structured-output';
 import {color, write, writeError, writeLine, writeStatus} from '@/plain/writer';
+import {planTurnContext} from '@/plans/context';
 import {
 	formatVerificationSummary,
 	recordToolOutcome,
@@ -29,6 +31,7 @@ import {
 	runLifecycleHooks,
 } from '@/services/lifecycle-hooks';
 import {
+	type ExternalContentApproval,
 	getFileMutationCheckpointWarning,
 	resolveToolApproval,
 } from '@/tools/approval-policy';
@@ -46,6 +49,7 @@ import type {
 	ToolResult,
 } from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
+import {getRestrictedScope} from '@/utils/restricted-scope';
 
 export interface ToolCallLog {
 	name: string;
@@ -209,6 +213,10 @@ async function runPlainConversationBody(
 		enforceWalkthrough = false,
 	} = options;
 
+	// A run limited to some paths is unattended work inside a larger job, so a
+	// call it cannot approve is refused and the model carries on without it.
+	const refuseUnapproved = getRestrictedScope() !== undefined;
+
 	const isJson = outputFormat === 'json';
 	// With a schema, stdout belongs to the validated document. Status lines
 	// still go to stderr, but streamed tokens and reasoning must not.
@@ -340,6 +348,7 @@ async function runPlainConversationBody(
 		signal: abortSignal,
 		maxTurns,
 		retryLimits,
+		sessionId,
 		adapter: {
 			history: {
 				get: () => messages,
@@ -433,7 +442,7 @@ async function runPlainConversationBody(
 			}),
 			// A plain run cannot change mode, but compaction still strips the
 			// block the prompt put there, so it is restated here too (#1574).
-			postCompactionContext: () =>
+			postCompactionContext: async () => [
 				modeTurnContext(
 					developmentMode,
 					tune,
@@ -445,6 +454,8 @@ async function runPlainConversationBody(
 					),
 					model,
 				),
+				await planTurnContext(),
+			],
 			onMalformedRetry: ({error, attempt}) => {
 				accumulatedFinalText = finalTextBeforeTurn;
 				accumulatedReasoning = reasoningBeforeTurn;
@@ -587,7 +598,11 @@ async function runPlainConversationBody(
 					resetRetryGuards: true,
 				};
 			},
-			executeTools: async toolCalls => {
+			executeTools: async (toolCalls, context) => {
+				const externalContent: ExternalContentApproval = {
+					inContext: context.externalContent.inContext,
+					escalate: isUntrustedContentEscalationEnabled(),
+				};
 				const toolsNeedingApproval: ToolCall[] = [];
 				const toolsToExecute: ToolCall[] = [];
 				for (const toolCall of toolCalls) {
@@ -597,6 +612,7 @@ async function runPlainConversationBody(
 						toolManager,
 						nonInteractiveAlwaysAllow,
 						developmentMode,
+						externalContent,
 					);
 					if (needsApproval) {
 						if (!isJson && developmentMode === 'architect') {
@@ -614,7 +630,7 @@ async function runPlainConversationBody(
 
 				// Plain mode has no interactive prompt, so a call that needs
 				// approval ends the run before anything executes.
-				if (toolsNeedingApproval.length > 0) {
+				if (toolsNeedingApproval.length > 0 && !refuseUnapproved) {
 					return {
 						kind: 'stop',
 						payload: {
@@ -624,16 +640,42 @@ async function runPlainConversationBody(
 								toolManager,
 								nonInteractiveAlwaysAllow,
 								developmentMode,
+								externalContent,
 							),
 						},
 					};
 				}
 
 				const toolResults: ToolResult[] = [];
+				const refuse = (toolCall: ToolCall) => {
+					const content = `⚒ ${toolCall.function.name} needs approval, which this run cannot give. Finish the task without it.`;
+					toolResults.push({
+						tool_call_id: toolCall.id,
+						role: 'tool',
+						name: toolCall.function.name,
+						content,
+						isError: true,
+					});
+					toolCallsLog.push({
+						name: toolCall.function.name,
+						arguments: toolCall.function.arguments || {},
+						result: null,
+						error: content,
+					});
+				};
+				for (const toolCall of toolsNeedingApproval) refuse(toolCall);
 				for (const [index, toolCall] of toolsToExecute.entries()) {
 					// Approval can depend on the disk (a file_op move onto an
 					// existing destination), so a call that ran earlier in this
 					// batch can change it; re-check before running the rest.
+					// An earlier call in this batch can also have brought outside
+					// text in, which the batch-start mark does not know about.
+					const batchExternalContent: ExternalContentApproval = {
+						...externalContent,
+						inContext:
+							externalContent.inContext ||
+							toolResults.some(result => result.externalSource !== undefined),
+					};
 					if (
 						index > 0 &&
 						(await evaluateNeedsApproval(
@@ -641,8 +683,13 @@ async function runPlainConversationBody(
 							toolManager,
 							nonInteractiveAlwaysAllow,
 							developmentMode,
+							batchExternalContent,
 						))
 					) {
+						if (refuseUnapproved) {
+							refuse(toolCall);
+							continue;
+						}
 						return {
 							kind: 'stop',
 							payload: {
@@ -652,6 +699,7 @@ async function runPlainConversationBody(
 									toolManager,
 									nonInteractiveAlwaysAllow,
 									developmentMode,
+									batchExternalContent,
 								),
 							},
 							results: toolResults,
@@ -669,6 +717,7 @@ async function runPlainConversationBody(
 						abortSignal,
 						sessionId,
 						workingDirectory,
+						externalContentTouched: context.externalContent.inContext,
 					});
 					toolResults.push(toolResult);
 					recordToolOutcome(walkthroughLifecycle.ledger, toolCall, toolResult);
@@ -798,13 +847,14 @@ async function evaluateNeedsApproval(
 	toolManager: ToolManager,
 	nonInteractiveAlwaysAllow: string[],
 	mode: DevelopmentMode,
+	externalContent?: ExternalContentApproval,
 ): Promise<boolean> {
 	const toolEntry = toolManager.getToolEntry(toolCall.function.name);
 	return resolveToolApproval(
 		toolCall.function.name,
 		toolEntry,
 		toolCall.function.arguments,
-		{mode, alwaysAllow: nonInteractiveAlwaysAllow},
+		{mode, alwaysAllow: nonInteractiveAlwaysAllow, externalContent},
 	);
 }
 
@@ -816,6 +866,7 @@ async function evaluateAutoAcceptWouldRun(
 	toolManager: ToolManager,
 	nonInteractiveAlwaysAllow: string[],
 	mode: DevelopmentMode,
+	externalContent?: ExternalContentApproval,
 ): Promise<boolean> {
 	if (mode === 'auto-accept') return false;
 	for (const toolCall of blockedToolCalls) {
@@ -824,6 +875,7 @@ async function evaluateAutoAcceptWouldRun(
 			toolManager,
 			nonInteractiveAlwaysAllow,
 			'auto-accept',
+			externalContent,
 		);
 		if (needsApproval) return false;
 	}

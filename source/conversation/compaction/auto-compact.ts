@@ -48,6 +48,29 @@ const tuneAggressiveCompact = defineSessionValue<boolean>();
 // Deduplicates the fixed-overhead warning per limit and threshold per session.
 const warnedFixedOverheadKey = defineSessionValue<string>();
 
+/**
+ * Share of the context window earlier compaction summaries may hold before the
+ * anchor is rebuilt (#1574).
+ *
+ * Under `nanocoder.promptLanes` a compaction keeps the earlier summaries
+ * byte-identical and adds its own after them, so the backend still has the
+ * prefill up to the newest one. That only pays while the stack stays small:
+ * past this share the summaries are folded back into one, costing a single
+ * full prefill rather than letting them grow without bound.
+ */
+const SUMMARY_ANCHOR_BUDGET_FRACTION = 0.1;
+
+/**
+ * The `anchorTokenBudget` both automatic compaction and `/compact` pass to the
+ * summariser. Undefined with the flag off, so every earlier summary is folded
+ * into the new one exactly as before.
+ */
+export function summaryAnchorBudget(contextLimit: number): number | undefined {
+	return getAppConfig().promptLanes === true
+		? Math.floor(contextLimit * SUMMARY_ANCHOR_BUDGET_FRACTION)
+		: undefined;
+}
+
 /** Threshold used by tune's aggressive compact (the lowest supported value). */
 export const AGGRESSIVE_COMPACT_THRESHOLD =
 	COMPRESSION_CONSTANTS.MIN_THRESHOLD_PERCENT;
@@ -264,6 +287,7 @@ export async function performAutoCompact(
 					client,
 					tokenizer,
 					signal,
+					anchorTokenBudget: summaryAnchorBudget(contextLimit),
 				});
 
 				if (signal?.aborted) {

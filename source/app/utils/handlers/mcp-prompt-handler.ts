@@ -1,5 +1,6 @@
 import {errorMsg, warningMsg} from '@/components/message-factory';
 import {getToolManager} from '@/message-handler';
+import {frameExternalText} from '@/tools/runtime/external-content';
 import type {Message} from '@/types/core';
 import type {CommandCompletion, MessageSubmissionOptions} from '@/types/index';
 
@@ -93,16 +94,18 @@ export async function handleMCPPromptCommand(
 		}
 
 		const last = textEntries[textEntries.length - 1];
-		const priorMessages: Message[] = textEntries
-			.slice(0, -1)
-			.map(m => ({role: m.role, content: m.text}));
+		const source = {kind: 'mcp' as const, server: prompt.serverName};
+		const priorMessages: Message[] = textEntries.slice(0, -1).map(m => ({
+			role: m.role,
+			content: frameExternalText(m.text, source),
+		}));
 
 		if (last.role === 'user') {
 			// The common shape: any earlier turns (e.g. few-shot examples) are
 			// spliced into history as-is, and only the final user turn triggers
 			// the actual chat round-trip.
 			await onHandleChatMessage(
-				last.text,
+				frameExternalText(last.text, source),
 				undefined,
 				undefined,
 				priorMessages.length > 0 ? priorMessages : undefined,

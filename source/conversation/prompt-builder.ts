@@ -1,4 +1,4 @@
-import {existsSync, readFileSync} from 'fs';
+import {readFileSync} from 'fs';
 import {homedir, platform, release} from 'os';
 import {basename, dirname, isAbsolute, join, normalize, resolve} from 'path';
 import {fileURLToPath} from 'url';
@@ -13,9 +13,11 @@ import type {SystemPromptConfig, TuneConfig} from '@/types/config';
 import {TUNE_DEFAULTS} from '@/types/config';
 import type {DevelopmentMode} from '@/types/core';
 import {getLogger} from '@/utils/logging';
-import {notifyWarning} from '@/utils/message-queue-core';
-import {expandAgentsMdImports} from './agents-md-imports.js';
 import {getGitContextSection} from './git-context';
+import {
+	loadProjectInstructionFile,
+	shouldIncludeProjectInstructions,
+} from './instruction-files.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -83,7 +85,7 @@ export function setLastBuiltPrompt(prompt: string): void {
  * Read per call rather than captured once: config is resolved per project
  * root, and an ACP session's folder is not the launch folder's.
  */
-function promptLanesEnabled(): boolean {
+export function promptLanesEnabled(): boolean {
 	return getAppConfig().promptLanes === true;
 }
 
@@ -184,26 +186,23 @@ Current Working Directory: ${getProjectRoot()}
 Current Date: ${dateStr}`;
 }
 
-// Import warnings already shown, so a broken `@path` is reported once instead
-// of on every prompt rebuild.
-const reportedImportWarnings = new Set<string>();
-
 // The project root is the launch directory everywhere except inside an ACP
 // session's scope, where it is the `cwd` the client named for the session.
-function appendAgentsMd(prompt: string): string {
-	const section = agentsMdSection();
+function appendProjectInstructions(prompt: string): string {
+	const section = projectInstructionsSection();
 	return section ? `${prompt}${section}` : prompt;
 }
 
 /**
- * The AGENTS.md block, read from disk once per session under `promptLanes`.
+ * The project instruction block (AGENTS.md, or the first configured fallback),
+ * resolved once per session under `promptLanes`.
  *
- * Without the flag this is re-read on every build, so editing AGENTS.md while
- * a session runs takes effect at whatever moment the caller's prompt cache
- * next happens to rebuild. With it, the session keeps the file it started
- * with; a restart picks up the edit.
+ * Without the flag this is re-read on every build, so editing the file while a
+ * session runs takes effect at whatever moment the caller's prompt cache next
+ * happens to rebuild. With it, the session keeps the file it started with; a
+ * restart picks up the edit. AGENTS.md wins even if a fallback appears later.
  */
-function agentsMdSection(): string {
+function projectInstructionsSection(): string {
 	const projectRoot = getProjectRoot();
 	const freeze = promptLanesEnabled();
 	if (freeze) {
@@ -211,42 +210,12 @@ function agentsMdSection(): string {
 		if (cached && cached.root === projectRoot) return cached.section;
 	}
 
-	const section = readAgentsMdSection(projectRoot);
+	// Resolution, `@path` expansion and the head-only cap all live here so the
+	// prompt builder, /status and /doctor agree on which file was loaded.
+	const file = loadProjectInstructionFile(projectRoot);
+	const section = file ? `\n\nAdditional Context...\n\n${file.content}` : '';
 	if (freeze) cachedAgentsMd.set({root: projectRoot, section});
 	return section;
-}
-
-function readAgentsMdSection(projectRoot: string): string {
-	// nosemgrep: projectRoot is getProjectRoot(), not user input, and the
-	// filename is a constant. The rule only fires because the root arrives as
-	// a parameter here rather than being read inside this function.
-	const agentsPath = join(projectRoot, 'AGENTS.md'); // nosemgrep
-	if (!existsSync(agentsPath)) return '';
-	try {
-		const raw = readFileSync(agentsPath, 'utf-8');
-		// `@path` lines are inlined here, so the model never receives a
-		// reference it cannot open by itself.
-		const {content, warnings} = expandAgentsMdImports(raw, {
-			filePath: agentsPath,
-			projectRoot,
-		});
-		reportImportWarnings(warnings, projectRoot);
-		return `\n\nAdditional Context...\n\n${content}`;
-	} catch {
-		// Silently skip if unreadable
-		return '';
-	}
-}
-
-function reportImportWarnings(warnings: string[], projectRoot: string): void {
-	for (const warning of warnings) {
-		// Keyed by project too: another folder with a broken import of its own
-		// deserves its own warning.
-		const key = `${projectRoot}\0${warning}`;
-		if (reportedImportWarnings.has(key)) continue;
-		reportedImportWarnings.add(key);
-		notifyWarning(warning, true, {source: 'agents-md-imports'});
-	}
 }
 
 // Search/discovery tools that justify a "prefer native over bash" instruction
@@ -413,6 +382,27 @@ export function buildSystemPrompt(
 
 	// Always included
 	sections.push(loadSection('identity'));
+	// External content — whenever a tool can put text from outside this machine
+	// in front of the model: the built-in web tools, any MCP tool, or the
+	// discovery catalog that offers MCP tools not yet hydrated. The section
+	// explains the `<external_content>` frame those results carry (see
+	// @/tools/runtime/external-content).
+	const managerReportsMcpTool = (name: string): boolean => {
+		// Callers and tests pass managers that answer only some of the interface;
+		// a missing method must not take the whole prompt build down.
+		if (!toolManager) return false;
+		if (typeof toolManager.getMCPToolInfo !== 'function') return false;
+		return toolManager.getMCPToolInfo(name)?.isMCPTool === true;
+	};
+	const hasExternalSourceTools =
+		toolSet.has('fetch_url') ||
+		toolSet.has('web_search') ||
+		toolSet.has('browser') ||
+		toolSet.has('load_tool_schema') ||
+		availableToolNames.some(managerReportsMcpTool);
+	if (hasExternalSourceTools) {
+		sections.push(loadSection('external-content'));
+	}
 
 	// Core principles — dropped under nano (identity + tool rules cover the essentials)
 	if (!nano) {
@@ -557,12 +547,11 @@ ${getSubagentDescriptions()}`;
 		sections.push(getGitContextSection());
 	}
 
-	// Compose and (optionally) append AGENTS.md.
-	// Nano omits AGENTS.md by default; users can override via tune.includeAgentsMd.
+	// Compose and (optionally) append the project instruction file.
+	// Nano omits it by default; users can override via tune.includeAgentsMd.
 	let prompt = sections.filter(Boolean).join('\n\n');
-	const includeAgentsMd = tune.includeAgentsMd ?? (nano ? false : true);
-	if (includeAgentsMd) {
-		prompt = appendAgentsMd(prompt);
+	if (shouldIncludeProjectInstructions(tune, model)) {
+		prompt = appendProjectInstructions(prompt);
 	}
 
 	// Append-mode user override (replace mode is handled at the top of the function).

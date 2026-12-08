@@ -174,6 +174,49 @@ test.serial('TimelineManager revert of a later entry keeps earlier checkpoints',
 	}
 });
 
+test.serial('TimelineManager revert groups turns by turnId, not message index', async t => {
+	const tempDir = await createTempDir();
+	try {
+		await writeFile(tempDir, 'a.ts', 'a-agent');
+		await writeFile(tempDir, 'b.ts', 'b-agent');
+		const manager = new TimelineManager(tempDir, 'session-turn-id');
+
+		// Compaction renumbers the history, so a later prompt's index can equal
+		// an earlier prompt's last tool checkpoint. They are still two turns.
+		const first = await manager.capture({
+			toolCallId: 'c1',
+			toolName: 'write_file',
+			title: 'first prompt',
+			truncateToMessageIndex: 4,
+			turnId: 'turn-a',
+			promptText: 'first prompt',
+			files: filesMap([['a.ts', 'a-before']]),
+		});
+		const second = await manager.capture({
+			toolCallId: 'c2',
+			toolName: 'write_file',
+			title: 'second prompt',
+			truncateToMessageIndex: 4,
+			turnId: 'turn-b',
+			promptText: 'second prompt',
+			files: filesMap([['b.ts', 'b-before']]),
+		});
+
+		// The picker and the confirmation dialog must agree on the same turn.
+		t.deepEqual((await manager.describeRevert(second!.id)).restore, ['b.ts']);
+
+		const result = await manager.revertTo(second!.id);
+		t.deepEqual(result.filesRestored, ['b.ts']);
+		t.is(await fs.readFile(path.join(tempDir, 'a.ts'), 'utf-8'), 'a-agent');
+		t.is(await fs.readFile(path.join(tempDir, 'b.ts'), 'utf-8'), 'b-before');
+		const left = await manager.list();
+		t.is(left.length, 1);
+		t.is(left[0].id, first!.id);
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
+
 test.serial('TimelineManager revert deletes files created after the checkpoint', async t => {
 	const tempDir = await createTempDir();
 	try {
@@ -189,6 +232,42 @@ test.serial('TimelineManager revert deletes files created after the checkpoint',
 
 		await manager.revertTo(entry!.id);
 		t.false(existsSync(path.join(tempDir, 'created.ts')));
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
+
+test.serial('TimelineManager revert reports a missing before-image as failed', async t => {
+	const tempDir = await createTempDir();
+	try {
+		const manager = new TimelineManager(tempDir, 'session-missing-snapshot');
+		const entry = await manager.capture({
+			toolCallId: 'c1',
+			toolName: 'write_file',
+			title: 'edit',
+			truncateToMessageIndex: 1,
+			files: filesMap([['a.ts', 'before']]),
+		});
+
+		// Simulate a pruned or corrupted snapshot. The file on disk is left
+		// untouched, and the revert must say so instead of returning a clean
+		// result that implies every path was restored.
+		await fs.rm(
+			path.join(
+				tempDir,
+				'.nanocoder',
+				'timeline',
+				'session-missing-snapshot',
+				'entries',
+				entry!.id,
+				'files',
+				'a.ts',
+			),
+		);
+
+		const result = await manager.revertTo(entry!.id);
+		t.deepEqual(result.filesRestored, []);
+		t.deepEqual(result.filesFailed, ['a.ts']);
 	} finally {
 		await cleanupTempDir(tempDir);
 	}
@@ -603,6 +682,9 @@ test.serial('TimelineManager refuses index paths that escape the workspace', asy
 		const result = await fresh.revertTo(entry!.id);
 
 		t.deepEqual(result.filesRestored, []);
+		// The path was not restored, so it must be reported rather than
+		// silently dropped from a result the caller treats as complete.
+		t.deepEqual(result.filesFailed, ['../escaped.ts']);
 		t.false(existsSync(path.join(path.dirname(tempDir), 'escaped.ts')));
 	} finally {
 		await cleanupTempDir(tempDir);

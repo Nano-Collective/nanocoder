@@ -23,14 +23,21 @@ import {
 	resetSectionCache,
 	setLastBuiltPrompt,
 } from './prompt-builder.js';
+import {clearAppConfig, getAppConfig} from '@/config/index';
 import type {SystemPromptConfig, TuneConfig} from '@/types/config';
 import {TUNE_DEFAULTS} from '@/types/config';
 
 console.log('\nprompt-builder.spec.ts');
 
 // Reset section cache between tests to ensure clean state
+// These cover the per-mode prompt, which only exists with promptLanes off.
 test.beforeEach(() => {
 	resetSectionCache();
+	getAppConfig().promptLanes = false;
+});
+
+test.afterEach.always(() => {
+	clearAppConfig();
 });
 
 const ALL_TOOLS = [
@@ -569,7 +576,7 @@ test('buildSystemPrompt - appends the session project AGENTS.md inside a session
 });
 
 // ============================================================================
-// buildSystemPrompt — @path imports inside AGENTS.md
+// buildSystemPrompt — @path imports in project instruction files
 // ============================================================================
 
 test('buildSystemPrompt - inlines @path imports from AGENTS.md', t => {
@@ -584,6 +591,23 @@ test('buildSystemPrompt - inlines @path imports from AGENTS.md', t => {
 		);
 		t.true(result.includes('IMPORTED GUIDANCE'));
 		t.false(result.includes('@docs/testing.md'));
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
+// ============================================================================
+// buildSystemPrompt — project instruction file fallbacks (#2265)
+// ============================================================================
+
+test('buildSystemPrompt - falls back to CLAUDE.md when AGENTS.md is absent', t => {
+	const dir = mkdtempSync(join(tmpdir(), 'nc-prompt-fallback-'));
+	try {
+		writeFileSync(join(dir, 'CLAUDE.md'), 'CLAUDE PROJECT RULES');
+		const result = runInSessionContext(createSessionContext(dir), () =>
+			buildSystemPrompt('normal', {...TUNE_NANO, includeAgentsMd: true}, NANO_TOOLS),
+		);
+		t.true(result.includes('CLAUDE PROJECT RULES'));
 	} finally {
 		rmSync(dir, {recursive: true, force: true});
 	}
@@ -612,6 +636,54 @@ test.serial(
 		}
 	},
 );
+
+test('buildSystemPrompt - AGENTS.md still wins over fallback files', t => {
+	const dir = mkdtempSync(join(tmpdir(), 'nc-prompt-precedence-'));
+	try {
+		writeFileSync(join(dir, 'AGENTS.md'), 'AGENTS PROJECT RULES');
+		writeFileSync(join(dir, 'CLAUDE.md'), 'CLAUDE PROJECT RULES');
+		const result = runInSessionContext(createSessionContext(dir), () =>
+			buildSystemPrompt('normal', {...TUNE_NANO, includeAgentsMd: true}, NANO_TOOLS),
+		);
+		t.true(result.includes('AGENTS PROJECT RULES'));
+		t.false(result.includes('CLAUDE PROJECT RULES'));
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
+test('buildSystemPrompt - includeAgentsMd=false disables fallback files too', t => {
+	const dir = mkdtempSync(join(tmpdir(), 'nc-prompt-disabled-'));
+	try {
+		writeFileSync(join(dir, 'CLAUDE.md'), 'CLAUDE PROJECT RULES');
+		const result = runInSessionContext(createSessionContext(dir), () =>
+			buildSystemPrompt('normal', {...TUNE_NANO, includeAgentsMd: false}, NANO_TOOLS),
+		);
+		t.false(result.includes('CLAUDE PROJECT RULES'));
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
+test('buildSystemPrompt - inlines @path imports from a fallback file', t => {
+	const dir = mkdtempSync(join(tmpdir(), 'nc-prompt-fallback-imports-'));
+	try {
+		mkdirSync(join(dir, 'docs'), {recursive: true});
+		writeFileSync(join(dir, 'docs', 'testing.md'), 'FALLBACK IMPORTED GUIDANCE');
+		writeFileSync(join(dir, 'CLAUDE.md'), '# Rules\n@docs/testing.md');
+		const result = runInSessionContext(createSessionContext(dir), () =>
+			buildSystemPrompt(
+				'normal',
+				{...TUNE_NANO, includeAgentsMd: true},
+				NANO_TOOLS,
+			),
+		);
+		t.true(result.includes('FALLBACK IMPORTED GUIDANCE'));
+		t.false(result.includes('@docs/testing.md'));
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
 
 // ============================================================================
 // buildSystemPrompt — systemPrompt override (replace / append, content / file)
@@ -866,4 +938,75 @@ test('buildSystemPrompt - includes MCP catalog section when load_tool_schema is 
 		false,
 	);
 	t.false(withoutManager.includes('### Available On-Demand MCP Tools (Catalog)'));
+});
+
+// ============================================================================
+// External content
+// ============================================================================
+
+test('buildSystemPrompt - explains the external content frame when a web tool is available', t => {
+	const result = buildSystemPrompt('normal', undefined, ['web_search']);
+	t.true(result.includes('EXTERNAL CONTENT'));
+	t.true(result.includes('<external_content'));
+});
+
+test('buildSystemPrompt - explains the frame for MCP tools too', t => {
+	const mockManager = {
+		getMCPToolInfo: (name: string) => ({isMCPTool: name === 'list_issues'}),
+	} as any;
+
+	const result = buildSystemPrompt(
+		'normal',
+		undefined,
+		['read_file', 'list_issues'],
+		false,
+		undefined,
+		undefined,
+		false,
+		mockManager,
+	);
+
+	t.true(result.includes('EXTERNAL CONTENT'));
+});
+
+test('buildSystemPrompt - omits the frame when every tool stays on this machine', t => {
+	const result = buildSystemPrompt('normal', undefined, [
+		'read_file',
+		'execute_bash',
+		'string_replace',
+	]);
+
+	t.false(result.includes('EXTERNAL CONTENT'));
+});
+
+test('buildSystemPrompt - a manager that answers only part of the interface does not break the prompt', t => {
+	// Regression: an unguarded getMCPToolInfo() call threw here and took the
+	// whole prompt build down for callers that pass a partial stub.
+	const stub = {
+		getMcpCatalog: () => ({formatCatalogSection: () => ''}),
+	} as any;
+
+	const result = buildSystemPrompt(
+		'normal',
+		undefined,
+		['read_file'],
+		false,
+		undefined,
+		undefined,
+		false,
+		stub,
+	);
+
+	t.false(result.includes('EXTERNAL CONTENT'));
+});
+
+test('buildSystemPrompt - the MCP discovery catalog counts as an external source', t => {
+	// In discovery mode no MCP tool is hydrated yet, so the catalog tool is the
+	// only sign that MCP output will reach the model.
+	const result = buildSystemPrompt('normal', undefined, [
+		'read_file',
+		'load_tool_schema',
+	]);
+
+	t.true(result.includes('EXTERNAL CONTENT'));
 });
