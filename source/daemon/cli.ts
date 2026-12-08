@@ -462,6 +462,15 @@ async function stop(opts: DaemonCliOptions): Promise<DaemonCliResult> {
 	if (!live) {
 		return {exitCode: 0, output: 'No daemon is running.'};
 	}
+	// A claim with no socket path is a daemon that has not reached its IPC
+	// listen yet. There is nothing to talk to and its pid cannot be confirmed,
+	// so say so rather than reporting an empty socket.
+	if (live.socketPath === '') {
+		return {
+			exitCode: 1,
+			output: `Daemon (pid ${live.pid}) is still starting up and has not opened its socket yet. Try again once it is up.`,
+		};
+	}
 
 	// Prefer IPC: works on Windows (where SIGTERM is force-kill) and gives
 	// the daemon a chance to drain its event loop cleanly. Falls back to
@@ -554,6 +563,14 @@ async function status(opts: DaemonCliOptions): Promise<DaemonCliResult> {
 		};
 	}
 	const uptime = formatUptime(Date.now() - live.startedAt);
+	// No socket path means the claim was taken but the IPC server has not
+	// listened yet, so "Running" with an empty socket would be a lie.
+	if (live.socketPath === '') {
+		return {
+			exitCode: 0,
+			output: `Starting. pid ${live.pid}, uptime ${uptime}. It has not opened its socket yet.`,
+		};
+	}
 	const trust = isTrustLevel(live.ciTrustLevel)
 		? `, CI trust level ${live.ciTrustLevel}`
 		: '';
@@ -641,7 +658,13 @@ async function waitForLockfile(
 			// the socket location can depend on TMPDIR, which need not match
 			// between a launchd/systemd-started daemon and this process.
 			const live = await readLiveLockfile(projectRoot);
-			if (live) return {pid: live.pid, socketPath: live.socketPath};
+			// A claim with no socket path yet is a start that has not reached
+			// its IPC listen, so the boot is not done: keep polling until the
+			// real path is written, or the caller would report success for a
+			// daemon whose socket does not exist.
+			if (live && live.socketPath !== '') {
+				return {pid: live.pid, socketPath: live.socketPath};
+			}
 		}
 		await new Promise(r => setTimeout(r, 50));
 	}
