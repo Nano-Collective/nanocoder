@@ -23,14 +23,21 @@ import {
 	resetSectionCache,
 	setLastBuiltPrompt,
 } from './prompt-builder.js';
+import {clearAppConfig, getAppConfig} from '@/config/index';
 import type {SystemPromptConfig, TuneConfig} from '@/types/config';
 import {TUNE_DEFAULTS} from '@/types/config';
 
 console.log('\nprompt-builder.spec.ts');
 
 // Reset section cache between tests to ensure clean state
+// These cover the per-mode prompt, which only exists with promptLanes off.
 test.beforeEach(() => {
 	resetSectionCache();
+	getAppConfig().promptLanes = false;
+});
+
+test.afterEach.always(() => {
+	clearAppConfig();
 });
 
 const ALL_TOOLS = [

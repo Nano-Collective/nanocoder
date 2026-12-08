@@ -444,19 +444,19 @@ Set `nanocoder.gitContext` to `false` to turn it off (default `true`):
 
 Local inference is bottlenecked by prefill. A backend such as llama.cpp, vLLM or Ollama reuses its KV cache only for the longest byte-identical *prefix* of a request, and a request is laid out `[system prompt][tool schemas][history]` — so changing one byte near the top of the system prompt costs a full re-prefill of the whole context, not just the part that changed.
 
-Four things do that mid-session by default:
+Four things would do that mid-session:
 
 - **Re-read inputs.** `AGENTS.md` (with its `@path` imports), a `nanocoder.systemPrompt` file and the date in the system information block are sampled again on every prompt rebuild.
 - **Mode switching.** The mode's task-approach section sits near the top of the prompt, and each mode offers a different tool list. One Shift+Tab therefore invalidates the system prompt, every tool schema and all of history.
 - **An active plan.** While a plan is open, the plan block is appended to the system prompt and changes every time a task is checked off.
 - **History itself.** Compaction replaces the summary it wrote last time with a new one, and the message cap keeps the *last* N messages — so once a session is over the cap, the history it sends starts at a different message on every turn.
 
-Set `nanocoder.promptLanes` to `true` and all four stop (default `false`):
+`nanocoder.promptLanes` stops all four. It is on by default; set it to `false` to go back to the old behaviour:
 
 ```json
 {
   "nanocoder": {
-    "promptLanes": true
+    "promptLanes": false
   }
 }
 ```
@@ -468,10 +468,10 @@ With it on:
 - The system prompt no longer mentions the mode. The active mode and its guidance travel at the end of each message instead, where they only add to the cached prefix.
 - **The tool list stops changing with the mode.** Every mode is offered the same tools, so plan mode now lists `write_file`, `execute_bash` and the rest.
 - **The plan block moves out of the system prompt** and travels with each message, so checking off a task costs that block rather than the whole context.
-- **Compaction keeps its earlier summaries.** Each automatic compaction leaves the summaries before it byte-identical and adds its own after them, so the prefill up to the newest one is still cached. Once those summaries grow past a tenth of the context window they are folded back into one, which costs a single full prefill instead of carrying a growing stack of them. Running `/compact` by hand always folds them: asking for a compaction is asking to reclaim what can be reclaimed.
+- **Compaction keeps its earlier summaries.** Each compaction, automatic or `/compact`, leaves the summaries before it byte-identical and adds its own after them, so the prefill up to the newest one is still cached. Once those summaries grow past a tenth of the context window they are folded back into one, which costs a single full prefill instead of carrying a growing stack of them.
 - **The message cap evicts in blocks.** Instead of dropping one more message per turn, it drops a quarter of the cap at once and then holds still, so history is append-only in between. The same messages go in the end; they go sooner and in groups.
 
-That last point is why the flag is off by default. The mode is still enforced — calling a tool the mode does not permit is refused before any approval prompt, exactly as before, so nothing new can run and plan mode still cannot write. But a small local model may spend a turn discovering that a listed tool is refused. The per-message block tells it the list is not the permission, which is usually enough.
+The one trade-off is that plan mode now lists tools it will refuse. The mode is still enforced — calling a tool the mode does not permit is refused before any approval prompt, exactly as before, so nothing new can run and plan mode still cannot write. But a small local model may spend a turn discovering that a listed tool is refused. The per-message block tells it the list is not the permission, which is usually enough. If your model keeps calling refused tools, turn the flag off.
 
 What still rewrites the prefix with the flag on:
 

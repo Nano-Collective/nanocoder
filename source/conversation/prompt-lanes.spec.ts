@@ -39,7 +39,10 @@ console.log('\nprompt-lanes.spec.ts');
  */
 
 /** A project folder with `agents.config.json` written for `promptLanes`. */
-function project(t: {teardown: (fn: () => void) => void}, lanes: boolean) {
+function project(
+	t: {teardown: (fn: () => void) => void},
+	lanes: boolean | undefined,
+) {
 	const root = mkdtempSync(join(tmpdir(), 'nanocoder-prompt-lanes-'));
 	t.teardown(() => rmSync(root, {recursive: true, force: true}));
 	writeFileSync(
@@ -197,6 +200,17 @@ test('promptLanes makes the system prompt identical in every mode', t => {
 	// `modeTurnContext` to its turn block, or the model loses the guidance
 	// entirely — the pairing these two assertions exist to pin.
 	t.true(planBlock.includes('TASK APPROACH'));
+});
+
+test('promptLanes is on when the config does not set it', t => {
+	const p = project(t, undefined);
+	const tools = ['read_file', 'write_file', 'execute_bash', 'git_commit'];
+
+	const prompts = p.session(() =>
+		MODES.map(mode => buildSystemPrompt(mode, TUNE_DEFAULTS, tools)),
+	);
+
+	t.is(new Set(prompts).size, 1);
 });
 
 test('without promptLanes the system prompt still differs per mode', t => {
