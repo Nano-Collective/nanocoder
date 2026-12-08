@@ -30,33 +30,46 @@ function findLastAssistantContent(messages: Message[]): string | undefined {
  * recent (last) block — callers pick `blocks[blocks.length - 1]`.
  */
 function extractCodeBlocks(markdown: string): string[] {
-	const blocks: string[] = [];
+	// Collected as [offset, code] and sorted by offset: running one pattern
+	// after the other would otherwise list every backtick block before every
+	// tilde block, so "the last block" and `/copy code <n>` would both point
+	// at the wrong text in a reply that mixes the two fence characters.
+	const found: Array<[number, string]> = [];
 	// The docs say this mirrors `source/markdown-parser/index.ts`, and the two
 	// have to agree or `/copy code <n>` counts a different set of blocks than
 	// the reader sees. Same shape as the parser's: either fence character, a
 	// run of three or more, closed by a run of at least the same character and
 	// length, and a free-form info string (`json title="a.json"`,
 	// `python:main.py`) instead of a bare language word.
-	const pattern =
-		/^([ \t]*)(`{3,}|~{3,})[^\r\n]*\r?\n([\s\S]*?)^\1\2`{0,}[ \t]*$/gm;
-	let match: RegExpExecArray | null;
-	while ((match = pattern.exec(markdown)) !== null) {
-		const indent = match[1] ?? '';
-		let code = match[3] ?? '';
-		if (indent) {
-			code = code
-				.split('\n')
-				.map(line =>
-					line.startsWith(indent) ? line.slice(indent.length) : line,
-				)
-				.join('\n');
+	//
+	// A backtick fence may not carry a backtick in its info string, so an
+	// inline ```` ```npm test``` ```` on a line does not open a block here
+	// either. The tilde fence has no such rule, so it keeps the free-form
+	// info string.
+	const patterns = [
+		/^([ \t]*)(`{3,})[^`\r\n]*\r?\n([\s\S]*?)^\1\2`*[ \t]*$/gm,
+		/^([ \t]*)(~{3,})[^\r\n]*\r?\n([\s\S]*?)^\1\2~*[ \t]*$/gm,
+	];
+	for (const pattern of patterns) {
+		let match: RegExpExecArray | null;
+		while ((match = pattern.exec(markdown)) !== null) {
+			const indent = match[1] ?? '';
+			let code = match[3] ?? '';
+			if (indent) {
+				code = code
+					.split('\n')
+					.map(line =>
+						line.startsWith(indent) ? line.slice(indent.length) : line,
+					)
+					.join('\n');
+			}
+			// The capture includes the newline before the closing fence; drop one
+			// trailing newline to match the webview's `textContent.replace(/\n$/, '')`.
+			code = code.replace(/\r?\n$/, '');
+			found.push([match.index, code]);
 		}
-		// The capture includes the newline before the closing fence; drop one
-		// trailing newline to match the webview's `textContent.replace(/\n$/, '')`.
-		code = code.replace(/\r?\n$/, '');
-		blocks.push(code);
 	}
-	return blocks;
+	return found.sort((a, b) => a[0] - b[0]).map(([, code]) => code);
 }
 
 function copiedMessage(

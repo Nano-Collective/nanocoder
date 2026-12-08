@@ -608,3 +608,52 @@ test('parseMarkdownParts preserves namespaced literal markers after entity decod
 	t.true(codeContent.includes('real code'));
 	t.false(`${textContent}${codeContent}`.includes('__NANOCODER_MD_2__'));
 });
+
+// A backtick fence may not carry a backtick in its info string (CommonMark),
+// so a line that only mentions inline triple backticks must stay text and must
+// not swallow the prose up to the next real opener.
+test('parseMarkdownParts leaves a line starting with inline backticks as text', t => {
+	const text = [
+		'```npm test``` runs the suite.',
+		'',
+		'Then:',
+		'',
+		'```sh',
+		'npm test',
+		'```',
+	].join('\n');
+	const parts = parseMarkdownParts(text, mockColors, 80);
+	t.deepEqual(
+		parts.map(p => p.type),
+		['text', 'code'],
+		'an inline ``` on a line must not open a block',
+	);
+	t.true(
+		parts[0]?.content.includes('runs the suite.'),
+		'the mentioning line must stay text',
+	);
+	t.true(parts[1]?.content.includes('npm test'), 'the real block must render');
+});
+
+// The closer pattern must not consume newlines, or the blank lines that
+// separate a block from the next paragraph are eaten.
+test('parseMarkdownParts keeps the blank lines after a block', t => {
+	const parts = parseMarkdownParts('```sh\nls\n```\n\n\nNext para.', mockColors, 80);
+	const tail = parts[parts.length - 1];
+	t.true(
+		tail?.content.startsWith('\n\n'),
+		`the two blank lines were eaten: ${JSON.stringify(tail?.content)}`,
+	);
+});
+
+// The closing fence may be longer than the opening one.
+test('parseMarkdownParts closes a fence with a longer run of the same character', t => {
+	for (const text of ['~~~sh\nls\n~~~~', '```sh\nls\n````']) {
+		const parts = parseMarkdownParts(text, mockColors, 80);
+		t.deepEqual(
+			parts.map(p => p.type),
+			['code'],
+			`${JSON.stringify(text)} did not close as one code block`,
+		);
+	}
+});

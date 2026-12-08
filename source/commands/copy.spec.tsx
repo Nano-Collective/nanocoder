@@ -381,3 +381,42 @@ test.serial('copyCommand says when only the remote machine clipboard was set', a
 		}
 	}
 });
+
+// A backtick fence may not carry a backtick in its info string, so a line that
+// merely mentions inline triple backticks must not open a block here either.
+test.serial('copyCommand code ignores a line that starts with inline backticks', async t => {
+	const messages: Message[] = [
+		{
+			role: 'assistant',
+			content:
+				'```npm test``` runs the suite.\n\nThen:\n\n```sh\nnpm test\n```',
+		},
+	];
+
+	await copyCommand.handler(['code'], messages, testMetadata);
+	t.is(lastWritten, 'npm test');
+});
+
+// The two fence characters are matched by separate patterns, so the blocks
+// have to be put back in reading order before "last block" or an index means
+// anything.
+test.serial('copyCommand code keeps reading order across fence characters', async t => {
+	const messages: Message[] = [
+		{
+			role: 'assistant',
+			content: '~~~bash\nTILDE\n~~~\n\n```js\nBACKTICK\n```',
+		},
+	];
+
+	await copyCommand.handler(['code'], messages, testMetadata);
+	t.is(lastWritten, 'BACKTICK');
+});
+
+test.serial('copyCommand code closes a tilde block with a longer tilde run', async t => {
+	const messages: Message[] = [
+		{role: 'assistant', content: '~~~sh\nls\n~~~~\nafter'},
+	];
+
+	await copyCommand.handler(['code'], messages, testMetadata);
+	t.is(lastWritten, 'ls');
+});
