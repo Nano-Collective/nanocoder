@@ -9,6 +9,7 @@
  * - google: GET {baseUrl}/models with x-goog-api-key header
  */
 
+import type {Dispatcher} from 'undici';
 import {formatError} from '@/utils/error-formatter';
 
 export interface FetchedModel {
@@ -32,6 +33,7 @@ export type ApiCompatibility =
 export interface FetchModelsOptions {
 	timeoutMs?: number;
 	headers?: Record<string, string>;
+	dispatcher?: Dispatcher;
 }
 
 /**
@@ -101,6 +103,7 @@ export async function fetchModels(
 				method: 'GET',
 				signal: controller.signal,
 				headers,
+				...(options.dispatcher ? {dispatcher: options.dispatcher} : {}),
 			});
 			statusCode = response.status;
 

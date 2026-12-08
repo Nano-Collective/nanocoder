@@ -3,6 +3,8 @@ import net from 'node:net';
 import {promisify} from 'node:util';
 import {Box, Text} from 'ink';
 import React from 'react';
+import type {Dispatcher} from 'undici';
+import {getTlsConnectOptions} from '@/ai-sdk-client/tls-config';
 import {loadProviderConfigs} from '@/client-factory';
 import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
 import {
@@ -26,6 +28,7 @@ import {
 	getPackageNodeMajorFloor,
 	getPackageVersion,
 } from '@/utils/package-version';
+import {createDispatcher} from '@/utils/proxy-dispatcher';
 import {isLocalURL, redactUrlSecrets} from '@/utils/url-utils';
 import {
 	type ApiCompatibility,
@@ -168,7 +171,14 @@ async function probeProviderApi(
 		return {status: 'unsupported', hint: 'No base URL configured', models};
 
 	let result: FetchModelsResult;
+	let dispatcher: Dispatcher | undefined;
 	try {
+		dispatcher = createDispatcher({
+			connect: {
+				timeout: API_PROBE_TIMEOUT_MS,
+				...getTlsConnectOptions(provider),
+			},
+		});
 		result = await dependencies.getProviderModels(
 			baseURL,
 			apiCompatibility(provider),
@@ -176,10 +186,15 @@ async function probeProviderApi(
 			{
 				timeoutMs: API_PROBE_TIMEOUT_MS,
 				headers: provider.config.headers,
+				dispatcher,
 			},
 		);
 	} catch {
 		return {status: 'unreachable', hint: 'No HTTP response', models};
+	} finally {
+		if (dispatcher) {
+			await dispatcher.close().catch(() => undefined);
+		}
 	}
 
 	if (result.statusCode === undefined)

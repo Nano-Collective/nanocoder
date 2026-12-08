@@ -1,4 +1,5 @@
 import test from 'ava';
+import type {Dispatcher} from 'undici';
 import {
 	fetchModels,
 	resolveOpenAICompatibleModelsEndpoint,
@@ -29,6 +30,31 @@ test('fetchModels returns HTTP status and applies provider headers', async t => 
 		});
 		t.is(requestHeaders?.get('Authorization'), 'Bearer test-key');
 		t.is(requestHeaders?.get('X-Tenant'), 'tenant-1');
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+
+test('fetchModels forwards a custom dispatcher to fetch', async t => {
+	const originalFetch = globalThis.fetch;
+	const dispatcher = {} as Dispatcher;
+	let requestDispatcher: Dispatcher | undefined;
+	globalThis.fetch = async (_input, init) => {
+		requestDispatcher = init?.dispatcher;
+		return new Response(JSON.stringify({data: [{id: 'gpt-test'}]}), {
+			status: 200,
+			headers: {'content-type': 'application/json'},
+		});
+	};
+	try {
+		const result = await fetchModels(
+			'https://provider.example/v1',
+			'openai-compatible',
+			undefined,
+			{dispatcher},
+		);
+		t.true(result.success);
+		t.is(requestDispatcher, dispatcher);
 	} finally {
 		globalThis.fetch = originalFetch;
 	}

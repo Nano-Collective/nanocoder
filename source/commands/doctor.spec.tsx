@@ -194,10 +194,12 @@ test('Doctor reports providers without leaking api keys', async t => {
 
 test('deep provider and tool checks run only on request and report safe outcomes', async t => {
 	let providerCalls = 0;
+	const providerDispatchers: unknown[] = [];
 	const probedTools: string[] = [];
 	const dependencies = createDependencies({
-		getProviderModels: async baseURL => {
+		getProviderModels: async (baseURL, _compatibility, _apiKey, options) => {
 			providerCalls++;
+			providerDispatchers.push(options?.dispatcher);
 			if (baseURL.includes('openrouter'))
 				return {
 					success: false,
@@ -245,6 +247,10 @@ test('deep provider and tool checks run only on request and report safe outcomes
 		models: [{id: 'anthropic/claude-sonnet-4', status: 'unknown'}],
 	});
 	t.is(providerCalls, 2);
+	t.is(providerDispatchers.length, 2);
+	t.truthy(providerDispatchers[0]);
+	t.truthy(providerDispatchers[1]);
+	t.not(providerDispatchers[0], providerDispatchers[1]);
 	t.deepEqual(probedTools, ['rg', 'git']);
 	t.is(report.deepChecks?.minimumNodeMajor, 22);
 	const {lastFrame} = renderWithTheme(<Doctor report={report} />);
