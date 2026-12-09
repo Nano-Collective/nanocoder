@@ -18,7 +18,7 @@ import {atomicWriteFile, renameWithRetry} from '@/utils/fs/atomic-write';
 import {withExclusiveLock} from '@/utils/fs/exclusive-file-lock';
 import {normalizeForCompare} from '@/utils/fs/path-validation';
 
-export interface Session {
+export interface SessionMetadata {
 	id: string;
 	title: string;
 	createdAt: string;
@@ -27,7 +27,6 @@ export interface Session {
 	provider: string;
 	model: string;
 	workingDirectory: string;
-	messages: Message[];
 	/** True once a user has explicitly renamed this session, so autosave's
 	 * auto-derived title (from the latest message) stops overwriting it. */
 	titleManuallySet?: boolean;
@@ -46,21 +45,35 @@ export interface Session {
 	parentId?: string;
 }
 
-export interface SessionMetadata {
-	id: string;
-	title: string;
-	createdAt: string;
-	lastAccessedAt: string;
-	messageCount: number;
-	provider: string;
-	model: string;
-	workingDirectory: string;
-	titleManuallySet?: boolean;
-	titleGenerated?: boolean;
-	pinned?: boolean;
-	source?: 'run';
-	parentId?: string;
-}
+/**
+ * A session is its metadata plus the messages. Deriving it keeps the two in
+ * lockstep: autosave rebuilds the session from the index entry after the first
+ * write, so a session field the index does not carry would be written back
+ * without it, and that can no longer be introduced without a type error.
+ */
+export type Session = SessionMetadata & {
+	messages: Message[];
+};
+
+/** True only when both unions have exactly the same members. */
+type SameKeys<A, B> = Exclude<A, B> extends never
+	? Exclude<B, A> extends never
+		? true
+		: false
+	: false;
+
+/**
+ * Compile-time guard: `messages` has to stay the only field `Session` adds.
+ * Deriving alone does not enforce that, and an extra field on `Session` is the
+ * direction that loses data, so adding one turns this into `never` and every
+ * call to `toSessionMetadata` stops compiling.
+ */
+type SessionAddsOnlyMessages<T> = SameKeys<
+	Exclude<keyof T, keyof SessionMetadata>,
+	'messages'
+> extends true
+	? T
+	: never;
 
 /** Distinguishes a missing session file from a corrupt one and from a transient read failure. */
 export type SessionReadResult =
@@ -86,7 +99,9 @@ async function pathExists(filePath: string): Promise<boolean> {
 	}
 }
 
-function toSessionMetadata(session: Session): SessionMetadata {
+function toSessionMetadata(
+	session: SessionAddsOnlyMessages<Session>,
+): SessionMetadata {
 	return {
 		id: session.id,
 		title: session.title,
@@ -101,7 +116,7 @@ function toSessionMetadata(session: Session): SessionMetadata {
 		pinned: session.pinned,
 		source: session.source,
 		parentId: session.parentId,
-	};
+	} satisfies {[K in keyof Required<SessionMetadata>]: SessionMetadata[K]};
 }
 
 export class SessionManager {
