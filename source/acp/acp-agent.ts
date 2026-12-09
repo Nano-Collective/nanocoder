@@ -58,6 +58,12 @@ import {
 	builtinCommandReply,
 } from '@/acp/acp-custom-command';
 import {type FolderTools, loadFolderTools} from '@/acp/acp-folder-tools';
+import {
+	buildReasoningOption,
+	parseReasoningChoice,
+	REASONING_CONFIG_ID,
+	reasoningApplies,
+} from '@/acp/acp-reasoning';
 import {AcpSession} from '@/acp/acp-session';
 import {resolveTruncationPoint} from '@/acp/acp-timeline';
 import type {AcpInitContext, AcpPendingStart} from '@/acp/acp-types';
@@ -92,6 +98,7 @@ import {
 import {settleUnansweredToolCalls} from '@/conversation/settle-tool-calls';
 import {resolveStartupProvider} from '@/hooks/startup-provider';
 import {buildProjectContextSection} from '@/memory/project-context';
+import {getModelSupportsReasoning} from '@/models/models-dev-client';
 import {appendActivePlanContext, planTurnContext} from '@/plans/context';
 import {withTrustedProjectPlugins} from '@/plugins/host';
 import {bashExecutor} from '@/services/bash-executor';
@@ -885,10 +892,23 @@ export class AcpAgent implements Agent {
 				model = newClient.getCurrentModel();
 			}
 			this.selectModel(session, providerId, model, newClient);
+			session.reasoningEffort = undefined;
 
 			logger.info(
 				`ACP setSessionConfigOption: session=${params.sessionId} configId=${params.configId} value=${providerId}`,
 			);
+			return {configOptions: await this.buildConfigOptions(session)};
+		}
+
+		if (params.configId === REASONING_CONFIG_ID) {
+			const choice = parseReasoningChoice(
+				this.clientFor(session).getProviderConfig().sdkProvider,
+				params.value,
+			);
+			if (!choice || !(await this.reasoningAppliesTo(session))) {
+				throw new Error(`Invalid reasoning effort: ${String(params.value)}`);
+			}
+			session.reasoningEffort = choice.effort;
 			return {configOptions: await this.buildConfigOptions(session)};
 		}
 
@@ -918,6 +938,7 @@ export class AcpAgent implements Agent {
 		);
 		client.setModel(modelId);
 		this.selectModel(session, session.provider, modelId, client);
+		session.reasoningEffort = undefined;
 		logger.info(
 			`ACP setSessionConfigOption: session=${params.sessionId} configId=${params.configId} value=${modelId}`,
 		);
@@ -1863,6 +1884,17 @@ export class AcpAgent implements Agent {
 		};
 	}
 
+	private async reasoningAppliesTo(session: AcpSession): Promise<boolean> {
+		const client = this.clientFor(session);
+		const providerConfig = client.getProviderConfig();
+		const model = session.model || client.getCurrentModel();
+		return reasoningApplies({
+			sdkProvider: providerConfig.sdkProvider,
+			providerSwitch: providerConfig.supportsReasoningEffort,
+			modelReasons: model ? await getModelSupportsReasoning(model) : null,
+		});
+	}
+
 	// 0.25.0 folded model selection into the generic session-config system: a
 	// single "select" option in the `model` category, switched via
 	// setSessionConfigOption rather than the removed unstable_setSessionModel.
@@ -1893,6 +1925,13 @@ export class AcpAgent implements Agent {
 			providerIds.unshift(currentProvider);
 		}
 
+		const reasoning = (await this.reasoningAppliesTo(session))
+			? buildReasoningOption(
+					client.getProviderConfig().sdkProvider,
+					session.reasoningEffort,
+				)
+			: undefined;
+
 		return [
 			{
 				type: 'select',
@@ -1910,6 +1949,7 @@ export class AcpAgent implements Agent {
 				currentValue: currentModelId,
 				options: modelIds.map(id => ({name: id, value: id})),
 			},
+			...(reasoning ? [reasoning] : []),
 		];
 	}
 

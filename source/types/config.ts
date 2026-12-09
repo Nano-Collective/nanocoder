@@ -47,6 +47,9 @@ export interface AIProviderConfig {
 	sdkProvider?: SdkProvider;
 	// Arbitrary request body fields for OpenAI-compatible chat endpoints.
 	extraBody?: Record<string, unknown>;
+	// Forces the reasoning effort option on or off for this provider's models,
+	// for servers models.dev does not know (local or self-hosted models).
+	supportsReasoningEffort?: boolean;
 	// Opt out of Anthropic prompt caching (enabled by default on that SDK).
 	// Read only when sdkProvider is 'anthropic'; setting it on any other SDK
 	// provider has no effect, since those either prefix-cache automatically
@@ -112,6 +115,7 @@ export interface ProviderConfig {
 	sdkProvider?: SdkProvider;
 	// Arbitrary request body fields for OpenAI-compatible chat endpoints.
 	extraBody?: Record<string, unknown>;
+	supportsReasoningEffort?: boolean;
 	// OpenRouter-specific request body fields. Only applied when the provider
 	// is OpenRouter (name match, case-insensitive).
 	openrouter?: OpenRouterParameters;
@@ -828,7 +832,9 @@ export interface ModelParameters {
 	// Reasoning controls. Applied as follows:
 	//   chatgpt-codex (OpenAI Responses API): mapped to providerOptions.openai.
 	//   openrouter: mapped to reasoning.effort in providerOptions.openrouter.
-	//   Other providers ignore this field.
+	//   anthropic: effort. google: thinkingLevel (Gemini 3) or thinkingBudget.
+	//   github-copilot: providerOptions.openai. openai-compatible: sent as
+	//   reasoning_effort.
 	reasoningEffort?: 'minimal' | 'low' | 'medium' | 'high';
 	reasoningSummary?: 'auto' | 'concise' | 'detailed';
 }

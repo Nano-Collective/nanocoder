@@ -356,6 +356,35 @@ test("runAcpConversation - a session on tune's XML tool mode asks the client not
 	t.is(seen[0]?.nativeToolsDisabled, true);
 });
 
+test('runAcpConversation - the session reasoning effort reaches the model call', async t => {
+	const {conn} = createMockConn();
+	const session = createMockSession(conn);
+	session.reasoningEffort = 'high';
+	const seen: any[] = [];
+	const client = {
+		chat: async (
+			_msgs: any,
+			_tools: any,
+			_callbacks: any,
+			_signal: any,
+			modeOverrides: any,
+		) => {
+			seen.push(modeOverrides);
+			return {choices: [{message: {content: 'done'}}]};
+		},
+	} as unknown as LLMClient;
+
+	await runAcpConversation({
+		session,
+		client,
+		toolManager: createMockToolManager() as any,
+		conn,
+		nonInteractiveAlwaysAllow: [],
+	});
+
+	t.is(seen[0]?.modelParameters?.reasoningEffort, 'high');
+});
+
 // ============================================================================
 // Streaming callbacks
 // ============================================================================
