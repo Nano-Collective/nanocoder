@@ -74,4 +74,6 @@ test('stripMarkdown follows CommonMark flanking rules for asterisks', t => {
 	t.is(stripMarkdown('2**10 and 3**4'), '2**10 and 3**4');
 	t.is(stripMarkdown('This is *important*. (*note*)'), 'This is important. (note)');
 	t.is(stripMarkdown('***both***'), 'both');
+	t.is(stripMarkdown('* * *'), '* * *');
+	t.is(stripMarkdown('***'), '***');
 });

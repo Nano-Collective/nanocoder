@@ -634,6 +634,14 @@ test('parseMarkdown handles nested emphasis and punctuation-adjacent bold', t =>
 		const nested = parseMarkdown('**bold with *italic* inside** and ***both***', mockColors);
 		t.is(stripAnsi(nested), 'bold with italic inside and both');
 
+		const standaloneStrongItalic = parseMarkdown('***bold italic***', mockColors);
+		t.is(stripAnsi(standaloneStrongItalic), 'bold italic');
+		t.true(
+			standaloneStrongItalic.includes(
+				chalk.hex(mockColors.text).italic(chalk.hex(mockColors.text).bold('bold italic')),
+			),
+		);
+
 		const mixedGlob = parseMarkdown('Match *.tsx or **/*.js and **real**!', mockColors);
 		const plainMixed = stripAnsi(mixedGlob);
 		t.true(plainMixed.includes('*.tsx'));
