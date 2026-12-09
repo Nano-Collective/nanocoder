@@ -254,6 +254,17 @@ export const MAX_MALFORMED_RETRIES = 2;
 // or allow another window; non-interactive and headless runs, which have nobody
 // to ask, stop with an actionable error.
 export const MAX_REPEATED_TOOL_CALLS = 3;
+// Default for `nanocoder.retries.maxCycleTurns` (see source/config/index.ts):
+// how many turns of a repeating 2- or 3-call pattern are tolerated. A model
+// that alternates two edits, or rotates three reads, never repeats the same
+// signature twice in a row, so `maxRepeatedToolCalls` cannot see it. Six turns
+// is three rounds of an A,B cycle or two of an A,B,C one.
+export const MAX_CYCLE_TURNS = 6;
+// Default for `nanocoder.retries.maxFailuresPerTarget`: how many times in a row
+// the same tool may fail on the same path before the loop intervenes. Small
+// models rewrite the arguments each time instead of re-reading the file, so the
+// call signature differs and the repeat guard stays quiet.
+export const MAX_FAILURES_PER_TARGET = 3;
 // Default for `nanocoder.retries.maxTruncatedTurns` (see
 // source/config/index.ts): how many consecutive content-only turns cut off at
 // the provider's output-token limit we'll ask the model to continue through

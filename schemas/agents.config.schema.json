@@ -976,7 +976,13 @@
 		},
 		"RetryLimitsConfig": {
 			"properties": {
+				"maxCycleTurns": {
+					"type": "number"
+				},
 				"maxEmptyTurns": {
+					"type": "number"
+				},
+				"maxFailuresPerTarget": {
 					"type": "number"
 				},
 				"maxMalformedRetries": {

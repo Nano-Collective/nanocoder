@@ -34,7 +34,9 @@ import {
 import {defaultTheme, getThemeColors} from '@/config/themes';
 import {
 	DEFAULT_SINGLE_LINE_PASTE_THRESHOLD,
+	MAX_CYCLE_TURNS,
 	MAX_EMPTY_TURNS,
+	MAX_FAILURES_PER_TARGET,
 	MAX_MALFORMED_RETRIES,
 	MAX_REPEATED_TOOL_CALLS,
 	MAX_TRUNCATED_TURNS,
@@ -335,6 +337,8 @@ export const DEFAULT_RETRY_LIMITS: RetryLimitsConfig = {
 	maxEmptyTurns: MAX_EMPTY_TURNS,
 	maxMalformedRetries: MAX_MALFORMED_RETRIES,
 	maxTruncatedTurns: MAX_TRUNCATED_TURNS,
+	maxCycleTurns: MAX_CYCLE_TURNS,
+	maxFailuresPerTarget: MAX_FAILURES_PER_TARGET,
 };
 
 function loadRetryLimitsConfig(cwd: string): RetryLimitsConfig {
@@ -383,6 +387,16 @@ function loadRetryLimitsConfig(cwd: string): RetryLimitsConfig {
 						retries.maxTruncatedTurns,
 						0,
 						defaults.maxTruncatedTurns,
+					),
+					maxCycleTurns: normalizeLimit(
+						retries.maxCycleTurns,
+						0,
+						defaults.maxCycleTurns,
+					),
+					maxFailuresPerTarget: normalizeLimit(
+						retries.maxFailuresPerTarget,
+						0,
+						defaults.maxFailuresPerTarget,
 					),
 				};
 			}
@@ -1293,6 +1307,9 @@ export function getRetryLimits(): RetryLimitsConfig {
 		maxEmptyTurns: retries?.maxEmptyTurns ?? MAX_EMPTY_TURNS,
 		maxMalformedRetries: retries?.maxMalformedRetries ?? MAX_MALFORMED_RETRIES,
 		maxTruncatedTurns: retries?.maxTruncatedTurns ?? MAX_TRUNCATED_TURNS,
+		maxCycleTurns: retries?.maxCycleTurns ?? MAX_CYCLE_TURNS,
+		maxFailuresPerTarget:
+			retries?.maxFailuresPerTarget ?? MAX_FAILURES_PER_TARGET,
 	};
 }
 

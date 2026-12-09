@@ -516,7 +516,9 @@ Caps on how many times the conversation loop auto-retries a failing pattern with
       "maxRepeatedToolCalls": 3,
       "maxEmptyTurns": 2,
       "maxMalformedRetries": 2,
-      "maxTruncatedTurns": 2
+      "maxTruncatedTurns": 2,
+      "maxCycleTurns": 6,
+      "maxFailuresPerTarget": 3
     }
   }
 }
@@ -528,6 +530,8 @@ Caps on how many times the conversation loop auto-retries a failing pattern with
 | `maxEmptyTurns` | number | `2` | Consecutive empty assistant turns that are auto-nudged before giving up (minimum 0). The interactive loop additionally compacts the context and retries once before stopping; `--plain`, ACP and subagent runs stop directly after the nudges. |
 | `maxMalformedRetries` | number | `2` | Malformed self-correction retries allowed for text-parsed tool calls before the loop gives up (minimum 0). Applies to the XML fallback path in every loop. The interactive loop also parses tool-call text from native-tool models that emit it instead of native calls, so the cap covers that case there; `--plain`, ACP and subagent runs only parse text on the XML fallback path. Also caps how many times a failing [`turn-end`](../features/hooks.md#lifecycle-points) hook may hand its output back to the model in one prompt. |
 | `maxTruncatedTurns` | number | `2` | Consecutive turns cut off at the provider's output-token limit that are asked to continue before the loop accepts what it has (minimum 0). `--plain`, ACP and subagent runs. A truncated turn carries no tool calls, so without this the loop reads the fragment as a finished answer - see the note below. |
+| `maxCycleTurns` | number | `6` | Turns in the cycle window (minimum 0, `0` disables it). `maxRepeatedToolCalls` only sees an identical call repeated back to back; a model that alternates two edits, or rotates three reads, never repeats a signature twice in a row and drains tokens until `maxTurns`. When the last `maxCycleTurns` turns are a 2- or 3-call pattern coming round again, the run pauses with the same prompt as a repeated call, and `--plain`/ACP runs stop. Six is three rounds of A,B or two of A,B,C. |
+| `maxFailuresPerTarget` | number | `3` | Consecutive failed results from the same tool on the same path before the run pauses or stops (minimum 0, `0` disables it). Keyed on tool, path and error text, so a model that keeps rewriting the search string of a failing edit is caught even though every call differs, while a poll whose message changes each time is left alone. |
 
 Choosing "Continue" at the repeated-tool-call prompt runs the paused call and re-checks after `maxRepeatedToolCalls` further identical calls, so a genuinely stuck model is re-prompted rather than left looping.
 

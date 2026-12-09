@@ -875,7 +875,9 @@ async function runTurn(
 			}
 			return stopWithNotice(
 				result.message,
-				result.guard === 'repeated-tool-calls'
+				result.guard === 'repeated-tool-calls' ||
+					result.guard === 'tool-cycle' ||
+					result.guard === 'tool-failure-cluster'
 					? 'max_turn_requests'
 					: 'end_turn',
 			);

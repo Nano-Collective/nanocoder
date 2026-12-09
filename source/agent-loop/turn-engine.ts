@@ -362,7 +362,12 @@ export type TurnEngineStop<S> =
 	| {kind: 'no-system-message'}
 	| {
 			kind: 'guard-stop';
-			guard: 'malformed' | 'empty' | 'repeated-tool-calls';
+			guard:
+				| 'malformed'
+				| 'empty'
+				| 'repeated-tool-calls'
+				| 'tool-cycle'
+				| 'tool-failure-cluster';
 			message: string;
 			/** Valid calls recorded in history that were never run. */
 			unrunToolCalls: ToolCall[];
@@ -679,14 +684,19 @@ export async function runTurnEngine<S>(
 			// not be parsed) count toward the repeated-call streak, so a model
 			// stuck on a bad call trips the same cap instead of draining tokens
 			// until maxTurns. The signature covers every call the model emitted.
-			const repeated = repeatedToolCallGuard
+			const repeatStop = repeatedToolCallGuard
 				? guards.toolCalls(signatureCalls)
 				: null;
+			const cycleStop =
+				repeatedToolCallGuard && !repeatStop
+					? guards.cycleToolCalls(signatureCalls)
+					: null;
+			const repeated = repeatStop ?? cycleStop;
 			append(...resultMessages(resultsForAbandonedTurn, fromTextToolCalls));
 			if (repeated && !(await continuePastRepeat(repeated, []))) {
 				return stop({
 					kind: 'guard-stop',
-					guard: 'repeated-tool-calls',
+					guard: cycleStop ? 'tool-cycle' : 'repeated-tool-calls',
 					message: repeated,
 					unrunToolCalls: [],
 				});
@@ -761,13 +771,18 @@ export async function runTurnEngine<S>(
 		// the cap is not executed. Keyed on every emitted call, matching the
 		// rejected-call branch above, so a turn mixing a valid call with an
 		// unknown one does not break the streak.
-		const repeated = repeatedToolCallGuard
+		const repeatStop = repeatedToolCallGuard
 			? guards.toolCalls(signatureCalls)
 			: null;
+		const cycleStop =
+			repeatedToolCallGuard && !repeatStop
+				? guards.cycleToolCalls(signatureCalls)
+				: null;
+		const repeated = repeatStop ?? cycleStop;
 		if (repeated && !(await continuePastRepeat(repeated, validToolCalls))) {
 			return stop({
 				kind: 'guard-stop',
-				guard: 'repeated-tool-calls',
+				guard: cycleStop ? 'tool-cycle' : 'repeated-tool-calls',
 				message: repeated,
 				unrunToolCalls: validToolCalls,
 			});
@@ -780,6 +795,21 @@ export async function runTurnEngine<S>(
 		);
 		if (execution.kind === 'stop') {
 			return stop({kind: 'adapter-stop', payload: execution.payload});
+		}
+
+		// Same tool, same file, same error, several turns running: the model is
+		// rewriting its arguments instead of re-reading what it already has.
+		const failureCluster = guards.failedToolResults(
+			validToolCalls,
+			execution.results ?? [],
+		);
+		if (failureCluster && !(await continuePastRepeat(failureCluster, []))) {
+			return stop({
+				kind: 'guard-stop',
+				guard: 'tool-failure-cluster',
+				message: failureCluster,
+				unrunToolCalls: [],
+			});
 		}
 
 		// End the run here when cancelled: without this the loop would issue

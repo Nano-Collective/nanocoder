@@ -1,5 +1,5 @@
 import test from 'ava';
-import type {ToolCall} from '@/types/core';
+import type {ToolCall, ToolResult} from '@/types/core';
 import {createHeadlessRetryGuards} from './headless-retry-guards';
 
 console.log('\nheadless-retry-guards.spec.ts');
@@ -9,11 +9,33 @@ const limits = {
 	maxEmptyTurns: 1,
 	maxMalformedRetries: 1,
 	maxTruncatedTurns: 1,
+	maxCycleTurns: 6,
+	maxFailuresPerTarget: 3,
 };
 
 const call = (path: string, id = path): ToolCall => ({
 	id,
 	function: {name: 'read_file', arguments: {path}},
+});
+
+const edit = (path: string, search: string, id: string): ToolCall => ({
+	id,
+	function: {
+		name: 'string_replace',
+		arguments: {path, search, replace: 'fix'},
+	},
+});
+
+const result = (
+	toolCall: ToolCall,
+	content: string,
+	isError = false,
+): ToolResult => ({
+	tool_call_id: toolCall.id as string,
+	role: 'tool',
+	name: toolCall.function.name,
+	content,
+	isError,
 });
 
 test('toolCalls stops on the cap-th identical turn, whatever the ids', t => {
@@ -109,4 +131,104 @@ test('reset starts every streak again', t => {
 	guards.truncated();
 	guards.reset();
 	t.is(guards.truncated().action, 'retry');
+});
+
+
+test('cycleToolCalls trips on an A,B,A,B,A,B alternation the repeat guard misses', t => {
+	const guards = createHeadlessRetryGuards(limits);
+	const a = call('/a');
+	const b = call('/b');
+	for (const turn of [a, b, a, b, a]) {
+		t.is(guards.toolCalls([turn]), null);
+		t.is(guards.cycleToolCalls([turn]), null);
+	}
+	t.regex(guards.cycleToolCalls([b]) ?? '', /cycling through 2 different/);
+});
+
+test('cycleToolCalls trips on a three-call rotation', t => {
+	const guards = createHeadlessRetryGuards(limits);
+	const turns = [call('/a'), call('/b'), call('/c')];
+	for (const turn of [...turns, ...turns.slice(0, 2)]) {
+		t.is(guards.cycleToolCalls([turn]), null);
+	}
+	t.regex(guards.cycleToolCalls([turns[2]]) ?? '', /cycling through 3 different/);
+});
+
+test('a normal read/edit run over different files never trips the cycle guard', t => {
+	const guards = createHeadlessRetryGuards(limits);
+	for (const path of ['/a', '/b', '/c', '/d', '/e', '/f', '/g']) {
+		t.is(guards.cycleToolCalls([call(path)]), null);
+	}
+});
+
+test('an unbroken repeat stays with maxRepeatedToolCalls, not the cycle guard', t => {
+	const guards = createHeadlessRetryGuards({...limits, maxRepeatedToolCalls: 10});
+	for (let i = 0; i < 8; i++) {
+		t.is(guards.cycleToolCalls([call('/a')]), null);
+	}
+});
+
+test('maxCycleTurns 0 disables cycle detection', t => {
+	const guards = createHeadlessRetryGuards({...limits, maxCycleTurns: 0});
+	const a = call('/a');
+	const b = call('/b');
+	for (const turn of [a, b, a, b, a, b, a, b]) {
+		t.is(guards.cycleToolCalls([turn]), null);
+	}
+});
+
+test('failedToolResults trips on the same tool failing on the same path', t => {
+	const guards = createHeadlessRetryGuards(limits);
+	for (const search of ['one', 'two']) {
+		const c = edit('/a.ts', search, search);
+		t.is(
+			guards.failedToolResults([c], [result(c, 'Error: search text not found', true)]),
+			null,
+		);
+	}
+	const third = edit('/a.ts', 'three', 'three');
+	t.regex(
+		guards.failedToolResults(
+			[third],
+			[result(third, 'Error: search text not found', true)],
+		) ?? '',
+		/3 times in a row/,
+	);
+});
+
+test('failedToolResults ignores failures spread over different paths', t => {
+	const guards = createHeadlessRetryGuards(limits);
+	for (const path of ['/a.ts', '/b.ts', '/c.ts', '/d.ts']) {
+		const c = edit(path, 'x', path);
+		t.is(
+			guards.failedToolResults([c], [result(c, 'Error: not found', true)]),
+			null,
+		);
+	}
+});
+
+test('a changing error message does not build a failure cluster', t => {
+	const guards = createHeadlessRetryGuards(limits);
+	for (const message of ['job still running', 'job still running (2)', 'job still running (3)']) {
+		const c = call('/jobs', 'id');
+		t.is(
+			guards.failedToolResults([c], [result(c, message, true)]),
+			null,
+		);
+	}
+});
+
+test('a successful result on the same target breaks the failure cluster', t => {
+	const guards = createHeadlessRetryGuards(limits);
+	const one = edit('/a.ts', 'one', '1');
+	guards.failedToolResults([one], [result(one, 'Error: nope', true)]);
+	const two = edit('/a.ts', 'two', '2');
+	guards.failedToolResults([two], [result(two, 'Error: nope', true)]);
+	const three = edit('/a.ts', 'three', '3');
+	guards.failedToolResults([three], [result(three, 'applied', false)]);
+	const four = edit('/a.ts', 'four', '4');
+	t.is(
+		guards.failedToolResults([four], [result(four, 'Error: nope', true)]),
+		null,
+	);
 });
