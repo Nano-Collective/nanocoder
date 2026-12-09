@@ -18,7 +18,10 @@ import {atomicWriteFile, renameWithRetry} from '@/utils/fs/atomic-write';
 import {withExclusiveLock} from '@/utils/fs/exclusive-file-lock';
 import {normalizeForCompare} from '@/utils/fs/path-validation';
 
-export interface Session {
+/** Everything the sessions index needs to know about a session. This is the
+ * single source of truth: `Session` is derived from it below, so adding a field
+ * here automatically lands in both shapes. */
+export interface SessionMetadata {
 	id: string;
 	title: string;
 	createdAt: string;
@@ -27,7 +30,6 @@ export interface Session {
 	provider: string;
 	model: string;
 	workingDirectory: string;
-	messages: Message[];
 	/** True once a user has explicitly renamed this session, so autosave's
 	 * auto-derived title (from the latest message) stops overwriting it. */
 	titleManuallySet?: boolean;
@@ -46,20 +48,12 @@ export interface Session {
 	parentId?: string;
 }
 
-export interface SessionMetadata {
-	id: string;
-	title: string;
-	createdAt: string;
-	lastAccessedAt: string;
-	messageCount: number;
-	provider: string;
-	model: string;
-	workingDirectory: string;
-	titleManuallySet?: boolean;
-	titleGenerated?: boolean;
-	pinned?: boolean;
-	source?: 'run';
-	parentId?: string;
+/** A session file is its index entry plus the messages. Deriving it from
+ * `SessionMetadata` (rather than re-declaring the same fields by hand) is what
+ * keeps `{...metadata, messages: []}` in `useSessionAutosave` lossless: a field
+ * added to one shape can no longer be missing from the other. */
+export interface Session extends SessionMetadata {
+	messages: Message[];
 }
 
 /** Distinguishes a missing session file from a corrupt one and from a transient read failure. */
@@ -86,8 +80,13 @@ async function pathExists(filePath: string): Promise<boolean> {
 	}
 }
 
+/** Projects a session onto its index entry. The `satisfies` clause is the
+ * compile-time guard: it fails to type-check the moment `SessionMetadata` grows
+ * a field this literal forgets, instead of autosave silently writing an index
+ * entry without it. `keyof Required<SessionMetadata>` is used so optional fields
+ * must be listed here too. */
 function toSessionMetadata(session: Session): SessionMetadata {
-	return {
+	const metadata = {
 		id: session.id,
 		title: session.title,
 		createdAt: session.createdAt,
@@ -101,7 +100,8 @@ function toSessionMetadata(session: Session): SessionMetadata {
 		pinned: session.pinned,
 		source: session.source,
 		parentId: session.parentId,
-	};
+	} satisfies {[K in keyof Required<SessionMetadata>]: SessionMetadata[K]};
+	return metadata;
 }
 
 export class SessionManager {
