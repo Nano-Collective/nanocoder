@@ -254,6 +254,7 @@ export function loadProviderConfigs(): AIProviderConfig[] {
 		// SDK provider package to use
 		sdkProvider: provider.sdkProvider,
 		extraBody: provider.extraBody,
+		supportsReasoningEffort: provider.supportsReasoningEffort,
 		// OpenRouter-specific request body fields (provider routing, plugins,
 		// reasoning, etc.). Always-on for the OpenRouter provider — never gated
 		// by tune so users get consistent routing across sessions.
