@@ -1209,3 +1209,15 @@ test('createProvider does not retry when includeUsage is set explicitly', async 
 		server.close();
 	}
 });
+
+test('discoverCodexModels returns no models when the provider has no stored credential', async t => {
+	const {discoverCodexModels} = await import('./provider-factory.js');
+	const models = await discoverCodexModels({
+		name: 'NoSuchCodexProvider',
+		type: 'openai',
+		models: [],
+		sdkProvider: 'chatgpt-codex',
+		config: {},
+	} as AIProviderConfig);
+	t.deepEqual(models, []);
+});

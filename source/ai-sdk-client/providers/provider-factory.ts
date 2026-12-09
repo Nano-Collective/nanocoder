@@ -13,6 +13,7 @@ import {
 	fetch as undiciFetch,
 } from 'undici';
 import {getValidCodexToken} from '@/auth/chatgpt-codex';
+import {fetchCodexModels} from '@/auth/codex-models';
 import {
 	COPILOT_HEADERS,
 	getCopilotAccessToken,
@@ -31,6 +32,37 @@ import type {AIProviderConfig} from '@/types/index';
 import {getLogger} from '@/utils/logging';
 import {isOpenRouterProvider} from './openrouter.js';
 import {isRequestyProvider} from './requesty.js';
+
+const CODEX_DEFAULT_BASE_URL = 'https://chatgpt.com/backend-api/codex';
+
+/**
+ * Models the signed-in ChatGPT account can use, as the Codex backend lists
+ * them. Empty when there is no credential or the lookup fails, so callers fall
+ * back to the configured models.
+ */
+export async function discoverCodexModels(
+	providerConfig: AIProviderConfig,
+): Promise<string[]> {
+	const credential = loadCodexCredential(providerConfig.name);
+	if (!credential) return [];
+	try {
+		const {accessToken, accountId} = await getValidCodexToken(
+			credential,
+			tokens => {
+				updateCodexCredential(providerConfig.name, tokens);
+			},
+			undefined,
+			{reloadCredential: () => loadCodexCredential(providerConfig.name)},
+		);
+		return await fetchCodexModels({
+			baseURL: providerConfig.config.baseURL?.trim() || CODEX_DEFAULT_BASE_URL,
+			accessToken,
+			accountId,
+		});
+	} catch {
+		return [];
+	}
+}
 
 /**
  * Discriminated union pairing each underlying SDK provider with its `kind`.
@@ -506,8 +538,7 @@ export async function createProvider(
 			throw new Error(getCodexNoCredentialsMessage(providerConfig.name));
 		}
 
-		const baseURL =
-			config.baseURL?.trim() || 'https://chatgpt.com/backend-api/codex';
+		const baseURL = config.baseURL?.trim() || CODEX_DEFAULT_BASE_URL;
 
 		const codexFetch = async (
 			input: string | URL | Request,
