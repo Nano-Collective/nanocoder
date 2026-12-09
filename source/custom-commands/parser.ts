@@ -330,6 +330,9 @@ export function substituteTemplateVariables(
 		.sort((a, b) => b.length - a.length)
 		.map(escapeRegExp)
 		.join('|');
+	// Every key in `alternation` is escaped via `escapeRegExp` above, so only
+	// literal text (no unescaped metacharacters or user input) reaches `RegExp`.
+	// nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp
 	const pattern = new RegExp(`\\{\\{\\s*(${alternation})\\s*\\}\\}`, 'g');
 
 	return content.replace(
