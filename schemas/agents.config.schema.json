@@ -853,6 +853,10 @@
 				"enabled": {
 					"type": "boolean"
 				},
+				"instructions": {
+					"description": "Focus guidance for the LLM summariser: what a summary must keep. Used by\nauto-compact and by `/compact` without inline text. Clamped to 500\ncharacters. The mechanical strategy ignores it.",
+					"type": "string"
+				},
 				"mode": {
 					"enum": ["aggressive", "conservative", "default"],
 					"type": "string"

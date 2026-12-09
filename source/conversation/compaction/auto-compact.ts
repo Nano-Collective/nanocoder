@@ -149,6 +149,7 @@ export async function performAutoCompact(
 		mode: CompressionMode;
 		strategy?: CompressionStrategy;
 		notifyUser: boolean;
+		instructions?: string;
 	},
 	onNotify?: (message: string) => void,
 	client?: LLMClient,
@@ -288,6 +289,7 @@ export async function performAutoCompact(
 					tokenizer,
 					signal,
 					anchorTokenBudget: summaryAnchorBudget(contextLimit),
+					focus: config.instructions,
 				});
 
 				if (signal?.aborted) {

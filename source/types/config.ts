@@ -141,6 +141,12 @@ export interface AutoCompactConfig {
 	mode: CompressionMode;
 	strategy: CompressionStrategy;
 	notifyUser: boolean;
+	/**
+	 * Focus guidance for the LLM summariser: what a summary must keep. Used by
+	 * auto-compact and by `/compact` without inline text. Clamped to 500
+	 * characters. The mechanical strategy ignores it.
+	 */
+	instructions?: string;
 }
 
 // Paste handling configuration

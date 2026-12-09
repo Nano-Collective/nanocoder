@@ -31,7 +31,21 @@ Use the `/compact` command to manually compress your conversation history:
 /compact              # Compress using the current strategy and mode (LLM by default)
 /compact --preview    # Preview compression without applying
 /compact --restore    # Restore from pre-compression backup
+/compact keep the auth decisions   # LLM summary that keeps what you name in more detail
 ```
+
+### Focus Text
+
+Any words after `/compact` that are not flags or `?key=value` overrides are focus text for the LLM summariser. Use it to name what the summary must keep, such as a migration name, a failing test ID, or a decision you do not want lost:
+
+```bash
+/compact keep the auth refactor decisions, drop the debugging detour
+/compact --preview keep the failing test ids
+```
+
+The text is trimmed to 500 characters and added to the summariser's prompt as user guidance. It cannot change the summary's sections or rules. It applies to that one compaction only, and is not carried into later ones. Set `autoCompact.instructions` in config for guidance that every compaction should use; inline text replaces it for that run.
+
+The mechanical strategy ignores focus text, and `/compact --mechanical <text>` says so. A word that starts with `-` or `?` must still be a known flag or override, so a typo such as `--prevew` is reported instead of being treated as focus text.
 
 `/compact` also takes one-shot [inline overrides](commands.md#inline-overrides) that apply to that command only:
 
@@ -114,6 +128,7 @@ Add auto-compact settings to your `agents.config.json`:
 | `strategy` | string | `"llm"` | Compaction strategy: `"llm"` or `"mechanical"` |
 | `mode` | string | `"conservative"` | Mechanical compression mode: `"default"`, `"conservative"`, `"aggressive"` (ignored when strategy is `"llm"`) |
 | `notifyUser` | boolean | `true` | Show notification when auto-compact runs |
+| `instructions` | string | none | Focus guidance for the LLM summariser, such as `"keep migration names and failing test IDs"`. Used by auto-compact and by `/compact` without focus text. Trimmed to 500 characters. Ignored by the mechanical strategy |
 
 ### Session Overrides
 

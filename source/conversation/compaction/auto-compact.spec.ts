@@ -1483,3 +1483,38 @@ test('maybeAutoCompact uses caller-supplied provider and model over the client',
 
 	t.not(result, messages, 'compaction must run on the caller-supplied model');
 });
+
+test('performAutoCompact sends autoCompact.instructions to the summariser', async t => {
+	setupAutoCompactEnv(100);
+
+	const messages: Message[] = [
+		{role: 'user', content: 'old context sentence. '.repeat(60)},
+		{role: 'assistant', content: 'reply'},
+		{role: 'user', content: 'recent'},
+		{role: 'assistant', content: 'recent reply'},
+	];
+	let systemPrompt = '';
+	const client = makeStubClient(request => {
+		systemPrompt = request[0]?.content ?? '';
+		return '## Context\ndid stuff';
+	});
+
+	await performAutoCompact(
+		messages,
+		{role: 'system', content: 'sys'},
+		'openai',
+		'gpt-4',
+		{
+			enabled: true,
+			threshold: 50,
+			mode: 'default',
+			strategy: 'llm',
+			notifyUser: false,
+			instructions: 'keep the migration names',
+		},
+		undefined,
+		client,
+	);
+
+	t.regex(systemPrompt, /<focus>\nkeep the migration names\n<\/focus>/);
+});
