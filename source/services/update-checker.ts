@@ -168,9 +168,17 @@ export async function checkForUpdates(
 	try {
 		const latestVersion = await fetchLatestVersion();
 		if (!latestVersion) {
+			// The registry check failed (offline machine, HTTP error,
+			// malformed response). hasUpdate stays false because nothing
+			// was found to update TO, but the caller must be able to tell
+			// "checked and found nothing" apart from "did not check at
+			// all" — /update used to claim "already on the latest
+			// version" for a check that never reached the registry.
 			return {
 				hasUpdate: false,
 				currentVersion,
+				checkError:
+					'Could not reach the npm registry to check for updates. Check your network connection and try again.',
 			};
 		}
 
@@ -183,6 +191,8 @@ export async function checkForUpdates(
 		return {
 			hasUpdate: false,
 			currentVersion,
+			checkError:
+				'Could not reach the npm registry to check for updates. Check your network connection and try again.',
 		};
 	}
 }

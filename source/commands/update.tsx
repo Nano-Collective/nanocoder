@@ -187,6 +187,14 @@ export const updateCommand: Command = {
 						'A new version is available. Please update using your package manager.',
 					hideBox: true,
 				});
+			} else if (updateInfo.checkError) {
+				// The registry check itself failed, so nothing was compared.
+				// Saying "already on the latest version" here would claim a
+				// check that never happened.
+				return React.createElement(InfoMessage, {
+					message: `Could not check for updates: ${updateInfo.checkError}`,
+					hideBox: true,
+				});
 			} else {
 				// Already up to date
 				return React.createElement(InfoMessage, {
