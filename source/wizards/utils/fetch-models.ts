@@ -41,6 +41,39 @@ interface FetchModelsOptions {
 	) => Promise<Pick<Response, 'ok' | 'status' | 'statusText' | 'json'>>;
 }
 
+const PAGE_SIZE = 1000;
+const MAX_PAGES = 20;
+
+class ServerError extends Error {}
+
+/**
+ * Build the URL of the next page of a paginated /models listing, or
+ * undefined when there are no more pages.
+ */
+function nextPageUrl(
+	endpoint: string,
+	data: unknown,
+	apiCompatibility: ApiCompatibility,
+): string | undefined {
+	if (!data || typeof data !== 'object') return undefined;
+
+	if (apiCompatibility === 'anthropic') {
+		const d = data as {has_more?: boolean; last_id?: string};
+		if (d.has_more === true && typeof d.last_id === 'string' && d.last_id) {
+			return `${endpoint}?limit=${PAGE_SIZE}&after_id=${encodeURIComponent(d.last_id)}`;
+		}
+	}
+
+	if (apiCompatibility === 'google') {
+		const d = data as {nextPageToken?: string};
+		if (typeof d.nextPageToken === 'string' && d.nextPageToken) {
+			return `${endpoint}?pageSize=${PAGE_SIZE}&pageToken=${encodeURIComponent(d.nextPageToken)}`;
+		}
+	}
+
+	return undefined;
+}
+
 /**
  * Fetch available models from a provider.
  * @param baseUrl The provider's base URL
@@ -97,34 +130,45 @@ export async function fetchModels(
 			}
 		}
 
-		const controller = new AbortController();
-		const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+		const fetchPage = async (url: string): Promise<unknown> => {
+			const controller = new AbortController();
+			const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+			try {
+				const response = await request(url, {
+					method: 'GET',
+					signal: signal
+						? AbortSignal.any([signal, controller.signal])
+						: controller.signal,
+					headers,
+				});
 
-		let data: unknown;
-		try {
-			const response = await request(endpoint, {
-				method: 'GET',
-				signal: signal
-					? AbortSignal.any([signal, controller.signal])
-					: controller.signal,
-				headers,
-			});
+				if (!response.ok) {
+					throw new ServerError(
+						`Server returned ${response.status}: ${response.statusText}`,
+					);
+				}
 
-			if (!response.ok) {
-				return {
-					success: false,
-					models: [],
-					error: `Server returned ${response.status}: ${response.statusText}`,
-				};
+				return await response.json();
+			} finally {
+				clearTimeout(timeoutId);
 			}
+		};
 
-			data = await response.json();
-		} finally {
-			clearTimeout(timeoutId);
+		// Anthropic and Google paginate /models (20 and 50 per page by default),
+		// so follow the cursor until the list is exhausted.
+		const models: FetchedModel[] = [];
+		let pageUrl: string | undefined =
+			apiCompatibility === 'anthropic'
+				? `${endpoint}?limit=${PAGE_SIZE}`
+				: apiCompatibility === 'google'
+					? `${endpoint}?pageSize=${PAGE_SIZE}`
+					: endpoint;
+		for (let page = 0; pageUrl && page < MAX_PAGES; page++) {
+			const data = await fetchPage(pageUrl);
+			const pageModels = parseModelsResponse(data, apiCompatibility);
+			models.push(...pageModels);
+			pageUrl = nextPageUrl(endpoint, data, apiCompatibility);
 		}
-
-		// Parse response based on API type
-		const models = parseModelsResponse(data, apiCompatibility);
 
 		if (models.length === 0) {
 			return {
@@ -138,6 +182,9 @@ export async function fetchModels(
 
 		return {success: true, models};
 	} catch (err) {
+		if (err instanceof ServerError) {
+			return {success: false, models: [], error: err.message};
+		}
 		if (err instanceof Error && err.name === 'AbortError') {
 			return {success: false, models: [], error: 'Connection timed out'};
 		}
