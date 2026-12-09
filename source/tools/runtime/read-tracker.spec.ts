@@ -216,6 +216,18 @@ test.serial('visibility receipts bind ranges to the exact observed file content'
 	t.false(matchesVisibilityContent('/tmp/versioned.txt', 'other\nsecond\nthird\n'));
 });
 
+test.serial('same-content search receipts preserve ranges after metadata changes', t => {
+	const oldStats = {mtimeMs: 100, size: 30};
+	const newStats = {mtimeMs: 200, size: 30};
+	const content = 'first\nsecond\nthird\nfourth\n';
+	recordVisibilityReceipt('/tmp/touched.txt', oldStats, 1, 2, content);
+	recordVisibilityReceipt('/tmp/touched.txt', oldStats, 3, 4, content);
+	recordVisibilityReceipt('/tmp/touched.txt', newStats, 1, 1, content);
+
+	t.true(hasVisibleLines('/tmp/touched.txt', newStats, [1, 3]).visible);
+	t.true(matchesVisibilityContent('/tmp/touched.txt', content));
+});
+
 test.serial('ranges from different same-metadata file versions are not combined', t => {
 	const stats = {mtimeMs: 100, size: 30};
 	recordVisibilityReceipt('/tmp/mixed-versions.txt', stats, 1, 1, 'first\nsecond\n');

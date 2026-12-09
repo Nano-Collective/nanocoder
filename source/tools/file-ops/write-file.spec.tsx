@@ -34,6 +34,7 @@ import {searchFileContentsTool} from '../search-file-contents.js';
 import {
 	clearReadTracker,
 	hasFileSnapshot,
+	hasVisibleLines,
 	markFileSeenAndVisible,
 } from '../runtime/read-tracker.js';
 import {readFileTool} from '../read-file.js';
@@ -581,11 +582,16 @@ test.serial('search_file_contents keeps earlier ranged reads visible for a later
 		setSessionCwd(testDir);
 		await executeReadFile({path: 'ranged-search.txt', start_line: 1, end_line: 200});
 		await executeReadFile({path: 'ranged-search.txt', start_line: 201, end_line: 400});
+		const touchedTime = new Date('2035-01-01T00:00:00.000Z');
+		await utimes(filePath, touchedTime, touchedTime);
 		const search = await executeSearchFileContents({
 			query: 'SEARCH_MATCH_50',
 			path: 'ranged-search.txt',
 		});
 		t.true(search.includes('SEARCH_MATCH_50'));
+		const currentStats = await lstat(filePath);
+		const visibility = hasVisibleLines(filePath, currentStats, [300]);
+		t.true(visibility.visible, visibility.error);
 
 		await executeValidatedStringReplace({
 			path: 'ranged-search.txt',

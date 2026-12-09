@@ -245,7 +245,6 @@ export function hasFileSnapshot(absPath: string): boolean {
 	return getReadContentScope().fileSnapshots.has(resolve(absPath));
 }
 
-/** Forget a stale snapshot so a changed or deleted file can be read anew. */
 /** Forget all read evidence for a path after a filesystem operation replaces it. */
 export function forgetFileState(absPath: string): void {
 	const path = resolve(absPath);
@@ -346,16 +345,25 @@ export function recordVisibilityReceipt(
 		return;
 	}
 
-	// File changed externally - replace receipt
+	// A metadata-only change does not invalidate ranges if both reads prove the
+	// same complete bytes. This matters for search receipts, which may arrive
+	// after a harmless touch/save changed mtime without changing file contents.
 	if (existing.mtimeMs !== stats.mtimeMs || existing.size !== stats.size) {
-		scope.visibilityReceipts.set(path, {
-			mtimeMs: stats.mtimeMs,
-			size: stats.size,
-			generation: scope.generation,
-			contentDigest,
-			visibleRanges: [newRange],
-		});
-		return;
+		if (
+			contentDigest === undefined ||
+			existing.contentDigest !== contentDigest
+		) {
+			scope.visibilityReceipts.set(path, {
+				mtimeMs: stats.mtimeMs,
+				size: stats.size,
+				generation: scope.generation,
+				contentDigest,
+				visibleRanges: [newRange],
+			});
+			return;
+		}
+		existing.mtimeMs = stats.mtimeMs;
+		existing.size = stats.size;
 	}
 
 	// The whole file is already visible (empty list means full file), so a range

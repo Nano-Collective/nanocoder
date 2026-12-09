@@ -355,7 +355,7 @@ test.serial('read_file clears stale-path state for an intentional replacement', 
 	t.is(await readFile(absPath, 'utf-8'), 'intended edit\n');
 });
 
-test.serial('file_op move makes write_file reject source recreation once before allowing a retry', async t => {
+test.serial('file_op move allows write_file to recreate the removed source immediately', async t => {
 	const source = join(workspace, 'greet.py');
 	const destination = join(workspace, 'moved.py');
 	setProjectRoot(workspace);
@@ -370,14 +370,9 @@ test.serial('file_op move makes write_file reject source recreation once before 
 	t.true(hasStaleFilePath(source));
 	t.false(hasSeenFile(destination));
 	t.false(hasFileSnapshot(destination));
-	await t.throwsAsync(runValidatedWrite({path: 'greet.py', content: 'new\n'}), {
-		message: /no longer available at this path/,
-	});
-	t.false(existsSync(source));
-	t.false(hasSeenFile(source));
-	t.false(hasFileSnapshot(source));
 	await runValidatedWrite({path: 'greet.py', content: 'new\n'});
 	t.is(await readFile(source, 'utf-8'), 'new\n');
+	t.false(hasStaleFilePath(source));
 	t.is(await readFile(destination, 'utf-8'), "print('Hello, Agent!')\n");
 	const destinationOverwrite = await writeFileTool.validator!({
 		path: 'moved.py',
