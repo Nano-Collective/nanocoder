@@ -4,6 +4,7 @@ import {promisify} from 'node:util';
 import {Box, Text} from 'ink';
 import React from 'react';
 import type {Dispatcher} from 'undici';
+import {fetch as undiciFetch} from 'undici';
 import {getTlsConnectOptions} from '@/ai-sdk-client/tls-config';
 import {loadProviderConfigs} from '@/client-factory';
 import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
@@ -190,6 +191,7 @@ async function probeProviderApi(
 				timeoutMs: API_PROBE_TIMEOUT_MS,
 				headers: provider.config.headers,
 				dispatcher,
+				request: undiciFetch,
 			},
 		);
 	} catch {

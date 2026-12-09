@@ -1,5 +1,7 @@
 import test from 'ava';
+import {createServer} from 'node:http';
 import React from 'react';
+import {fetchModels} from '@/wizards/utils/fetch-models';
 import {renderWithTheme} from '../test-utils/render-with-theme.js';
 import {
 	collectDoctorReport,
@@ -218,7 +220,7 @@ test('deep provider and tool checks run only on request and report safe outcomes
 			probedTools.push(command);
 			return command === 'git';
 		},
-});
+	});
 
 	const fast = await collectDoctorReport(dependencies);
 	t.is(fast.deepChecks, undefined);
@@ -263,6 +265,48 @@ test('deep provider and tool checks run only on request and report safe outcomes
 	t.regex(output, /llama3: available/);
 	t.regex(output, /qwen: not-listed/);
 	t.notRegex(output, /secret-hosted-key|path-secret|url-secret/);
+});
+
+test('Doctor probes a provider through undici with a real dispatcher', async t => {
+	const server = createServer((_request, response) => {
+		response.writeHead(200, {'content-type': 'application/json'});
+		response.end(JSON.stringify({data: [{id: 'local-model'}]}));
+	});
+	await new Promise<void>((resolve, reject) => {
+		server.once('error', reject);
+		server.listen(0, '127.0.0.1', resolve);
+	});
+	t.teardown(() => {
+		server.closeAllConnections();
+		server.close();
+	});
+	const address = server.address();
+	if (!address || typeof address === 'string')
+		throw new Error('Expected a TCP server');
+
+	const report = await collectDoctorReport(
+		createDependencies({
+			getProviders: () => [
+				{
+					name: 'Local test provider',
+					type: 'openai',
+					models: ['local-model'],
+					sdkProvider: 'openai-compatible',
+					config: {baseURL: `http://127.0.0.1:${address.port}/v1`},
+				},
+			],
+			getProviderModels: fetchModels,
+		}),
+		{probe: true},
+	);
+
+	t.is(report.providers.status, 'ok');
+	if (report.providers.status !== 'ok') return;
+	t.deepEqual(report.providers.data[0]?.apiProbe, {
+		status: 'response',
+		httpStatus: 200,
+		models: [{id: 'local-model', status: 'available'}],
+	});
 });
 
 test('Doctor redacts credentials and tokens embedded in provider and MCP URLs', async t => {
