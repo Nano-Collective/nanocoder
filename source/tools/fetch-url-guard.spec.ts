@@ -3,6 +3,7 @@ import {
 	assertPublicHttpUrl,
 	assertResolvedPublicHttpUrl,
 	hostResolver,
+	isBlockedFetchHost,
 } from './fetch-url-guard.js';
 
 test('assertPublicHttpUrl allows public http(s)', t => {
@@ -109,6 +110,55 @@ test('assertPublicHttpUrl rejects reserved IPv4 ranges', t => {
 	}
 	for (const url of ['http://192.0.1.1', 'http://198.20.0.1', 'http://223.255.255.254']) {
 		t.notThrows(() => assertPublicHttpUrl(url), url);
+	}
+});
+
+// --- NAT64 local-use, Teredo, and the Azure wire server (#2694) ---
+
+test('isBlockedFetchHost rejects NAT64 local-use, Teredo, and the Azure wire server', t => {
+	const blocked = [
+		'64:ff9b:1::7f00:1', // 64:ff9b:1::/48 NAT64 local-use
+		'64:ff9b:1::1',
+		'2001:0:4136:e378:8000:63bf:3fff:fdd2', // 2001::/32 Teredo
+		'168.63.129.16', // Azure wire server
+	];
+	for (const host of blocked) {
+		t.true(isBlockedFetchHost(host), host);
+	}
+	// Controls: these were already blocked.
+	for (const host of ['127.0.0.1', '10.0.0.5']) {
+		t.true(isBlockedFetchHost(host), host);
+	}
+});
+
+test('isBlockedFetchHost allows neighbours and public addresses', t => {
+	const allowed = [
+		'168.63.129.15',
+		'168.63.129.17',
+		'2001:4860:4860::8888',
+		'2001:db8::1',
+		'2606:2800:220:1::1',
+		'64:ff9b::8.8.8.8',
+		'8.8.8.8',
+	];
+	for (const host of allowed) {
+		t.false(isBlockedFetchHost(host), host);
+	}
+});
+
+test('assertPublicHttpUrl rejects NAT64 local-use, Teredo, and the Azure wire server', t => {
+	const blocked = [
+		'http://[64:ff9b:1::7f00:1]/',
+		'http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/',
+		'http://168.63.129.16/',
+		'http://[64:ff9b::a83f:8110]/', // NAT64 well-known prefix carrying 168.63.129.16
+	];
+	for (const url of blocked) {
+		t.throws(
+			() => assertPublicHttpUrl(url),
+			{message: /internal\/private network/},
+			url,
+		);
 	}
 });
 
