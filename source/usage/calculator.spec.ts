@@ -350,6 +350,26 @@ test('formatTokenCount handles edge cases', t => {
 	t.is(formatTokenCount(100001), '100,001');
 });
 
+test('formatTokenCount uses explicit en-US locale regardless of default locale', t => {
+	const original = Number.prototype.toLocaleString;
+	const seenLocales: unknown[] = [];
+	Number.prototype.toLocaleString = function (
+		this: number,
+		locales?: Intl.LocalesArgument,
+		options?: Intl.NumberFormatOptions,
+	) {
+		seenLocales.push(locales);
+		return original.call(this, locales ?? 'en-IN', options);
+	};
+	try {
+		t.is(formatTokenCount(100000), '100,000');
+		t.is(formatTokenCount(1000000), '1,000,000');
+		t.deepEqual(seenLocales, ['en-US', 'en-US']);
+	} finally {
+		Number.prototype.toLocaleString = original;
+	}
+});
+
 // ============================================================================
 // Integration Tests
 // ============================================================================
