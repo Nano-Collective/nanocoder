@@ -1,11 +1,15 @@
 import test from 'ava';
 import type {AIProviderConfig} from '@/types/config';
 import {
+	canImproveContextLimit,
 	resetSessionContextLimit,
 	resolveModelContextLimit,
 	setSessionContextLimit,
 } from './models-dev-client.js';
-import {TIMEOUT_CONTEXT_PROBE_MS} from '@/constants';
+import {
+	CONTEXT_PROBE_MISS_TTL_MS,
+	TIMEOUT_CONTEXT_PROBE_MS,
+} from '@/constants';
 import {
 	detectServerKinds,
 	parseOllamaPs,
@@ -360,7 +364,24 @@ test('detectServerKinds hints and gating', t => {
 		'llama-cpp',
 		'vllm',
 	]);
+	// Hosts the rest of the app treats as local are probed too: Docker host,
+	// Tailscale (CGNAT), bare LAN names, link-local, unique-local IPv6, 0.0.0.0.
+	for (const host of [
+		'http://host.docker.internal:1234/v1',
+		'http://100.64.3.7:1234/v1',
+		'http://gpu-box:1234/v1',
+		'http://169.254.10.2:1234/v1',
+		'http://[fd00::5]:1234/v1',
+		'http://0.0.0.0:1234/v1',
+	]) {
+		t.deepEqual(
+			detectServerKinds(provider(host)),
+			['ollama', 'llama-cpp', 'vllm'],
+			host,
+		);
+	}
 	// Unhinted remote hosts (hosted APIs) are not probed.
+	t.deepEqual(detectServerKinds(provider('http://203.0.113.9:1234/v1')), []);
 	t.deepEqual(detectServerKinds(provider('https://api.openai.com/v1')), []);
 	// Non OpenAI-compatible SDKs are not probed.
 	t.deepEqual(
@@ -388,7 +409,7 @@ test.serial('failures never throw and resolve to null (HTTP error, network error
 	t.is(await probeServerContextLimit(undefined, 'd'), null);
 });
 
-test.serial('results are cached per base URL and model, including misses', async t => {
+test.serial('successes are cached per base URL and model and shared by concurrent calls', async t => {
 	mockFetch(() => ({parameters: 'num_ctx 4096'}));
 	const config = provider('http://localhost:11434/v1', 'Ollama');
 
@@ -405,12 +426,85 @@ test.serial('results are cached per base URL and model, including misses', async
 	await probeServerContextLimit(config, 'm2');
 	t.is(calls.length, 2);
 
-	// A failure is cached too, so a dead server is not re-probed per response.
-	mockFetch(() => new Error('down'));
-	const dead = provider('http://localhost:11435/v1', 'Ollama');
-	await probeServerContextLimit(dead, 'm1');
-	await probeServerContextLimit(dead, 'm1');
-	t.is(calls.length, 1);
+	// A success is kept for the session even if the server now says otherwise.
+	mockFetch(() => ({parameters: 'num_ctx 8192'}));
+	t.is(await probeServerContextLimit(config, 'm1', {refresh: true}), 4096);
+	t.is(calls.length, 0);
+});
+
+test.serial('not loaded then loaded: the miss is not pinned, the next refresh picks up the window', async t => {
+	let loaded = false;
+	mockFetch(call =>
+		call.url.endsWith('/api/show')
+			? {parameters: 'stop "<|eot|>"'}
+			: {models: loaded ? [{name: 'm:latest', context_length: 4096}] : []},
+	);
+	const config = provider('http://localhost:11434/v1', 'Ollama');
+
+	t.is(await probeServerContextLimit(config, 'm'), null);
+	t.is(calls.length, 2);
+
+	// Within the miss window a plain lookup does not hammer the server...
+	t.is(await probeServerContextLimit(config, 'm'), null);
+	t.is(calls.length, 2);
+
+	// ...but once the model is loaded, a refresh (a response arrived) finds it.
+	loaded = true;
+	t.is(await probeServerContextLimit(config, 'm', {refresh: true}), 4096);
+	t.is(calls.length, 4);
+
+	// And it sticks for the session.
+	t.is(await probeServerContextLimit(config, 'm'), 4096);
+	t.is(calls.length, 4);
+});
+
+test.serial('a miss expires after the retry window so the next lookup probes again', async t => {
+	let up = false;
+	mockFetch(() => (up ? {parameters: 'num_ctx 2048'} : new Error('down')));
+	const config = provider('http://localhost:11434/v1', 'Ollama');
+	const realNow = Date.now;
+	let now = realNow();
+	Date.now = () => now;
+	try {
+		t.is(await probeServerContextLimit(config, 'm'), null);
+		t.is(calls.length, 1);
+
+		now += CONTEXT_PROBE_MISS_TTL_MS - 1;
+		up = true;
+		t.is(await probeServerContextLimit(config, 'm'), null);
+		t.is(calls.length, 1);
+
+		now += 1;
+		t.is(await probeServerContextLimit(config, 'm'), 2048);
+		t.is(calls.length, 2);
+	} finally {
+		Date.now = realNow;
+	}
+});
+
+test.serial('resolveModelContextLimit: a server that loads the model later is picked up with refreshServerProbe', async t => {
+	let loaded = false;
+	mockFetch(call =>
+		call.url.endsWith('/api/show')
+			? {parameters: ''}
+			: {models: loaded ? [{name: 'zz-model:latest', context_length: 4096}] : []},
+	);
+	const options = {
+		providerConfig: provider('http://localhost:11434/v1', 'Ollama'),
+	};
+	const first = await resolveModelContextLimit('zz-model', options);
+	t.not(first.source, 'server');
+	t.true(canImproveContextLimit(first.source));
+
+	loaded = true;
+	const refreshed = await resolveModelContextLimit('zz-model', {
+		...options,
+		refreshServerProbe: true,
+	});
+	t.deepEqual(refreshed, {limit: 4096, source: 'server'});
+	t.false(canImproveContextLimit(refreshed.source));
+	t.false(canImproveContextLimit('session'));
+	t.false(canImproveContextLimit('provider-config'));
 });
 
 test.serial('resolveModelContextLimit prefers the server value over models.dev and the built-in table', async t => {

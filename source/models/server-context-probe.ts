@@ -15,20 +15,30 @@
  *
  * The probe never throws and is bounded by one overall timeout. When the
  * server kind is unknown, every kind is probed concurrently and the first
- * valid answer wins. Results (including misses) are cached per base URL and
- * model for the session.
+ * valid answer wins. A successful result is kept per base URL and model for
+ * the session. A miss is only remembered for a short window
+ * (CONTEXT_PROBE_MISS_TTL_MS), or until a caller asks for a refresh: Ollama
+ * reports the served window only once the model is loaded, so the first probe
+ * (before any chat request) often misses and must be retried.
  */
 
-import {TIMEOUT_CONTEXT_PROBE_MS} from '@/constants';
+import {CONTEXT_PROBE_MISS_TTL_MS, TIMEOUT_CONTEXT_PROBE_MS} from '@/constants';
 import type {AIProviderConfig, ProviderConfig} from '@/types/config';
 import {formatError} from '@/utils/error-formatter';
 import {getLogger} from '@/utils/logging';
+import {isLocalURL} from '@/utils/url-utils';
 
 export type ServerKind = 'ollama' | 'llama-cpp' | 'vllm';
 
 type ProbeProviderConfig = AIProviderConfig | ProviderConfig;
 
-const probeCache = new Map<string, Promise<number | null>>();
+interface ProbeEntry {
+	promise: Promise<number | null>;
+	/** Set once a probe settles without an answer; absent while in flight or on success. */
+	missAt?: number;
+}
+
+const probeCache = new Map<string, ProbeEntry>();
 
 /** Forget every cached probe result (used by tests). */
 export function resetServerContextProbeCache(): void {
@@ -75,19 +85,6 @@ function getOrigin(baseUrl: string): string {
 	return baseUrl.replace(/\/+$/, '').replace(/\/v1$/i, '');
 }
 
-function isLocalHost(hostname: string): boolean {
-	const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
-	return (
-		host === 'localhost' ||
-		host === '::1' ||
-		host.endsWith('.local') ||
-		/^127\./.test(host) ||
-		/^10\./.test(host) ||
-		/^192\.168\./.test(host) ||
-		/^172\.(1[6-9]|2\d|3[01])\./.test(host)
-	);
-}
-
 /**
  * Work out which server shapes to try. A provider name or well-known default
  * port is a strong hint and yields a single probe. Without a hint, only
@@ -120,7 +117,7 @@ export function detectServerKinds(config: ProbeProviderConfig): ServerKind[] {
 	if (label.includes('vllm') || url.port === '8000') {
 		return ['vllm'];
 	}
-	return isLocalHost(url.hostname) ? ['ollama', 'llama-cpp', 'vllm'] : [];
+	return isLocalURL(baseUrl) ? ['ollama', 'llama-cpp', 'vllm'] : [];
 }
 
 function buildHeaders(config: ProbeProviderConfig): Record<string, string> {
@@ -324,14 +321,21 @@ async function runProbe(
 	}
 }
 
+export interface ProbeOptions {
+	/** Ignore a remembered miss and probe again (e.g. once a response arrived). */
+	refresh?: boolean;
+}
+
 /**
  * Context window the server reports for this model, or null when it cannot be
- * determined. Never throws. The first call per base URL and model performs the
- * probe; later calls (including concurrent ones) share its result.
+ * determined. Never throws. A success is shared for the session; concurrent
+ * calls share one in-flight probe; a miss is retried after
+ * CONTEXT_PROBE_MISS_TTL_MS or immediately with `refresh`.
  */
 export function probeServerContextLimit(
 	config: ProbeProviderConfig | undefined,
 	modelId: string,
+	options: ProbeOptions = {},
 ): Promise<number | null> {
 	if (!config) {
 		return Promise.resolve(null);
@@ -342,10 +346,25 @@ export function probeServerContextLimit(
 	}
 
 	const key = `${getOrigin(baseUrl)}|${modelId}`;
-	let pending = probeCache.get(key);
-	if (!pending) {
-		pending = runProbe(config, modelId).catch(() => null);
-		probeCache.set(key, pending);
+	const existing = probeCache.get(key);
+	if (existing) {
+		const missExpired =
+			existing.missAt !== undefined &&
+			(options.refresh === true ||
+				Date.now() - existing.missAt >= CONTEXT_PROBE_MISS_TTL_MS);
+		if (!missExpired) {
+			return existing.promise;
+		}
 	}
-	return pending;
+
+	const entry: ProbeEntry = {
+		promise: runProbe(config, modelId).catch(() => null),
+	};
+	probeCache.set(key, entry);
+	void entry.promise.then(limit => {
+		if (limit === null) {
+			entry.missAt = Date.now();
+		}
+	});
+	return entry.promise;
 }

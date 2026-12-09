@@ -478,6 +478,18 @@ export type ContextLimitSource =
 
 export interface ModelContextLimitOptions {
 	providerConfig?: AIProviderConfig | ProviderConfig;
+	/** Probe the server again even if an earlier probe missed recently. */
+	refreshServerProbe?: boolean;
+}
+
+/**
+ * Whether a resolved limit may still improve once the server has loaded the
+ * model: it came from the catalogue (or nowhere) rather than from an explicit
+ * setting or a successful server probe. Callers re-resolve with
+ * `refreshServerProbe` after a chat response arrives when this is true.
+ */
+export function canImproveContextLimit(source: ContextLimitSource): boolean {
+	return source === 'model-lookup' || source === 'unknown';
 }
 
 export interface ResolvedContextLimit {
@@ -574,6 +586,7 @@ export async function resolveModelContextLimit(
 		const serverLimit = await probeServerContextLimit(
 			options.providerConfig,
 			modelId,
+			{refresh: options.refreshServerProbe},
 		);
 		if (serverLimit) {
 			return {limit: serverLimit, source: 'server'};
