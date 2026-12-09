@@ -1,3 +1,5 @@
+import {createFileToolApproval} from '../tools/runtime/tool-approval';
+import {resolve} from 'node:path';
 import test, {type ExecutionContext} from 'ava';
 import React from 'react';
 import {setToolManagerGetter} from '../message-handler';
@@ -230,6 +232,25 @@ test('pressing Enter on the "No" option declines the tool', async t => {
 		record.confirmations,
 		[false],
 		'selecting "No" must decline the tool',
+	);
+});
+
+test('Down and Enter arriving in one input chunk decline the tool instead of executing it', async t => {
+	const {stdin, lastFrame, record} = mountConfirmation(
+		t,
+		{},
+		{path: 'a.txt'},
+	);
+	await waitForPrompt(lastFrame);
+	await yieldToInputSubscription();
+
+	stdin.write('\u001B[B\r');
+
+	await waitUntil(() => record.confirmations.length > 0);
+	t.deepEqual(
+		record.confirmations,
+		[false],
+		'chunked Down+Enter must select "No, cancel execution" and not approve the tool',
 	);
 });
 
@@ -488,3 +509,64 @@ test('a formatter crash does not cancel the next request in a reused instance', 
 	t.regex(frame, /healthy preview/);
 	t.false(/cancelled due to formatter/.test(frame));
 });
+
+test('the escalation reason is shown above the question', async t => {
+	const manager = mockToolManager();
+	setToolManagerGetter(() => manager);
+	const app = renderWithTheme(
+		<ToolConfirmation
+			toolCall={toolCall('write_file', {path: 'a.txt'})}
+			reason="External content (fetch_url https://example.test/p) is in context: this call can change files or reach the network."
+			onConfirm={() => {}}
+			onCancel={() => {}}
+		/>,
+	);
+	t.teardown(() => {
+		app.unmount();
+		setToolManagerGetter(() => null);
+	});
+
+	await waitForPrompt(app.lastFrame);
+	const frame = app.lastFrame() ?? '';
+
+	t.regex(frame, /External content \(fetch_url https:\/\/example\.test\/p\)/);
+	t.regex(frame, /Do you want to execute tool "write_file"\?/);
+});
+
+test('no reason line is shown when the prompt is an ordinary one', async t => {
+	const manager = mockToolManager();
+	setToolManagerGetter(() => manager);
+	const app = renderWithTheme(
+		<ToolConfirmation
+			toolCall={toolCall('schema_tool', {path: 'a.txt'})}
+			onConfirm={() => {}}
+			onCancel={() => {}}
+		/>,
+	);
+	t.teardown(() => {
+		app.unmount();
+		setToolManagerGetter(() => null);
+	});
+
+	await waitForPrompt(app.lastFrame);
+	const frame = app.lastFrame() ?? '';
+
+	t.false(/External content/.test(frame));
+});
+
+test.serial(
+	'approval warns that external mutations are outside checkpoint coverage',
+	async t => {
+		createFileToolApproval('write_file');
+		const app = mountConfirmation(
+			t,
+			{},
+			{path: resolve(process.cwd(), '../outside.txt')},
+			'write_file',
+		);
+		await waitForPrompt(app.lastFrame);
+		t.regex(app.lastFrame() ?? '', /Undo and checkpoints/);
+		t.regex(app.lastFrame() ?? '', /will not cover those files/);
+		t.deepEqual(app.record.confirmations, []);
+	},
+);

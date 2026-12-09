@@ -1,7 +1,16 @@
-import test from 'ava';
+import test, {type ExecutionContext} from 'ava';
+import {mkdtempSync, rmSync, writeFileSync} from 'fs';
+import {tmpdir} from 'os';
+import {join} from 'path';
 import React from 'react';
 import {themes} from '../config/themes';
+import {createSessionContext, runInSessionContext} from '../services/session-context';
 import {renderWithTheme} from '../test-utils/render-with-theme.js';
+import {
+	resetRunToolAccess,
+	setRunToolAccess,
+} from '../tools/tool-access';
+import type {TuneConfig} from '../types/config';
 import Status from './status';
 
 console.log('\nstatus.spec.tsx');
@@ -11,6 +20,12 @@ const defaultProps = {
 	provider: 'openrouter',
 	model: 'anthropic/claude-3-opus',
 	theme: 'tokyo-night' as const,
+};
+
+const TUNE_FULL: TuneConfig = {
+	enabled: true,
+	toolProfile: 'full',
+	aggressiveCompact: false,
 };
 
 // ============================================================================
@@ -867,4 +882,134 @@ test('Status shows Git line in narrow layout', t => {
 	t.regex(output!, /main/);
 
 	process.stdout.columns = originalColumns;
+});
+
+test('Status shows the resolved fallback instruction filename', t => {
+	const dir = mkdtempSync(join(tmpdir(), 'nc-status-instructions-'));
+	const originalColumns = process.stdout.columns;
+	try {
+		writeFileSync(join(dir, 'CLAUDE.md'), 'CLAUDE PROJECT RULES');
+		process.stdout.columns = 80;
+
+		const output = runInSessionContext(createSessionContext(dir), () => {
+			const {lastFrame} = renderWithTheme(<Status {...defaultProps} />);
+			return lastFrame();
+		});
+
+		t.truthy(output);
+		t.regex(output!, /Using CLAUDE\.md/);
+	} finally {
+		process.stdout.columns = originalColumns;
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
+function renderStatusWithInstructions(
+	t: ExecutionContext,
+	tune: TuneConfig | undefined,
+	run: (output: string) => void,
+): void {
+	const dir = mkdtempSync(join(tmpdir(), 'nc-status-session-tune-'));
+	const originalColumns = process.stdout.columns;
+	try {
+		writeFileSync(join(dir, 'CLAUDE.md'), 'CLAUDE PROJECT RULES');
+		process.stdout.columns = 80;
+
+		const output = runInSessionContext(createSessionContext(dir), () => {
+			const {lastFrame} = renderWithTheme(
+				<Status {...defaultProps} tune={tune} />,
+			);
+			return lastFrame();
+		});
+
+		t.truthy(output);
+		run(output!);
+	} finally {
+		process.stdout.columns = originalColumns;
+		rmSync(dir, {recursive: true, force: true});
+	}
+}
+
+test('Status shows a found-but-not-sent state when the session tune disables instructions', t => {
+	renderStatusWithInstructions(t, {...TUNE_FULL, includeAgentsMd: false}, output => {
+		t.regex(output, /Found CLAUDE\.md but not sent/);
+		t.notRegex(output, /Using CLAUDE\.md/);
+		t.notRegex(output, /No AGENTS\.md file found/);
+	});
+});
+
+test('Status shows a found-but-not-sent state under the nano profile', t => {
+	renderStatusWithInstructions(
+		t,
+		{...TUNE_FULL, toolProfile: 'nano'},
+		output => {
+			t.regex(output, /Found CLAUDE\.md but not sent/);
+			t.notRegex(output, /Using CLAUDE\.md/);
+		},
+	);
+});
+
+test('Status uses the session tune rather than project config for the include gate', t => {
+	renderStatusWithInstructions(t, {...TUNE_FULL, includeAgentsMd: true}, output => {
+		t.regex(output, /Using CLAUDE\.md/);
+		t.notRegex(output, /Found CLAUDE\.md but not sent/);
+	});
+});
+
+test('Status keeps the /init hint only when no instruction file exists', t => {
+	const originalColumns = process.stdout.columns;
+	try {
+		process.stdout.columns = 80;
+		const {lastFrame} = renderWithTheme(
+			<Status
+				{...defaultProps}
+				tune={{...TUNE_FULL, includeAgentsMd: false}}
+				agentsMdLoaded={false}
+			/>,
+		);
+		const output = lastFrame();
+		t.regex(output!, /No AGENTS\.md file found/);
+		t.regex(output!, /\/init/);
+		t.notRegex(output!, /found but not sent/);
+	} finally {
+		process.stdout.columns = originalColumns;
+	}
+});
+
+test.serial('Status names the run tool filter', t => {
+	const originalColumns = process.stdout.columns;
+	process.stdout.columns = 120;
+	setRunToolAccess({allowed: ['read_file'], disallowed: ['execute_bash']});
+
+	try {
+		const {lastFrame} = renderWithTheme(<Status {...defaultProps} />);
+		const output = lastFrame();
+		t.truthy(output);
+		t.regex(output!, /Tool access:/);
+		t.regex(output!, /only read_file/);
+		t.regex(output!, /execute_bash/);
+	} finally {
+		resetRunToolAccess();
+		process.stdout.columns = originalColumns;
+	}
+});
+
+test.serial('Status lists active roots and access modes in both terminal layouts', async t => {
+ const {mkdtempSync, rmSync} = await import('node:fs');
+ const {tmpdir} = await import('node:os');
+ const {join} = await import('node:path');
+ const {addWorkingDirectory} = await import('@/services/working-directories');
+ const {resetSessionCwd} = await import('@/services/session-cwd');
+ const extra = mkdtempSync(join(tmpdir(), 'nano-status-root-'));
+ const columns = process.stdout.columns;
+ t.teardown(() => {process.stdout.columns = columns; resetSessionCwd(); rmSync(extra, {recursive: true, force: true});});
+ addWorkingDirectory({path: extra, mode: 'read-only'}, true);
+ for (const width of [50, 120]) {
+  process.stdout.columns = width;
+  const {lastFrame, unmount} = renderWithTheme(<Status {...defaultProps} />);
+  t.true(lastFrame()?.includes('Primary directory'));
+  t.is(lastFrame()?.match(/Additional directory/g)?.length, 1);
+  t.true(lastFrame()?.includes('read-only'));
+  unmount();
+ }
 });

@@ -18,17 +18,24 @@ import {platform} from 'node:process';
 import {getAppConfig} from '@/config/index';
 import {
 	BASH_BACKGROUND_MAX_RETAINED_JOBS,
+	BASH_JOB_PEEK_OUTPUT_LIMIT,
 	BASH_OUTPUT_PREVIEW_LENGTH,
 	INTERVAL_BASH_PROGRESS_MS,
 	TIMEOUT_BASH_DEFAULT_MS,
 } from '@/constants';
-import {signalProcessTree} from '@/utils/process-tree';
-import {isWindowsCmd, shellArgs} from '@/utils/shell-args';
+import {
+	findWindowsOrphans,
+	killWindowsTree,
+	signalProcessTree,
+} from '@/utils/process-tree';
+import {isWindowsCmd, shellArgs, shellEnv} from '@/utils/shell-args';
 import {getShutdownManager} from '@/utils/shutdown';
 import {
 	makeStreamCollector,
 	STDERR_TRUNCATION_NOTICE,
 	STDOUT_TRUNCATION_NOTICE,
+	stderrTruncationNotice,
+	stdoutTruncationNotice,
 } from '@/utils/stream-collector';
 import {bashChildEnv} from './bash-env.js';
 import {
@@ -45,6 +52,86 @@ import {
 } from './session-cwd.js';
 
 const isWindows = platform === 'win32';
+
+/**
+ * Windows only: processes a finished command's cmd.exe started and left
+ * running (`start /b ...`). Once cmd.exe exits, `taskkill /T` on it no longer
+ * reaches them, so they are tracked and stopped by their own pids.
+ */
+const windowsOrphans = new WeakMap<ChildProcess, number[]>();
+
+/**
+ * Slack around a command's spawn and exit times when matching the creation
+ * times of the processes it left behind: Windows stamps process creation with
+ * a coarser clock than Date.now().
+ */
+const ORPHAN_CLOCK_SLACK_MS = 100;
+
+function isPidAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function isShellAlive(proc: ChildProcess): boolean {
+	return proc.exitCode === null && proc.signalCode === null;
+}
+
+/**
+ * The leftovers of `proc` that are still running. A pid that has exited is
+ * dropped from the list here, on every check: Windows reuses pids, so a dead
+ * one kept around could later name an unrelated process, and signalGroups
+ * would taskkill that process's tree. Every liveness check and signal goes
+ * through this, so a dead pid is gone by the next stop poll or the one-second
+ * leftover prune, as dead groups are on POSIX.
+ */
+function liveWindowsOrphans(proc: ChildProcess): number[] {
+	const pids = windowsOrphans.get(proc);
+	if (!pids) return [];
+	const live = pids.filter(pid => orphanOps.isAlive(pid));
+	if (live.length !== pids.length) windowsOrphans.set(proc, live);
+	return live;
+}
+
+/**
+ * How a leftover is probed and stopped. Production code never changes it.
+ * @internal
+ */
+type OrphanOps = {
+	isAlive: (pid: number) => boolean;
+	killTree: (pid: number) => void;
+};
+
+const defaultOrphanOps: OrphanOps = {
+	isAlive: isPidAlive,
+	killTree: pid => killWindowsTree(pid),
+};
+let orphanOps = defaultOrphanOps;
+
+/**
+ * Test seam: replace how leftovers are probed and stopped, so a test can
+ * drive pid liveness (including a reused pid) and see what is signalled.
+ * Call with no arguments to restore the defaults.
+ * @internal
+ */
+export function setOrphanOpsForTests(ops?: Partial<OrphanOps>): void {
+	orphanOps = {...defaultOrphanOps, ...ops};
+}
+
+/**
+ * Test seam: record the leftovers a finished command left behind, as the
+ * Windows lookup does. Production code never calls this.
+ * @internal
+ */
+export function setWindowsOrphansForTests(
+	proc: ChildProcess,
+	pids: number[],
+): void {
+	windowsOrphans.set(proc, pids);
+}
 
 /**
  * The applied timeout as the model was told to ask for it: in seconds. A
@@ -101,11 +188,14 @@ function writeWindowsCwdEpilogue(executionId: string): string {
  * cannot be recycled while any member is alive, so a successful probe means
  * a signal reaches our own processes. With the Linux jail on, the command
  * runs in a second group that bwrap started, which counts too.
+ *
+ * On Windows there are no groups: the command is alive while cmd.exe runs,
+ * and after that while any process it left behind runs.
  */
 function isGroupAlive(proc: ChildProcess): boolean {
 	if (proc.pid === undefined) return false;
 	if (isWindows) {
-		return proc.exitCode === null && proc.signalCode === null;
+		return isShellAlive(proc) || liveWindowsOrphans(proc).length > 0;
 	}
 	const command = sandboxedCommandGroup(proc);
 	return probeGroup(proc.pid) || (command !== undefined && probeGroup(command));
@@ -179,6 +269,13 @@ function detachStreams(proc: ChildProcess): void {
 }
 
 function signalGroups(proc: ChildProcess, signal: NodeJS.Signals): void {
+	if (isWindows) {
+		// Never taskkill a dead cmd.exe's pid: it may belong to another
+		// process by now. Its leftovers are reached by their own pids.
+		if (isShellAlive(proc)) signalProcessTree(proc, signal);
+		for (const pid of liveWindowsOrphans(proc)) orphanOps.killTree(pid);
+		return;
+	}
 	const command = sandboxedCommandGroup(proc);
 	if (command !== undefined) {
 		try {
@@ -199,6 +296,14 @@ export interface BashExecutionState {
 	isComplete: boolean;
 	exitCode: number | null;
 	error: string | null;
+	/**
+	 * Bytes written to stdout and stderr before the per-stream caps trimmed
+	 * anything. Set on flush so the final tool-result cut can report the real
+	 * size instead of the size of the retained head-and-tail window.
+	 */
+	totalBytes?: number;
+	/** Bytes dropped by those caps. */
+	omittedBytes?: number;
 }
 
 /**
@@ -216,6 +321,32 @@ export interface BashJobOutput {
 	error: string | null;
 }
 
+/**
+ * A bounded tail of a job's retained log for TUI inspection. Unlike
+ * `BashJobOutput`, this is not tied to the `bash_output` cursor: text the model
+ * already read is still available, and the status is always current.
+ */
+export interface BashJobRecentOutput extends BashJobOutput {
+	/** True when stdout was longer than the returned tail. */
+	outputTruncated: boolean;
+	/** True when stderr was longer than the returned tail. */
+	stderrTruncated: boolean;
+}
+
+/** One row of `/jobs` — enough to identify a job without a model turn. */
+export interface BashJobInfo {
+	jobId: string;
+	command: string;
+	isComplete: boolean;
+	exitCode: number | null;
+	error: string | null;
+	startedAt: number;
+	/** Set when the job completes, so its runtime stops growing. */
+	endedAt: number | null;
+	/** Milliseconds the job ran; frozen once it completes. */
+	runtimeMs: number;
+}
+
 interface BackgroundJob {
 	state: BashExecutionState;
 	/** Absent when the spawn was refused before a process existed. */
@@ -225,6 +356,10 @@ interface BackgroundJob {
 	readStdout: number;
 	readStderr: number;
 	sessionId?: string;
+	/** Wall-clock start, used for the `/jobs` runtime column. */
+	startedAt: number;
+	/** Set when the job completes so its runtime stops growing. */
+	endedAt?: number;
 }
 
 interface ExecutionEntry {
@@ -232,6 +367,8 @@ interface ExecutionEntry {
 	process: ChildProcess;
 	intervalId: NodeJS.Timeout;
 	resolve: (state: BashExecutionState) => void;
+	/** Releases the stream collectors before a cancel resolves the result. */
+	flushStreams: () => void;
 	timeoutId?: NodeJS.Timeout;
 	signal?: AbortSignal;
 	abortListener?: () => void;
@@ -257,6 +394,12 @@ export class BashExecutor extends EventEmitter {
 	// Run once a leftover group is gone: the jail's placeholder mounts must
 	// outlive every process that could still write through them.
 	private leftoverCleanups = new Map<ChildProcess, () => void>();
+	// Windows: finished commands whose leftovers are still being looked up.
+	// stopAll() waits for these; killAll() marks them to be killed on arrival.
+	private orphanLookups = new Map<
+		ChildProcess,
+		{done: Promise<void>; killOnArrival: boolean}
+	>();
 
 	execute(
 		command: string,
@@ -363,6 +506,8 @@ export class BashExecutor extends EventEmitter {
 				: undefined;
 		const releaseProtected = guard?.release;
 
+		// Bounds the creation time of anything cmd.exe leaves behind (Windows).
+		const spawnedAt = Date.now();
 		let proc: ChildProcess;
 		if (sandbox) {
 			const planned = planBashSpawn({
@@ -388,7 +533,9 @@ export class BashExecutor extends EventEmitter {
 						readStdout: 0,
 						readStderr: 0,
 						sessionId: options?.sessionId,
+						startedAt: Date.now(),
 					});
+					this.markJobFinished(executionId);
 					this.pruneJobs();
 				}
 				this.emit('start', {...state});
@@ -402,8 +549,11 @@ export class BashExecutor extends EventEmitter {
 			const shell = windowsShell ?? 'cmd.exe';
 			proc = spawn(shell, shellArgs(shell, spawnCommand), {
 				cwd,
-				env: childEnv,
+				env: {...childEnv, ...shellEnv(shell, spawnCommand)},
 				windowsVerbatimArguments: true,
+				// Own console, so the UTF-8 code page set for the command does not
+				// carry over to the user's terminal.
+				windowsHide: true,
 				// Close stdin so commands that wait for input get EOF.
 				stdio: ['ignore', 'pipe', 'pipe'],
 			});
@@ -433,7 +583,10 @@ export class BashExecutor extends EventEmitter {
 						.replace(/^\uFEFF/, '');
 					// A garbled or since-deleted path must never move the session
 					// cwd: file tools resolve relative paths against it as-is.
-					if (captured && isDirectory(captured)) {
+					// A background job finishes at an arbitrary later point, so
+					// applying its cwd then would move the session under whatever
+					// ran after the job started.
+					if (captured && isDirectory(captured) && !background) {
 						// Concurrent bash runs race here; last close wins, which is
 						// fine since the session cwd is one shared value either way.
 						setSessionCwd(captured);
@@ -447,6 +600,9 @@ export class BashExecutor extends EventEmitter {
 			}
 		};
 
+		// Background jobs keep a rolling latest window so `bash_output` can read
+		// increments from a long-running server; foreground commands keep the
+		// head plus the tail so the summary printed last survives the cap.
 		const backgroundKeepLatest = background
 			? {
 					keepLatest: true,
@@ -471,26 +627,30 @@ export class BashExecutor extends EventEmitter {
 			text => {
 				state.fullOutput += text;
 			},
-			STDOUT_TRUNCATION_NOTICE,
+			background ? STDOUT_TRUNCATION_NOTICE : stdoutTruncationNotice,
 			backgroundKeepLatest,
 		);
 		const stderrCollector = makeStreamCollector(
 			text => {
 				state.stderr += text;
 			},
-			STDERR_TRUNCATION_NOTICE,
+			background ? STDERR_TRUNCATION_NOTICE : stderrTruncationNotice,
 			backgroundKeepLatestStderr,
 		);
 
 		// Both streams are finished (or past their drain grace period) when the
-		// command completes, so release whatever the decoders were holding back
-		// mid-character. `cancel()`
-		// resolves and unregisters the execution before either handler gets
-		// here, so a cancelled run never flushes: its pending partial character
-		// is dropped along with the rest of the output it never produced.
+		// command completes, so release whatever the collectors were holding
+		// back: a dangling multi-byte character, or the omitted-byte notice and
+		// rolling tail of a stream that passed the cap. `cancel()` flushes too,
+		// so a timed-out or cancelled flood still reports where it ended rather
+		// than returning a bare head with no notice.
 		const flushStreams = () => {
 			stdoutCollector.flush();
 			stderrCollector.flush();
+			state.totalBytes =
+				stdoutCollector.totalBytes + stderrCollector.totalBytes;
+			state.omittedBytes =
+				stdoutCollector.omittedBytes + stderrCollector.omittedBytes;
 			state.outputPreview = state.fullOutput.slice(-BASH_OUTPUT_PREVIEW_LENGTH);
 		};
 
@@ -526,6 +686,7 @@ export class BashExecutor extends EventEmitter {
 				process: proc,
 				intervalId,
 				resolve,
+				flushStreams,
 				// A background job is meant to outlive the turn that started it,
 				// so the turn's AbortSignal must not tear it down.
 				signal: background ? undefined : options?.signal,
@@ -571,6 +732,10 @@ export class BashExecutor extends EventEmitter {
 			// what the shell itself wrote, then stop collecting and leave the job
 			// running; trackLeftovers() keeps it reachable for shutdown cleanup.
 			let exitCode: number | null = null;
+			let exitedAt: number | undefined;
+			// Whether every pipe holder has let go. If not when the command
+			// finishes, the shell left something running that inherited them.
+			let pipesClosed = false;
 			let graceTimer: NodeJS.Timeout | undefined;
 
 			const finish = (code: number | null) => {
@@ -590,9 +755,16 @@ export class BashExecutor extends EventEmitter {
 				applyCapturedCwd();
 				cleanupJailTmp();
 				clearInterval(intervalId);
-				this.trackLeftovers(proc, releaseProtected);
+				this.trackLeftovers(
+					proc,
+					releaseProtected,
+					pipesClosed
+						? undefined
+						: {spawnedAt, exitedAt: exitedAt ?? Date.now()},
+				);
 				state.isComplete = true;
 				state.exitCode = code;
+				this.markJobFinished(executionId);
 				this.emit('complete', {...state});
 				this.executions.delete(executionId);
 				this.pruneJobs();
@@ -601,12 +773,13 @@ export class BashExecutor extends EventEmitter {
 
 			proc.on('exit', (code: number | null) => {
 				exitCode = code;
-				const exitedAt = Date.now();
+				const shellExitedAt = Date.now();
+				exitedAt = shellExitedAt;
 				const drain = () => {
 					const now = Date.now();
 					if (
 						now - lastOutputAt < OUTPUT_QUIET_MS &&
-						now - exitedAt < OUTPUT_DRAIN_MAX_MS
+						now - shellExitedAt < OUTPUT_DRAIN_MAX_MS
 					) {
 						graceTimer = setTimeout(drain, OUTPUT_QUIET_MS);
 						return;
@@ -620,6 +793,7 @@ export class BashExecutor extends EventEmitter {
 			});
 
 			proc.on('close', (code: number | null) => {
+				pipesClosed = true;
 				finish(exitCode ?? code);
 			});
 
@@ -641,6 +815,7 @@ export class BashExecutor extends EventEmitter {
 				this.trackLeftovers(proc, releaseProtected);
 				state.isComplete = true;
 				state.error = error.message;
+				this.markJobFinished(executionId);
 				this.emit('complete', {...state});
 				this.executions.delete(executionId);
 				this.pruneJobs();
@@ -656,6 +831,7 @@ export class BashExecutor extends EventEmitter {
 				readStdout: 0,
 				readStderr: 0,
 				sessionId: options?.sessionId,
+				startedAt: Date.now(),
 			});
 			this.pruneJobs();
 		}
@@ -676,6 +852,11 @@ export class BashExecutor extends EventEmitter {
 			execution.signal.removeEventListener('abort', execution.abortListener);
 		}
 
+		// A flood is exactly the kind of command that times out. Release the
+		// collectors first so the result still carries the omitted-byte notice
+		// and the command's ending, not just the first 5 MB of output.
+		execution.flushStreams();
+
 		// Destroy stdio streams to prevent them from keeping the event loop alive
 		execution.process.stdout?.destroy();
 		execution.process.stderr?.destroy();
@@ -694,6 +875,7 @@ export class BashExecutor extends EventEmitter {
 			execution.releaseProtected?.();
 			execution.state.isComplete = true;
 			execution.state.error = reason;
+			this.markJobFinished(executionId);
 			this.emit('complete', {...execution.state});
 
 			// Resolve the promise with the cancelled state
@@ -701,6 +883,12 @@ export class BashExecutor extends EventEmitter {
 			this.pruneJobs();
 		});
 		return true;
+	}
+
+	/** Freeze a job's runtime at the moment it completes. */
+	private markJobFinished(executionId: string): void {
+		const job = this.jobs.get(executionId);
+		if (job && job.endedAt === undefined) job.endedAt = Date.now();
 	}
 
 	/**
@@ -725,6 +913,58 @@ export class BashExecutor extends EventEmitter {
 			exitCode: state.exitCode,
 			error: state.error,
 		};
+	}
+
+	/**
+	 * A bounded tail of the job's retained log plus its live status. This is
+	 * independent of `readJobOutput()`'s cursor: startup output already handed
+	 * to the model is still visible in `/jobs <id>`, new output appears as the
+	 * job writes it, and peeking never consumes what the model has not read.
+	 */
+	peekJobOutput(jobId: string): BashJobRecentOutput | undefined {
+		const job = this.jobs.get(jobId);
+		if (!job) return undefined;
+		const {state} = job;
+		return {
+			jobId,
+			command: state.command,
+			output: state.fullOutput.slice(-BASH_JOB_PEEK_OUTPUT_LIMIT),
+			stderr: state.stderr.slice(-BASH_JOB_PEEK_OUTPUT_LIMIT),
+			outputTruncated: state.fullOutput.length > BASH_JOB_PEEK_OUTPUT_LIMIT,
+			stderrTruncated: state.stderr.length > BASH_JOB_PEEK_OUTPUT_LIMIT,
+			isComplete: state.isComplete,
+			exitCode: state.exitCode,
+			error: state.error,
+		};
+	}
+
+	/** Snapshot of every retained background job, running ones first. */
+	listJobs(): BashJobInfo[] {
+		return [...this.jobs.entries()]
+			.map(([jobId, job]) => ({
+				jobId,
+				command: job.state.command,
+				isComplete: job.state.isComplete,
+				exitCode: job.state.exitCode,
+				error: job.state.error,
+				startedAt: job.startedAt,
+				endedAt: job.endedAt ?? null,
+				runtimeMs: (job.endedAt ?? Date.now()) - job.startedAt,
+			}))
+			.sort(
+				(a, b) =>
+					Number(a.isComplete) - Number(b.isComplete) ||
+					a.startedAt - b.startedAt,
+			);
+	}
+
+	/** How many background jobs are still running (for the status bar). */
+	getRunningJobCount(): number {
+		let count = 0;
+		for (const job of this.jobs.values()) {
+			if (!job.state.isComplete) count++;
+		}
+		return count;
 	}
 
 	/**
@@ -780,6 +1020,10 @@ export class BashExecutor extends EventEmitter {
 		for (const id of this.getActiveExecutionIds()) {
 			this.cancel(id);
 		}
+		// A command that just finished may not have its leftovers listed yet.
+		await Promise.all(
+			Array.from(this.orphanLookups.values(), lookup => lookup.done),
+		);
 		for (const proc of this.leftovers) {
 			const cleanup = this.leftoverCleanups.get(proc);
 			this.leftoverCleanups.delete(proc);
@@ -802,6 +1046,11 @@ export class BashExecutor extends EventEmitter {
 		];
 		for (const proc of procs) {
 			if (isGroupAlive(proc)) signalGroups(proc, 'SIGKILL');
+		}
+		// Nothing can wait for a lookup here. If the process lives on (killAll
+		// outside an exit), kill what it finds as soon as it arrives.
+		for (const lookup of this.orphanLookups.values()) {
+			lookup.killOnArrival = true;
 		}
 		for (const entry of this.executions.values()) {
 			entry.releaseProtected?.();
@@ -827,8 +1076,36 @@ export class BashExecutor extends EventEmitter {
 	 * running, such as a job it started with `cmd &`, so shutdown can stop it.
 	 * Dead groups are pruned every second: once its last member exits, the
 	 * group id can be reused by an unrelated process.
+	 *
+	 * On Windows, `heldPipes` says the command finished while something still
+	 * held its output pipes: a process cmd.exe started inherits them, however
+	 * the command redirects its output. Only then are cmd.exe's leftovers
+	 * looked up, as the lookup takes a few hundred ms.
 	 */
-	private trackLeftovers(proc: ChildProcess, onGone?: () => void): void {
+	private trackLeftovers(
+		proc: ChildProcess,
+		onGone?: () => void,
+		heldPipes?: {spawnedAt: number; exitedAt: number},
+	): void {
+		if (isWindows && heldPipes && proc.pid !== undefined) {
+			const lookup = {done: Promise.resolve(), killOnArrival: false};
+			lookup.done = findWindowsOrphans(
+				proc.pid,
+				heldPipes.spawnedAt - ORPHAN_CLOCK_SLACK_MS,
+				heldPipes.exitedAt + ORPHAN_CLOCK_SLACK_MS,
+			).then(pids => {
+				this.orphanLookups.delete(proc);
+				windowsOrphans.set(proc, pids);
+				if (lookup.killOnArrival) {
+					if (isGroupAlive(proc)) signalGroups(proc, 'SIGKILL');
+					onGone?.();
+					return;
+				}
+				this.trackLeftovers(proc, onGone);
+			});
+			this.orphanLookups.set(proc, lookup);
+			return;
+		}
 		if (!isGroupRunning(proc)) {
 			onGone?.();
 			return;

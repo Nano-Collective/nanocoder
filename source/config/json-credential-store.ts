@@ -17,6 +17,8 @@ export interface JsonCredentialStore<T> {
 	load(): Record<string, T>;
 	/** Persist the full store with 0600 permissions, creating the dir if needed. */
 	write(store: Record<string, T>): void;
+	/** Absolute path of the backing JSON file. */
+	path(): string;
 }
 
 export function createJsonCredentialStore<T>(
@@ -25,6 +27,10 @@ export function createJsonCredentialStore<T>(
 	const filePath = () => join(getConfigPath(), filename); // nosemgrep
 
 	return {
+		path() {
+			return filePath();
+		},
+
 		load() {
 			const path = filePath();
 			if (!existsSync(path)) {

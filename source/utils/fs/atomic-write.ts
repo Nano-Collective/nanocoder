@@ -3,22 +3,124 @@ import type {Stats} from 'node:fs';
 import {
 	constants,
 	linkSync,
+	lstatSync,
 	mkdirSync,
+	realpathSync,
 	renameSync,
+	statSync,
 	unlinkSync,
 	writeFileSync,
 } from 'node:fs';
-import {
-	access,
-	lstat,
-	open,
-	realpath,
-	rename,
-	stat,
-	unlink,
-	writeFile,
-} from 'node:fs/promises';
+import {access, open, rename, stat, unlink, writeFile} from 'node:fs/promises';
 import {basename, dirname, join} from 'node:path';
+
+/**
+ * Retry budget for renaming a temp file over its target. Windows refuses a
+ * rename onto a file that another rename or an open handle is using (EPERM,
+ * EBUSY, sometimes EACCES); these sharing violations clear within
+ * milliseconds. POSIX never blocks a rename this way, so on Linux and macOS
+ * the retry only runs for a genuine permission error, which costs one bounded
+ * backoff (~800 ms) before the original error is rethrown unchanged. Platform
+ * is deliberately not checked so the retry path stays testable on Linux CI.
+ */
+const RENAME_MAX_RETRIES = 8;
+const RENAME_BASE_DELAY_MS = 10;
+const RENAME_MAX_DELAY_MS = 160;
+const RENAME_JITTER_MS = 10;
+const RETRYABLE_RENAME_CODES: ReadonlySet<string> = new Set([
+	'EPERM',
+	'EBUSY',
+	'EACCES',
+]);
+
+function isRetryableRenameError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+	return typeof code === 'string' && RETRYABLE_RENAME_CODES.has(code);
+}
+
+/** Exponential backoff with jitter, so concurrent writers don't retry in step. */
+function renameBackoffMs(attempt: number): number {
+	const base = Math.min(
+		RENAME_BASE_DELAY_MS * 2 ** attempt,
+		RENAME_MAX_DELAY_MS,
+	);
+	return base + Math.floor(Math.random() * RENAME_JITTER_MS);
+}
+
+/**
+ * Rename primitives used by {@link atomicWriteFile}, {@link atomicWriteFileSync}
+ * and {@link atomicWriteUserFile}, replaceable for tests (e.g. to simulate a
+ * sharing violation, a bind-mounted file or a cross-device move).
+ * Production code never touches these.
+ * @internal
+ */
+type RenameFn = (oldPath: string, newPath: string) => Promise<void>;
+type RenameSyncFn = (oldPath: string, newPath: string) => void;
+
+const defaultRename: RenameFn = (oldPath, newPath) => rename(oldPath, newPath);
+const defaultRenameSync: RenameSyncFn = (oldPath, newPath) =>
+	renameSync(oldPath, newPath);
+
+let renameImpl: RenameFn = defaultRename;
+let renameSyncImpl: RenameSyncFn = defaultRenameSync;
+
+/**
+ * Test seam: replace the async rename primitive. Call with no arguments to
+ * restore the default.
+ * @internal
+ */
+export function setRenameForTests(impl?: RenameFn): void {
+	renameImpl = impl ?? defaultRename;
+}
+
+/**
+ * Test seam: replace the sync rename primitive. Call with no arguments to
+ * restore the default.
+ * @internal
+ */
+export function setRenameSyncForTests(impl?: RenameSyncFn): void {
+	renameSyncImpl = impl ?? defaultRenameSync;
+}
+
+/**
+ * Rename `from` onto `to`, retrying a bounded number of times when the
+ * filesystem reports a transient sharing violation.
+ */
+export async function renameWithRetry(from: string, to: string): Promise<void> {
+	for (let attempt = 0; ; attempt++) {
+		try {
+			await renameImpl(from, to);
+			return;
+		} catch (error) {
+			if (attempt >= RENAME_MAX_RETRIES || !isRetryableRenameError(error)) {
+				throw error;
+			}
+			await new Promise<void>(resolve => {
+				setTimeout(resolve, renameBackoffMs(attempt));
+			});
+		}
+	}
+}
+
+/** Blocks the thread for `ms` without spinning. */
+function sleepSync(ms: number): void {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** Sync variant of {@link renameWithRetry}. */
+function renameSyncWithRetry(from: string, to: string): void {
+	for (let attempt = 0; ; attempt++) {
+		try {
+			renameSyncImpl(from, to);
+			return;
+		} catch (error) {
+			if (attempt >= RENAME_MAX_RETRIES || !isRetryableRenameError(error)) {
+				throw error;
+			}
+			sleepSync(renameBackoffMs(attempt));
+		}
+	}
+}
 
 /**
  * Write data to disk via a temp file + atomic rename, so a crash mid-write can
@@ -40,7 +142,7 @@ export function atomicWriteFileSync(
 				mode: options.mode,
 			});
 		}
-		renameSync(tmpPath, filePath);
+		renameSyncWithRetry(tmpPath, filePath);
 	} catch (error) {
 		try {
 			unlinkSync(tmpPath);
@@ -65,32 +167,13 @@ export async function atomicWriteFile(
 		} else {
 			await writeFile(tmpPath, data, {encoding: 'utf-8', mode: options.mode});
 		}
-		await rename(tmpPath, filePath);
+		await renameWithRetry(tmpPath, filePath);
 	} catch (error) {
 		try {
 			await unlink(tmpPath);
 		} catch {}
 		throw error;
 	}
-}
-
-/**
- * Rename primitive used by {@link atomicWriteUserFile}, replaceable for tests
- * (e.g. to simulate a bind-mounted file or a cross-device move).
- * Production code never touches this.
- * @internal
- */
-type RenameFn = (oldPath: string, newPath: string) => Promise<void>;
-
-let renameImpl: RenameFn = (oldPath, newPath) => rename(oldPath, newPath);
-
-/**
- * Test seam: replace the rename primitive used by {@link atomicWriteUserFile}.
- * Call with no arguments to restore the default.
- * @internal
- */
-export function setRenameForTests(impl?: RenameFn): void {
-	renameImpl = impl ?? ((oldPath, newPath) => rename(oldPath, newPath));
 }
 
 /**
@@ -120,17 +203,19 @@ function errorCode(error: unknown): string | undefined {
  * regular file. Returns undefined when only an in-place write keeps the old
  * behaviour (a dangling symlink, which `writeFile` follows to create the
  * target).
+ *
+ * Synchronous so the synchronous config writers (`atomicWritePrivateJson`)
+ * and {@link atomicWriteUserFile} share one resolver and cannot disagree about
+ * where a symlinked file lives.
  */
-async function resolveUserFileTarget(
-	filePath: string,
-): Promise<string | undefined> {
+function resolveUserFileTarget(filePath: string): string | undefined {
 	try {
-		return await realpath(filePath);
+		return realpathSync(filePath);
 	} catch (error) {
 		if (errorCode(error) !== 'ENOENT') return undefined;
 	}
 	try {
-		await lstat(filePath);
+		lstatSync(filePath);
 		// The path exists but cannot be resolved: a dangling symlink.
 		return undefined;
 	} catch {
@@ -182,7 +267,9 @@ export async function atomicWriteUserFile(
 	filePath: string,
 	data: string,
 ): Promise<void> {
-	const target = await resolveUserFileTarget(filePath);
+	// The sync resolver is deliberate: it is shared with the sync config
+	// writers, so both paths agree on the target of a symlinked file.
+	const target = resolveUserFileTarget(filePath);
 	if (target === undefined) {
 		await writeFile(filePath, data, 'utf-8');
 		return;
@@ -240,12 +327,63 @@ export async function atomicWriteUserFile(
 
 /**
  * Ensure a file's parent directory exists, then atomically write pretty-printed
- * JSON. Convenience wrapper for config files that may not exist yet.
+ * JSON. An existing file keeps its mode, so a save cannot silently widen
+ * permissions set by another writer; new files use the process umask. Symlinks
+ * are followed, including dangling links, matching {@link atomicWriteUserFile}.
  */
 export function atomicWriteJson(filePath: string, data: unknown): void {
-	const dir = dirname(filePath);
-	mkdirSync(dir, {recursive: true});
-	atomicWriteFileSync(filePath, `${JSON.stringify(data, null, 2)}\n`);
+	writeJsonAtomic(filePath, data);
+}
+
+/** Owner-only permissions for files that may hold credentials. */
+const PRIVATE_FILE_MODE = 0o600;
+
+/**
+ * Atomically write a JSON file that may contain credentials (`agents.config.json`,
+ * `.mcp.json`). New files are created owner-only (`0600`); an existing file
+ * keeps its current mode. Symlinks are followed, including a dangling link
+ * whose target is created, matching {@link atomicWriteUserFile}. Kept separate
+ * from {@link atomicWriteJson} so non-secret JSON keeps the process umask.
+ */
+export function atomicWritePrivateJson(filePath: string, data: unknown): void {
+	writeJsonAtomic(filePath, data, PRIVATE_FILE_MODE);
+}
+
+/**
+ * Shared implementation for both JSON writers. `newFileMode` applies only when
+ * the target does not exist yet; an existing file's mode always wins so the
+ * temp-file rename cannot drop owner-only permissions.
+ */
+function writeJsonAtomic(
+	filePath: string,
+	data: unknown,
+	newFileMode?: number,
+): void {
+	const json = `${JSON.stringify(data, null, 2)}\n`;
+	const target = resolveUserFileTarget(filePath);
+	if (target === undefined) {
+		// Dangling symlink: `writeFile` follows it and creates the target, which
+		// is the only path that keeps the link instead of replacing it.
+		mkdirSync(dirname(filePath), {recursive: true});
+		writeFileSync(
+			filePath,
+			json,
+			newFileMode === undefined
+				? 'utf-8'
+				: {encoding: 'utf-8', mode: newFileMode},
+		);
+		return;
+	}
+
+	let mode = newFileMode;
+	try {
+		mode = statSync(target).mode & 0o777;
+	} catch {
+		// Target does not exist yet: use the caller's default (or the umask).
+	}
+
+	mkdirSync(dirname(target), {recursive: true});
+	atomicWriteFileSync(target, json, {mode});
 }
 
 /**
@@ -287,7 +425,7 @@ export function publishFileNoClobber(
 	newPath: string,
 	data: string | Buffer,
 ): boolean {
-	const tmpPath = `${newPath}.${process.pid}.${randomUUID()}.tmp`;
+	const tmpPath = join(dirname(newPath), userFileTempName(basename(newPath)));
 	try {
 		writeFileSync(tmpPath, data, 'utf-8');
 		try {

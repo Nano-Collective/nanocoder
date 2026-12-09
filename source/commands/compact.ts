@@ -7,6 +7,7 @@ import {
 	setAutoCompactEnabled,
 	setAutoCompactStrategy,
 	setAutoCompactThreshold,
+	summaryAnchorBudget,
 } from '@/conversation/compaction/auto-compact';
 import {compressionBackup} from '@/conversation/compaction/compression-backup';
 import {
@@ -44,6 +45,28 @@ import {generateKey} from '@/utils/key-generator';
  * which already carries a `?context-max` once-value when one was given,
  * so the two overrides compose.
  */
+async function resolveContextLimit(deps: {
+	provider: string;
+	model: string;
+	providerConfig?: AIProviderConfig | null;
+}): Promise<number | null> {
+	let limit = getSessionContextLimit({
+		provider: deps.provider,
+		model: deps.model,
+	});
+	if (limit === null) {
+		try {
+			limit =
+				(await getModelContextLimit(deps.model, {
+					providerConfig: deps.providerConfig ?? undefined,
+				})) ?? null;
+		} catch {
+			return null;
+		}
+	}
+	return limit !== null && limit > 0 ? limit : null;
+}
+
 async function checkOnceThresholdGate(
 	deps: {
 		provider: string;
@@ -63,18 +86,8 @@ async function checkOnceThresholdGate(
 			for (const msg of [systemMessage, ...messages]) {
 				totalTokens += tokenizer.countTokens(msg);
 			}
-			let limit = getSessionContextLimit();
+			const limit = await resolveContextLimit(deps);
 			if (limit === null) {
-				try {
-					limit =
-						(await getModelContextLimit(deps.model, {
-							providerConfig: deps.providerConfig ?? undefined,
-						})) ?? null;
-				} catch {
-					return null;
-				}
-			}
-			if (limit === null || limit <= 0) {
 				return null;
 			}
 			return {usagePct: (totalTokens / limit) * 100};
@@ -104,6 +117,9 @@ async function checkOnceThresholdGate(
  * --auto-off      - Disable auto-compact for this session
  * --threshold <n> - Set auto-compact threshold (50-95%) for this session
  */
+const COMPACT_USAGE =
+	'Usage: /compact [--llm | --mechanical] [--aggressive | --conservative | --default] [--preview], or one of --restore, --auto-on, --auto-off, --threshold <n>, --strategy llm|mechanical';
+
 export const compactCommand: StatefulCommand = {
 	name: 'compact',
 	description:
@@ -238,6 +254,18 @@ export const compactCommand: StatefulCommand = {
 					),
 				);
 				return 'done-after-render';
+			} else {
+				// An argument /compact cannot use (a typo of --preview, say, or
+				// --strategy / --threshold with no value) must not fall through to
+				// a real compaction: say so and leave the history as it is.
+				const problem =
+					arg === '--strategy' || arg === '--threshold'
+						? `${arg} needs a value.`
+						: `Unknown argument "${arg}".`;
+				onAddToChatQueue(
+					errorMsg(`${problem} ${COMPACT_USAGE}`, 'compact-args-error'),
+				);
+				return 'done-after-render';
 			}
 		}
 
@@ -313,12 +341,23 @@ export const compactCommand: StatefulCommand = {
 				);
 				setIsToolExecuting?.(true);
 				try {
-					llmResult = await summariseWithLLM({
-						messages,
-						systemMessage,
-						client,
-						tokenizer,
+					const contextLimit = await resolveContextLimit({
+						provider,
+						model,
+						providerConfig: providerConfig ?? client.getProviderConfig(),
 					});
+					llmResult = (
+						await summariseWithLLM({
+							messages,
+							systemMessage,
+							client,
+							tokenizer,
+							anchorTokenBudget:
+								contextLimit === null
+									? undefined
+									: summaryAnchorBudget(contextLimit),
+						})
+					).messages;
 				} finally {
 					setIsToolExecuting?.(false);
 				}

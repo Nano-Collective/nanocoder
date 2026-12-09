@@ -1,7 +1,9 @@
 export {
+	bindSessionContextLimit,
 	getModelContextLimit,
 	getModelPricing,
 	getSessionContextLimit,
+	isValidModelPricingOverride,
 	resetSessionContextLimit,
 	resolveModelContextLimit,
 	setSessionContextLimit,

@@ -7,6 +7,10 @@ import {
 } from '@/commands/export-path';
 import {ErrorMessage, SuccessMessage} from '@/components/message-box';
 import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
+import {
+	assertWritablePath,
+	getWorkingRoots,
+} from '@/services/working-directories';
 import {Command, Message} from '@/types/index';
 import {formatError} from '@/utils/error-formatter';
 import {atomicWriteFile} from '@/utils/fs/atomic-write';
@@ -85,6 +89,18 @@ function ExportError({message}: {message: string}) {
 	);
 }
 
+/** Strips one matching pair of double or single quotes around a path. */
+function unquote(value: string): string {
+	if (
+		value.length >= 2 &&
+		(value[0] === '"' || value[0] === "'") &&
+		value[value.length - 1] === value[0]
+	) {
+		return value.slice(1, -1);
+	}
+	return value;
+}
+
 export const exportCommand: Command = {
 	name: 'export',
 	description: 'Export the chat history to a markdown or JSON file',
@@ -94,13 +110,20 @@ export const exportCommand: Command = {
 		{provider, model, tokens},
 	) => {
 		const jsonFlag = args[0] === '--json';
-		const userProvided = jsonFlag ? Boolean(args[1]) : Boolean(args[0]);
-		const jsonRequested = jsonFlag || isJsonExport(args[0] || '');
-		const requestedFilename = jsonRequested
-			? jsonFlag
-				? args[1] || generateJsonExportFilename(messages)
-				: args[0]
-			: args[0] || generateExportFilename(messages);
+		// Everything after the flag is the file name. The dispatcher splits the
+		// message on whitespace, so a name with spaces arrives as several
+		// arguments: join them back into one path and drop one pair of quotes
+		// the user may have typed around it.
+		const requestedPath = unquote(
+			(jsonFlag ? args.slice(1) : args).join(' ').trim(),
+		);
+		const userProvided = Boolean(requestedPath);
+		const jsonRequested = jsonFlag || isJsonExport(requestedPath);
+		const requestedFilename = userProvided
+			? requestedPath
+			: jsonFlag
+				? generateJsonExportFilename(messages)
+				: generateExportFilename(messages);
 
 		// Resolve against the session cwd (which honours bash `cd`) and enforce
 		// containment within the project root (which does not shrink as `cd`
@@ -109,7 +132,12 @@ export const exportCommand: Command = {
 		const sessionCwd = getSafeSessionCwd();
 		let filepath: string;
 		try {
-			filepath = resolveFilePath(requestedFilename, sessionCwd, projectRoot);
+			filepath = resolveFilePath(
+				requestedFilename,
+				sessionCwd,
+				getWorkingRoots(),
+			);
+			assertWritablePath(filepath);
 		} catch {
 			return React.createElement(ExportError, {
 				key: generateKey('export'),

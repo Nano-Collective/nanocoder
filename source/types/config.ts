@@ -1,3 +1,4 @@
+import type {WorkingDirectory} from '@/services/working-directories';
 import type {DevelopmentMode} from '@/types/core';
 import type {FirewallConfig} from '@/types/firewall';
 import type {NanocoderShape, ThemePreset, TitleShape} from '@/types/ui';
@@ -11,11 +12,21 @@ export type SdkProvider =
 	| 'chatgpt-codex'
 	| 'github-copilot';
 
+/** Prices per million tokens, in USD. */
+export interface ModelPricingConfig {
+	input: number;
+	output: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+	currency?: 'USD';
+}
+
 // AI provider configurations (OpenAI-compatible)
 export interface AIProviderConfig {
 	name: string;
 	type: string;
 	models: string[];
+	pricing?: Record<string, ModelPricingConfig>;
 	contextWindow?: number;
 	contextWindows?: Record<string, number>;
 	// Cap on tokens the model may generate in one response. Applies to every
@@ -65,6 +76,8 @@ export interface ProviderConfig {
 	apiKey?: string;
 	caCertPath?: string;
 	models: string[];
+	/** Optional per-model USD price overrides, in USD per million tokens. */
+	pricing?: Record<string, ModelPricingConfig>;
 	contextWindow?: number;
 	contextWindows?: Record<string, number>;
 	// Cap on tokens the model may generate in one response, applied to every
@@ -243,8 +256,11 @@ export interface VerifyConfig {
  * Points in the agent lifecycle a user-defined shell command can be attached
  * to. `pre-tool-use` and `user-prompt-submit` are the vetoing points: a
  * non-zero exit denies the tool call (or the prompt) and its stdout is handed
- * back to the model as the reason. The rest are observe-only — a non-zero exit
- * there is logged, and the remaining hooks still run.
+ * back to the model as the reason. `turn-end` is not a veto, but a non-zero
+ * exit hands the hook output back to the model as a new user turn so it can
+ * address the failure; the loop caps how many times that can happen. The rest
+ * are observe-only — a non-zero exit there is logged, and the remaining hooks
+ * still run.
  */
 export const HOOK_EVENTS = [
 	'session-start',
@@ -253,6 +269,8 @@ export const HOOK_EVENTS = [
 	'pre-tool-use',
 	'post-tool-use',
 	'pre-compact',
+	'turn-end',
+	'subagent-end',
 ] as const;
 
 export type HookEvent = (typeof HOOK_EVENTS)[number];
@@ -343,7 +361,12 @@ export interface ModeProviderConfig {
 // ---------------------------------------------------------------------------
 
 /** Valid default mode values for agents.config.json. */
-export type DiskDefaultMode = 'normal' | 'auto-accept' | 'yolo' | 'plan';
+export type DiskDefaultMode =
+	| 'normal'
+	| 'auto-accept'
+	| 'yolo'
+	| 'plan'
+	| 'architect';
 
 /**
  * Per-mode provider/model overrides keyed by mode name (e.g. use a fast
@@ -365,6 +388,8 @@ export type DiskModeProviders = Partial<
  * @internal
  */
 export interface DiskNanocoderConfig {
+	/** Additional file-access roots. Relative paths resolve against the primary project. */
+	additionalDirectories?: (string | WorkingDirectory)[];
 	/** AI provider configurations (all OpenAI-compatible). */
 	providers?: ProviderConfig[];
 	/** Default conversation mode when none is specified. */
@@ -401,6 +426,12 @@ export interface DiskNanocoderConfig {
 	/** Custom system prompt — replaces or extends the built-in prompt. */
 	systemPrompt?: SystemPromptConfig;
 	/**
+	 * Project instruction filenames tried after AGENTS.md, in priority order.
+	 * Read only from the user-level config so a cloned project cannot redirect
+	 * which of its files are included in the system prompt.
+	 */
+	instructionFiles?: string[];
+	/**
 	 * Shell commands run at fixed points in the agent loop, keyed by lifecycle
 	 * event. A project-local file can set these, so they carry the same
 	 * code-execution weight as project MCP servers (`.mcp.json`) and are
@@ -431,8 +462,30 @@ export interface DiskNanocoderConfig {
 	autoCommit?: boolean;
 	/** Add a snapshot of the git repository (branch, upstream, status, recent commits) to the system prompt at session start. On by default; never added under the nano tool profile. */
 	gitContext?: boolean;
+	/**
+	 * Hold the system prompt and the tool schemas byte-identical for a whole
+	 * session, so a local backend keeps its KV cache (#1574). AGENTS.md, the
+	 * system information block and a `systemPrompt` file are read once per
+	 * session instead of per turn, and switching mode no longer rewrites the
+	 * prompt or the tool list — the mode travels with each message and is
+	 * enforced when a tool runs. On by default; set it to `false` to have
+	 * each mode offer only the tools it permits, at the cost of the cache.
+	 */
+	promptLanes?: boolean;
 	/** Negative-space mutation firewall. Off by default. */
 	firewall?: Partial<FirewallConfig>;
+	/**
+	 * Untrusted external content (web, browser, MCP). The frame those results
+	 * carry is always on; this block only controls what happens to approvals.
+	 */
+	untrustedContent?: {
+		/**
+		 * Confirm file writes, commands and network calls while external content
+		 * is in the model's view, in auto-accept and architect. On by default;
+		 * set to false to opt out.
+		 */
+		escalate?: boolean;
+	};
 	/**
 	 * Project-level verify policy: CI-watch trust level and poll cadence, and
 	 * `required` completion evidence (commands that must exit 0 after the last
@@ -462,8 +515,23 @@ export interface DiskProfileConfig
 	provider?: string;
 	/** Model name to use for this profile. */
 	model?: string;
-	/** Mode to start in (normal, auto-accept, yolo, plan). */
+	/** Starting development mode. Takes precedence over the profile's defaultMode. */
 	mode?: DiskDefaultMode;
+	/** MCP servers to merge when this profile is active, keyed by server name. */
+	mcpServers?: DiskMCPServersConfig;
+}
+
+interface DiskMCPServersConfig {
+	[serverName: string]: DiskMCPServerConfig;
+}
+
+interface DiskMCPServerConfig
+	extends Omit<
+		MCPServerConfig,
+		'name' | 'transport' | 'source' | 'rawEnv' | 'rawHeaders'
+	> {
+	/** Defaults to stdio when omitted. */
+	transport?: MCPServerConfig['transport'];
 }
 
 /**
@@ -486,6 +554,7 @@ export interface DiskConfig {
 }
 
 export interface AppConfig {
+	additionalDirectories?: WorkingDirectory[];
 	// Providers array structure - all OpenAI compatible
 	providers?: ProviderConfig[];
 
@@ -518,6 +587,10 @@ export interface AppConfig {
 
 	// Custom system prompt — replaces or extends the built-in prompt
 	systemPrompt?: SystemPromptConfig;
+
+	// Project instruction filenames tried after AGENTS.md, in priority order.
+	// User-level config only; profiles cannot redirect prompt instructions.
+	instructionFiles?: string[];
 
 	// Lifecycle hooks — shell commands run at fixed points in the agent loop.
 	// Project-local config, so it carries the same code-execution weight as
@@ -591,11 +664,21 @@ export interface AppConfig {
 	// Git snapshot (branch, status, recent commits) in the system prompt.
 	gitContext?: boolean;
 
+	// Keep the system prompt and tool schemas byte-identical for the session,
+	// masking a mode's tools instead of removing them (#1574).
+	promptLanes?: boolean;
+
 	// Agent-loop retry limits (interactive conversation loop)
 	retries?: RetryLimitsConfig;
 
 	// Negative-space mutation firewall
 	firewall?: Partial<FirewallConfig>;
+
+	// Untrusted external content: the frame is always on, escalation is on by
+	// default and an explicit `false` opts out.
+	untrustedContent?: {
+		escalate?: boolean;
+	};
 }
 
 // MCP Server configuration with source tracking
@@ -792,6 +875,17 @@ export const TUNE_DEFAULTS: TuneConfig = {
 	aggressiveCompact: false,
 };
 
+/**
+ * Fallback project instruction filenames tried after AGENTS.md. Kept here so
+ * both the prompt resolver and `config show` report the same built-in list.
+ */
+export const DEFAULT_INSTRUCTION_FILES: readonly string[] = [
+	'CLAUDE.md',
+	'GEMINI.md',
+	'.github/copilot-instructions.md',
+	'.cursorrules',
+];
+
 export interface VoiceConfig {
 	enabled: boolean;
 	activationMode: 'push-to-talk' | 'hands-free';
@@ -816,6 +910,7 @@ export interface UiPreferences {
 }
 
 export interface UserPreferences {
+	clipboardMode?: 'auto' | 'system' | 'osc52';
 	lastProvider?: string;
 	lastModel?: string;
 	providerModels?: {

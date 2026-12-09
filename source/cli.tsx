@@ -13,6 +13,7 @@
 import {readFileSync} from 'node:fs';
 import nodeModule from 'node:module';
 import type {JsonSchemaDocument} from '@/tools/runtime/schema-validate.js';
+import {applyNoColor} from './color-env.js';
 import {
 	composePromptWithStdin,
 	parseRunPrompt,
@@ -21,6 +22,10 @@ import {
 	wantsHelp,
 	wantsVersion,
 } from './run-prompt-args.js';
+
+// Must run before chalk/Ink load (all heavy imports below are dynamic). chalk
+// ignores NO_COLOR, so translate it, and --no-color, to FORCE_COLOR=0.
+applyNoColor(process.argv.slice(2), process.env);
 
 // Enable V8 compile cache (Node 22.8+). After the first run, Node caches
 // bytecode for every module on disk so subsequent launches skip parsing
@@ -38,6 +43,9 @@ const require = nodeModule.createRequire(import.meta.url);
 async function loadProjectEnv(): Promise<void> {
 	const {bootstrapProjectDotenv} = await import('@/config/project-dotenv');
 	bootstrapProjectDotenv();
+	// A NO_COLOR from the project .env only exists now. chalk is still not
+	// loaded: every path that reads config calls this first.
+	applyNoColor(process.argv.slice(2), process.env);
 }
 
 // Resolved inline rather than through `@/utils/package-version` to keep the
@@ -257,6 +265,17 @@ if (args[0] === 'completion') {
 	process.exit(result.exitCode);
 }
 
+// Keep subcommand help on a fast path so an MCP client never needs to load
+// the server runtime just to inspect its options.
+if (
+	args[0] === 'mcp' &&
+	(!args[1] || args.some(arg => arg === '--help' || arg === '-h'))
+) {
+	const {MCP_SERVER_CLI_USAGE} = await import('./cli-args.js');
+	console.log(MCP_SERVER_CLI_USAGE);
+	process.exit(0);
+}
+
 // Handle --help/-h flag — fast path, no heavy imports
 if (wantsHelp(args)) {
 	console.log(`
@@ -267,9 +286,21 @@ Commands:
                                   Use --preset <react|nextjs|rust> for bundled defaults.
   copilot login [provider-name]   Log in to GitHub Copilot (device flow). Saves credentials for the "GitHub Copilot" provider.
   codex login [provider-name]     Log in to ChatGPT/Codex (device flow). Saves credentials for the "ChatGPT" provider.
-  review <branch|pr-number>       Review a branch or PR diff for bugs, security issues, and style violations.
+  review [quick|deep] [target]    Review a branch, PR, commits, or the working tree.
+                                  Non-TTY and --output-format json print the report
+                                  on stdout and progress on stderr.
   worktree <PR-number> [options]  Start an interactive session in a new worktree for a GitHub PR.
                                   Accepts the global options below, e.g. --provider, --mode.
+  swarm "<goal>" [options]        Split a goal into tasks and run one agent per task in
+                                  separate Git worktrees. Needs a terminal, a trusted
+                                  folder and a clean tree.
+                                  --workers <1-10>     Maximum parallel agents (default 4).
+                                  --swarm-mode <mode>  review (default) saves patches only;
+                                  apply asks before applying them; yolo runs workers in
+                                  yolo mode and applies without asking.
+                                  --timeout <minutes>  Limit for planning and workers (default 30).
+                                  Also takes --provider, --model, --profile, --context-max
+                                  and --trust-directory.
   daemon <subcommand>             Manage the per-project skill daemon.
                                   Subcommands: start, stop, status, logs, install, uninstall.
                                   start [--trust <comment-only|auto-fix|full-commit>]
@@ -290,10 +321,15 @@ Commands:
                                   Flags: --ref, --subdir, --global, --force, --yes, --index.
   config <subcommand>             Inspect the resolved configuration and where each value came from.
                                   Subcommands: list, show [key], diff. Add --json for machine output.
+  mcp serve [options]             Run Nanocoder as an MCP server over stdio.
+                                  Defaults to plan mode; accepts --provider, --model, --mode and
+                                  --trust-directory. Use mcp serve --help for details.
   trust --status [--json]         Show whether this folder is trusted, what it will run, and its
                                   fingerprint. Runs nothing from the folder. Status is trusted,
                                   not-trusted, changed or needs-re-approval.
   trust --grant <fingerprint>     Trust this folder only if its fingerprint still matches.
+  trust --revoke [<path>]         Remove the saved trust for this folder, or for <path>.
+  trust --list [--json]           List the folders that have saved trust.
   storage [--format json]         Inspect session and artifact storage (read-only).
                                   Interactive by default; JSON works without a TTY.
   completion <shell>              Generate a shell completion script (bash, zsh, or fish).
@@ -311,20 +347,34 @@ Options:
   --context-max       Set maximum context length in tokens (supports k/K and m/M suffixes, e.g. 128k or 1m)
   --mode              Start in a specific development mode (normal, auto-accept, yolo, plan,
                       architect). Defaults to "normal" for interactive sessions and
-                      "auto-accept" for run mode.
+                      "auto-accept" for run mode, and "plan" for mcp serve.
   --prompt-file       Read the run prompt from a file instead of the command
                       line. Necessary for large prompts: Linux caps a single
                       argument at 128 KiB and execve fails with E2BIG.
                       Use "-" to read the prompt from stdin.
+  --allowed-tools     Only offer these tools for this run (comma-separated).
+                      Accepts built-in, custom and MCP tool names plus simple *
+                      globs, e.g. --allowed-tools "read_file,search_*".
+  --disallowed-tools  Remove these tools for this run (comma-separated). Deny
+                      wins over --allowed-tools. Unknown names are an error.
   --json-schema       Validate the final run answer against a JSON Schema.
                       Takes a schema file path or inline JSON (quote it).
                       Uses the plain runtime and retries invalid answers.
+  --restricted-scope  Comma-separated paths the file editing tools may change.
+                      Shell commands are not covered. Valid with "run"; calls
+                      that need approval are refused instead of ending the run.
+  --telemetry         Print one JSON line to stderr per model step and tool call.
+                      Valid with plain "run" sessions.
+  --add-dir <path>    Add a trusted working directory (repeatable).
+  --add-dir-ro <path> Add a trusted read-only reference directory (repeatable).
   --trust-directory   Skip the first-run directory trust prompt for this run only.
-                      Valid with "run", "daemon start", "verify" and --acp. Does not
-                      modify the preferences file.
+                      Valid with "run", "review", "swarm", "daemon start", "verify",
+                      --acp and mcp serve.
+                      Does not modify the preferences file.
   --plain             Use a lightweight, Ink-free runtime for non-interactive runs.
                       Only valid with the "run" command. Auto-enables in CI / non-TTY.
   --no-plain          Force the Ink runtime even in CI / non-TTY environments.
+  --no-color          Disable colour in the TUI. NO_COLOR=1 does the same.
   --alt-screen        Fullscreen TUI on the alternate screen buffer with in-app
                       scrolling (mouse wheel / PgUp / PgDn). Enabled by default.
   --no-alt-screen     Disable fullscreen TUI and force inline mode (main screen,
@@ -334,16 +384,21 @@ Options:
   --no-mouse          Disable mouse reporting in fullscreen mode: native text selection
                       works directly, but the wheel no longer scrolls chat history.
   --json              Output execution results as a single well-formed JSON object to stdout.
-                      Only valid with the "run" command. Always uses the plain runtime.
+                      Valid with "run" (always uses the plain runtime) and "review"
+                      (runs headless).
   --output-format     Specify stdout format ('text' or 'json'). Synonym for --json.
   --acp               Run as an ACP (Agent Client Protocol) server for editor integration.
                       Communicates via JSON-RPC over stdin/stdout. Refuses an untrusted
-                      directory unless --trust-directory is passed.
+                      directory (exit code 3) unless --trust-directory is passed.
+  --wait-for-trust    With --acp, keep running in an untrusted directory instead of exiting.
+                      Loads nothing from it until it is trusted; sessions are refused
+                      with a trust-required error (-32003) until then.
   -c, --continue      Resume the most recent session for the current directory, silently.
-                      Starts a fresh session if none exists. Interactive mode only.
+                      Starts a fresh session if none exists.
   -r, --resume [id]   Resume a session by id or 1-based list index (e.g. "last", "2",
                       or a session uuid). With no id, opens the session picker at
-                      startup. Mutually exclusive with --continue. Interactive mode only.
+                      interactive startup. Run requires an id. Mutually exclusive with --continue.
+  --save-session      Save a new run session for later continuation.
   run                 Run in non-interactive mode
 
 Examples:
@@ -363,22 +418,51 @@ Examples:
   nanocoder review 42
   nanocoder worktree 42
   nanocoder worktree 42 --mode plan
+  nanocoder swarm "add unit tests for the utils folder" --workers 3
   nanocoder --continue
   nanocoder --resume last
   nanocoder --resume
   nanocoder verify --pr 861
   nanocoder verify --pr 861 --post-review
+  nanocoder mcp serve
   nanocoder storage
   nanocoder storage --format json | jq .sections
   `);
 	process.exit(0);
 }
 
-const {validateCliArgs} = await import('./cli-args.js');
-const cliArgsError = validateCliArgs(args);
+const {parseMcpServeArgs, validateCliArgs} = await import('./cli-args.js');
+const mcpServerMode = args[0] === 'mcp' && args[1] === 'serve';
+const parsedMcpArgs = mcpServerMode
+	? parseMcpServeArgs(args.slice(2))
+	: undefined;
+const cliArgsError = mcpServerMode
+	? parsedMcpArgs && 'error' in parsedMcpArgs
+		? parsedMcpArgs.error
+		: undefined
+	: validateCliArgs(args);
 if (cliArgsError) {
 	console.error(cliArgsError);
 	process.exit(1);
+}
+
+// MCP serves as a dedicated stdio process. Keep it out of main() so profile
+// resolution and other project configuration work only after the server has
+// checked directory trust.
+if (mcpServerMode && parsedMcpArgs && 'options' in parsedMcpArgs) {
+	try {
+		const {runMcpServer} = await import('@/mcp-server/server');
+		await runMcpServer({
+			cwd: process.cwd(),
+			developmentMode: parsedMcpArgs.options.mode ?? 'plan',
+			cliProvider: parsedMcpArgs.options.provider,
+			cliModel: parsedMcpArgs.options.model,
+			trustDirectory: parsedMcpArgs.options.trustDirectory,
+		});
+	} catch (err) {
+		console.error(err instanceof Error ? err.message : err);
+		process.exitCode = 1;
+	}
 }
 
 // Validate output format value to prevent injection
@@ -573,6 +657,53 @@ async function main(): Promise<void> {
 		break;
 	}
 
+	// Handled before the `run` options below: a goal containing the word "run"
+	// must not be read as that command.
+	if (args[0] === 'swarm') {
+		const {parseSwarmArgs} = await import('./cli-args.js');
+		const swarm = parseSwarmArgs(args);
+		if ('error' in swarm) {
+			console.error(swarm.error);
+			process.exit(1);
+		}
+		await loadProjectEnv();
+		const {runSwarmCommand} = await import('@/swarm/run-swarm');
+		await runSwarmCommand({
+			config: swarm.config,
+			trustDirectory: swarm.trustDirectory,
+			cliProvider,
+			cliModel,
+			workerOptions: [
+				...(cliProfile ? ['--profile', cliProfile] : []),
+				...(contextMaxValue ? ['--context-max', contextMaxValue] : []),
+			],
+		});
+		return;
+	}
+
+	// Extract --allowed-tools / --disallowed-tools. This is a process-wide
+	// run filter: ToolManager and subagents read it, so the restriction covers
+	// prompt building, runtime tool lists and delegated work alike. Names are
+	// validated after custom, skill and MCP tools are registered, because an
+	// MCP tool name is not known until its server connects.
+	const {parseToolAccessArgs, setRunToolAccess} = await import(
+		'@/tools/tool-access'
+	);
+	const toolAccess = parseToolAccessArgs(args);
+	if ('error' in toolAccess) {
+		console.error(toolAccess.error);
+		process.exit(1);
+	}
+	if (toolAccess.allowed.length > 0 || toolAccess.disallowed.length > 0) {
+		if (args.includes('--acp')) {
+			console.error(
+				'--allowed-tools and --disallowed-tools are not supported with --acp. An ACP client restricts tools per session with nanocoder/disabledTools instead.',
+			);
+			process.exit(1);
+		}
+		setRunToolAccess(toolAccess);
+	}
+
 	// Resolve and validate active profile (fail fast on unknown profile)
 	let profileMode: CliMode | undefined;
 	const {resolveActiveProfile} = await import('@/config/profile');
@@ -625,6 +756,42 @@ async function main(): Promise<void> {
 	const runCommandIndex = args.indexOf('run');
 	const isRunCommand = runCommandIndex !== -1;
 	let nonInteractivePrompt = parseRunPrompt(args);
+	try {
+		const {parseAdditionalDirectoryArgs} = await import(
+			'./add-directory-args.js'
+		);
+		const directories = parseAdditionalDirectoryArgs(args);
+		if (directories.length > 0) {
+			const {setCliDirectories, prepareWorkingDirectory} = await import(
+				'./services/working-directories.js'
+			);
+			setCliDirectories(directories.map(prepareWorkingDirectory));
+		}
+	} catch (error) {
+		console.error(error instanceof Error ? error.message : String(error));
+		process.exit(1);
+	}
+
+	// --restricted-scope: the only paths the file editing tools may change.
+	const scopeIndex = args.findIndex(
+		arg =>
+			arg === '--restricted-scope' || arg.startsWith('--restricted-scope='),
+	);
+	if (scopeIndex !== -1) {
+		const value = args[scopeIndex].startsWith('--restricted-scope=')
+			? args[scopeIndex].slice('--restricted-scope='.length)
+			: args[scopeIndex + 1];
+		const scope = (value ?? '').split(',').filter(entry => entry.trim());
+		if (!isRunCommand || value?.startsWith('-') || scope.length === 0) {
+			console.error(
+				'--restricted-scope takes a comma-separated list of paths and is only valid with "run".',
+			);
+			process.exit(1);
+		}
+		const {setRestrictedScope} = await import('@/utils/restricted-scope');
+		setRestrictedScope(scope);
+	}
+	const telemetry = args.includes('--telemetry');
 
 	// --json-schema: validate the final `run` answer against a user schema.
 	// The value is a file path or inline JSON; loading it here means a typo
@@ -772,8 +939,7 @@ async function main(): Promise<void> {
 		process.exit(1);
 	}
 
-	// --continue/-c and --resume/-r: session resume flags for the interactive
-	// TUI only (mirrors Claude Code's -c/-r). Mutually exclusive.
+	// Session resume flags work with interactive sessions and `run`.
 	const continueRequested = args.includes('--continue') || args.includes('-c');
 	const resumeFlagIndex = args.findIndex(
 		arg => arg === '--resume' || arg === '-r',
@@ -795,29 +961,45 @@ async function main(): Promise<void> {
 		}
 	}
 
-	if ((continueRequested || resumeRequested) && nonInteractiveMode) {
+	if (resumeRequested && isRunCommand && !resumeArg) {
 		console.error(
-			'--continue/-c and --resume/-r are only supported for the interactive session (not with `run`).',
+			'`nanocoder run --resume` requires a session id, index, or `last`.',
 		);
+		process.exit(1);
+	}
+	if ((continueRequested || resumeRequested) && isReviewCommand) {
+		console.error('--continue and --resume cannot be used with `review`.');
+		process.exit(1);
+	}
+	const saveSessionRequested = args.includes('--save-session');
+	if (saveSessionRequested && !isRunCommand) {
+		console.error('--save-session only applies to `nanocoder run`.');
 		process.exit(1);
 	}
 
 	// Validate execution constraints for --json rules
 	if (outputFormat === 'json' && !nonInteractiveMode) {
-		console.error("Error: --json can only be used with the 'run' command.");
+		console.error(
+			"Error: --json can only be used with the 'run' or 'review' command.",
+		);
 		process.exit(1);
 	}
 
-	// --trust-directory is only respected with `run`. Surface a warning
-	// (rather than silently dropping) if the user passes it interactively
-	// or with `review` (review is TTY-only but sets nonInteractiveMode).
+	// --trust-directory is only respected with `run`, `review` and --acp.
+	// Surface a warning (rather than silently dropping) if the user passes it
+	// to the interactive session.
 	const trustDirectoryRequested = args.includes('--trust-directory');
-	if (trustDirectoryRequested && !isRunCommand && !args.includes('--acp')) {
+	const trustDirectoryApplies = isRunCommand || isReviewCommand;
+	if (
+		trustDirectoryRequested &&
+		!trustDirectoryApplies &&
+		!args.includes('--acp')
+	) {
 		console.error(
-			'--trust-directory only applies to non-interactive commands (`nanocoder run ...`, `nanocoder daemon start`, `nanocoder verify`, `nanocoder --acp`); ignoring.',
+			'--trust-directory only applies to non-interactive commands (`nanocoder run ...`, `nanocoder review ...`, `nanocoder daemon start`, `nanocoder verify`, `nanocoder --acp`); ignoring.',
 		);
 	}
-	const trustDirectory = trustDirectoryRequested && isRunCommand;
+	const trustDirectory = trustDirectoryRequested && trustDirectoryApplies;
 
 	// --plain: lightweight, Ink-free runtime. Only valid with `run` in v1.
 	// Auto-detect: enable when stdout isn't a TTY or the env looks like CI,
@@ -850,13 +1032,6 @@ async function main(): Promise<void> {
 		process.exit(1);
 	}
 
-	if (outputFormat === 'json' && isReviewCommand) {
-		console.error(
-			'Error: --json cannot be used with `nanocoder review`. Review output is displayed in the interactive terminal.',
-		);
-		process.exit(1);
-	}
-
 	const ciDetected =
 		process.env.CI === 'true' ||
 		Boolean(
@@ -886,20 +1061,38 @@ async function main(): Promise<void> {
 		);
 		process.exit(1);
 	}
-	const plainForJson = outputFormat === 'json' && isRunCommand;
-	const plainForSchema = jsonSchema !== undefined && isRunCommand;
-	const plainMode =
-		plainRequested || plainAuto || plainForJson || plainForSchema;
-
-	// Hard-error when `review` lands in a non-interactive context (piped
-	// stdout, CI). The plain shell has no slash-command dispatch, so
-	// `/review <target>` would be sent verbatim to the model as chat.
-	if (isReviewCommand && !process.stdout.isTTY) {
+	// Saving and resuming a run lives in the plain shell, which marks run
+	// sessions and only continues those. The Ink runtime autosaves like the
+	// TUI, so it would pick up (and overwrite) a chat the TUI has open.
+	const runSessionRequested =
+		isRunCommand &&
+		(continueRequested || resumeRequested || saveSessionRequested);
+	if (runSessionRequested && noPlainRequested) {
 		console.error(
-			'Error: `nanocoder review` requires an interactive terminal (TTY).',
+			'Error: --continue, --resume and --save-session with `run` need the plain shell and cannot be combined with --no-plain.',
 		);
 		process.exit(1);
 	}
+	const plainForJson = outputFormat === 'json' && isRunCommand;
+	const plainForSchema = jsonSchema !== undefined && isRunCommand;
+	const plainMode =
+		plainRequested ||
+		plainAuto ||
+		plainForJson ||
+		plainForSchema ||
+		runSessionRequested;
+
+	if (telemetry && !plainMode) {
+		console.error('--telemetry is only available for plain `run` sessions.');
+		process.exit(1);
+	}
+
+	// Non-TTY, CI, and --output-format json run the review without Ink.
+	// A TTY without JSON still opens the interactive review.
+	const reviewHeadless =
+		isReviewCommand &&
+		Boolean(reviewPrompt) &&
+		(outputFormat === 'json' || !process.stdout.isTTY || ciDetected);
 
 	// --acp: Agent Client Protocol server mode for editor integration
 	const acpMode = args.includes('--acp');
@@ -911,6 +1104,12 @@ async function main(): Promise<void> {
 
 	if (jsonSchema && acpMode) {
 		console.error('Error: --json-schema cannot be combined with --acp.');
+		process.exit(1);
+	}
+
+	const waitForTrust = args.includes('--wait-for-trust');
+	if (waitForTrust && !acpMode) {
+		console.error('Error: --wait-for-trust only applies with --acp.');
 		process.exit(1);
 	}
 
@@ -966,7 +1165,8 @@ async function main(): Promise<void> {
 			process.exit(1);
 		}
 	} else if (acpMode) {
-		await loadProjectEnv();
+		// Waiting for trust, the server loads the `.env` itself once it is trusted.
+		if (!waitForTrust) await loadProjectEnv();
 		const {runAcpServer} = await import('@/acp/acp-server');
 		await runAcpServer({
 			cliProvider,
@@ -974,7 +1174,23 @@ async function main(): Promise<void> {
 			appVersion: version,
 			trustDirectory: trustDirectoryRequested,
 			mode: cliMode ?? profileMode,
+			waitForTrust,
 		});
+	} else if (reviewHeadless && reviewPrompt) {
+		await loadProjectEnv();
+		const {runHeadlessReviewCli} = await import('@/review/headless-review');
+		const reviewArgs = reviewPrompt.startsWith('/review')
+			? reviewPrompt.slice('/review'.length).trim().split(/\s+/).filter(Boolean)
+			: [];
+		const outcome = await runHeadlessReviewCli({
+			args: reviewArgs,
+			cliProvider,
+			cliModel,
+			trustDirectory,
+			outputFormat,
+		});
+		const {getShutdownManager} = await import('@/utils/shutdown');
+		await getShutdownManager().gracefulShutdown(outcome.exitCode);
 	} else if (plainMode && nonInteractivePrompt) {
 		// Headless, Ink-free path. Note: --plain is currently only valid with
 		// `run`, so we must have a non-empty prompt here.
@@ -988,6 +1204,10 @@ async function main(): Promise<void> {
 			trustDirectory,
 			outputFormat,
 			jsonSchema,
+			telemetry,
+			continueRequested,
+			resumeArg,
+			saveSession: saveSessionRequested,
 		});
 	} else {
 		// Interactive TUI — load Ink + App only now, with React's production
@@ -1024,6 +1244,15 @@ async function main(): Promise<void> {
 				const outcome = await resolveSession('last', process.cwd());
 				if (outcome.ok) {
 					initialSession = outcome.session;
+				} else if (
+					outcome.reason === 'corrupt' ||
+					outcome.reason === 'unreadable'
+				) {
+					// --continue is "pick up where you left off, or start fresh".
+					// Explain why the last session is unavailable, but do not lock
+					// the user out of the CLI: the file is left untouched so it can
+					// still be recovered or resumed explicitly by id.
+					console.log(`${outcome.message} Starting fresh.`);
 				} else {
 					console.log(
 						'No previous session found for this directory — starting fresh.',
@@ -1277,15 +1506,17 @@ async function main(): Promise<void> {
 	}
 }
 
-main().catch(async (err: unknown) => {
-	console.error(err instanceof Error ? err.message : err);
-	// Exit through the shutdown manager so registered handlers still run, such
-	// as the session-end hook of `run` / --plain. It exits the process itself,
-	// or returns early when a shutdown is already under way and that one will.
-	try {
-		const {getShutdownManager} = await import('@/utils/shutdown');
-		await getShutdownManager().gracefulShutdown(1);
-	} catch {
-		process.exit(1);
-	}
-});
+if (!mcpServerMode) {
+	main().catch(async (err: unknown) => {
+		console.error(err instanceof Error ? err.message : err);
+		// Exit through the shutdown manager so registered handlers still run, such
+		// as the session-end hook of `run` / --plain. It exits the process itself,
+		// or returns early when a shutdown is already under way and that one will.
+		try {
+			const {getShutdownManager} = await import('@/utils/shutdown');
+			await getShutdownManager().gracefulShutdown(1);
+		} catch {
+			process.exit(1);
+		}
+	});
+}

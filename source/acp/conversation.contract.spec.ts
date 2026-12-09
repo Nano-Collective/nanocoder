@@ -20,6 +20,7 @@ const createMockToolCall = (name: string, args: any = {}, id = 'test-id'): ToolC
 
 const createMockToolManager = (tools: string[], approval: boolean = false) => ({
 	getAvailableToolNames: () => tools,
+	getOfferedToolNames: () => tools,
 	getFilteredTools: () => tools.reduce((acc, t) => ({...acc, [t]: {}}), {}),
 	hasTool: (name: string) => tools.includes(name),
 	getToolEntry: () => ({approval}),

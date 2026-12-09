@@ -13,15 +13,18 @@ import {
 import {MessageBuilder} from '@/conversation/message-builder';
 import {
 	buildSystemPrompt,
+	modeTurnContext,
 	setLastBuiltPrompt,
 } from '@/conversation/prompt-builder';
 import {CommandIntegration} from '@/custom-commands/command-integration';
 import {buildProjectContextSection} from '@/memory/project-context';
 import {SemanticMemoryManager} from '@/memory/semantic-memory-manager';
 import {processToolUse} from '@/message-handler';
-import {appendActivePlanContext} from '@/plans/context';
+import {appendActivePlanContext, planTurnContext} from '@/plans/context';
+import {formatWorkingDirectoriesContext} from '@/services/working-directories';
+import {bumpReadContentGeneration} from '@/tools/runtime/read-tracker';
 import {getTuneToolMode} from '@/types/config';
-import type {ImageAttachment, Message} from '@/types/core';
+import type {DevelopmentMode, ImageAttachment, Message} from '@/types/core';
 import {generateKey} from '@/utils/key-generator';
 import {getLogger} from '@/utils/logging';
 import {appendTurnContext} from '@/utils/turn-context';
@@ -29,6 +32,29 @@ import {processAssistantResponse} from './conversation/conversation-loop';
 import {createResetStreamingState} from './state/streaming-state';
 import type {ChatHandlerReturn, UseChatHandlerProps} from './types';
 import {displayError as displayErrorHelper} from './utils/message-helpers';
+
+/**
+ * The tool names the system prompt's tool-gated sections are built from.
+ *
+ * Under `nanocoder.promptLanes` this is the mode-independent offered set, so
+ * switching mode cannot add or drop a section and rewrite the prompt (#1574).
+ * Without the flag it is the mode's own list, exactly as before.
+ */
+function promptToolNames(
+	toolManager: NonNullable<UseChatHandlerProps['toolManager']>,
+	tune: UseChatHandlerProps['tune'],
+	developmentMode: DevelopmentMode,
+	model?: string,
+): string[] {
+	return getAppConfig().promptLanes === true
+		? toolManager.getOfferedToolNames(tune, undefined, model)
+		: toolManager.getAvailableToolNames(
+				tune,
+				developmentMode,
+				undefined,
+				model,
+			);
+}
 
 export function getBaseSystemPrompt(
 	developmentMode: UseChatHandlerProps['developmentMode'],
@@ -43,32 +69,30 @@ export function getBaseSystemPrompt(
 		return buildSystemPrompt(
 			developmentMode,
 			tune,
-			toolManager.getAvailableToolNames(
-				tune,
-				developmentMode,
-				undefined,
-				model,
-			),
+			promptToolNames(toolManager, tune, developmentMode, model),
 			toolsDisabled,
 			systemPromptOverride,
 			model,
+			// The manager is what tells the prompt builder whether any tool
+			// reaches outside this machine; without it an MCP-only session
+			// would get no external-content guidance.
+			undefined,
+			toolManager,
 		);
 	}
 
+	const mode = developmentMode ?? 'normal';
 	return (
 		cachedBasePrompt ??
 		buildSystemPrompt(
-			developmentMode ?? 'normal',
+			mode,
 			tune,
-			toolManager.getAvailableToolNames(
-				tune,
-				developmentMode ?? 'normal',
-				undefined,
-				model,
-			),
+			promptToolNames(toolManager, tune, mode, model),
 			toolsDisabled,
 			systemPromptOverride,
 			model,
+			undefined,
+			toolManager,
 		)
 	);
 }
@@ -159,10 +183,10 @@ export function useChatHandler({
 	// biome-ignore lint/correctness/useExhaustiveDependencies: subagentsReady and preferencesVersion aren't read in the callback, but flipping either must invalidate the memo — subagentsReady so buildSystemPrompt re-reads the module-level subagent cache populated by setAvailableSubagents, preferencesVersion so it re-reads getProfessionalTone().
 	const cachedBasePrompt = React.useMemo(() => {
 		if (!toolManager) return null;
-		const availableNames = toolManager.getAvailableToolNames(
+		const availableNames = promptToolNames(
+			toolManager,
 			tune,
 			developmentMode,
-			undefined,
 			currentModel,
 		);
 		const basePrompt = buildSystemPrompt(
@@ -267,6 +291,9 @@ export function useChatHandler({
 			// would mint a second controller that the caller's abort checks never
 			// see.
 			turnController?: AbortController,
+			// The prompt's rewind id: shared by its timeline marker and every
+			// per-tool checkpoint it records.
+			rewindTurnId?: string,
 		) => {
 			if (!client) return;
 
@@ -306,6 +333,7 @@ export function useChatHandler({
 					privacyEnabled,
 					sessionId,
 					workingDirectory: process.cwd(),
+					turnId: rewindTurnId,
 					onToolExecuted,
 					onFinalAssistantText,
 					onPrivacyEvent: (count: number) => {
@@ -361,6 +389,7 @@ export function useChatHandler({
 		displayValue?: string,
 		images?: ImageAttachment[],
 		historyMessages?: Message[],
+		replaceFrom?: number,
 	) => {
 		if (!client || !toolManager) {
 			// handleMessageSubmit marks a turn as incomplete before reaching this
@@ -370,6 +399,20 @@ export function useChatHandler({
 			return;
 		}
 		const sessionId = ensureCurrentSessionId?.();
+		// Where this prompt starts in the message array: the index a `/rewind`
+		// slices back to. Preceding MCP history messages belong to this prompt,
+		// so they are dropped with it rather than left in the restored thread.
+		// `promptId` is the stable identity recorded alongside it, because
+		// compaction renumbers every index below.
+		const rewindIndex = messages.length;
+		const promptId = generateKey('prompt');
+		// The boundary is the first message this prompt adds. With MCP history
+		// messages that is the first of them, not the user message: rewinding
+		// to before the prompt has to remove the history it carried with it.
+		const rewindBoundaryId =
+			historyMessages && historyMessages.length > 0
+				? `${promptId}-start`
+				: promptId;
 		let wrotePlan = false;
 		let finalAssistantText = '';
 
@@ -438,8 +481,30 @@ export function useChatHandler({
 			{...getProjectContextPreferences(), ...projectContextOptions},
 		);
 		const messageWithContext = appendTurnContext(message, [
+			// Under `promptLanes` the mode's guidance rides here instead of in
+			// the system prompt, so Shift+Tab adds to the cached prefix rather
+			// than rewriting it (#1574). Empty without the flag.
+			modeTurnContext(
+				developmentMode ?? 'normal',
+				tune,
+				toolManager?.getAvailableToolNames(
+					tune,
+					developmentMode ?? 'normal',
+					undefined,
+					currentModel,
+				),
+				currentModel,
+			),
+			// The plan block travels with the message too under the flag, so an
+			// `update_plan_node` no longer rewrites the system prompt and every
+			// schema after it (#1574). Empty without the flag.
+			await planTurnContext(),
+			formatWorkingDirectoriesContext(),
 			skillsSection,
 			projectContext.content,
+			replaceFrom === undefined
+				? undefined
+				: '[Retry: Any file edits from the previous attempt are still on disk. Reread files before editing and check which changes have already been applied.]',
 		]);
 
 		if (projectContext.memoryCount > 0) {
@@ -451,17 +516,49 @@ export function useChatHandler({
 			);
 		}
 
+		// Record this prompt as a `/rewind` point before any of its tools can
+		// touch the workspace, so the snapshot describes what the user was
+		// looking at. Best-effort: a prompt whose snapshot failed simply has no
+		// rewind point, which must never stop the prompt itself.
+		if (sessionId) {
+			try {
+				const {getSessionTimeline, recordPromptStart} = await import(
+					'@/services/rewind'
+				);
+				const timeline = getSessionTimeline(sessionId);
+				if (timeline) {
+					await recordPromptStart({
+						timeline,
+						promptText: message,
+						messageIndex: rewindIndex,
+						turnId: promptId,
+						messageId: rewindBoundaryId,
+					});
+				}
+			} catch (error) {
+				getLogger().warn({error}, 'Failed to record the rewind point');
+			}
+		}
+
 		// Add user message to conversation history (single addition). Any
 		// caller-supplied historyMessages (e.g. the preceding turns of a
 		// multi-message MCP prompt) are spliced in first, preserving their
 		// original roles, so a few-shot prompt keeps its turn structure
-		// instead of being flattened into this one user message.
-		const builder = new MessageBuilder(messages);
-		for (const historyMessage of historyMessages ?? []) {
-			builder.addMessage(historyMessage);
+		// instead of being flattened into this one user message. A retry replaces
+		// the discarded tail in the same update that adds the replacement prompt.
+		const builder = new MessageBuilder(
+			replaceFrom === undefined ? messages : messages.slice(0, replaceFrom),
+		);
+		for (const [index, historyMessage] of (historyMessages ?? []).entries()) {
+			builder.addMessage(
+				index === 0
+					? {...historyMessage, id: rewindBoundaryId}
+					: historyMessage,
+			);
 		}
-		builder.addUserMessage(messageWithContext, images);
+		builder.addUserMessage(messageWithContext, images, promptId);
 		const updatedMessages = builder.build();
+		if (replaceFrom !== undefined) bumpReadContentGeneration();
 		setMessages(updatedMessages);
 
 		// Initialize conversation state if this is a new conversation
@@ -478,10 +575,10 @@ export function useChatHandler({
 		};
 
 		try {
-			// Skills and recalled memories are no longer appended here: they
-			// travel in the user message (see above), which is what makes the
-			// memo's "stable across turns" claim actually hold. The persisted
-			// plan block below is the one remaining per-turn addition.
+			// Skills, recalled memories and the active plan are no longer
+			// appended here: they travel in the user message (see above), which
+			// is what makes the memo's "stable across turns" claim actually
+			// hold. Without `promptLanes` the plan block below still is.
 			let systemPrompt = getBaseSystemPrompt(
 				developmentMode,
 				cachedBasePrompt,
@@ -492,10 +589,10 @@ export function useChatHandler({
 			);
 
 			// Persisted plan state changes between turns and must be visible after
-			// a restart, so it is appended here rather than baked into the cached
-			// base prompt. It costs the prefix on every turn of a session with an
-			// active plan — the same cost #1574 removes for skills and memories —
-			// but moving it is out of scope here, so it keeps main's behaviour.
+			// a restart, so it cannot be baked into the cached base prompt. Under
+			// `promptLanes` this call is a no-op and the block rides in the user
+			// message instead; without the flag it is appended here, and costs
+			// the prefix on every turn of a session with an active plan.
 			//
 			// Published after the append, not before: the memo publishes the base
 			// prompt, and the context % has to measure what is actually sent. The
@@ -523,6 +620,7 @@ export function useChatHandler({
 				},
 				architectCheckpointState,
 				controller,
+				promptId,
 			);
 
 			if (
