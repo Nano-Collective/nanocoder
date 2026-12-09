@@ -209,6 +209,109 @@ test('collectMCPSecurityFindings - ignores non-string and non-credential values'
 	t.deepEqual(collectMCPSecurityFindings(mcpServers), []);
 });
 
+test('collectMCPSecurityFindings - flags hardcoded API key, cookie and token headers', t => {
+	const mcpServers: MCPServerConfig[] = [
+		{
+			name: 's',
+			transport: 'http',
+			url: 'https://x.example.com/mcp',
+			headers: {
+				'X-API-Key': 'abcdef1234567890abcdef',
+				Authorization: 'Bearer abcdef1234567890abcdef',
+				Cookie: 'session=abcdef1234567890abcdef',
+				'Proxy-Authorization': 'Basic abcdef1234567890abcdef',
+				'X-Token': '$notreally_abcdef1234567890',
+				'Content-Type': 'application/json',
+			},
+		},
+	];
+
+	const findings = collectMCPSecurityFindings(mcpServers);
+	t.deepEqual(
+		findings.map(f => f.match(/for header "([^"]+)"/)?.[1]),
+		['X-API-Key', 'Authorization', 'Cookie', 'Proxy-Authorization', 'X-Token'],
+	);
+});
+
+test('collectMCPSecurityFindings - env references with surrounding text are not hardcoded', t => {
+	const mcpServers: MCPServerConfig[] = [
+		{
+			name: 'refs',
+			transport: 'http',
+			url: 'https://api.example.com/mcp',
+			headers: {
+				Authorization: 'Bearer $GITHUB_TOKEN',
+				'Proxy-Authorization': 'Basic ${PROXY_CREDENTIALS}',
+				Cookie: 'session=$SESSION_ID',
+				'X-API-Key': '${API_KEY:-}',
+			},
+			env: {
+				API_KEY: '$API_KEY',
+				AUTH_HEADER: 'Bearer ${TOKEN}',
+				EMPTY_TOKEN: '',
+			},
+		},
+	];
+
+	t.deepEqual(collectMCPSecurityFindings(mcpServers), []);
+});
+
+test('collectMCPSecurityFindings - values that are never expanded count as hardcoded', t => {
+	// Same grammar as substituteEnvVars: `$$` is a literal dollar, lowercase
+	// names are not expanded, and a ${VAR:-default} default is a literal.
+	const mcpServers: MCPServerConfig[] = [
+		{
+			name: 'literals',
+			transport: 'stdio',
+			command: 'npx',
+			env: {
+				ESCAPED_TOKEN: '$$TOKEN',
+				LOWER_KEY: '$notreally_abcdef1234567890',
+				DEFAULT_SECRET: '${SECRET:-sk-live-literal}',
+			},
+		},
+	];
+
+	t.deepEqual(
+		collectMCPSecurityFindings(mcpServers).map(
+			f => f.match(/environment variable "([^"]+)"/)?.[1],
+		),
+		['ESCAPED_TOKEN', 'LOWER_KEY', 'DEFAULT_SECRET'],
+	);
+});
+
+test('collectMCPSecurityFindings - warns when credential headers go over cleartext to a remote host', t => {
+	const server = (name: string, url: string): MCPServerConfig => ({
+		name,
+		transport: url.startsWith('ws') ? 'websocket' : 'http',
+		url,
+		headers: {Authorization: 'Bearer $TOKEN'},
+	});
+
+	const findings = collectMCPSecurityFindings([
+		server('remote-http', 'http://x.example.com/mcp?token=expanded-secret'),
+		server('remote-ws', 'ws://10.0.0.5:9000'),
+		server('remote-https', 'https://x.example.com/mcp'),
+		server('local-name', 'http://localhost:8080/mcp'),
+		server('local-v4', 'http://127.0.0.1:8080/mcp'),
+		server('local-v6', 'http://[::1]:8080/mcp'),
+		{
+			name: 'no-credentials',
+			transport: 'http',
+			url: 'http://x.example.com/mcp',
+			headers: {'Content-Type': 'application/json'},
+		},
+	]);
+
+	t.is(findings.length, 2, findings.join(' | '));
+	t.true(findings[0].includes('"remote-http"'));
+	t.true(findings[0].includes('"Authorization"'));
+	// Names the origin only: the substituted URL's query can hold a secret.
+	t.true(findings[0].includes('http://x.example.com.'));
+	t.false(findings[0].includes('expanded-secret'));
+	t.true(findings[1].includes('"remote-ws"'));
+});
+
 test('validateMCPConfigSecurity - handles empty server list', t => {
 	t.deepEqual(collectMCPSecurityFindings([]), []);
 	t.notThrows(() => {
