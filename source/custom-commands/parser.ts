@@ -23,6 +23,45 @@ const ARRAY_KEYS = new Set([
  */
 const NUMBER_KEYS = new Set(['estimated-tokens']);
 
+// Strip surrounding quotes only when both ends match (' or ")
+function stripMatchingQuotes(value: string): string {
+	if (
+		value.length >= 2 &&
+		((value[0] === '"' && value[value.length - 1] === '"') ||
+			(value[0] === "'" && value[value.length - 1] === "'"))
+	) {
+		return value.slice(1, -1);
+	}
+	return value;
+}
+
+// Split an inline array body on commas outside single or double quotes
+function splitInlineArray(content: string): string[] {
+	const items: string[] = [];
+	let current = '';
+	let inSingleQuote = false;
+	let inDoubleQuote = false;
+
+	for (let i = 0; i < content.length; i++) {
+		const char = content[i];
+		if (char === "'" && !inDoubleQuote) {
+			inSingleQuote = !inSingleQuote;
+			current += char;
+		} else if (char === '"' && !inSingleQuote) {
+			inDoubleQuote = !inDoubleQuote;
+			current += char;
+		} else if (char === ',' && !inSingleQuote && !inDoubleQuote) {
+			items.push(current);
+			current = '';
+		} else {
+			current += char;
+		}
+	}
+
+	items.push(current);
+	return items;
+}
+
 /**
  * Parse a value that may be a JSON-style array or a single item.
  * Returns an array of strings.
@@ -31,12 +70,11 @@ function parseArrayValue(value: string): string[] {
 	const trimmed = value.trim();
 	if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
 		const content = trimmed.slice(1, -1);
-		return content
-			.split(',')
-			.map(s => s.trim().replace(/^["']|["']$/g, ''))
+		return splitInlineArray(content)
+			.map(s => stripMatchingQuotes(s.trim()))
 			.filter(s => s.length > 0);
 	}
-	const cleaned = trimmed.replace(/^["']|["']$/g, '');
+	const cleaned = stripMatchingQuotes(trimmed);
 	return cleaned ? [cleaned] : [];
 }
 
@@ -63,7 +101,7 @@ function parseEnhancedFrontmatter(frontmatter: string): CustomCommandMetadata {
 				raw[key] = num;
 			}
 		} else {
-			raw[key] = trimmedValue.replace(/^["']|["']$/g, '');
+			raw[key] = stripMatchingQuotes(trimmedValue);
 		}
 	};
 

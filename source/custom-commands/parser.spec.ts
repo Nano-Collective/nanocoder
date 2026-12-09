@@ -1035,3 +1035,73 @@ Content`;
 	t.is(result.metadata.description, 'Command with: colon');
 	t.deepEqual(result.metadata.tags, ['tag:one', 'tag:two']);
 });
+
+test('parseEnhancedFrontmatter keeps unmatched trailing quote in description', t => {
+	const filePath = join(testDir, 'unmatched-trailing-quote.md');
+	const content = `---
+description: Rename 'foo'
+---
+Content`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.is(result.metadata.description, "Rename 'foo'");
+});
+
+test('parseEnhancedFrontmatter keeps unmatched leading quote in description', t => {
+	const filePath = join(testDir, 'unmatched-leading-quote.md');
+	const content = `---
+description: "quoted start only
+---
+Content`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.is(result.metadata.description, '"quoted start only');
+});
+
+test('parseEnhancedFrontmatter strips matching quotes in description', t => {
+	const filePath = join(testDir, 'matching-quotes.md');
+	const content = `---
+description: "Hello world"
+---
+Content`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.is(result.metadata.description, 'Hello world');
+});
+
+test('parseEnhancedFrontmatter keeps commas inside quoted inline array items', t => {
+	const filePath = join(testDir, 'quoted-comma-params.md');
+	const content = `---
+parameters: ["base=a,b", name]
+---
+Content`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.deepEqual(result.metadata.parameters, ['base=a,b', 'name']);
+});
+
+test('parseEnhancedFrontmatter splits mixed quoted and unquoted inline array items', t => {
+	const filePath = join(testDir, 'mixed-quoted-array.md');
+	const content = `---
+aliases: [a, 'b,c', "d"]
+---
+Content`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.deepEqual(result.metadata.aliases, ['a', 'b,c', 'd']);
+});
