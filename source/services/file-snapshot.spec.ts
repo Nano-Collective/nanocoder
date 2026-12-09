@@ -288,22 +288,77 @@ test.serial(
 );
 
 test.serial(
-	'FileSnapshotService validateRestorePath creates missing directories',
+	'FileSnapshotService validateRestorePath does not create missing directories',
 	async t => {
 		const tempDir = await createTempDir();
 		try {
 			const service = new FileSnapshotService(tempDir);
 			const snapshots = new Map<string, Buffer>();
-			// Directory doesn't exist yet - should be created during validation
 			snapshots.set('nested/deep/path/file.txt', Buffer.from('Content'));
 
 			const result = await service.validateRestorePath(snapshots);
 
 			t.true(result.valid);
 			t.is(result.errors.length, 0);
-			// Directory should now exist (created during validation)
-			const dirPath = path.join(tempDir, 'nested/deep/path');
-			t.true(existsSync(dirPath));
+			// Validation is a check, not a write: the restore creates parents.
+			t.false(existsSync(path.join(tempDir, 'nested')));
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
+	'FileSnapshotService validateRestorePath refuses a path outside the workspace and creates nothing',
+	async t => {
+		const tempDir = await createTempDir();
+		const escapedDir = path.join(path.dirname(tempDir), 'escape-dir');
+		try {
+			const service = new FileSnapshotService(tempDir);
+			const snapshots = new Map<string, Buffer>([
+				['../escape-dir/x.txt', Buffer.from('owned')],
+			]);
+
+			const result = await service.validateRestorePath(snapshots);
+
+			t.false(result.valid);
+			t.true(result.errors.some(error => /outside workspace/.test(error)));
+			// The named bug: the check itself created the escaping directory.
+			t.false(existsSync(escapedDir));
+
+			// Same map through the public restore path must throw, and still
+			// leave nothing behind.
+			await t.throwsAsync(service.restoreFiles(snapshots), {
+				message: /outside workspace/,
+			});
+			t.false(existsSync(escapedDir));
+		} finally {
+			await fs.rm(escapedDir, {recursive: true, force: true});
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
+	'FileSnapshotService validateRestorePath still accepts and restores in-workspace paths',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			const service = new FileSnapshotService(tempDir);
+			const snapshots = new Map<string, Buffer>([
+				['restored/deep/x.txt', Buffer.from('Content')],
+			]);
+
+			const result = await service.validateRestorePath(snapshots);
+			t.true(result.valid);
+			t.is(result.errors.length, 0);
+
+			await service.restoreFiles(snapshots);
+
+			t.is(
+				await fs.readFile(path.join(tempDir, 'restored/deep/x.txt'), 'utf-8'),
+				'Content',
+			);
 		} finally {
 			await cleanupTempDir(tempDir);
 		}
@@ -477,12 +532,8 @@ test.serial(
 
 			t.true(result.valid);
 			t.is(result.errors.length, 0);
-			// All nested directories should be created
-			const nestedDir = path.join(
-				tempDir,
-				'level1/level2/level3/level4',
-			);
-			t.true(existsSync(nestedDir));
+			// Creatable, but not created: parents are made by the restore.
+			t.false(existsSync(path.join(tempDir, 'level1')));
 		} finally {
 			await cleanupTempDir(tempDir);
 		}
