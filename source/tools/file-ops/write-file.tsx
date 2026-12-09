@@ -35,6 +35,7 @@ import {
 	forgetVisibilityReceipt,
 	hasFileSnapshot,
 	hasSeenFile,
+	hasStaleFilePath,
 	hasVisibleLines,
 	markFileSeen,
 	matchesFileSnapshot,
@@ -708,11 +709,11 @@ const writeFileValidator = async (args: {
 	}
 
 	// Read-before-overwrite: refuse to clobber an existing file the model has
-	// not seen this session. Creating new files is always allowed; rewriting a
-	// file the model has already read (or previously written) is allowed. This
-	// preserves the legitimate read-then-rewrite path while blocking blind
-	// overwrites that would destroy contents the model never looked at.
-	if (fileExists && !hasSeenFile(absPath)) {
+	// not seen this session, except at a path explicitly removed by file_op.
+	// Creating new files is always allowed; recreating a stale path is bound to
+	// the bytes shown in this write's preview below.
+	const recreatedStalePath = fileExists && hasStaleFilePath(absPath);
+	if (fileExists && !hasSeenFile(absPath) && !recreatedStalePath) {
 		return {
 			valid: false,
 			error: `"${args.path}" already exists and you have not read it this session. Call read_file on it first — if the file is over 300 lines, specify start_line and end_line to read its actual content, not just metadata — so you don't discard existing content, then retry. For small changes, prefer string_replace over a full overwrite.`,
@@ -756,6 +757,16 @@ const writeFileValidator = async (args: {
 	}
 
 	if (existsSync(absPath)) {
+		// A path removed by file_op may have been recreated before this write.
+		// The model need not read it again, but bind the approval to the bytes
+		// shown in the write preview so a later change is still rejected.
+		if (hasStaleFilePath(absPath) && !hasFileSnapshot(absPath)) {
+			try {
+				rememberFileSnapshot(absPath, await readFile(absPath));
+			} catch {
+				// The normal stale-state check below reports unreadable or missing paths.
+			}
+		}
 		const snapshotMatches = await matchesCurrentReadState(absPath);
 		if (!snapshotMatches) {
 			invalidateStaleReadState(absPath);
