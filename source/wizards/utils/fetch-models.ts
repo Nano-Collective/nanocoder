@@ -158,11 +158,9 @@ export async function fetchModels(
 		// so follow the cursor until the list is exhausted.
 		const models: FetchedModel[] = [];
 		let pageUrl: string | undefined =
-			apiCompatibility === 'anthropic'
-				? `${endpoint}?limit=${PAGE_SIZE}`
-				: apiCompatibility === 'google'
-					? `${endpoint}?pageSize=${PAGE_SIZE}`
-					: endpoint;
+			apiCompatibility === 'google'
+				? `${endpoint}?pageSize=${PAGE_SIZE}`
+				: endpoint;
 		for (let page = 0; pageUrl && page < MAX_PAGES; page++) {
 			const data = await fetchPage(pageUrl);
 			const pageModels = parseModelsResponse(data, apiCompatibility);

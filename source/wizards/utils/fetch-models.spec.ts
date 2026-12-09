@@ -47,7 +47,6 @@ test('uses the GitHub Models catalogue endpoint', t => {
 	);
 });
 
-
 function pagedRequest(pages: unknown[]) {
 	const urls: string[] = [];
 	const request = async (url: string) => {
@@ -80,6 +79,7 @@ test('follows Anthropic after_id pagination', async t => {
 		['claude-a', 'claude-b'],
 	);
 	t.is(urls.length, 2);
+	t.false(urls[0].includes('?'));
 	t.true(urls[1].includes('after_id=claude-b'));
 });
 
