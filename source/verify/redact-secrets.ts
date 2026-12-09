@@ -34,8 +34,15 @@ const SECRET_PATTERNS: readonly RegExp[] = [
 	/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
 ];
 
-const SECRET_ENV_NAME = /TOKEN|KEY|SECRET|PASSWORD/i;
+const SECRET_ENV_NAME =
+	/(?:^|[^A-Za-z0-9])(?:TOKEN|SECRET|PASSWORD)(?:$|[^A-Za-z0-9])|(?:^|[^A-Za-z0-9])KEY$/i;
 const MIN_ENV_SECRET_LENGTH = 8;
+
+function isPathOrNumber(value: string): boolean {
+	if (/^\d+$/.test(value)) return true;
+	if (/^(?:~?\/|\.\.?\/|[A-Za-z]:[\\/]|\\\\)/.test(value)) return true;
+	return false;
+}
 
 /**
  * Values of env vars whose names look secret, plus any extra literal values
@@ -50,6 +57,7 @@ function secretLiteralValues(
 	for (const [name, value] of Object.entries(env)) {
 		if (!value || value.length < MIN_ENV_SECRET_LENGTH) continue;
 		if (!SECRET_ENV_NAME.test(name)) continue;
+		if (isPathOrNumber(value)) continue;
 		values.add(value);
 	}
 	for (const value of extraValues) {

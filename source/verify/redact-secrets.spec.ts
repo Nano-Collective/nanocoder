@@ -104,3 +104,33 @@ test('redacts extra literal values, longest first with env values', t => {
 test('ignores extra literal values shorter than 8 characters', t => {
 	t.is(redactSecrets('the abc test', EMPTY_ENV, ['abc', '']), 'the abc test');
 });
+
+test('does not mask non-secret env vars whose names contain KEY as a substring or prefix', t => {
+	const env = {
+		KEYBOARD_LAYOUT: 'us-international',
+		MONKEY_COUNT: '12345678',
+		SSH_KEY_PATH: '/home/user/.ssh/id_ed25519',
+		OPENAI_API_KEY: 'custom-secret-value',
+	};
+	const text =
+		'layout=us-international count=12345678 ssh=/home/user/.ssh/id_ed25519 key=custom-secret-value';
+	t.is(
+		redactSecrets(text, env),
+		'layout=us-international count=12345678 ssh=/home/user/.ssh/id_ed25519 key=[REDACTED]',
+	);
+});
+
+test('skips env values that look like file paths or plain numbers', t => {
+	const env = {
+		API_KEY: '12345678',
+		TLS_SECRET_KEY: '/etc/ssl/private/server.key',
+		WIN_API_KEY: 'C:\\secrets\\api.key',
+		REAL_API_KEY: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+	};
+	const text =
+		'num=12345678 unix=/etc/ssl/private/server.key win=C:\\secrets\\api.key real=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
+	t.is(
+		redactSecrets(text, env),
+		'num=12345678 unix=/etc/ssl/private/server.key win=C:\\secrets\\api.key real=[REDACTED]',
+	);
+});
