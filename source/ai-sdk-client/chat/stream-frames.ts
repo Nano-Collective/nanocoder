@@ -92,6 +92,15 @@ export class StreamFramer {
 		this.emit();
 	}
 
+	/** Cancel a pending frame without handing its buffered text to the UI. */
+	discard(): void {
+		if (this.timer !== null) {
+			this.clock.clearTimeout(this.timer);
+			this.timer = null;
+		}
+		this.buffer = '';
+	}
+
 	private onFrame(): void {
 		this.timer = null;
 		this.adapt(this.clock.now() - this.dueAt);
