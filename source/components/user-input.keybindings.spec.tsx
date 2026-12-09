@@ -416,6 +416,54 @@ binding(
 	},
 );
 
+/** Point $VISUAL at a node one-liner that saves `text` over the prompt file. */
+function scriptEditor(t: {teardown: (fn: () => void) => void}, text: string) {
+	const saved = process.env.VISUAL;
+	process.env.VISUAL = `"${process.execPath}" -e "require('fs').writeFileSync(process.argv[1],'${text}')"`;
+	t.teardown(() => {
+		if (saved === undefined) delete process.env.VISUAL;
+		else process.env.VISUAL = saved;
+	});
+}
+
+binding(
+	'Ctrl+X Ctrl+E',
+	'Ctrl+X Ctrl+E loads the text saved in the editor and keeps the image',
+	async t => {
+		scriptEditor(t, 'edited in editor');
+		const composer = renderComposer({
+			restoreSubmittedDraft: {
+				id: 1,
+				inputState: {displayValue: 'first draft', placeholderContent: {}},
+				attachments: [{data: 'abc', mediaType: 'image/png'}],
+			},
+		});
+		t.teardown(composer.unmount);
+
+		await waitForFrame(composer.lastFrame, /\[image #1: image\]/);
+		await composer.press(KEY.ctrlX, KEY.ctrlE);
+		await waitForFrame(composer.lastFrame, /edited in editor/);
+		// The chord's Ctrl+X put the image it dropped back.
+		t.regex(frameText(composer.lastFrame), /\[image #1: image\]/);
+		t.is(await composer.submit(), 'edited in editor');
+	},
+);
+
+binding(
+	'Ctrl+X Ctrl+E',
+	'Ctrl+E without Ctrl+X does not open the editor',
+	async t => {
+		scriptEditor(t, 'should not appear');
+		const composer = renderComposer();
+		t.teardown(composer.unmount);
+
+		await composer.type('keep me');
+		await composer.press(KEY.ctrlE);
+		await wait(150);
+		t.is(await composer.submit(), 'keep me');
+	},
+);
+
 // --- Queued messages ----------------------------------------------------------
 
 coveredBy(

@@ -1,4 +1,4 @@
-import {Box, Text, useFocus, useInput} from 'ink';
+import {Box, Text, useApp, useFocus, useInput} from 'ink';
 import Spinner from 'ink-spinner';
 import {
 	type Ref,
@@ -10,6 +10,11 @@ import {
 } from 'react';
 import {AttachmentPills} from '@/components/composer/attachment-pills';
 import {CommandCompletionList} from '@/components/composer/command-completion-list';
+import {
+	editTextInEditor,
+	promptTextForEditor,
+	stateAfterEdit,
+} from '@/components/composer/external-editor';
 import {FileMentionList} from '@/components/composer/file-mention-list';
 import {isComposerKey} from '@/components/composer/keymap';
 import {QueuedMessageList} from '@/components/composer/queued-message-list';
@@ -25,6 +30,7 @@ import {usePromptHistoryNavigation} from '@/components/composer/usePromptHistory
 import {useQueuedMessageSelection} from '@/components/composer/useQueuedMessageSelection';
 import {useReverseSearch} from '@/components/composer/useReverseSearch';
 import {useShortcutsOverlay} from '@/components/composer/useShortcutsOverlay';
+import {errorMsg} from '@/components/message-factory';
 import {StatusBar, type VoiceIndicatorInfo} from '@/components/status-bar';
 import TextInput, {type TextInputHandle} from '@/components/text-input';
 import {useBackgroundJobCount} from '@/hooks/useBackgroundJobCount';
@@ -45,6 +51,7 @@ import {
 } from '@/input/unresolved-file-mentions';
 import {promptHistory} from '@/prompt-history';
 import {isNewlineKey} from '@/terminal/newline-key';
+import {withTerminalHandedOff} from '@/terminal/terminal-handoff';
 import {getVisualLineSegments} from '@/terminal/text-wrapping';
 import type {TuneConfig} from '@/types/config';
 import type {
@@ -58,7 +65,12 @@ import type {
 	RestoredInputDraft,
 	SubmittedInputDraft,
 } from '@/types/hooks';
-import {subscribeComposerPrefill} from '@/utils/composer-draft';
+import {
+	subscribeComposerEditor,
+	subscribeComposerPrefill,
+} from '@/utils/composer-draft';
+import {EditorExitError} from '@/utils/editor';
+import {addToMessageQueue} from '@/utils/message-queue-core';
 import type {ActiveEditorState} from '@/vscode/vscode-server';
 
 // Prompt box width floor: keeps narrow terminals legible.
@@ -322,6 +334,56 @@ export default function UserInput({
 			focus('user-input');
 		});
 	}, [setInputState, focus]);
+
+	// Ctrl+X Ctrl+E and /edit: hand the prompt to $VISUAL / $EDITOR and load
+	// what was saved. Ink gives up the terminal for the editor's run and
+	// redraws afterwards; the CLI's own alt screen and mouse modes go with it.
+	const {suspendTerminal} = useApp();
+	const editorOpenRef = useRef(false);
+	const openInExternalEditor = useCallback(
+		async (seed?: string) => {
+			if (editorOpenRef.current) return;
+			editorOpenRef.current = true;
+			const state = currentStateRef.current;
+			const text = seed ?? promptTextForEditor(state);
+			// Filled inside the callback, so TypeScript must not narrow it to null.
+			const result: {edited: string | null} = {edited: null};
+			try {
+				await suspendTerminal(() => {
+					result.edited = withTerminalHandedOff(() => editTextInEditor(text));
+				});
+			} catch (error) {
+				addToMessageQueue(
+					errorMsg(
+						error instanceof EditorExitError
+							? `${error.message}. The prompt was not changed.`
+							: `Could not open the editor: ${error instanceof Error ? error.message : String(error)}`,
+						'composer-editor-error',
+					),
+				);
+			} finally {
+				editorOpenRef.current = false;
+			}
+			if (result.edited !== null) {
+				setInputState(stateAfterEdit(state, result.edited));
+				promptHistory.resetIndex();
+			}
+			// Remount either way: TextInput saw the chord's Ctrl+E as end-of-line.
+			setTextInputKey(prev => prev + 1);
+			focus('user-input');
+		},
+		[suspendTerminal, currentStateRef, setInputState, focus],
+	);
+
+	useEffect(
+		() => subscribeComposerEditor(text => void openInExternalEditor(text)),
+		[openInExternalEditor],
+	);
+
+	// Ctrl+X drops the last image at once, and also starts the Ctrl+X Ctrl+E
+	// chord. It keeps the attachments as they were before the drop, so a Ctrl+E
+	// straight after can put the image back: that Ctrl+X was the chord.
+	const editorChordRef = useRef<ImageAttachment[] | null>(null);
 
 	// When in-flight work ends, reclaim focus so the cursor returns and the user
 	// can type right away. Focus can be dropped mid-turn (e.g. an interstitial
@@ -721,12 +783,22 @@ export default function UserInput({
 			return;
 		}
 
+		// Ctrl+X Ctrl+E: edit the prompt in $VISUAL / $EDITOR.
+		const imagesBeforeChord = editorChordRef.current;
+		editorChordRef.current = null;
+		if (imagesBeforeChord && isComposerKey('openInEditor', inputChar, key)) {
+			images.replace(imagesBeforeChord);
+			void openInExternalEditor();
+			return;
+		}
+
 		// Ctrl+V / Ctrl+X: attach the clipboard image / drop the last one.
 		if (isComposerKey('attachClipboardImage', inputChar, key)) {
 			images.attachFromClipboard();
 			return;
 		}
 		if (isComposerKey('removeLastImage', inputChar, key)) {
+			editorChordRef.current = attachments;
 			images.removeLast();
 			return;
 		}

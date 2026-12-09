@@ -1344,7 +1344,8 @@ async function main(): Promise<void> {
 				}
 			};
 
-			if (useAltScreen) {
+			const applyScreenInputMode = () => {
+				if (!useAltScreen) return;
 				if (useMouseReporting) {
 					// SGR mouse reporting so wheel scrolling reaches the app. The
 					// alt screen has no native scrollback, so the terminal's own
@@ -1358,7 +1359,27 @@ async function main(): Promise<void> {
 					// keys that would cycle prompt history.
 					process.stdout.write(ALTERNATE_SCROLL_OFF);
 				}
-			}
+			};
+			applyScreenInputMode();
+
+			// An external editor (Ctrl+X Ctrl+E, /edit) gets the main screen
+			// with these modes off. Most editors switch to the alternate screen
+			// themselves and leave it on exit, so re-enter and clear it here;
+			// Ink's suspendTerminal then repaints the whole frame.
+			const {registerTerminalHandoff} = await import(
+				'@/terminal/terminal-handoff'
+			);
+			registerTerminalHandoff({
+				release: () => {
+					restoreInputModes?.();
+					if (useAltScreen) process.stdout.write('\x1B[?1049l');
+				},
+				reclaim: () => {
+					if (useAltScreen) process.stdout.write('\x1B[?1049h\x1B[2J\x1B[H');
+					process.stdout.write(ENABLE_BRACKETED_PASTE);
+					applyScreenInputMode();
+				},
+			});
 
 			// Ink must never see the raw escape sequences (its keypress
 			// parser would leak them into the chat input as text, and a

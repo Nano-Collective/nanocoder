@@ -27,3 +27,28 @@ export function subscribeComposerPrefill(
 		listeners.delete(listener);
 	};
 }
+
+export type ComposerEditorListener = (text: string) => void;
+
+const editorListeners = new Set<ComposerEditorListener>();
+
+/**
+ * Ask the composer to open `text` in the user's editor and load the result
+ * (`/edit`). False when no composer is listening, as in `--plain`.
+ */
+export function requestComposerEditor(text: string): boolean {
+	for (const listener of editorListeners) {
+		listener(text);
+	}
+	return editorListeners.size > 0;
+}
+
+/** Called by the composer. Returns the unsubscribe function. */
+export function subscribeComposerEditor(
+	listener: ComposerEditorListener,
+): () => void {
+	editorListeners.add(listener);
+	return () => {
+		editorListeners.delete(listener);
+	};
+}
