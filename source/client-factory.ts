@@ -153,6 +153,7 @@ async function createAISDKClient(
 			providers.find(p => p.name === targetProvider) || providers[0];
 		if (
 			resolvedProviderConfig &&
+			resolvedProviderConfig.sdkProvider !== 'chatgpt-codex' &&
 			resolvedProviderConfig.models.length > 0 &&
 			!resolvedProviderConfig.models.includes(requestedModel)
 		) {
@@ -194,6 +195,17 @@ async function createAISDKClient(
 
 			// Set model if specified
 			if (requestedModel) {
+				if (
+					effectiveProviderConfig.sdkProvider === 'chatgpt-codex' &&
+					!(await client.getAvailableModels()).includes(requestedModel)
+				) {
+					throw new ConfigurationError(
+						`Model '${requestedModel}' not available for provider '${effectiveProviderConfig.name}'. Available models: ${(await client.getAvailableModels()).join(', ')}`,
+						configPath,
+						cwdPath,
+						false,
+					);
+				}
 				client.setModel(requestedModel);
 			}
 
