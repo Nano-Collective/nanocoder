@@ -1114,6 +1114,9 @@
 				"socketTimeout": {
 					"type": "number"
 				},
+				"supportsReasoningEffort": {
+					"type": "boolean"
+				},
 				"timeout": {
 					"type": "number"
 				},
