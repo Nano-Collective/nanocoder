@@ -251,6 +251,7 @@ function defaultLaunchDaemon(
 			NANOCODER_CI_TRUST_LEVEL: trustLevel,
 		},
 		detached: true,
+		windowsHide: true,
 		stdio: ['ignore', logFd, logFd],
 	});
 	child.unref();
