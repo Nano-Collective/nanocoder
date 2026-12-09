@@ -37,6 +37,11 @@ export function shellQuote(value: string): string {
  * newlines would introduce another command. Reject those values instead of
  * silently changing them. Other cmd metacharacters stay literal inside the
  * surrounding double quotes.
+ *
+ * The program's argument parser reads backslashes that come right before a
+ * quote as escapes, so `"C:\dir\"` would swallow its closing quote and merge
+ * with the next argument. Those backslash runs are doubled; backslashes
+ * anywhere else are literal and stay as they are.
  */
 export function cmdQuote(value: string): string {
 	if (/[\0%\r\n]/.test(value)) {
@@ -44,7 +49,12 @@ export function cmdQuote(value: string): string {
 			'cmd.exe arguments cannot contain percent signs, carriage returns, newlines, or null bytes',
 		);
 	}
-	return `"${value.replaceAll('"', '""')}"`;
+	const escaped = value.replace(
+		/(\\*)("|$)/g,
+		(_match, slashes: string, quote: string) =>
+			slashes + slashes + (quote ? '""' : ''),
+	);
+	return `"${escaped}"`;
 }
 
 /**
