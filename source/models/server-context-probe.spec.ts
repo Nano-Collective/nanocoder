@@ -551,3 +551,50 @@ test.serial('resolveModelContextLimit falls back to today\'s behaviour when the 
 	t.is(resolved.source, 'model-lookup');
 	t.true((resolved.limit ?? 0) > 0);
 });
+
+test.serial('flat provider config (baseUrl/apiKey/headers) is probed and sends its credentials', async t => {
+	let seen: Headers | undefined;
+	globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+		calls.push({url: String(input), method: init?.method ?? 'GET'});
+		seen = new Headers(init?.headers);
+		return new Response(
+			JSON.stringify({
+				parameters: 'num_ctx 6144',
+			}),
+			{status: 200},
+		);
+	}) as typeof fetch;
+	const limit = await probeServerContextLimit(
+		{
+			name: 'Ollama',
+			baseUrl: 'http://localhost:11434/v1',
+			apiKey: 'secret',
+			headers: {'X-Custom': 'yes'},
+			models: ['m'],
+		},
+		'flat-model',
+	);
+	t.is(limit, 6144);
+	t.is(seen?.get('authorization'), 'Bearer secret');
+	t.is(seen?.get('x-custom'), 'yes');
+});
+
+test.serial('a provider with no usable base URL is never probed', async t => {
+	mockFetch(() => ({}));
+	t.is(
+		await probeServerContextLimit(
+			{name: 'Ollama', type: 'openai', models: ['m']} as AIProviderConfig,
+			'm',
+		),
+		null,
+	);
+	t.is(
+		await probeServerContextLimit(
+			{name: 'Ollama', models: ['m'], baseUrl: '  '},
+			'm',
+		),
+		null,
+	);
+	t.is(await probeServerContextLimit(undefined, 'm'), null);
+	t.is(calls.length, 0);
+});

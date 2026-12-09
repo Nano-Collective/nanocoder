@@ -110,3 +110,39 @@ test.serial(
 		}
 	},
 );
+
+test.serial(
+	'a failed context lookup resets the cached size to 0 and keeps it improvable',
+	async t => {
+		let poisoned = false;
+		const config = {
+			name: 'Poison',
+			type: 'openai-compatible',
+			models: ['zz-poison:1b', 'zz-poison:2b'],
+			contextWindow: 5000,
+			config: {baseURL: 'https://api.example.com/v1', apiKey: 'x'},
+		} as AIProviderConfig;
+		// Reading the per-model table throws something String() cannot format, so
+		// the error escapes the resolver's own handler and reaches the client's.
+		Object.defineProperty(config, 'contextWindows', {
+			get() {
+				if (poisoned) {
+					throw {
+						toString() {
+							throw new Error('unformattable');
+						},
+					};
+				}
+				return undefined;
+			},
+		});
+		const client = await AISDKClient.create(config);
+		await waitFor(() => client.getContextSize() === 5000);
+		t.is(client.getContextSize(), 5000);
+
+		poisoned = true;
+		client.setModel('zz-poison:2b');
+		await waitFor(() => client.getContextSize() === 0);
+		t.is(client.getContextSize(), 0);
+	},
+);

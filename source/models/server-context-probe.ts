@@ -267,19 +267,13 @@ async function probeKind(
 
 async function runProbe(
 	config: ProbeProviderConfig,
+	baseUrl: string,
+	kinds: ServerKind[],
 	modelId: string,
 ): Promise<number | null> {
-	const baseUrl = getBaseUrl(config);
-	if (!baseUrl) {
-		return null;
-	}
 	const origin = getOrigin(baseUrl);
 	const headers = buildHeaders(config);
 	const logger = getLogger();
-	const kinds = detectServerKinds(config);
-	if (kinds.length === 0) {
-		return null;
-	}
 
 	// One controller bounds the whole probe: it aborts every in-flight request
 	// when the overall cap elapses or as soon as one kind answers. The timer is
@@ -341,7 +335,8 @@ export function probeServerContextLimit(
 		return Promise.resolve(null);
 	}
 	const baseUrl = getBaseUrl(config);
-	if (!baseUrl || detectServerKinds(config).length === 0) {
+	const kinds = baseUrl ? detectServerKinds(config) : [];
+	if (!baseUrl || kinds.length === 0) {
 		return Promise.resolve(null);
 	}
 
@@ -358,7 +353,7 @@ export function probeServerContextLimit(
 	}
 
 	const entry: ProbeEntry = {
-		promise: runProbe(config, modelId).catch(() => null),
+		promise: runProbe(config, baseUrl, kinds, modelId).catch(() => null),
 	};
 	probeCache.set(key, entry);
 	void entry.promise.then(limit => {
