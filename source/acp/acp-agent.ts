@@ -58,6 +58,11 @@ import {
 	builtinCommandReply,
 } from '@/acp/acp-custom-command';
 import {type FolderTools, loadFolderTools} from '@/acp/acp-folder-tools';
+import {
+	buildReasoningOption,
+	parseReasoningEffort,
+	REASONING_CONFIG_ID,
+} from '@/acp/acp-reasoning';
 import {AcpSession} from '@/acp/acp-session';
 import {resolveTruncationPoint} from '@/acp/acp-timeline';
 import type {AcpInitContext, AcpPendingStart} from '@/acp/acp-types';
@@ -885,10 +890,26 @@ export class AcpAgent implements Agent {
 				model = newClient.getCurrentModel();
 			}
 			this.selectModel(session, providerId, model, newClient);
+			session.reasoningEffort = undefined;
 
 			logger.info(
 				`ACP setSessionConfigOption: session=${params.sessionId} configId=${params.configId} value=${providerId}`,
 			);
+			return {configOptions: await this.buildConfigOptions(session)};
+		}
+
+		if (params.configId === REASONING_CONFIG_ID) {
+			const effort = parseReasoningEffort(params.value);
+			if (
+				!effort ||
+				!buildReasoningOption(
+					this.clientFor(session).getProviderConfig().sdkProvider,
+					undefined,
+				)
+			) {
+				throw new Error(`Invalid reasoning effort: ${String(params.value)}`);
+			}
+			session.reasoningEffort = effort;
 			return {configOptions: await this.buildConfigOptions(session)};
 		}
 
@@ -1893,6 +1914,11 @@ export class AcpAgent implements Agent {
 			providerIds.unshift(currentProvider);
 		}
 
+		const reasoning = buildReasoningOption(
+			client.getProviderConfig().sdkProvider,
+			session.reasoningEffort,
+		);
+
 		return [
 			{
 				type: 'select',
@@ -1910,6 +1936,7 @@ export class AcpAgent implements Agent {
 				currentValue: currentModelId,
 				options: modelIds.map(id => ({name: id, value: id})),
 			},
+			...(reasoning ? [reasoning] : []),
 		];
 	}
 
