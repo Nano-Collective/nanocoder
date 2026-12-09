@@ -43,6 +43,8 @@ type ReadContentScope = {
 
 type FileSnapshot = {
 	digest: string;
+	dev?: number;
+	ino?: number;
 };
 
 type LineRange = {
@@ -235,9 +237,30 @@ export function rememberFileSnapshot(
 	absPath: string,
 	content: string | Buffer,
 ): void {
-	getReadContentScope().fileSnapshots.set(resolve(absPath), {
+	const path = resolve(absPath);
+	let identity: Pick<FileSnapshot, 'dev' | 'ino'> = {};
+	try {
+		const stats = statSync(path);
+		identity = {dev: stats.dev, ino: stats.ino};
+	} catch {
+		// The digest remains useful if the path disappeared during the read.
+	}
+	getReadContentScope().fileSnapshots.set(path, {
 		digest: hashFileContent(content),
+		...identity,
 	});
+}
+
+/** Whether the current path now refers to a different file than its snapshot. */
+export function hasFilePathBeenReplaced(absPath: string): boolean {
+	const snapshot = getReadContentScope().fileSnapshots.get(resolve(absPath));
+	if (snapshot?.dev === undefined || snapshot.ino === undefined) return false;
+	try {
+		const stats = statSync(resolve(absPath));
+		return stats.dev !== snapshot.dev || stats.ino !== snapshot.ino;
+	} catch {
+		return false;
+	}
 }
 
 /** Whether a full-file snapshot exists in the current agent scope. */

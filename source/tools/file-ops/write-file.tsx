@@ -33,10 +33,12 @@ import {
 	forgetFileState,
 	forgetReadContent,
 	forgetVisibilityReceipt,
+	hasFilePathBeenReplaced,
 	hasFileSnapshot,
 	hasSeenFile,
 	hasStaleFilePath,
 	hasVisibleLines,
+	markFilePathStale,
 	markFileSeen,
 	matchesFileSnapshot,
 	matchesVisibilityContent,
@@ -712,6 +714,11 @@ const writeFileValidator = async (args: {
 	// not seen this session, except at a path explicitly removed by file_op.
 	// Creating new files is always allowed; recreating a stale path is bound to
 	// the bytes shown in this write's preview below.
+	const externallyRecreatedPath =
+		fileExists &&
+		!hasStaleFilePath(absPath) &&
+		hasFilePathBeenReplaced(absPath);
+	if (externallyRecreatedPath) markFilePathStale(absPath);
 	const recreatedStalePath = fileExists && hasStaleFilePath(absPath);
 	if (fileExists && !hasSeenFile(absPath) && !recreatedStalePath) {
 		return {
