@@ -44,10 +44,18 @@ function splitInlineArray(content: string): string[] {
 
 	for (let i = 0; i < content.length; i++) {
 		const char = content[i];
-		if (char === "'" && !inDoubleQuote) {
+		if (
+			char === "'" &&
+			!inDoubleQuote &&
+			(inSingleQuote || current.trim() === '')
+		) {
 			inSingleQuote = !inSingleQuote;
 			current += char;
-		} else if (char === '"' && !inSingleQuote) {
+		} else if (
+			char === '"' &&
+			!inSingleQuote &&
+			(inDoubleQuote || current.trim() === '')
+		) {
 			inDoubleQuote = !inDoubleQuote;
 			current += char;
 		} else if (char === ',' && !inSingleQuote && !inDoubleQuote) {

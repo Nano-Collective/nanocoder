@@ -1105,3 +1105,17 @@ Content`;
 
 	t.deepEqual(result.metadata.aliases, ['a', 'b,c', 'd']);
 });
+
+test('parseEnhancedFrontmatter does not open a quote on an apostrophe inside an unquoted item', t => {
+	const filePath = join(testDir, 'apostrophe-in-array-item.md');
+	const content = `---
+aliases: [it's, foo]
+---
+Content`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.deepEqual(result.metadata.aliases, ["it's", 'foo']);
+});
