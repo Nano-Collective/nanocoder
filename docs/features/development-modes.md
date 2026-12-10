@@ -32,7 +32,7 @@ The modes differ along two axes: whether each tool call is gated, and whether an
 | **Plan** | N/A - cannot mutate | No | The plan, before any work |
 | **Architect** | Bash, `browser`, MCP tools and custom tools with `approval: always` (`file_op` is covered by the checkpoint; `git_commit` and `git_pr` are removed) | Yes | The whole turn, after it runs |
 
-In every mode, tools listed in the top-level [`nanocoder.alwaysAllow`](../configuration/index.md#tool-auto-approval) skip the prompt.
+In every mode, tools listed in the top-level [`nanocoder.alwaysAllow`](../configuration/index.md#tool-auto-approval) skip the prompt. So do the calls you approve with "don't ask again this session" (see [Answering an approval prompt](#answering-an-approval-prompt)), which are narrower: they last only for the conversation, and never cover deletes, overwrites or changes outside the project.
 
 Plan and architect are the two reviewing modes, and they review different things. Plan reviews a *proposal* before any work happens. Architect lets the work happen and reviews the *result*, with a one-keypress undo.
 
@@ -48,6 +48,18 @@ Read-only tools (`read_file`, `find_files`, `search_file_contents`, `list_direct
 - Best for unfamiliar codebases, sensitive operations, or when you want full control
 
 **When to use:** Starting a new project, working with code you don't fully understand, or when the AI is making changes you want to review carefully.
+
+### Answering an approval prompt
+
+Every approval prompt, in any mode and for subagents too, offers:
+
+| Option | What happens |
+|--------|--------------|
+| **Yes, execute this tool** | The call runs. |
+| **No, cancel execution** | The call and the rest of the batch are cancelled and the turn ends. |
+| **Yes, and don't ask again this session** | The call runs, and later calls it covers run without a prompt. For `execute_bash` that is the exact same command; for a file tool, that tool in the folder of the file and below it; for any other tool, the tool. |
+
+"Don't ask again" is kept in memory only, never written to config, and dropped by `/clear`, `/resume` and `/fork`. `/status` lists what is approved, and `/approvals` lists it numbered: `/approvals revoke <number>` asks again for one, `/approvals revoke all` for everything. It is not offered, and never applies, for a prompt raised because the model read [external content](external-content.md), for a delete or an overwrite (a `file_op` approval still asks before deleting), for a change outside the primary project, or in plan mode. The bash safety check still runs on every command.
 
 ## Auto-Accept Mode
 
