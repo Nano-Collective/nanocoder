@@ -27,7 +27,16 @@ import {
 	type ExternalContentPresence,
 	formatExternalContentReason,
 } from '@/tools/runtime/external-content';
+import {
+	addSessionApprovalRule,
+	formatSessionApprovalRule,
+	getSessionApprovalRules,
+} from '@/tools/runtime/session-approval-rules';
 import {isFileMutationTool} from '@/tools/runtime/tool-approval';
+import {
+	type ToolApprovalDecision,
+	toApprovalDecision,
+} from '@/tools/runtime/tool-approval-decision';
 import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
 import {
 	createApprovalUnavailableResults,
@@ -228,6 +237,20 @@ export async function runToolTurn(
 		escalate: isUntrustedContentEscalationEnabled(),
 	};
 
+	// Built fresh for every decision: the mode, the config list and the
+	// session approvals can all change while this turn's tools run.
+	const approvalContextNow = () => ({
+		// Prefer the live ref so a mode switch made while this turn's
+		// tools are still executing takes effect on the next call.
+		mode: developmentModeRef?.current ?? developmentMode,
+		// The top-level alwaysAllow list applies in interactive
+		// sessions too; plan mode stays safe because a call to a tool
+		// its mode excludes is refused before it gets here.
+		alwaysAllow: getAppConfig().alwaysAllow ?? [],
+		externalContent,
+		sessionRules: getSessionApprovalRules(),
+	});
+
 	// The SDK never auto-executes tools (execute is stripped). We evaluate
 	// needsApproval ourselves, then run every tool through one routine that
 	// gates each call: auto-approved tools execute immediately, the rest
@@ -280,17 +303,7 @@ export async function runToolTurn(
 		}
 
 		const toolEntry = toolManager?.getToolEntry(toolCall.function.name);
-		const currentMode = developmentModeRef?.current ?? developmentMode;
-		const approvalContext = {
-			// Prefer the live ref so a mode switch made while this turn's
-			// tools are still executing takes effect on the next call.
-			mode: currentMode,
-			// The top-level alwaysAllow list applies in interactive
-			// sessions too; plan mode stays safe because a call to a tool
-			// its mode excludes is refused before it gets here.
-			alwaysAllow: getAppConfig().alwaysAllow ?? [],
-			externalContent,
-		};
+		const approvalContext = approvalContextNow();
 		const needsApproval = await resolveToolApproval(
 			toolCall.function.name,
 			toolEntry,
@@ -456,11 +469,7 @@ export async function runToolTurn(
 						toolCall.function.name,
 						toolManager?.getToolEntry(toolCall.function.name),
 						toolCall.function.arguments,
-						{
-							mode: developmentModeRef?.current ?? developmentMode,
-							alwaysAllow: getAppConfig().alwaysAllow ?? [],
-							externalContent,
-						},
+						approvalContextNow(),
 					);
 					if (!needsApproval) return true;
 					const vote = await consultPluginPermission(
@@ -479,11 +488,7 @@ export async function runToolTurn(
 							toolCall.function.name,
 							toolManager?.getToolEntry(toolCall.function.name),
 							toolCall.function.arguments,
-							{
-								mode: developmentModeRef?.current ?? developmentMode,
-								alwaysAllow: getAppConfig().alwaysAllow ?? [],
-								externalContent,
-							},
+							approvalContextNow(),
 						)
 					) {
 						escalationReasons.set(
@@ -627,29 +632,57 @@ export async function runToolTurn(
 				);
 				continue;
 			}
-			// The dialog replaces the spinner. Idle only once this call can
-			// run. The not-offered check is repeated after the idle
-			// transition: that is when a mode switch made as the prompt comes
-			// up becomes visible, and that switch must still skip the dialog.
-			setIsGenerating(false);
-			const hiddenNow = notOfferedReason(toolCall);
-			if (hiddenNow) {
-				refuseToolCall(toolCall, hiddenNow);
-				turnResults.push(blockedResults[blockedResults.length - 1]);
-				continue;
+			// A "don't ask again" granted earlier in this batch covers this
+			// call: run it without raising the prompt again.
+			const coveredBySession =
+				getSessionApprovalRules().length > 0 &&
+				!(await resolveToolApproval(
+					toolCall.function.name,
+					toolManager?.getToolEntry(toolCall.function.name),
+					toolCall.function.arguments,
+					approvalContextNow(),
+				));
+			let decision: ToolApprovalDecision = {kind: 'approve'};
+			if (!coveredBySession) {
+				// The dialog replaces the spinner. Idle only once this call can
+				// run. The not-offered check is repeated after the idle
+				// transition: that is when a mode switch made as the prompt comes
+				// up becomes visible, and that switch must still skip the dialog.
+				setIsGenerating(false);
+				const hiddenNow = notOfferedReason(toolCall);
+				if (hiddenNow) {
+					refuseToolCall(toolCall, hiddenNow);
+					turnResults.push(blockedResults[blockedResults.length - 1]);
+					continue;
+				}
+				// Escape answers the prompt directly, but a turn aborted any
+				// other way must also release it - otherwise the loop stays
+				// parked here and the confirmation for a dead turn stays on
+				// screen. An abort settles this as "declined".
+				decision = toApprovalDecision(
+					await signalToolConfirm(
+						{toolCall, reason: escalationReasons.get(toolCall.id)},
+						signal,
+					),
+				);
 			}
-			// Escape answers the prompt directly, but a turn aborted any
-			// other way must also release it - otherwise the loop stays
-			// parked here and the confirmation for a dead turn stays on
-			// screen. An abort settles this as "declined".
-			const approved = await signalToolConfirm(
-				{toolCall, reason: escalationReasons.get(toolCall.id)},
-				signal,
-			);
 
-			// Approved, but the turn was cancelled while the prompt was up:
-			// treat it like a decline rather than running the tool.
-			if (!approved || signal.aborted) return stopDeclined(i);
+			// The turn was cancelled while the prompt was up: treat any answer
+			// like a decline, so nothing runs and no approval is kept.
+			if (signal.aborted) return stopDeclined(i);
+
+			if (decision.kind === 'decline') return stopDeclined(i);
+
+			if (decision.kind === 'approve-session') {
+				addSessionApprovalRule(decision.rule);
+				addToChatQueue(
+					<InfoMessage
+						key={generateKey('session-approval')}
+						message={`Won't ask again this session for ${formatSessionApprovalRule(decision.rule)}. /approvals lists or revokes it.`}
+						hideBox={true}
+					/>,
+				);
+			}
 
 			// Approved: execute + display through the same primitives the auto
 			// batch uses. isGenerating is true so the live area renders and the

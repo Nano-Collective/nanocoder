@@ -3895,3 +3895,37 @@ test.serial('a subagent frames a per-call source the tool declared', async t => 
 		'and this run reports the mark upward',
 	);
 });
+
+test.serial('a session approval from a subagent prompt skips the prompt for its next call', async t => {
+	const {clearSessionApprovalRules, getSessionApprovalRules} = await import(
+		'@/tools/runtime/session-approval-rules.js'
+	);
+	const toolManager = createMockToolManager({
+		git_status: {handler: async () => 'clean', readOnly: false, needsApproval: true},
+	});
+	const {setGlobalToolApprovalHandler} = await import('@/tools/runtime/tool-approval-queue.js');
+	let prompts = 0;
+	setGlobalToolApprovalHandler(async () => {
+		prompts++;
+		return {kind: 'approve-session', rule: {kind: 'tool', toolName: 'git_status'}};
+	});
+	t.teardown(() => {
+		setGlobalToolApprovalHandler(async () => true);
+		clearSessionApprovalRules();
+	});
+
+	const client = createMockClient([
+		{content: '', tool_calls: [{id: 'tc1', function: {name: 'git_status', arguments: '{}'}}]},
+		{content: '', tool_calls: [{id: 'tc2', function: {name: 'git_status', arguments: '{}'}}]},
+		{content: 'Done'},
+	]);
+
+	const result = await new SubagentExecutor(toolManager, client).execute({
+		subagent_type: 'explore',
+		description: 'Session approval',
+	});
+
+	t.true(result.success);
+	t.is(prompts, 1, 'the second git_status runs without asking');
+	t.deepEqual(getSessionApprovalRules(), [{kind: 'tool', toolName: 'git_status'}]);
+});

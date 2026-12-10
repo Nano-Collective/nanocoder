@@ -375,3 +375,26 @@ test('a signal already aborted never reaches the screen', async t => {
 	t.false(await approval);
 	t.deepEqual(setPendingQuestion.calls, [], 'nothing was presented');
 });
+
+test('a decision answer reaches the waiting caller unchanged on both approval queues', async t => {
+	setup();
+
+	const decline = {kind: 'decline'} as const;
+	const session = {
+		kind: 'approve-session',
+		rule: {kind: 'bash-command', command: 'pnpm test'},
+	} as const;
+
+	const confirm = signalToolConfirm({
+		toolCall: {id: 'm1', function: {name: 'execute_bash', arguments: {}}},
+	} as unknown as Parameters<typeof signalToolConfirm>[0]);
+	captured!.handleToolConfirmation(decline);
+	t.is(await confirm, decline);
+
+	const approval = signalToolApproval({
+		toolName: 'execute_bash',
+		args: {},
+	} as unknown as PendingToolApproval);
+	captured!.handleSubagentToolApproval(session);
+	t.is(await approval, session);
+});
