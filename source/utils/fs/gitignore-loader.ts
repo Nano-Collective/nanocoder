@@ -78,6 +78,8 @@ export interface LoadGitignoreOptions {
  *
  * It is not a secrets boundary: read_file and execute_bash do not consult these
  * patterns, so a listed file is still readable by path.
+ * `nanocoder.permissions.denyRead` (`utils/fs/deny-read.ts`) is the setting
+ * that keeps a file from being read.
  *
  * Patterns are applied after .gitignore and the default ignores, so a
  * .nanocoderignore entry can also un-ignore something with a leading `!` - the

@@ -267,6 +267,10 @@
 					"type": "object",
 					"additionalProperties": false
 				},
+				"permissions": {
+					"$ref": "#/definitions/DiskPermissionsConfig",
+					"description": "Permission rules that hold in every mode."
+				},
 				"profiles": {
 					"$ref": "#/definitions/DiskProfilesConfig",
 					"description": "Named configuration profiles that bundle provider, model, mode, and section overrides."
@@ -312,6 +316,20 @@
 				"verify": {
 					"$ref": "#/definitions/VerifyConfig",
 					"description": "Project-level verify policy: CI-watch trust level and poll cadence, and\n`required` completion evidence (commands that must exit 0 after the last\nedit, or \"auto\"). Read by `loadVerifyConfig()`."
+				}
+			},
+			"type": "object",
+			"additionalProperties": false
+		},
+		"DiskPermissionsConfig": {
+			"description": "`nanocoder.permissions` in agents.config.json.",
+			"properties": {
+				"denyRead": {
+					"description": "Gitignore-style globs for files the file tools must never read, added to\nthe built-in defaults (`.env*`, `*.pem`, `id_rsa*`, `.aws/credentials`,\n`.npmrc`, `.netrc`, `~/.kube/config`). A `~/` pattern is anchored at the\nhome directory; others match relative to the project root and to `~`.\n`!pattern` re-allows a path, but in a project config it only undoes the\nproject's own entries, never the defaults or the user's.",
+					"items": {
+						"type": "string"
+					},
+					"type": "array"
 				}
 			},
 			"type": "object",

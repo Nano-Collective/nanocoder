@@ -592,6 +592,23 @@ function blockSpecs(cwd?: string): BlockSpec[] {
 			leaf: true,
 		},
 		{
+			// denyRead is not block-resolved: the loader keeps the user and project
+			// lists separately and enforces both (a project can only add), so the
+			// effective list shown is the two concatenated. The built-in defaults
+			// are applied by the matcher on top (utils/fs/deny-read.ts).
+			path: ['nanocoder', 'permissions'],
+			file: agents,
+			effective: config.permissions
+				? {
+						denyRead: [
+							...config.permissions.denyRead.user,
+							...config.permissions.denyRead.project,
+						],
+					}
+				: undefined,
+			leaf: true,
+		},
+		{
 			path: ['nanocoder', 'sandbox'],
 			file: agents,
 			effective: config.sandbox,

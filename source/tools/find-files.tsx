@@ -4,6 +4,7 @@ import React from 'react';
 import ToolMessage from '@/components/tool-message';
 import {DEFAULT_FIND_FILES_RESULTS, MAX_FIND_FILES_RESULTS} from '@/constants';
 import {ThemeContext} from '@/hooks/useTheme';
+import {isReadDenied} from '@/services/read-deny';
 import {getContainedSessionCwd} from '@/services/session-cwd';
 import {
 	createWorkingDirectoryFilter,
@@ -69,6 +70,8 @@ const executeFindFiles = async (args: FindFilesArgs): Promise<string> => {
 			for (const file of result.files) {
 				const absolute = path.resolve(root, file);
 				if (!ownsPath(absolute)) continue;
+				// denyRead paths are left out, as if they did not exist.
+				if (isReadDenied(absolute)) continue;
 				if (seen.has(absolute)) continue;
 				seen.add(absolute);
 				if (files.length === maxResults) {

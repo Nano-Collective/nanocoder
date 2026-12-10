@@ -1,4 +1,6 @@
 import {FILE_EXTENSION_TO_LANGUAGE} from '@/constants';
+import {getReadDenyMatch} from '@/services/read-deny';
+import {describeDenyReadMatch} from '@/utils/fs/deny-read';
 import {getAllEntries, getAllFiles} from './file-autocomplete';
 import {loadFileContent} from './file-content-loader';
 
@@ -179,7 +181,10 @@ export async function findUnresolvedFileMentions(
 		const result = await loadFileContent(mention.filePath, mention.lineRange);
 		if (result.success) continue;
 
-		const reason = describeFailure(result.error);
+		const denied = getReadDenyMatch(result.metadata.absolutePath);
+		const reason = denied
+			? `${describeDenyReadMatch(denied)} in nanocoder.permissions.denyRead`
+			: describeFailure(result.error);
 		const suggestion =
 			reason === 'file not found'
 				? await suggestClosestFile(mention.filePath, cwd)
