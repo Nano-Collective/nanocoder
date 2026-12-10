@@ -2,7 +2,15 @@ const ESC = String.fromCodePoint(0x1b);
 const ANSI_SGR_RE = new RegExp(`${ESC}\\[[0-9;]*m`, 'g');
 const WHITESPACE_RE = /\s/u;
 const PUNCTUATION_RE = /[\p{P}\p{S}]/u;
-const ALNUM_RE = /[\p{L}\p{N}]/u;
+const DIGIT_RE = /\p{N}/u;
+// Exclude CJK scripts so emphasis adjacent to CJK characters (`日本語**強調**です`)
+// follows standard CommonMark flanking without requiring whitespace.
+const NON_CJK_ALNUM_RE =
+	/(?!\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}|\p{Script=Hangul})[\p{L}\p{N}]/u;
+const ORDERED_LIST_PREFIX_RE = /^\d+\.\s/;
+const HEADING_PREFIX_RE = /^#{1,6}\s/;
+const RULE_LINE_RE = /^─{3,}$/;
+const TABLE_BORDER_RE = /^[┌├└│]/;
 
 interface CharSpan {
 	start: number;
@@ -17,6 +25,7 @@ type Segment =
 			remaining: number;
 			canOpen: boolean;
 			canClose: boolean;
+			intraword: boolean;
 	  };
 
 function collectSpans(text: string, regex: RegExp): CharSpan[] {
@@ -122,12 +131,13 @@ function nextVisibleChar(
 function classifyDelimiterRun(
 	before: string,
 	after: string,
-): {canOpen: boolean; canClose: boolean} {
+): {canOpen: boolean; canClose: boolean; intraword: boolean} {
 	if (before === '/' || after === '/') {
-		return {canOpen: false, canClose: false};
+		return {canOpen: false, canClose: false, intraword: false};
 	}
-	if (ALNUM_RE.test(before) && ALNUM_RE.test(after)) {
-		return {canOpen: false, canClose: false};
+	// Pure numeric exponentiation/multiplication (`2**10`, `3*4`) stays literal.
+	if (DIGIT_RE.test(before) && DIGIT_RE.test(after)) {
+		return {canOpen: false, canClose: false, intraword: false};
 	}
 	const beforeWs = WHITESPACE_RE.test(before);
 	const afterWs = WHITESPACE_RE.test(after);
@@ -136,26 +146,31 @@ function classifyDelimiterRun(
 
 	const canOpen = !afterWs && (!afterPunct || beforeWs || beforePunct);
 	const canClose = !beforeWs && (!beforePunct || afterWs || afterPunct);
-	return {canOpen, canClose};
+	// Mark non-CJK intraword delimiters so code/math expressions (`char*ptr and int*val`,
+	// `a**n + b**m`) stay literal when paired with another intraword run, while still
+	// pairing `**bold**text`, `text**bold**`, and CJK intraword emphasis (`日本語**強調**です`).
+	const intraword =
+		NON_CJK_ALNUM_RE.test(before) && NON_CJK_ALNUM_RE.test(after);
+	return {canOpen, canClose, intraword};
 }
 
-function tokenizeLine(
-	line: string,
+function tokenizeBlock(
+	block: string,
 	placeholderPrefixes: readonly string[],
 ): Segment[] {
-	const ansiSpans = collectSpans(line, ANSI_SGR_RE);
-	const placeholderSpans = collectPlaceholderSpans(line, placeholderPrefixes);
+	const ansiSpans = collectSpans(block, ANSI_SGR_RE);
+	const placeholderSpans = collectPlaceholderSpans(block, placeholderPrefixes);
 	const segments: Segment[] = [];
 	let plainStart = 0;
 	let index = 0;
 
 	const flushPlain = (end: number) => {
 		if (end > plainStart) {
-			segments.push({kind: 'text', text: line.slice(plainStart, end)});
+			segments.push({kind: 'text', text: block.slice(plainStart, end)});
 		}
 	};
 
-	while (index < line.length) {
+	while (index < block.length) {
 		const opaqueSpan =
 			findSpanContaining(ansiSpans, index) ??
 			findSpanContaining(placeholderSpans, index);
@@ -163,40 +178,41 @@ function tokenizeLine(
 			index = opaqueSpan.end;
 			continue;
 		}
-		if (line[index] !== '*') {
+		if (block[index] !== '*') {
 			index++;
 			continue;
 		}
-		if (isEscapedByBackslash(line, index)) {
+		if (isEscapedByBackslash(block, index)) {
 			index++;
 			continue;
 		}
 
 		flushPlain(index);
 		const runStart = index;
-		while (index < line.length && line[index] === '*') {
+		while (index < block.length && block[index] === '*') {
 			index++;
 		}
 		const length = index - runStart;
 		const before = prevVisibleChar(
-			line,
+			block,
 			runStart - 1,
 			ansiSpans,
 			placeholderSpans,
 		);
-		const after = nextVisibleChar(line, index, ansiSpans, placeholderSpans);
-		const {canOpen, canClose} = classifyDelimiterRun(before, after);
+		const after = nextVisibleChar(block, index, ansiSpans, placeholderSpans);
+		const {canOpen, canClose, intraword} = classifyDelimiterRun(before, after);
 		segments.push({
 			kind: 'delim',
 			origLength: length,
 			remaining: length,
 			canOpen,
 			canClose,
+			intraword,
 		});
 		plainStart = index;
 	}
 
-	flushPlain(line.length);
+	flushPlain(block.length);
 	return segments;
 }
 
@@ -208,6 +224,9 @@ function findMatchingOpener(
 	for (let candidate = closerIndex - 1; candidate >= 0; candidate--) {
 		const opener = segments[candidate];
 		if (opener?.kind !== 'delim' || !opener.canOpen || opener.remaining === 0) {
+			continue;
+		}
+		if (opener.intraword && closer.intraword) {
 			continue;
 		}
 		// CommonMark §6.2 "rule of 3": a delimiter that can both open and close
@@ -225,17 +244,17 @@ function findMatchingOpener(
 	return -1;
 }
 
-function renderLine(
-	line: string,
+function renderBlock(
+	block: string,
 	onBold: (inner: string) => string,
 	onItalic: (inner: string) => string,
 	placeholderPrefixes: readonly string[],
 ): string {
-	if (!line.includes('*')) {
-		return line;
+	if (!block.includes('*')) {
+		return block;
 	}
 
-	const segments = tokenizeLine(line, placeholderPrefixes);
+	const segments = tokenizeBlock(block, placeholderPrefixes);
 	let closerIndex = 0;
 
 	while (closerIndex < segments.length) {
@@ -289,22 +308,88 @@ function renderLine(
 		.join('');
 }
 
+function isStandaloneBlockPlaceholder(
+	trimmedVisible: string,
+	blockBreakPrefixes: readonly string[],
+): boolean {
+	if (blockBreakPrefixes.length === 0) return false;
+	const spans = collectPlaceholderSpans(trimmedVisible, blockBreakPrefixes);
+	return (
+		spans.length === 1 &&
+		spans[0]?.start === 0 &&
+		spans[0].end === trimmedVisible.length
+	);
+}
+
+function splitParagraphBlocks(
+	text: string,
+	blockBreakPrefixes: readonly string[],
+): string[] {
+	const blocks: string[] = [];
+	let currentLines: string[] = [];
+	let currentIsQuote = false;
+
+	const flush = () => {
+		if (currentLines.length > 0) {
+			blocks.push(currentLines.join('\n'));
+			currentLines = [];
+		}
+	};
+
+	for (const line of text.split('\n')) {
+		const visible = line.replace(ANSI_SGR_RE, '').trimStart();
+		const trimmed = visible.trimEnd();
+		const isStandalone =
+			trimmed.length === 0 ||
+			HEADING_PREFIX_RE.test(visible) ||
+			RULE_LINE_RE.test(trimmed) ||
+			TABLE_BORDER_RE.test(visible) ||
+			isStandaloneBlockPlaceholder(trimmed, blockBreakPrefixes);
+
+		if (isStandalone) {
+			flush();
+			blocks.push(line);
+			continue;
+		}
+
+		const startsListItem =
+			visible.startsWith('• ') || ORDERED_LIST_PREFIX_RE.test(visible);
+		const isQuoteLine = visible.startsWith('>');
+
+		if (
+			startsListItem ||
+			(currentLines.length > 0 && isQuoteLine !== currentIsQuote)
+		) {
+			flush();
+		}
+		if (currentLines.length === 0) {
+			currentIsQuote = isQuoteLine;
+		}
+		currentLines.push(line);
+	}
+
+	flush();
+	return blocks;
+}
+
 /**
- * Render CommonMark `*` / `**` emphasis per line using flanking delimiter
- * rules while leaving spaced operators (`a * b * c`), path globs (`*.ts`),
- * C-style comments, and intraword delimiters (`2**10`) unchanged.
+ * Render CommonMark `*` / `**` emphasis across lines within each paragraph
+ * block using flanking delimiter rules, while leaving spaced operators
+ * (`a * b * c`), path globs (`*.ts`), C-style comments, numeric powers
+ * (`2**10`), and standalone intraword code operators (`char*ptr and int*val`)
+ * literal.
  */
 export function renderAsteriskEmphasis(
 	text: string,
 	onBold: (inner: string) => string,
 	onItalic: (inner: string) => string,
 	placeholderPrefixes: readonly string[] = [],
+	blockBreakPrefixes: readonly string[] = [],
 ): string {
 	if (!text.includes('*')) {
 		return text;
 	}
-	return text
-		.split('\n')
-		.map(line => renderLine(line, onBold, onItalic, placeholderPrefixes))
+	return splitParagraphBlocks(text, blockBreakPrefixes)
+		.map(block => renderBlock(block, onBold, onItalic, placeholderPrefixes))
 		.join('\n');
 }

@@ -663,3 +663,66 @@ test('parseMarkdown handles nested emphasis and punctuation-adjacent bold', t =>
 		chalk.level = previousLevel;
 	}
 });
+
+test('parseMarkdown supports emphasis spanning soft line breaks inside a paragraph', t => {
+	const previousLevel = chalk.level;
+	chalk.level = 3;
+	try {
+		const multilineBold = parseMarkdown('**bold\nspanning** lines', mockColors);
+		t.true(multilineBold.includes(chalk.hex(mockColors.text).bold('bold\nspanning')));
+		t.is(stripAnsi(multilineBold), 'bold\nspanning lines');
+
+		const multilineWithCode = parseMarkdown('**bold with\n`code` inside**', mockColors);
+		t.is(stripAnsi(multilineWithCode), 'bold with\ncode inside');
+		t.false(multilineWithCode.includes('**'));
+
+		const acrossBlankLine = parseMarkdown('**unclosed\n\n**closed**', mockColors);
+		t.true(acrossBlankLine.includes('**unclosed'));
+		t.true(acrossBlankLine.includes(chalk.hex(mockColors.text).bold('closed')));
+
+		const acrossBlocks = parseMarkdown(
+			'**before\n# Heading\n- first *\n- * second\n```js\nconst x = 1;\n```\nafter**',
+			mockColors,
+		);
+		t.true(acrossBlocks.includes('**before'));
+		t.true(acrossBlocks.includes('after**'));
+
+		const quotedMultiline = parseMarkdown('> **quoted\n> line**', mockColors);
+		t.is(stripAnsi(quotedMultiline), '> quoted\n> line');
+		t.false(quotedMultiline.includes('**'));
+
+		const crossQuote = parseMarkdown('**unquoted\n> quoted**', mockColors);
+		t.true(crossQuote.includes('**unquoted'));
+
+		const ruleUnderParagraph = parseMarkdown('Paragraph line\n---\nNext line\n***', mockColors);
+		const ruleLines = stripAnsi(ruleUnderParagraph).split('\n');
+		t.is(ruleLines[0], 'Paragraph line');
+		t.true(ruleLines[1]?.includes('─'));
+		t.is(ruleLines[2], 'Next line');
+		t.true(ruleLines[3]?.includes('─'));
+	} finally {
+		chalk.level = previousLevel;
+	}
+});
+
+test('parseMarkdown handles intraword and CJK asterisk emphasis without breaking operators', t => {
+	const previousLevel = chalk.level;
+	chalk.level = 3;
+	try {
+		const suffixAttached = parseMarkdown('**bold**text and text**bold**', mockColors);
+		t.is(stripAnsi(suffixAttached), 'boldtext and textbold');
+		t.is(suffixAttached, `${chalk.hex(mockColors.text).bold('bold')}text and text${chalk.hex(mockColors.text).bold('bold')}`);
+
+		const cjkBold = parseMarkdown('日本語**強調**です', mockColors);
+		t.is(cjkBold, `日本語${chalk.hex(mockColors.text).bold('強調')}です`);
+
+		const cjkSpaced = parseMarkdown('日本語**強調 と 説明**です', mockColors);
+		t.is(cjkSpaced, `日本語${chalk.hex(mockColors.text).bold('強調 と 説明')}です`);
+
+		t.is(parseMarkdown('a**2 and b**3', mockColors), 'a**2 and b**3');
+		const boldContainingPower = parseMarkdown('**value is 2**10**', mockColors);
+		t.is(boldContainingPower, chalk.hex(mockColors.text).bold('value is 2**10'));
+	} finally {
+		chalk.level = previousLevel;
+	}
+});

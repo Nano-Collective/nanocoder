@@ -76,4 +76,6 @@ test('stripMarkdown follows CommonMark flanking rules for asterisks', t => {
 	t.is(stripMarkdown('***both***'), 'both');
 	t.is(stripMarkdown('* * *'), '* * *');
 	t.is(stripMarkdown('***'), '***');
+	t.is(stripMarkdown('**bold\nspanning** lines'), 'bold\nspanning lines');
+	t.is(stripMarkdown('**bold**text and 日本語**強調**です'), 'boldtext and 日本語強調です');
 });

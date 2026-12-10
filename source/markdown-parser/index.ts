@@ -169,6 +169,7 @@ function _parseMarkdownCore(
 		inner => chalk.hex(themeColors.text).bold(inner),
 		inner => chalk.hex(themeColors.text).italic(inner),
 		[codePrefix, inlinePrefix],
+		[codePrefix],
 	);
 
 	// Headings (# Heading)
