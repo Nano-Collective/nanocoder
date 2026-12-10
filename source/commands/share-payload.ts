@@ -20,6 +20,12 @@ import {REDACTED, redactSecrets} from '@/verify/redact-secrets';
  * System messages are left out: they are nanocoder's prompt scaffolding, not
  * part of the conversation. Image data is left out too (only the media type
  * is kept), so the file stays small and no screenshot is shared by accident.
+ *
+ * Redaction is one pass over the finished payload (`mapStrings` below) rather
+ * than a per-field habit. The payload also carries the provider and model
+ * labels and the tool-call ids and names, and a credential can sit in any of
+ * them: a provider label built from a key, an MCP server named after a token,
+ * a tool-call id derived from one (#2695).
  */
 
 const SHARE_FORMAT = 'nanocoder-share';
@@ -62,7 +68,7 @@ export interface SharePayload {
 }
 
 export interface SharePayloadOptions {
-	/** Mask secrets in every message string (the default for `/share`). */
+	/** Mask secrets in every string of the payload (the default for `/share`). */
 	redact: boolean;
 	/** Environment scanned for secret-looking values. Defaults to process.env. */
 	env?: NodeJS.ProcessEnv;
@@ -84,13 +90,13 @@ function countMarkers(text: string): number {
 
 /**
  * Normalise a tool-argument value: sort object keys so the output does not
- * depend on the order the model emitted them, apply `transform` to string
- * leaves (keys are schema field names, not user data), and drop anything JSON
- * cannot represent.
+ * depend on the order the model emitted them, and drop anything JSON cannot
+ * represent. String leaves are left as they are; redaction is a single pass
+ * over the finished payload, so it cannot miss one here.
  */
-function normaliseJson(value: unknown, transform: Transform): JsonValue {
+function normaliseJson(value: unknown): JsonValue {
 	if (typeof value === 'string') {
-		return transform(value);
+		return value;
 	}
 	if (typeof value === 'number') {
 		return Number.isFinite(value) ? value : null;
@@ -99,14 +105,14 @@ function normaliseJson(value: unknown, transform: Transform): JsonValue {
 		return value;
 	}
 	if (Array.isArray(value)) {
-		return value.map(item => normaliseJson(item, transform));
+		return value.map(item => normaliseJson(item));
 	}
 	if (typeof value === 'object') {
 		const result: {[key: string]: JsonValue} = {};
 		for (const key of Object.keys(value).sort()) {
 			const item = (value as Record<string, unknown>)[key];
 			if (item === undefined || typeof item === 'function') continue;
-			result[key] = normaliseJson(item, transform);
+			result[key] = normaliseJson(item);
 		}
 		return result;
 	}
@@ -124,10 +130,7 @@ function hasSomethingToShow(message: SharedMessage): boolean {
 	);
 }
 
-function toSharedMessage(
-	message: Message,
-	transform: Transform,
-): SharedMessage | null {
+function toSharedMessage(message: Message): SharedMessage | null {
 	if (message.role === 'system') {
 		return null;
 	}
@@ -136,20 +139,19 @@ function toSharedMessage(
 		role: message.role,
 		// Per-turn context was assembled for the model, so a shared transcript
 		// shows the user's message as they typed it (#1574).
-		content: transform(
+		content:
 			message.role === 'user'
 				? stripTurnContext(message.content ?? '')
 				: (message.content ?? ''),
-		),
 	};
 	if (message.reasoning?.trim()) {
-		shared.reasoning = transform(message.reasoning);
+		shared.reasoning = message.reasoning;
 	}
 	if (message.role === 'assistant' && message.tool_calls?.length) {
 		shared.toolCalls = message.tool_calls.map(call => ({
 			id: call.id,
 			name: call.function.name,
-			arguments: normaliseJson(call.function.arguments ?? {}, transform),
+			arguments: normaliseJson(call.function.arguments ?? {}),
 		}));
 	}
 	if (message.role === 'tool') {
@@ -169,6 +171,31 @@ function toSharedMessage(
 	}
 
 	return hasSomethingToShow(shared) ? shared : null;
+}
+
+/**
+ * Apply `transform` to every string leaf of an assembled payload, keeping key
+ * order (so the output stays byte-stable) and leaving everything that is not a
+ * string alone.
+ *
+ * Object keys are skipped on purpose: the payload's keys are this module's own
+ * schema names, never session data, and masking them would break the shape.
+ */
+function mapStrings<T>(value: T, transform: Transform): T {
+	if (typeof value === 'string') {
+		return transform(value) as unknown as T;
+	}
+	if (Array.isArray(value)) {
+		const items: unknown[] = value.map(item => mapStrings(item, transform));
+		return items as unknown as T;
+	}
+	if (typeof value === 'object' && value !== null) {
+		const entries = Object.entries(value as Record<string, unknown>).map(
+			([key, item]): [string, unknown] => [key, mapStrings(item, transform)],
+		);
+		return Object.fromEntries(entries) as unknown as T;
+	}
+	return value;
 }
 
 export function buildSharePayload(
@@ -191,19 +218,24 @@ export function buildSharePayload(
 
 	const shared: SharedMessage[] = [];
 	for (const message of messages) {
-		const item = toSharedMessage(message, transform);
+		const item = toSharedMessage(message);
 		if (item) shared.push(item);
 	}
 
+	const payload: SharePayload = {
+		format: SHARE_FORMAT,
+		version: SHARE_FORMAT_VERSION,
+		provider: meta.provider,
+		model: meta.model,
+		redacted: options.redact,
+		messages: shared,
+	};
+
+	// Redacting the finished object covers a field added to the payload later,
+	// without anyone having to route it through the transform. With --no-redact
+	// the transform is the identity, so the payload is returned as built.
 	return {
-		payload: {
-			format: SHARE_FORMAT,
-			version: SHARE_FORMAT_VERSION,
-			provider: meta.provider,
-			model: meta.model,
-			redacted: options.redact,
-			messages: shared,
-		},
+		payload: options.redact ? mapStrings(payload, transform) : payload,
 		redactionCount,
 	};
 }
