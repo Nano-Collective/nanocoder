@@ -49,11 +49,19 @@ export function cmdQuote(value: string): string {
 			'cmd.exe arguments cannot contain percent signs, carriage returns, newlines, or null bytes',
 		);
 	}
-	const escaped = value.replace(
-		/(\\*)("|$)/g,
-		(_match, slashes: string, quote: string) =>
-			slashes + slashes + (quote ? '""' : ''),
-	);
+	// One pass that counts backslashes, so a long run of them stays linear.
+	let escaped = '';
+	let slashes = 0;
+	for (const ch of value) {
+		if (ch === '\\') {
+			slashes++;
+			continue;
+		}
+		escaped +=
+			ch === '"' ? '\\'.repeat(slashes * 2) + '""' : '\\'.repeat(slashes) + ch;
+		slashes = 0;
+	}
+	escaped += '\\'.repeat(slashes * 2);
 	return `"${escaped}"`;
 }
 

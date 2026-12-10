@@ -47,6 +47,14 @@ test('cmdQuote doubles backslashes before the closing quote and an embedded quot
 	t.is(cmdQuote('\\\\server\\share'), '"\\\\server\\share"');
 });
 
+test('cmdQuote stays fast on a long run of backslashes', t => {
+	const run = '\\'.repeat(200_000);
+	const start = performance.now();
+	t.is(cmdQuote(run + 'x'), `"${run}x"`);
+	t.is(cmdQuote(run), `"${run}${run}"`);
+	t.true(performance.now() - start < 1000);
+});
+
 test('cmdQuote rejects values cmd.exe cannot quote safely', t => {
 	for (const value of ['%PATH%', 'a\nb', 'a\rb', 'a\0b']) {
 		t.throws(() => cmdQuote(value), {message: /cannot contain/});
