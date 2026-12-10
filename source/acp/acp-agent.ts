@@ -94,6 +94,7 @@ import {
 	buildSystemPrompt,
 	modeTurnContext,
 	setLastBuiltPrompt,
+	shouldIncludeAgentsMd,
 } from '@/conversation/prompt-builder';
 import {settleUnansweredToolCalls} from '@/conversation/settle-tool-calls';
 import {resolveStartupProvider} from '@/hooks/startup-provider';
@@ -2039,6 +2040,11 @@ export class AcpAgent implements Agent {
 			toolsForPrompt,
 		);
 		setLastBuiltPrompt(systemContent);
+		session.includeAgentsMd = shouldIncludeAgentsMd(
+			tune,
+			model,
+			getAppConfig().systemPrompt,
+		);
 
 		session.baseSystemMessage = {role: 'system', content: systemContent};
 		session.systemMessage = session.baseSystemMessage;
