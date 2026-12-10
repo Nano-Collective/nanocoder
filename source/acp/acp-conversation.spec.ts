@@ -4736,3 +4736,74 @@ test('runAcpConversation - nested AGENTS.md reaches the model as turn context', 
 		rmSync(root, {recursive: true, force: true});
 	}
 });
+
+// ============================================================================
+// Session approvals (allow_always)
+// ============================================================================
+
+const runBashTurn = async (session: AcpSession, conn: AgentSideConnection, commands: string[]) => {
+	const ran: string[] = [];
+	setToolRegistryGetter(() => ({
+		execute_bash: async (args: {command: string}) => {
+			ran.push(args.command);
+			return `ran ${args.command}`;
+		},
+	}));
+	const toolManager = {
+		...createMockToolManager(),
+		hasTool: (name: string) => name === 'execute_bash',
+		getToolEntry: (name: string) =>
+			name === 'execute_bash' ? {name, approval: () => true} : undefined,
+		isReadOnly: () => false,
+	};
+	let calls = 0;
+	const client = {
+		chat: async () => {
+			calls++;
+			return calls === 1
+				? {
+						choices: [
+							{
+								message: {
+									content: '',
+									tool_calls: commands.map((command, index) =>
+										createMockToolCall('execute_bash', {command}, `call-${index}`),
+									),
+								},
+							},
+						],
+					}
+				: {choices: [{message: {content: 'done'}}]};
+		},
+	} as unknown as LLMClient;
+	// acp-agent runs every turn inside its session's context; so does this.
+	await runInSessionContext(session.context, () =>
+		runAcpConversation({
+			session,
+			client,
+			toolManager: toolManager as any,
+			conn,
+			nonInteractiveAlwaysAllow: [],
+		}),
+	);
+	return ran;
+};
+
+test.serial('runAcpConversation - allow_always skips the prompt for the same command in that session only', async t => {
+	t.teardown(() => setToolRegistryGetter(() => ({})));
+	const permissionRequests: any[] = [];
+	const {conn} = createMockConn();
+	(conn as any).requestPermission = async (request: any) => {
+		permissionRequests.push(request);
+		return {outcome: {outcome: 'selected', optionId: 'allow-session'}};
+	};
+
+	const first = createMockSession(conn);
+	const ran = await runBashTurn(first, conn, ['pnpm test', 'pnpm test']);
+	t.deepEqual(ran, ['pnpm test', 'pnpm test']);
+	t.is(permissionRequests.length, 1, 'the second identical call is not asked about');
+
+	const second = createMockSession(conn);
+	await runBashTurn(second, conn, ['pnpm test']);
+	t.is(permissionRequests.length, 2, 'another session still asks');
+});
