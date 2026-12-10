@@ -1449,3 +1449,155 @@ test('normalizeMaxResults clamps and normalizes numeric, string, and invalid lim
 	t.is(normalizeMaxResults('  ', 30, 100), 30);
 	t.is(normalizeMaxResults('abc', 30, 100), 30);
 });
+
+test.serial(
+	'a nested .gitignore cannot re-include an empty directory excluded by .nanocoderignore',
+	async t => {
+		const testDir = createTempDir('test-file-search-nested-reinclude-empty-temp');
+
+		try {
+			mkdirSync(join(testDir, 'a', 'secret'), {recursive: true});
+			writeFileSync(join(testDir, '.nanocoderignore'), 'a/secret/\n');
+			writeFileSync(join(testDir, 'a', '.gitignore'), '!secret/\n');
+
+			const result = await findMatchingPaths('*', testDir, 50);
+			t.false(result.files.includes('a/secret'));
+		} finally {
+			rmSync(testDir, {recursive: true, force: true});
+		}
+	},
+);
+
+test.serial(
+	'a nested .gitignore cannot re-include a non-empty directory excluded by .nanocoderignore',
+	async t => {
+		const testDir = createTempDir('test-file-search-nested-reinclude-full-temp');
+
+		try {
+			mkdirSync(join(testDir, 'c', 'private'), {recursive: true});
+			writeFileSync(join(testDir, 'c', 'private', 'notes.txt'), 'hidden');
+			writeFileSync(join(testDir, '.nanocoderignore'), 'c/private/\n');
+			writeFileSync(join(testDir, 'c', '.gitignore'), '!private/\n');
+
+			const result = await findMatchingPaths('*', testDir, 50);
+			t.false(result.files.includes('c/private'));
+			t.false(result.files.includes('c/private/notes.txt'));
+		} finally {
+			rmSync(testDir, {recursive: true, force: true});
+		}
+	},
+);
+
+test.serial(
+	'.nanocoderignore can re-include a directory a nested .gitignore ignores',
+	async t => {
+		const testDir = createTempDir('test-file-search-nanocoderignore-wins-temp');
+
+		try {
+			mkdirSync(join(testDir, 'a', 'cache'), {recursive: true});
+			writeFileSync(join(testDir, 'a', '.gitignore'), 'cache/\n');
+			writeFileSync(join(testDir, '.nanocoderignore'), '!a/cache/\n');
+
+			const result = await findMatchingPaths('*', testDir, 50);
+			t.true(result.files.includes('a/cache'));
+		} finally {
+			rmSync(testDir, {recursive: true, force: true});
+		}
+	},
+);
+
+test.serial('excludedDirectories hides directory entries and their children', async t => {
+	const testDir = createTempDir('test-file-search-excluded-directories-temp');
+	try {
+		mkdirSync(join(testDir, 'nested', 'empty'), {recursive: true});
+		writeFileSync(join(testDir, 'nested', 'f.ts'), 'export {};');
+		writeFileSync(join(testDir, 'nested', '.gitignore'), '!empty/\n');
+		writeFileSync(join(testDir, '.nanocoderignore'), '!nested/\n');
+		writeFileSync(join(testDir, 'kept.ts'), 'export {};');
+		const excludedDirectories = [join(testDir, 'nested')];
+
+		const matches = await findMatchingPaths('*', testDir, 50, excludedDirectories);
+		t.true(matches.files.includes('kept.ts'));
+		t.false(matches.files.some(file => file === 'nested' || file.startsWith('nested/')));
+
+		const entries: string[] = [];
+		await walkProjectEntries(
+			testDir,
+			undefined,
+			entry => {
+				entries.push(entry.relativePath);
+				return false;
+			},
+			{excludedDirectories},
+		);
+		t.true(entries.includes('kept.ts'));
+		t.false(entries.some(entry => entry === 'nested' || entry.startsWith('nested/')));
+	} finally {
+		rmSync(testDir, {recursive: true, force: true});
+	}
+});
+
+test.serial(
+	'a directory re-included by .nanocoderignore keeps its subdirectories',
+	async t => {
+		const testDir = createTempDir('test-file-search-reinclude-children-temp');
+
+		try {
+			mkdirSync(join(testDir, 'dist', 'empty'), {recursive: true});
+			mkdirSync(join(testDir, 'dist', 'sub', 'deeper'), {recursive: true});
+			mkdirSync(join(testDir, 'out2', 'empty'), {recursive: true});
+			mkdirSync(join(testDir, 'out2', 'sub', 'deeper'), {recursive: true});
+			writeFileSync(join(testDir, '.gitignore'), 'out2/\n');
+			writeFileSync(join(testDir, '.nanocoderignore'), '!dist/\n!out2/\n');
+
+			const result = await findMatchingPaths('*', testDir, 50);
+			for (const dir of ['dist', 'out2']) {
+				t.true(result.files.includes(dir), dir);
+				t.true(result.files.includes(`${dir}/empty`), `${dir}/empty`);
+				t.true(result.files.includes(`${dir}/sub`), `${dir}/sub`);
+				t.true(
+					result.files.includes(`${dir}/sub/deeper`),
+					`${dir}/sub/deeper`,
+				);
+			}
+		} finally {
+			rmSync(testDir, {recursive: true, force: true});
+		}
+	},
+);
+
+test.serial(
+	'after a cd, an intermediate .gitignore cannot re-include a directory excluded by .nanocoderignore',
+	async t => {
+		const testDir = createTempDir('test-file-search-cd-reinclude-temp');
+
+		try {
+			mkdirSync(join(testDir, 'a', 'secret'), {recursive: true});
+			writeFileSync(join(testDir, 'a', 'secret', 'k.txt'), 'key');
+			writeFileSync(join(testDir, 'a', 'kept.txt'), 'kept');
+			writeFileSync(join(testDir, '.nanocoderignore'), 'a/secret/\n');
+			writeFileSync(join(testDir, 'a', '.gitignore'), '!secret/\n');
+			const cwd = join(testDir, 'a');
+
+			const result = await findMatchingPaths('*', cwd, 50, [], testDir);
+			t.true(result.files.includes('kept.txt'));
+			t.false(result.files.includes('secret'));
+			t.false(result.files.includes('secret/k.txt'));
+
+			const entries: string[] = [];
+			await walkProjectEntries(
+				cwd,
+				undefined,
+				entry => {
+					entries.push(entry.relativePath);
+					return false;
+				},
+				{ignoreRoot: testDir},
+			);
+			t.true(entries.includes('kept.txt'));
+			t.false(entries.some(entry => entry === 'secret' || entry.startsWith('secret/')));
+		} finally {
+			rmSync(testDir, {recursive: true, force: true});
+		}
+	},
+);
