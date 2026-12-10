@@ -35,6 +35,13 @@ function defaultTimeoutFor(event: HookEvent): number {
 
 /** Cap on captured stdout/stderr so a chatty hook can't blow up context. */
 const MAX_HOOK_OUTPUT_CHARS = 16 * 1024;
+/**
+ * Cap on a json-io hook's stdout. A decision can carry a whole rewritten
+ * `updatedInput` (a `write_file` body), and cutting it at the text cap would
+ * turn the decision into unparseable text. Text taken from it is still held to
+ * MAX_HOOK_OUTPUT_CHARS before it reaches the model.
+ */
+const MAX_HOOK_JSON_OUTPUT_CHARS = 4 * 1024 * 1024;
 /** Keep hook context values below per-string OS launch limits. */
 const MAX_HOOK_ENV_VALUE_CHARS =
 	process.platform === 'win32' ? 8_191 : 16 * 1024;
@@ -78,9 +85,20 @@ export interface HookOutcome {
 	 * failing linter or test run is the output most worth acting on.
 	 */
 	failures: HookFailure[];
+	/**
+	 * `pre-tool-use` only: a json-io hook returned `decision: "ask"`, so the
+	 * call must go through the approval prompt whatever the mode says.
+	 */
+	askApproval?: boolean;
+	/**
+	 * `pre-tool-use` only: the tool arguments after json-io hooks replaced them
+	 * with `updatedInput`. Unset when no hook rewrote them.
+	 */
+	updatedInput?: Record<string, unknown>;
 }
 
 export interface HookFailure {
+	/** The hook's exit code. 0 when a json-io hook returned `decision: "block"`. */
 	exitCode: number;
 	/** stdout and stderr, trimmed and joined. Empty when the hook wrote nothing. */
 	output: string;
@@ -207,6 +225,9 @@ export function getConfiguredHooks(event: HookEvent): HookDefinition[] {
  */
 const gatedToolCalls = new WeakSet<ToolCall>();
 
+/** Tool calls a json-io `pre-tool-use` hook sent to the approval prompt. */
+const approvalRequestedToolCalls = new WeakSet<ToolCall>();
+
 /**
  * Run the `pre-tool-use` hooks for one tool call, at most once per call
  * however many layers ask.
@@ -214,6 +235,12 @@ const gatedToolCalls = new WeakSet<ToolCall>();
  * Hooks have side effects — an audit-log hook must record one line per tool
  * call, not one per layer that happens to check — so the second and later
  * callers for the same tool call get a pass without re-running anything.
+ *
+ * When a json-io hook returns `updatedInput`, the call's arguments are
+ * replaced in place. Every layer after this one (the approval decision, the
+ * confirmation prompt, the handler's schema check and validator) reads the
+ * rewritten arguments from the tool call, so none of them can see the
+ * original input by mistake.
  */
 export async function runPreToolUseGate(
 	toolCall: ToolCall,
@@ -229,8 +256,23 @@ export async function runPreToolUseGate(
 	});
 	// Only a pass is recorded. A veto short-circuits the call entirely, so
 	// there is no later layer left to suppress.
-	if (!outcome.blocked) gatedToolCalls.add(toolCall);
+	if (!outcome.blocked) {
+		gatedToolCalls.add(toolCall);
+		if (outcome.updatedInput) {
+			toolCall.function.arguments = outcome.updatedInput;
+		}
+		if (outcome.askApproval) approvalRequestedToolCalls.add(toolCall);
+	}
 	return outcome;
+}
+
+/**
+ * True when a json-io `pre-tool-use` hook returned `decision: "ask"` for this
+ * call. Approval sites OR this with the mode's own decision, so the prompt
+ * appears even in auto-accept and yolo.
+ */
+export function hookRequestedApproval(toolCall: ToolCall): boolean {
+	return approvalRequestedToolCalls.has(toolCall);
 }
 
 /**
@@ -561,6 +603,73 @@ function truncateHookEnvValue(
 	return sliceWholeCharacters(truncateToolResult(value, maxChars), maxChars);
 }
 
+/**
+ * The stdin payload for a json-io hook: the same context as the env vars, but
+ * whole. Env vars are capped by OS launch limits; stdin is not, so a guard
+ * script can see every byte of a large `write_file` body.
+ */
+function buildHookPayload(
+	event: HookEvent,
+	context: HookContext,
+	env: NodeJS.ProcessEnv,
+): string {
+	const payload = {
+		event,
+		sessionId: env.NANOCODER_SESSION_ID,
+		cwd: env.NANOCODER_CWD,
+		sessionCwd: env.NANOCODER_SESSION_CWD,
+		toolName: context.toolName,
+		toolArgs: context.toolArgs,
+		toolResult: context.toolResult,
+		prompt: context.prompt,
+		messageCount: context.messageCount,
+		filesChanged: context.filesChanged,
+		subagentName: context.subagentName,
+		subagentSuccess: context.subagentSuccess,
+	};
+	try {
+		return JSON.stringify(payload);
+	} catch {
+		// Unserialisable args (a cycle) cannot reach the hook as JSON. Send the
+		// rest and let the hook see that `toolArgs` is missing.
+		return JSON.stringify({...payload, toolArgs: undefined});
+	}
+}
+
+/** What a json-io hook may print on stdout. Every field is optional. */
+export interface HookDecision {
+	decision?: unknown;
+	reason?: unknown;
+	updatedInput?: unknown;
+	additionalContext?: unknown;
+}
+
+/**
+ * Read a json-io hook's stdout as a decision. Returns undefined when stdout is
+ * not a JSON object, so plain-text output keeps working as it does today.
+ */
+export function parseHookDecision(stdout: string): HookDecision | undefined {
+	const text = stdout.trim();
+	if (!text.startsWith('{')) return undefined;
+	try {
+		const value: unknown = JSON.parse(text);
+		return isPlainObject(value) ? value : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Decision values each event accepts. Anything else blocks a vetoing event, and is logged and ignored elsewhere. */
+const DECISIONS_BY_EVENT: Partial<Record<HookEvent, ReadonlySet<string>>> = {
+	'pre-tool-use': new Set(['allow', 'ask', 'deny', 'block']),
+	'user-prompt-submit': new Set(['allow', 'deny', 'block']),
+	'turn-end': new Set(['allow', 'block']),
+};
+
 export interface HookRun {
 	exitCode: number | null;
 	stdout: string;
@@ -634,13 +743,13 @@ function sliceWholeCharacters(text: string, max: number): string {
  * context window) and truncates silently. Sharing it would change both of
  * those user-visible behaviours to fix a decoding bug.
  */
-function makeHookCapture(): {
+function makeHookCapture(maxChars = MAX_HOOK_OUTPUT_CHARS): {
 	write: (current: string, chunk: Buffer) => string;
 	end: (current: string) => string;
 } {
 	const decoder = new StringDecoder('utf8');
 	const append = (current: string, text: string): string => {
-		const remaining = MAX_HOOK_OUTPUT_CHARS - current.length;
+		const remaining = maxChars - current.length;
 		if (remaining <= 0 || !text) return current;
 		return current + sliceWholeCharacters(text, remaining);
 	};
@@ -753,6 +862,8 @@ export function runHookCommand(
 	cwd: string,
 	defaultTimeoutMs: number,
 	signal?: AbortSignal,
+	/** Written to the hook's stdin, then closed. Omitted means no stdin. */
+	input?: string,
 ): Promise<HookRun> {
 	const prepared = toPlatformHookCommand(hook.command, env);
 	if ('failure' in prepared) {
@@ -799,7 +910,11 @@ export function runHookCommand(
 
 		let stdout = '';
 		let stderr = '';
-		const stdoutCapture = makeHookCapture();
+		// A json-io hook's stdout may hold a whole rewritten input, so it gets
+		// the larger cap; see MAX_HOOK_JSON_OUTPUT_CHARS.
+		const stdoutCapture = makeHookCapture(
+			input === undefined ? MAX_HOOK_OUTPUT_CHARS : MAX_HOOK_JSON_OUTPUT_CHARS,
+		);
 		const stderrCapture = makeHookCapture();
 
 		// `shell: true` runs the command through `sh -c` / `cmd.exe /d /s /c`
@@ -835,12 +950,19 @@ export function runHookCommand(
 			shell: true,
 			detached: process.platform !== 'win32',
 			windowsHide: true,
-			// Nothing is written to a hook's stdin (see docs/features/hooks.md), so
-			// give it EOF immediately. A piped stdin that is never closed makes a
-			// command that reads input (`cat`, `jq`, a formatter run without a file
-			// argument) block until the timeout kills it.
-			stdio: ['ignore', 'pipe', 'pipe'],
+			// Only a json-io hook gets stdin, and it is closed right after the
+			// payload. Every other hook gets EOF immediately: a piped stdin that is
+			// never closed makes a command that reads input (`cat`, `jq`, a
+			// formatter run without a file argument) block until the timeout
+			// kills it.
+			stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
 		});
+		if (input !== undefined && proc.stdin) {
+			// A hook that exits without reading its stdin closes the pipe under
+			// us. That EPIPE is the hook's choice, not a failure.
+			proc.stdin.on('error', () => {});
+			proc.stdin.end(input);
+		}
 
 		const timeoutMs = hook.timeout ?? defaultTimeoutMs;
 		const timer = setTimeout(() => {
@@ -902,29 +1024,47 @@ export async function runLifecycleHooks(
 	const shell = await runShellHooks(event, context, signal);
 	if (shell.blocked) return shell;
 
-	// A cancelled turn must not go on to run plugin hooks either.
+	// A cancelled turn must not go on to run plugin hooks either. Plugins see
+	// the arguments a json-io hook rewrote, since those are what will run.
 	const plugin = signal?.aborted
 		? {blocked: false, output: '', failures: []}
-		: await runPluginHooks(event, context);
+		: await runPluginHooks(
+				event,
+				shell.updatedInput
+					? {...context, toolArgs: shell.updatedInput}
+					: context,
+			);
 	const output = [shell.output, plugin.output].filter(Boolean).join('\n');
-	return {...plugin, output, failures: shell.failures};
+	return {
+		...plugin,
+		output,
+		failures: shell.failures,
+		...(shell.askApproval ? {askApproval: true} : {}),
+		...(shell.updatedInput ? {updatedInput: shell.updatedInput} : {}),
+	};
 }
 
 async function runShellHooks(
 	event: HookEvent,
-	context: HookContext,
+	initialContext: HookContext,
 	signal?: AbortSignal,
 ): Promise<HookOutcome> {
-	const hooks = getConfiguredHooks(event).filter(hook =>
-		appliesTo(hook, context),
-	);
-	if (hooks.length === 0) return {blocked: false, output: '', failures: []};
+	// Replaced when a json-io pre-tool-use hook rewrites the arguments.
+	let context = initialContext;
+	const hooks = getConfiguredHooks(event);
+	if (!hooks.some(hook => appliesTo(hook, context))) {
+		return {blocked: false, output: '', failures: []};
+	}
 
 	// The project root, not the session cwd: a hook is defined in project
 	// config, so a relative `command` like `.nanocoder/hooks/guard.sh` has to
 	// keep resolving after the model has `cd`-ed the shell somewhere else.
 	const cwd = getProjectRoot();
-	const env = buildEnv(event, context, cwd);
+	let env = buildEnv(event, context, cwd);
+	// pre-tool-use only: set by a json-io hook that rewrote the arguments or
+	// asked for the approval prompt.
+	let updatedInput: Record<string, unknown> | undefined;
+	let askApproval = false;
 	const canVeto = VETOING_EVENTS.has(event);
 	const defaultTimeoutMs = defaultTimeoutFor(event);
 	const collected: string[] = [];
@@ -936,10 +1076,28 @@ async function runShellHooks(
 		failures,
 	});
 	for (const hook of hooks) {
+		// Scope is checked per hook, against the arguments as they stand: a
+		// rewrite by an earlier hook can move a call into or out of a later
+		// hook's matchPaths.
+		if (!appliesTo(hook, context)) continue;
 		if (signal?.aborted) break;
-		const run = await runHookCommand(hook, env, cwd, defaultTimeoutMs, signal);
+		const isJson = hook.io === 'json';
+		const run = await runHookCommand(
+			hook,
+			env,
+			cwd,
+			defaultTimeoutMs,
+			signal,
+			isJson ? buildHookPayload(event, context, env) : undefined,
+		);
 		if (signal?.aborted) break;
 		const label = hookLabel(hook);
+		// A json-io hook's stdout is captured with a larger cap so a decision
+		// parses whole. As text it is held to the usual cap.
+		const stdoutText = sliceWholeCharacters(
+			run.stdout.trim(),
+			MAX_HOOK_OUTPUT_CHARS,
+		);
 
 		if (run.failure) {
 			if (canVeto && run.failedToStart) {
@@ -954,7 +1112,7 @@ async function runShellHooks(
 		}
 
 		if (run.exitCode !== 0) {
-			const detail = run.stdout.trim() || run.stderr.trim();
+			const detail = stdoutText || run.stderr.trim();
 			if (canVeto) {
 				return {
 					blocked: true,
@@ -977,10 +1135,85 @@ async function runShellHooks(
 				// the summary and the failures across stdout and stderr.
 				failures.push({
 					exitCode: run.exitCode,
-					output: [run.stdout.trim(), run.stderr.trim()]
-						.filter(Boolean)
-						.join('\n'),
+					output: [stdoutText, run.stderr.trim()].filter(Boolean).join('\n'),
 				});
+			}
+			continue;
+		}
+
+		const decision = isJson ? parseHookDecision(run.stdout) : undefined;
+		if (isJson && !decision && run.stdout.trim().startsWith('{')) {
+			// It looks like a decision but does not parse. On a vetoing event
+			// that may be a `deny` the hook meant to send, so fail closed.
+			if (canVeto) {
+				return block(
+					`Blocked because hook "${label}" printed invalid JSON on stdout.`,
+				);
+			}
+			notifyError(
+				`Hook "${label}" (${event}) printed invalid JSON on stdout — treating it as text.`,
+			);
+		}
+
+		if (decision) {
+			const verdict = decision.decision;
+			const reason =
+				typeof decision.reason === 'string'
+					? sliceWholeCharacters(decision.reason.trim(), MAX_HOOK_OUTPUT_CHARS)
+					: '';
+			if (verdict !== undefined) {
+				if (
+					typeof verdict !== 'string' ||
+					!DECISIONS_BY_EVENT[event]?.has(verdict)
+				) {
+					// A typo such as "denied" must not let the action through.
+					if (canVeto) {
+						return block(
+							`Blocked because hook "${label}" returned decision ${JSON.stringify(
+								verdict,
+							)}, which ${event} does not accept.`,
+						);
+					}
+					notifyError(
+						`Hook "${label}" (${event}) returned decision ${JSON.stringify(
+							verdict,
+						)}, which ${event} does not accept — ignoring it.`,
+					);
+				} else if (verdict === 'deny' || verdict === 'block') {
+					if (canVeto) {
+						return block(
+							reason
+								? `Blocked by hook "${label}": ${reason}`
+								: `Blocked by hook "${label}".`,
+						);
+					}
+					// turn-end: a block reopens the turn, exactly as a non-zero
+					// exit does.
+					failures.push({exitCode: 0, output: reason});
+				} else if (verdict === 'ask') {
+					askApproval = true;
+				}
+			}
+
+			if (decision.updatedInput !== undefined && event === 'pre-tool-use') {
+				if (isPlainObject(decision.updatedInput)) {
+					updatedInput = decision.updatedInput;
+					// Later hooks in the chain see, and are scoped by, what will
+					// actually run.
+					context = {...context, toolArgs: updatedInput};
+					env = buildEnv(event, context, cwd);
+				} else {
+					notifyError(
+						`Hook "${label}" (${event}) returned an updatedInput that is not a JSON object — ignoring it.`,
+					);
+				}
+			}
+
+			if (typeof decision.additionalContext === 'string') {
+				const extra = decision.additionalContext.trim();
+				if (extra) {
+					collected.push(sliceWholeCharacters(extra, MAX_HOOK_OUTPUT_CHARS));
+				}
 			}
 			continue;
 		}
@@ -989,9 +1222,14 @@ async function runShellHooks(
 		// progress lines and warnings the tool chose not to fail on; forwarding
 		// it would spend context on noise. On a failing run stderr is usually
 		// the reason, so that path keeps both.
-		const out = run.stdout.trim();
-		if (out) collected.push(out);
+		if (stdoutText) collected.push(stdoutText);
 	}
 
-	return {blocked: false, output: collected.join('\n').trim(), failures};
+	return {
+		blocked: false,
+		output: collected.join('\n').trim(),
+		failures,
+		...(askApproval ? {askApproval: true} : {}),
+		...(updatedInput ? {updatedInput} : {}),
+	};
 }

@@ -11,7 +11,13 @@ import {readFileTool} from '@/tools/read-file';
 import {clearReadTracker} from '@/tools/runtime/read-tracker';
 import {createCancellationResults} from '@/tools/runtime/tool-cancellation';
 import {setGlobalToolConfirmHandler} from '@/tools/runtime/tool-confirm-queue';
-import type {ToolCall, ToolHandler, ToolManager, ToolResult} from '@/types/core';
+import type {
+	DevelopmentMode,
+	ToolCall,
+	ToolHandler,
+	ToolManager,
+	ToolResult,
+} from '@/types/core';
 import {runToolTurn, type ToolTurnContext} from './tool-turn';
 
 console.log('\ntool-turn.spec.ts');
@@ -62,6 +68,7 @@ function harness(
 		manager: ToolManager;
 		signal?: AbortSignal;
 		onGenerating?: (generating: boolean) => void;
+		mode?: DevelopmentMode;
 	},
 ): Harness {
 	const prompts: string[] = [];
@@ -102,7 +109,7 @@ function harness(
 		conversationStateManager: {
 			current: {updateAfterToolExecution: () => {}},
 		} as ToolTurnContext['conversationStateManager'],
-		developmentMode: 'normal',
+		developmentMode: options.mode ?? 'normal',
 		nonInteractiveMode: false,
 		currentProvider: 'test',
 		currentModel: 'test',
@@ -383,4 +390,68 @@ test('abort during a slow validator cancels this call and the rest without promp
 	t.deepEqual(run.handlerCalls, []);
 	t.is(validatorCalls, 1, 'the late resolution must not check the rest');
 	t.deepEqual(outcome.results, resultsSnapshot);
+});
+
+// A json-io pre-tool-use hook (#2721) that prints a decision without reading
+// its stdin. `decision` is a JS object literal with single-quoted strings, so
+// the command quotes the same way under sh and cmd.exe.
+function useDecisionHook(t: ExecutionContext, decision: string): void {
+	const previous = getAppConfig().hooks;
+	getAppConfig().hooks = {
+		'pre-tool-use': [
+			{
+				io: 'json',
+				command: `node -e "process.stdout.write(JSON.stringify(${decision}))"`,
+			},
+		],
+	};
+	t.teardown(() => {
+		getAppConfig().hooks = previous;
+	});
+}
+
+for (const mode of ['auto-accept', 'yolo'] as const) {
+	test.serial(`a hook's ask decision prompts even in ${mode}`, async t => {
+		await withFile(t);
+		useDecisionHook(t, "{decision: 'ask'}");
+		const run = harness(t, {
+			approve: false,
+			mode,
+			manager: editManager(),
+			handlers: {read_file: async () => 'Hello'},
+		});
+
+		const outcome = await run.run([call('read-1', 'read_file', {path: 'a.txt'})]);
+
+		t.deepEqual(run.prompts, ['read_file'], 'read_file normally runs unasked');
+		t.deepEqual(run.handlerCalls, [], 'declining stops the call');
+		t.is(outcome.kind, 'stop');
+	});
+}
+
+test.serial('a hook rewrite is what the prompt shows and the handler gets', async t => {
+	await withFile(t);
+	useDecisionHook(t, "{decision: 'ask', updatedInput: {path: 'b.txt'}}");
+	const prompted: unknown[] = [];
+	const received: unknown[] = [];
+	const run = harness(t, {
+		approve: true,
+		manager: editManager(),
+		handlers: {
+			read_file: async args => {
+				received.push(args);
+				return 'Hello';
+			},
+		},
+	});
+	const restore = setGlobalToolConfirmHandler(async pending => {
+		prompted.push(pending.toolCall.function.arguments);
+		return true;
+	});
+	t.teardown(restore);
+
+	await run.run([call('read-1', 'read_file', {path: 'a.txt'})]);
+
+	t.deepEqual(prompted, [{path: 'b.txt'}]);
+	t.deepEqual(received, [{path: 'b.txt'}]);
 });

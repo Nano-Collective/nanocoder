@@ -16,7 +16,10 @@ import {
 import {consultPluginPermission} from '@/plugins/host';
 import {CheckpointManager} from '@/services/checkpoint-manager';
 import {recordToolOutcome} from '@/services/completion-ledger';
-import {runPreToolUseGate} from '@/services/lifecycle-hooks';
+import {
+	hookRequestedApproval,
+	runPreToolUseGate,
+} from '@/services/lifecycle-hooks';
 import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
 import {
 	type ExternalContentApproval,
@@ -267,10 +270,10 @@ export async function runToolTurn(
 		// call, so the downstream gates cost nothing after this one.
 		// Lenient: malformed arguments are the handler's error to report,
 		// and the hook should still see what the model actually sent.
-		const parsedArgs = parseToolArguments<Record<string, unknown>>(
-			toolCall.function.arguments,
+		const gate = await runPreToolUseGate(
+			toolCall,
+			parseToolArguments<Record<string, unknown>>(toolCall.function.arguments),
 		);
-		const gate = await runPreToolUseGate(toolCall, parsedArgs);
 		if (gate.blocked) {
 			refuseToolCall(
 				toolCall,
@@ -278,6 +281,11 @@ export async function runToolTurn(
 			);
 			continue;
 		}
+		// Parsed after the gate: a json-io hook may have rewritten the
+		// arguments, and approval must judge what will actually run.
+		const parsedArgs = parseToolArguments<Record<string, unknown>>(
+			toolCall.function.arguments,
+		);
 
 		const toolEntry = toolManager?.getToolEntry(toolCall.function.name);
 		const currentMode = developmentModeRef?.current ?? developmentMode;
@@ -291,12 +299,15 @@ export async function runToolTurn(
 			alwaysAllow: getAppConfig().alwaysAllow ?? [],
 			externalContent,
 		};
-		const needsApproval = await resolveToolApproval(
-			toolCall.function.name,
-			toolEntry,
-			toolCall.function.arguments,
-			approvalContext,
-		);
+		// A json-io hook's `decision: "ask"` forces the prompt in every mode.
+		const needsApproval =
+			hookRequestedApproval(toolCall) ||
+			(await resolveToolApproval(
+				toolCall.function.name,
+				toolEntry,
+				toolCall.function.arguments,
+				approvalContext,
+			));
 
 		if (needsApproval) {
 			const vote = await consultPluginPermission(

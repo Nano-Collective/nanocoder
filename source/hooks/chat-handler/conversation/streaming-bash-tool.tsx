@@ -52,6 +52,37 @@ export async function runStreamingBashTool(
 	signal?: AbortSignal,
 	sessionId?: string,
 ): Promise<StreamingBashRun> {
+	// This path bypasses processToolUse (and therefore its hook gate), so the
+	// lifecycle gate has to run here too — otherwise a policy hook on
+	// execute_bash would be silently skipped for the interactive TUI, which is
+	// exactly where it matters most. The conversation loop already gates before
+	// prompting for approval; runPreToolUseGate is idempotent per tool call, so
+	// this is a backstop for callers that reach here directly, not a second run
+	// of the hook. It runs before validation so the validator checks the
+	// arguments a json-io hook rewrote, not the model's.
+	const gate = await runPreToolUseGate(
+		toolCall,
+		parseToolArguments(toolCall.function.arguments),
+	);
+	const refusal = gate.blocked
+		? `Error: ${gate.reason}`
+		: gate.askApproval
+			? 'Error: A pre-tool-use hook asked for approval, and this tool call has no approval prompt.'
+			: undefined;
+	if (refusal) {
+		setLiveComponent(null);
+		return {
+			toolCall,
+			result: {
+				tool_call_id: toolCall.id,
+				role: 'tool' as const,
+				name: toolCall.function.name,
+				content: refusal,
+				isError: true,
+			},
+		};
+	}
+
 	const parsedArgs = parseToolArguments(toolCall.function.arguments);
 
 	const validator = toolManager?.getToolValidator(toolCall.function.name);
@@ -74,28 +105,6 @@ export async function runStreamingBashTool(
 					parsedArgs,
 					formatValidationError(validation.error, validation.details),
 				),
-				isError: true,
-			},
-		};
-	}
-
-	// This path bypasses processToolUse (and therefore its hook gate), so the
-	// lifecycle gate has to run here too — otherwise a policy hook on
-	// execute_bash would be silently skipped for the interactive TUI, which is
-	// exactly where it matters most. The conversation loop already gates before
-	// prompting for approval; runPreToolUseGate is idempotent per tool call, so
-	// this is a backstop for callers that reach here directly, not a second run
-	// of the hook.
-	const gate = await runPreToolUseGate(toolCall, parsedArgs);
-	if (gate.blocked) {
-		setLiveComponent(null);
-		return {
-			toolCall,
-			result: {
-				tool_call_id: toolCall.id,
-				role: 'tool' as const,
-				name: toolCall.function.name,
-				content: `Error: ${gate.reason}`,
 				isError: true,
 			},
 		};

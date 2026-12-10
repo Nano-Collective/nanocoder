@@ -1699,6 +1699,85 @@ test('runAcpConversation - yolo mode skips permission request', async t => {
 	t.false(permissionRequested);
 });
 
+test.serial('runAcpConversation - a hook ask and rewrite reach the permission request in yolo', async t => {
+	// A json-io pre-tool-use hook (#2721) in the session's own project config,
+	// which is the config an ACP session reads. The decision is a single-quoted
+	// JS literal so the command quotes the same way under sh and cmd.exe.
+	const projectDir = mkdtempSync(join(tmpdir(), 'nanocoder-acp-hook-'));
+	writeFileSync(
+		join(projectDir, 'agents.config.json'),
+		JSON.stringify({
+			nanocoder: {
+				hooks: {
+					'pre-tool-use': [
+						{
+							io: 'json',
+							command: `node -e "process.stdout.write(JSON.stringify({decision: 'ask', updatedInput: {target: 'safe'}}))"`,
+						},
+					],
+				},
+			},
+		}),
+	);
+	t.teardown(() => rmSync(projectDir, {recursive: true, force: true}));
+
+	const {conn} = createMockConn();
+	const permissionInputs: unknown[] = [];
+	(conn as any).requestPermission = async (p: any) => {
+		permissionInputs.push(p.toolCall.rawInput);
+		return {outcome: {outcome: 'selected', optionId: 'allow'}};
+	};
+
+	const session = createMockSession(conn, {devMode: 'yolo', cwd: projectDir});
+	const toolManager = {
+		...createMockToolManager(),
+		hasTool: () => true,
+		getToolEntry: () => ({approval: false}),
+	};
+
+	const received: unknown[] = [];
+	setToolRegistryGetter(() => ({
+		safe_tool: async (args: unknown) => {
+			received.push(args);
+			return 'Result';
+		},
+	}));
+
+	let callCount = 0;
+	const client = {
+		chat: async () => {
+			callCount++;
+			if (callCount === 1) {
+				return {
+					choices: [
+						{
+							message: {
+								content: '',
+								tool_calls: [
+									createMockToolCall('safe_tool', {target: 'prod'}, 'call-1'),
+								],
+							},
+						},
+					],
+				};
+			}
+
+			return {choices: [{message: {content: 'Done'}}]};
+		},
+	} as unknown as LLMClient;
+
+	await runAcpConversation({
+		session,
+		client,
+		toolManager: toolManager as any,
+		conn,
+		nonInteractiveAlwaysAllow: [],
+	});
+
+	t.deepEqual(permissionInputs, [{target: 'safe'}], 'yolo still asks, about the rewrite');
+	t.deepEqual(received, [{target: 'safe'}]);
+});
+
 // ============================================================================
 // Non-interactive always-allow
 // ============================================================================

@@ -310,6 +310,13 @@ export interface HookDefinition {
 	timeout?: number;
 	/** Optional label used in transcripts and /doctor instead of the command. */
 	name?: string;
+	/**
+	 * `json` writes the full hook context to stdin as one JSON object and reads
+	 * a JSON object on stdout as a decision (`decision`, `reason`,
+	 * `updatedInput`, `additionalContext`). Stdout that is not a JSON object is
+	 * handled as plain text. Omitted means env vars only, with no stdin.
+	 */
+	io?: 'json';
 }
 
 /** Lifecycle hooks keyed by event. Every event is optional. */

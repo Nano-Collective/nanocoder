@@ -3668,3 +3668,138 @@ test.serial("a scoped run refuses unapproved calls and carries on", async (t) =>
 		{ type: "model", step: 2 },
 	]);
 });
+
+// --- json-io pre-tool-use hooks (#2721) ---
+
+function toolCallResponse(name: string, args: Record<string, unknown>) {
+	return {
+		choices: [
+			{
+				message: {
+					role: "assistant",
+					content: "",
+					tool_calls: [{ id: "call-1", function: { name, arguments: args } }],
+				},
+			},
+		],
+	};
+}
+
+// The decision is a JS object literal with single-quoted strings, so the
+// command quotes the same way under sh and cmd.exe.
+function withDecisionHook(decision: string): () => void {
+	const previousHooks = getAppConfig().hooks;
+	getAppConfig().hooks = {
+		"pre-tool-use": [
+			{
+				name: "decision",
+				io: "json",
+				command: `node -e "process.stdout.write(JSON.stringify(${decision}))"`,
+			},
+		],
+	};
+	return () => {
+		getAppConfig().hooks = previousHooks;
+	};
+}
+
+test.serial("a hook's ask decision stops a run that would run the tool unasked", async (t) => {
+	const restore = withDecisionHook("{decision: 'ask'}");
+	let handlerCalls = 0;
+	try {
+		setToolRegistryGetter(() => ({
+			read_file: (async () => {
+				handlerCalls++;
+				return "contents";
+			}) as ToolHandler,
+		}));
+		const outcome = await runPlainConversation({
+			client: makeFakeClient({
+				responses: [toolCallResponse("read_file", { path: "a.txt" })],
+			}),
+			toolManager: makeFakeToolManager({
+				knownTools: new Set(["read_file"]),
+				needsApprovalByName: { read_file: false },
+			}),
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "yolo",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+		});
+
+		t.is(outcome.kind, TOOL_APPROVAL_REQUIRED_KIND);
+		if (outcome.kind === TOOL_APPROVAL_REQUIRED_KIND) {
+			t.deepEqual(outcome.toolNames, ["read_file"]);
+			t.false(outcome.autoAcceptWouldRun);
+		}
+		t.is(handlerCalls, 0);
+	} finally {
+		restore();
+	}
+});
+
+test.serial("a hook denies a call before approval is decided", async (t) => {
+	const restore = withDecisionHook("{decision: 'deny', reason: 'not here'}");
+	try {
+		const outcome = await runPlainConversation({
+			client: makeFakeClient({
+				responses: [
+					toolCallResponse("risky_tool", {}),
+					{ choices: [{ message: { role: "assistant", content: "done" } }] },
+				],
+			}),
+			toolManager: makeFakeToolManager({
+				knownTools: new Set(["risky_tool"]),
+				needsApprovalByName: { risky_tool: true },
+			}),
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "normal",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+		});
+
+		// Before, approval came first and stopped the run for a call the hook
+		// would have refused anyway.
+		t.is(outcome.kind, "success");
+		t.is(outcome.toolCalls[0]?.error, 'Error: Blocked by hook "decision": not here');
+	} finally {
+		restore();
+	}
+});
+
+test.serial("a hook's rewrite is what the tool runs with", async (t) => {
+	const restore = withDecisionHook("{updatedInput: {path: 'b.txt'}}");
+	const received: unknown[] = [];
+	try {
+		setToolRegistryGetter(() => ({
+			read_file: (async (args: unknown) => {
+				received.push(args);
+				return "contents";
+			}) as ToolHandler,
+		}));
+		const outcome = await runPlainConversation({
+			client: makeFakeClient({
+				responses: [
+					toolCallResponse("read_file", { path: "a.txt" }),
+					{ choices: [{ message: { role: "assistant", content: "done" } }] },
+				],
+			}),
+			toolManager: makeFakeToolManager({
+				knownTools: new Set(["read_file"]),
+				needsApprovalByName: { read_file: false },
+			}),
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "auto-accept",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+		});
+
+		t.is(outcome.kind, "success");
+		t.deepEqual(received, [{ path: "b.txt" }]);
+	} finally {
+		restore();
+	}
+});

@@ -35,7 +35,9 @@ import {
 } from '@/services/completion-ledger';
 import {
 	buildTurnEndFeedback,
+	hookRequestedApproval,
 	runLifecycleHooks,
+	runPreToolUseGate,
 } from '@/services/lifecycle-hooks';
 import {
 	type ExternalContentApproval,
@@ -629,7 +631,37 @@ async function runPlainConversationBody(
 				};
 				const toolsNeedingApproval: ToolCall[] = [];
 				const toolsToExecute: ToolCall[] = [];
+				// Calls a pre-tool-use hook refused. They never run, but still
+				// need a result to pair with their tool call.
+				const hookBlockedResults: ToolResult[] = [];
 				for (const toolCall of toolCalls) {
+					// The lifecycle gate runs ahead of the approval decision, as in
+					// the interactive loop: a json-io hook can rewrite the arguments
+					// or ask for approval, and the decision must see both.
+					// processToolUse gates again, which is free once this has run.
+					const gate = await runPreToolUseGate(
+						toolCall,
+						parseToolArguments<Record<string, unknown>>(
+							toolCall.function.arguments,
+						),
+					);
+					if (gate.blocked) {
+						const content = `Error: ${gate.reason}`;
+						hookBlockedResults.push({
+							tool_call_id: toolCall.id,
+							role: 'tool',
+							name: toolCall.function.name,
+							content,
+							isError: true,
+						});
+						toolCallsLog.push({
+							name: toolCall.function.name,
+							arguments: toolCall.function.arguments || {},
+							result: null,
+							error: content,
+						});
+						continue;
+					}
 					// Approval (including the yolo bypass) is resolved centrally.
 					const needsApproval = await evaluateNeedsApproval(
 						toolCall,
@@ -667,10 +699,11 @@ async function runPlainConversationBody(
 								externalContent,
 							),
 						},
+						results: hookBlockedResults,
 					};
 				}
 
-				const toolResults: ToolResult[] = [];
+				const toolResults: ToolResult[] = [...hookBlockedResults];
 				const refuse = (toolCall: ToolCall) => {
 					const content = `⚒ ${toolCall.function.name} needs approval, which this run cannot give. Finish the task without it.`;
 					toolResults.push({
@@ -873,6 +906,8 @@ async function evaluateNeedsApproval(
 	mode: DevelopmentMode,
 	externalContent?: ExternalContentApproval,
 ): Promise<boolean> {
+	// A json-io hook's `decision: "ask"` needs a prompt this run cannot give.
+	if (hookRequestedApproval(toolCall)) return true;
 	const toolEntry = toolManager.getToolEntry(toolCall.function.name);
 	return resolveToolApproval(
 		toolCall.function.name,

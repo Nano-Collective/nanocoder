@@ -38,6 +38,7 @@ import {maybeAutoCommit} from '@/services/auto-commit';
 import {formatWrittenFile} from '@/services/formatters';
 import {
 	appendPostToolUseOutput,
+	hookRequestedApproval,
 	runLifecycleHooks,
 	runPreToolUseGate,
 } from '@/services/lifecycle-hooks';
@@ -1174,13 +1175,12 @@ export class SubagentExecutor {
 		// One ToolCall object for this call, shared by the approval prompt and
 		// the lifecycle gate so runPreToolUseGate can key its once-per-call
 		// suppression on it.
-		const parsedArgs =
-			parseToolArguments<Record<string, unknown>>(rawArguments);
+		const modelArgs = parseToolArguments<Record<string, unknown>>(rawArguments);
 		const toolCall: ToolCall = {
 			id: toolCallId,
 			function: {
 				name: toolName,
-				arguments: parsedArgs,
+				arguments: modelArgs,
 			},
 			...(argumentsError !== undefined ? {argumentsError} : {}),
 		};
@@ -1246,7 +1246,20 @@ export class SubagentExecutor {
 			return finish({content: invalidArgumentsResult(toolCall).content}, true);
 		}
 
-		// A trust-gated run (verify, daemon CI) must never post to GitHub itself:
+		// Subagents run their own loop rather than going through processToolUse,
+		// so the lifecycle gate has to be applied here too — a policy hook must
+		// hold for delegated work as much as for the main conversation. It runs
+		// before the approval prompt so a vetoed tool never asks the user to
+		// approve something that is about to be refused anyway.
+		const gate = await runPreToolUseGate(toolCall, modelArgs);
+		if (gate.blocked) {
+			return finish({content: `Error: ${gate.reason}`}, true);
+		}
+		// From here on, the arguments are what will run: a json-io hook may have
+		// rewritten them, and the checks below must judge the rewrite.
+		const parsedArgs = toolCall.function.arguments;
+
+		// After the gate, so a rewrite is checked too. A trust-gated run (verify, daemon CI) must never post to GitHub itself:
 		// the harness does that. Enforced here rather than relying on the
 		// approval prompt, which `alwaysAllow` or yolo mode would skip.
 		if (
@@ -1262,16 +1275,6 @@ export class SubagentExecutor {
 			);
 		}
 
-		// Subagents run their own loop rather than going through processToolUse,
-		// so the lifecycle gate has to be applied here too — a policy hook must
-		// hold for delegated work as much as for the main conversation. It runs
-		// before the approval prompt so a vetoed tool never asks the user to
-		// approve something that is about to be refused anyway.
-		const gate = await runPreToolUseGate(toolCall, parsedArgs);
-		if (gate.blocked) {
-			return finish({content: `Error: ${gate.reason}`}, true);
-		}
-
 		// Check if this tool needs user approval. A bridge supplies its own
 		// session's mode: the executor is shared, so its mode can't be right for
 		// every session at once.
@@ -1284,13 +1287,16 @@ export class SubagentExecutor {
 				escalate: isUntrustedContentEscalationEnabled(),
 			},
 		};
-		const needsApproval = await this.needsApprovalForTool(
-			toolName,
-			rawArguments,
-			alwaysAllow,
-			approvalMode,
-			externalContentTouched,
-		);
+		// A json-io hook's `decision: "ask"` forces the prompt in every mode.
+		const needsApproval =
+			hookRequestedApproval(toolCall) ||
+			(await this.needsApprovalForTool(
+				toolName,
+				parsedArgs,
+				alwaysAllow,
+				approvalMode,
+				externalContentTouched,
+			));
 		if (needsApproval) {
 			const vote = await consultPluginPermission(toolName, parsedArgs);
 			if (vote.decision === 'deny') {
@@ -1302,7 +1308,7 @@ export class SubagentExecutor {
 			const escalation = (await escalationExplainsApproval(
 				toolName,
 				this.toolManager.getToolEntry(toolName),
-				rawArguments,
+				parsedArgs,
 				approvalContext,
 			))
 				? EXTERNAL_CONTENT_REASON

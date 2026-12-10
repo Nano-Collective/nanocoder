@@ -108,17 +108,14 @@ export async function processToolUse(
 
 		// Parse arguments - use strict mode to throw error on parse failure
 		// Strict mode is required here to catch malformed arguments before tool execution
-		const parsedArgs = parseToolArguments<Record<string, unknown>>(
+		const modelArgs = parseToolArguments<Record<string, unknown>>(
 			toolCall.function.arguments,
 			{strict: true},
 		);
-		// The arguments this call actually carried: `fetch_url`'s URL, so the
-		// frame can name what was read.
-		let externalSource = externalSourceFor(declaredSource, parsedArgs);
 		// Lifecycle gate: a pre-tool-use hook that exits non-zero denies the
 		// call outright, and its output goes back to the model as the reason so
 		// it can adapt instead of retrying blindly.
-		const gate = await runPreToolUseGate(toolCall, parsedArgs);
+		const gate = await runPreToolUseGate(toolCall, modelArgs);
 		if (gate.blocked) {
 			return {
 				tool_call_id: toolCall.id,
@@ -128,6 +125,25 @@ export async function processToolUse(
 				isError: true,
 			};
 		}
+		// Every surface that prompts gates before its approval decision, so the
+		// gate only runs fresh here for a caller with no prompt. A hook that
+		// asked for one must not be waved through.
+		if (gate.askApproval) {
+			return {
+				tool_call_id: toolCall.id,
+				role: 'tool',
+				name: toolCall.function.name,
+				content:
+					'Error: A pre-tool-use hook asked for approval, and this tool call has no approval prompt.',
+				isError: true,
+			};
+		}
+		// What runs is what the hook rewrote, if it did. The handler's schema
+		// check and validator run on these arguments, not the model's.
+		const parsedArgs = gate.updatedInput ?? modelArgs;
+		// The arguments this call actually carried: `fetch_url`'s URL, so the
+		// frame can name what was read.
+		let externalSource = externalSourceFor(declaredSource, parsedArgs);
 		if (options?.abortSignal?.aborted) {
 			return {...createCancellationResults([toolCall])[0], isError: true};
 		}
