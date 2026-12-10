@@ -336,7 +336,9 @@ export class FileSnapshotService {
 				// full (`git init && git add .`, or `git checkout --orphan`, which
 				// starts fully populated), and `git ls-files --others` excludes
 				// anything already staged. Diff the index so a staged tree is
-				// captured rather than silently skipped.
+				// captured rather than silently skipped. Other failures, such as
+				// output buffer overflow, also take this fallback and can omit
+				// unstaged changes when HEAD exists.
 				modifiedOutput = execFileSync(
 					'git',
 					['diff', '--name-only', '-z', '--relative', '--cached'],
@@ -441,8 +443,9 @@ export class FileSnapshotService {
 	}
 
 	/**
-	 * Return HEAD contents of a tracked file, or null if git is unavailable
-	 * or the path is not in HEAD (untracked / unknown).
+	 * Read a tracked file from HEAD using a path relative to the workspace
+	 * root, matching the paths returned by getModifiedFilesResult(). Return
+	 * null if Git is unavailable or HEAD does not contain the path.
 	 */
 	getHeadContent(relativePath: string): string | null {
 		try {
