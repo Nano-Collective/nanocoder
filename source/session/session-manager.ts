@@ -293,7 +293,12 @@ export class SessionManager {
 					const filePath = path.join(this.sessionsDir, file);
 					const data = await fs.readFile(filePath, 'utf-8');
 					const parsed: unknown = JSON.parse(data);
-					if (isValidSession(parsed)) {
+					// A file whose inner id differs from its name could never be
+					// loaded under the listed id, so it is not indexed.
+					if (
+						isValidSession(parsed) &&
+						parsed.id === file.slice(0, -'.json'.length)
+					) {
 						metadata.push(toSessionMetadata(parsed));
 					}
 				} catch (_fileError) {
@@ -341,7 +346,8 @@ export class SessionManager {
 		for (const id of onDisk) {
 			if (indexedIds.has(id)) continue;
 			const session = await this.readSession(id);
-			if (session) recovered.push(toSessionMetadata(session));
+			if (session && session.id === id)
+				recovered.push(toSessionMetadata(session));
 		}
 
 		if (

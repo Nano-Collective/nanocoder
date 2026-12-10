@@ -23,7 +23,7 @@ You can also configure roots in `agents.config.json`:
 }
 ```
 
-Directory arguments and relative config entries resolve against the primary project. A leading `~` or `~/` expands to your home directory, including in configuration and `/add-dir`. Quote `~` in CLI arguments if you want Nanocoder to expand it. These directories grant file access only: they do not change the primary root, AGENTS.md loading, git context, or project configuration. Configuration is read from the primary project as usual. Changing the project's `additionalDirectories` setting, including in a profile, requires trusting the project again.
+Directory arguments and relative config entries resolve against the primary project. A leading `~` or `~/` expands to your home directory, including in configuration and `/add-dir`. Quote `~` in CLI arguments if you want Nanocoder to expand it. These directories grant file access only: they do not change the primary root, AGENTS.md loading, git context, or project configuration. Nested AGENTS.md files in additional working directories are not discovered or loaded. Configuration is read from the primary project as usual. Changing the project's `additionalDirectories` setting, including in a profile, requires trusting the project again.
 
 Additional directories load in the interactive TUI, `run` (including `--plain`), `review`, and ACP sessions. Daemon runs and `nanocoder verify` do not load them from flags or configuration.
 

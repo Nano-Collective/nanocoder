@@ -15,6 +15,7 @@ import {createLLMClient} from '@/client-factory';
 import {getAppConfig} from '@/config/index';
 import {bootstrapProjectDotenv} from '@/config/project-dotenv';
 import {validateProjectConfigSecurity} from '@/config/validation';
+import {MAX_TRIGGER_CHECKPOINTS} from '@/constants';
 import {runCiAutoFixFlow} from '@/daemon/ci-fix-orchestrator';
 import {CheckpointManager} from '@/services/checkpoint-manager';
 import {setNotificationsConfig} from '@/services/notifications';
@@ -35,6 +36,12 @@ import {
 } from '@/verify/trust-level';
 import {startDaemon} from './daemon';
 import {prepareDaemonSession} from './entry-setup';
+
+// The daemon saves its per-run checkpoints as `trigger-<timestamp>` under the
+// provider name `trigger`. Pruning matches both, since a user's own provider
+// can also be called `trigger`.
+const TRIGGER_CHECKPOINT_PROVIDER = 'trigger';
+const TRIGGER_CHECKPOINT_PREFIX = 'trigger-';
 
 // The daemon's own `verify-ci-investigator` subagent must be pinned to a
 // trust-level tool allowlist at execution time rather than trusting its
@@ -137,11 +144,24 @@ async function main(): Promise<void> {
 		async create(reason: string): Promise<string> {
 			try {
 				const meta = await checkpointManager.saveCheckpoint(
-					undefined,
+					`${TRIGGER_CHECKPOINT_PREFIX}${new Date().toISOString().replace(/[:.]/g, '-')}`,
 					[],
-					'trigger',
+					TRIGGER_CHECKPOINT_PROVIDER,
 					reason,
 				);
+				// One checkpoint per triggered run: keep only the newest ones.
+				// Failing to prune does not fail the run.
+				try {
+					await checkpointManager.pruneCheckpoints(
+						TRIGGER_CHECKPOINT_PROVIDER,
+						TRIGGER_CHECKPOINT_PREFIX,
+						MAX_TRIGGER_CHECKPOINTS,
+					);
+				} catch (pruneError) {
+					console.error(
+						`Pruning trigger checkpoints failed: ${formatError(pruneError)}`,
+					);
+				}
 				return meta.name;
 			} catch (err) {
 				// Log before re-throwing. The dispatcher's catch will swallow

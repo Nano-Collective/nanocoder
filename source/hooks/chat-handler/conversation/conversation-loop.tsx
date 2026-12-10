@@ -18,11 +18,15 @@ import {displayCompactCountsSummary} from '@/components/tool-result-display';
 import {getAppConfig, getRetryLimits} from '@/config/index';
 import {getShowUsageFooter} from '@/config/preferences';
 import {COMPACTION_RETRY_NOTICE, MAX_COMPACT_RETRIES} from '@/constants';
+import {getNestedAgentsMdSection} from '@/conversation/agents-md';
 import {compressionBackup} from '@/conversation/compaction/compression-backup';
 import {compressMessages} from '@/conversation/compaction/message-compression';
 import {buildCompletionNote} from '@/conversation/completion-note';
 import {MessageBuilder} from '@/conversation/message-builder';
-import {modeTurnContext} from '@/conversation/prompt-builder';
+import {
+	modeTurnContext,
+	shouldIncludeAgentsMd,
+} from '@/conversation/prompt-builder';
 import {markRunFailed} from '@/conversation/run-outcome';
 import {planTurnContext} from '@/plans/context';
 import {
@@ -457,6 +461,14 @@ export const processAssistantResponse = async (
 		return outcome;
 	};
 
+	// Resolving the override reads systemPrompt.file from disk, so decide once
+	// per run. Nested discovery still happens on every request below.
+	const includeAgentsMd = shouldIncludeAgentsMd(
+		tune,
+		currentModel,
+		getAppConfig().systemPrompt,
+	);
+
 	const result = await runTurnEngine<ToolTurnStop>({
 		client,
 		signal,
@@ -486,6 +498,11 @@ export const processAssistantResponse = async (
 		adapter: {
 			history: {get: () => history, set: setHistory},
 			getSystemMessage: () => systemMessage,
+			getTurnContextSections: () => {
+				if (!includeAgentsMd) return [];
+				const section = getNestedAgentsMdSection();
+				return section ? [section] : [];
+			},
 			prepareTurn: () => {
 				turnStartMessages = history;
 				hasLiveTaskUpdates = false;

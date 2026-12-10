@@ -9,6 +9,8 @@
  * - google: GET {baseUrl}/models with x-goog-api-key header
  */
 
+import type {Dispatcher} from 'undici';
+import {fetch as undiciFetch} from 'undici';
 import {formatError} from '@/utils/error-formatter';
 
 export interface FetchedModel {
@@ -19,6 +21,7 @@ export interface FetchedModel {
 export interface FetchModelsResult {
 	success: boolean;
 	models: FetchedModel[];
+	statusCode?: number;
 	error?: string;
 }
 
@@ -28,8 +31,10 @@ export type ApiCompatibility =
 	| 'anthropic'
 	| 'google';
 
-interface FetchModelsOptions {
+export interface FetchModelsOptions {
 	timeoutMs?: number;
+	headers?: Record<string, string>;
+	dispatcher?: Dispatcher;
 	signal?: AbortSignal;
 	request?: (
 		url: string,
@@ -37,6 +42,7 @@ interface FetchModelsOptions {
 			method: 'GET';
 			signal: AbortSignal;
 			headers: Record<string, string>;
+			dispatcher?: Dispatcher;
 		},
 	) => Promise<Pick<Response, 'ok' | 'status' | 'statusText' | 'json'>>;
 }
@@ -87,14 +93,18 @@ export async function fetchModels(
 	apiKey?: string,
 	options: FetchModelsOptions = {},
 ): Promise<FetchModelsResult> {
-	const {timeoutMs = 5000, signal, request = fetch} = options;
+	const {timeoutMs = 5000, signal} = options;
+	const request = options.request ?? (options.dispatcher ? undiciFetch : fetch);
+	let statusCode: number | undefined;
 
 	try {
 		let normalizedUrl = baseUrl.trim().replace(/\/$/, '');
 
 		// Build endpoint URL and headers based on API type
 		let endpoint: string;
-		const headers: Record<string, string> = {Accept: 'application/json'};
+		const normalizedHeaders = new Headers(options.headers);
+		normalizedHeaders.set('Accept', 'application/json');
+		const headers = Object.fromEntries(normalizedHeaders.entries());
 
 		switch (apiCompatibility) {
 			case 'ollama': {
@@ -107,7 +117,7 @@ export async function fetchModels(
 				// Anthropic: GET {baseUrl}/models with X-Api-Key
 				endpoint = `${normalizedUrl}/models`;
 				if (apiKey) {
-					headers['X-Api-Key'] = apiKey;
+					headers['x-api-key'] = apiKey;
 					headers['anthropic-version'] = '2023-06-01';
 				}
 				break;
@@ -124,7 +134,7 @@ export async function fetchModels(
 				// OpenAI-compatible: GET {baseUrl}/models with Bearer auth
 				endpoint = resolveOpenAICompatibleModelsEndpoint(normalizedUrl);
 				if (apiKey) {
-					headers.Authorization = `Bearer ${apiKey}`;
+					headers.authorization = `Bearer ${apiKey}`;
 				}
 				break;
 			}
@@ -140,7 +150,9 @@ export async function fetchModels(
 						? AbortSignal.any([signal, controller.signal])
 						: controller.signal,
 					headers,
+					...(options.dispatcher ? {dispatcher: options.dispatcher} : {}),
 				});
+				statusCode = response.status;
 
 				if (!response.ok) {
 					throw new ServerError(
@@ -172,16 +184,17 @@ export async function fetchModels(
 			return {
 				success: false,
 				models: [],
+				statusCode,
 				error: 'No models found',
 			};
 		}
 
 		models.sort((a, b) => a.name.localeCompare(b.name));
 
-		return {success: true, models};
+		return {success: true, models, statusCode};
 	} catch (err) {
 		if (err instanceof ServerError) {
-			return {success: false, models: [], error: err.message};
+			return {success: false, models: [], statusCode, error: err.message};
 		}
 		if (err instanceof Error && err.name === 'AbortError') {
 			return {success: false, models: [], error: 'Connection timed out'};
@@ -189,6 +202,7 @@ export async function fetchModels(
 		return {
 			success: false,
 			models: [],
+			...(statusCode !== undefined ? {statusCode} : {}),
 			error: formatError(err),
 		};
 	}

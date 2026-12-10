@@ -1,6 +1,11 @@
+import {execFile} from 'node:child_process';
 import net from 'node:net';
+import {promisify} from 'node:util';
 import {Box, Text} from 'ink';
 import React from 'react';
+import type {Dispatcher} from 'undici';
+import {fetch as undiciFetch} from 'undici';
+import {getTlsConnectOptions} from '@/ai-sdk-client/tls-config';
 import {loadProviderConfigs} from '@/client-factory';
 import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
 import {findProjectInstructionFile} from '@/conversation/instruction-files';
@@ -20,11 +25,23 @@ import type {ToolManager} from '@/tools/tool-manager';
 import {HOOK_EVENTS, type HookEvent} from '@/types/config';
 import type {AIProviderConfig, Command} from '@/types/index';
 import {formatError} from '@/utils/error-formatter';
+import {resolveRipgrepPath} from '@/utils/fs/ripgrep-path';
 import {generateKey} from '@/utils/key-generator';
-import {getPackageVersion} from '@/utils/package-version';
+import {
+	getPackageNodeMajorFloor,
+	getPackageVersion,
+} from '@/utils/package-version';
+import {createDispatcher} from '@/utils/proxy-dispatcher';
 import {isLocalURL, redactUrlSecrets} from '@/utils/url-utils';
+import {
+	type ApiCompatibility,
+	type FetchModelsResult,
+	fetchModels,
+} from '@/wizards/utils/fetch-models';
 
 const LOCAL_PROBE_TIMEOUT_MS = 500;
+const API_PROBE_TIMEOUT_MS = 3000;
+const executeFile = promisify(execFile);
 
 type Section<T> = {status: 'ok'; data: T} | {status: 'error'; error: string};
 
@@ -34,6 +51,17 @@ export interface DoctorProvider {
 	baseURL: string | null;
 	location: 'local' | 'hosted' | 'unknown';
 	reachability: 'reachable' | 'unreachable' | 'skipped' | 'not-local';
+	apiProbe?: DoctorApiProbe;
+}
+
+export interface DoctorApiProbe {
+	status: 'response' | 'http-error' | 'unreachable' | 'unsupported';
+	httpStatus?: number;
+	hint?: string;
+	models: Array<{
+		id: string;
+		status: 'available' | 'not-listed' | 'unknown';
+	}>;
 }
 
 export interface DoctorLspServer {
@@ -78,6 +106,11 @@ export interface DoctorReport {
 	mcp: Section<DoctorMcpServer[]>;
 	hooks: Section<DoctorHook[]>;
 	formatters: Section<DoctorFormatter[]>;
+	deepChecks?: {
+		nodeSupported: boolean | undefined;
+		minimumNodeMajor: number | undefined;
+		tools: Array<{name: string; available: boolean}>;
+	};
 	daemon: Section<
 		| {state: 'running'; lock: DaemonLock; uptimeMs: number}
 		| {state: 'not-running'}
@@ -98,6 +131,113 @@ export interface DoctorDependencies {
 	probeLocalProvider: (
 		baseURL: string,
 	) => Promise<'reachable' | 'unreachable' | 'skipped'>;
+	getProviderModels: typeof fetchModels;
+	probeExecutable: (command: string) => Promise<boolean>;
+}
+
+interface DoctorOptions {
+	probe?: boolean;
+}
+
+function apiCompatibility(provider: AIProviderConfig): ApiCompatibility {
+	if (provider.sdkProvider === 'anthropic') return 'anthropic';
+	if (provider.sdkProvider === 'google') return 'google';
+	if (provider.name.trim().toLowerCase() === 'ollama') return 'ollama';
+	return 'openai-compatible';
+}
+
+function httpErrorHint(status: number): string {
+	if (status === 401 || status === 403) return 'Authentication rejected';
+	if (status === 404)
+		return 'Model endpoint not found; check the base URL path';
+	if (status === 429) return 'Rate limited';
+	if (status >= 500) return 'Provider server error';
+	return 'Provider returned an HTTP error';
+}
+
+async function probeProviderApi(
+	provider: AIProviderConfig,
+	dependencies: DoctorDependencies,
+): Promise<DoctorApiProbe> {
+	const models = provider.models.map(id => ({id, status: 'unknown' as const}));
+	if (
+		provider.sdkProvider === 'chatgpt-codex' ||
+		provider.sdkProvider === 'github-copilot'
+	)
+		return {
+			status: 'unsupported',
+			hint: 'OAuth provider model listing is not supported by this probe',
+			models,
+		};
+
+	const baseURL = provider.config.baseURL;
+	if (!baseURL)
+		return {status: 'unsupported', hint: 'No base URL configured', models};
+
+	let result: FetchModelsResult;
+	let dispatcher: Dispatcher | undefined;
+	try {
+		dispatcher = createDispatcher({
+			connect: {
+				timeout: API_PROBE_TIMEOUT_MS,
+				...getTlsConnectOptions(provider),
+			},
+		});
+		result = await dependencies.getProviderModels(
+			baseURL,
+			apiCompatibility(provider),
+			provider.config.apiKey,
+			{
+				timeoutMs: API_PROBE_TIMEOUT_MS,
+				headers: provider.config.headers,
+				dispatcher,
+				request: undiciFetch,
+			},
+		);
+	} catch {
+		return {status: 'unreachable', hint: 'No HTTP response', models};
+	} finally {
+		if (dispatcher) {
+			await dispatcher.close().catch(() => undefined);
+		}
+	}
+
+	if (result.statusCode === undefined)
+		return {status: 'unreachable', hint: 'No HTTP response', models};
+	if (result.statusCode >= 400)
+		return {
+			status: 'http-error',
+			httpStatus: result.statusCode,
+			hint: httpErrorHint(result.statusCode),
+			models,
+		};
+	if (result.models.length === 0)
+		return {
+			status: 'response',
+			httpStatus: result.statusCode,
+			hint: 'API responded without a model list',
+			models,
+		};
+
+	const available = new Set(result.models.map(model => model.id));
+	return {
+		status: 'response',
+		httpStatus: result.statusCode,
+		models: provider.models.map(id => ({
+			id,
+			status: available.has(id) ? 'available' : 'not-listed',
+		})),
+	};
+}
+
+export async function probeExecutable(command: string): Promise<boolean> {
+	try {
+		const executable = command === 'rg' ? await resolveRipgrepPath() : command;
+		await executeFile(executable, ['--version'], {timeout: 1000});
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 async function probeLocalProvider(
@@ -163,6 +303,8 @@ function defaultDependencies(): DoctorDependencies {
 		getToolManager,
 		getDaemonLock,
 		probeLocalProvider,
+		getProviderModels: fetchModels,
+		probeExecutable,
 	};
 }
 
@@ -176,32 +318,54 @@ async function settle<T>(load: () => Promise<T> | T): Promise<Section<T>> {
 
 async function collectProviders(
 	deps: DoctorDependencies,
+	probe: boolean,
 ): Promise<DoctorProvider[]> {
 	const providers = deps.getProviders();
 
 	return Promise.all(
 		providers.map(async provider => {
-			const rawBaseURL = provider.config.baseURL ?? null;
-			const local = rawBaseURL ? isLocalURL(rawBaseURL) : false;
+			const configuredBaseURL = provider.config.baseURL ?? null;
+			const local = configuredBaseURL ? isLocalURL(configuredBaseURL) : false;
 			const reachability =
-				rawBaseURL && local
-					? await deps.probeLocalProvider(rawBaseURL)
-					: rawBaseURL
+				configuredBaseURL && local
+					? await deps.probeLocalProvider(configuredBaseURL)
+					: configuredBaseURL
 						? 'not-local'
 						: 'skipped';
-			const baseURL = rawBaseURL
-				? (redactUrlSecrets(rawBaseURL) ?? null)
+			const baseURL = configuredBaseURL
+				? (redactUrlSecrets(configuredBaseURL) ?? null)
 				: null;
 
 			return {
 				name: provider.name,
 				modelCount: provider.models.length,
 				baseURL,
-				location: rawBaseURL ? (local ? 'local' : 'hosted') : 'unknown',
+				location: configuredBaseURL ? (local ? 'local' : 'hosted') : 'unknown',
 				reachability,
+				...(probe ? {apiProbe: await probeProviderApi(provider, deps)} : {}),
 			};
 		}),
 	);
+}
+
+async function collectDeepChecks(
+	dependencies: DoctorDependencies,
+): Promise<NonNullable<DoctorReport['deepChecks']>> {
+	const majorVersion = Number.parseInt(process.versions.node, 10);
+	const minimumNodeMajor = getPackageNodeMajorFloor();
+	return {
+		minimumNodeMajor,
+		nodeSupported:
+			minimumNodeMajor === undefined || !Number.isFinite(majorVersion)
+				? undefined
+				: majorVersion >= minimumNodeMajor,
+		tools: await Promise.all(
+			['rg', 'git'].map(async name => ({
+				name,
+				available: await dependencies.probeExecutable(name),
+			})),
+		),
+	};
 }
 
 function collectMcp(toolManager: ToolManager | null): DoctorMcpServer[] {
@@ -268,6 +432,7 @@ function normalizeDaemon(
 
 export async function collectDoctorReport(
 	dependencies: DoctorDependencies = defaultDependencies(),
+	options: DoctorOptions = {},
 ): Promise<DoctorReport> {
 	const [
 		nanocoder,
@@ -278,15 +443,19 @@ export async function collectDoctorReport(
 		hooks,
 		formatters,
 		daemonLock,
+		deepChecks,
 	] = await Promise.all([
 		settle(() => dependencies.getVersion().then(version => ({version}))),
 		settle(() => findProjectInstructionFile(getProjectRoot())),
-		settle(() => collectProviders(dependencies)),
+		settle(() => collectProviders(dependencies, options.probe === true)),
 		settle(() => dependencies.getLspStatus()),
 		settle(() => collectMcp(dependencies.getToolManager())),
 		settle(() => collectHooks()),
 		settle(() => collectFormatters()),
 		settle(() => dependencies.getDaemonLock()),
+		options.probe
+			? collectDeepChecks(dependencies)
+			: Promise.resolve(undefined),
 	]);
 
 	return {
@@ -302,6 +471,7 @@ export async function collectDoctorReport(
 		mcp,
 		hooks,
 		formatters,
+		...(deepChecks ? {deepChecks} : {}),
 		daemon:
 			daemonLock.status === 'ok'
 				? normalizeDaemon(daemonLock.data, dependencies.now())
@@ -385,6 +555,25 @@ export function Doctor({report}: {report: DoctorReport}) {
 				</Text>
 			)}
 
+			{report.deepChecks ? (
+				<>
+					<SectionTitle>Deep checks</SectionTitle>
+					<Text color={colors.text}>
+						• Node {report.system.nodeVersion}:{' '}
+						{report.deepChecks.nodeSupported === undefined
+							? 'support requirement unavailable'
+							: report.deepChecks.nodeSupported
+								? 'supported'
+								: `unsupported (requires Node ${report.deepChecks.minimumNodeMajor} or newer)`}
+					</Text>
+					{report.deepChecks.tools.map(tool => (
+						<Text key={tool.name} color={colors.text}>
+							• {tool.name}: {tool.available ? 'found' : 'not found'}
+						</Text>
+					))}
+				</>
+			) : null}
+
 			<SectionTitle>Providers</SectionTitle>
 			{report.providers.status === 'error' ? (
 				<SectionError message={report.providers.error} />
@@ -397,6 +586,19 @@ export function Doctor({report}: {report: DoctorReport}) {
 						{provider.modelCount === 1 ? '' : 's'} • {provider.location}
 						{provider.baseURL ? ` • ${provider.baseURL}` : ''}
 						{provider.location === 'local' ? ` • ${provider.reachability}` : ''}
+						{provider.apiProbe ? (
+							<>
+								{' • API '}
+								{provider.apiProbe.status === 'response'
+									? `HTTP ${provider.apiProbe.httpStatus}`
+									: provider.apiProbe.status === 'http-error'
+										? `HTTP ${provider.apiProbe.httpStatus} • ${provider.apiProbe.hint}`
+										: (provider.apiProbe.hint ?? provider.apiProbe.status)}
+								{provider.apiProbe.models.map(
+									model => ` • ${model.id}: ${model.status}`,
+								)}
+							</>
+						) : null}
 					</Text>
 				))
 			)}
@@ -494,14 +696,24 @@ export function Doctor({report}: {report: DoctorReport}) {
 	);
 }
 
-export const doctorCommand: Command = {
-	name: 'doctor',
-	description: 'Show environment health report for bug reports',
-	handler: async () => {
-		const report = await collectDoctorReport();
-		return React.createElement(Doctor, {
-			key: generateKey('doctor'),
-			report,
-		});
-	},
-};
+export function createDoctorCommand(
+	loadReport: typeof collectDoctorReport = collectDoctorReport,
+): Command {
+	return {
+		name: 'doctor',
+		description:
+			'Show environment health report; use --probe for provider checks',
+		progressLabel: 'Checking provider health',
+		handler: async args => {
+			const report = await loadReport(undefined, {
+				probe: args.includes('--probe'),
+			});
+			return React.createElement(Doctor, {
+				key: generateKey('doctor'),
+				report,
+			});
+		},
+	};
+}
+
+export const doctorCommand: Command = createDoctorCommand();
