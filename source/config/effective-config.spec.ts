@@ -130,7 +130,7 @@ test('unset keys resolve to the built-in default layer', t => {
 	});
 });
 
-test("a profile's mode is reported as nanocoder.defaultMode from the profile layer", t => {
+test("a profile's mode is reported from its actual mode key and profile layer", t => {
 	withFixture(
 		{
 			projectAgents: {
@@ -145,7 +145,49 @@ test("a profile's mode is reported as nanocoder.defaultMode from the profile lay
 			const mode = entry(config, 'nanocoder.defaultMode');
 			t.is(mode?.value, 'yolo');
 			t.is(mode?.layer, 'profile');
-			t.true(typeof mode?.origin === 'string' && mode.origin.includes('agents.config.json'));
+			t.true(
+				typeof mode?.origin === 'string' &&
+					mode.origin.includes('nanocoder.profiles.fast.mode'),
+			);
+		},
+	);
+});
+
+test('non-mode settings use the profile origin, not the profile mode origin', t => {
+	withFixture(
+		{
+			projectAgents: {
+				nanocoder: {
+					profiles: {fast: {autoCompact: {threshold: 75}}},
+					defaultProfile: 'fast',
+				},
+			},
+		},
+		() => {
+			const config = resolveEffectiveConfig();
+			const threshold = entry(config, 'nanocoder.autoCompact.threshold');
+			t.is(threshold?.layer, 'profile');
+			t.true(threshold?.origin.endsWith('(profile fast)'));
+		},
+	);
+});
+
+test("a profile's legacy defaultMode key is reported as the mode origin", t => {
+	withFixture(
+		{
+			projectAgents: {
+				nanocoder: {
+					profiles: {fast: {defaultMode: 'plan'}},
+					defaultProfile: 'fast',
+				},
+			},
+		},
+		() => {
+			const config = resolveEffectiveConfig();
+			const mode = entry(config, 'nanocoder.defaultMode');
+			t.is(mode?.value, 'plan');
+			t.is(mode?.layer, 'profile');
+			t.true(mode?.origin.endsWith('nanocoder.profiles.fast.defaultMode)'));
 		},
 	);
 });
@@ -193,6 +235,11 @@ test('an invalid profile mode falls back to the project defaultMode', t => {
 			t.deepEqual(
 				mode?.shadowed.map(({layer, value}) => ({layer, value})),
 				[{layer: 'profile', value: 'bogus'}],
+			);
+			t.true(
+				mode?.shadowed[0]?.origin.endsWith(
+					'nanocoder.profiles.fast.mode)',
+				),
 			);
 		},
 	);
