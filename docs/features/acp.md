@@ -12,7 +12,7 @@ Nanocoder can run as an [Agent Client Protocol](https://agentclientprotocol.com)
 nanocoder --acp
 ```
 
-You normally don't run this command yourself — the editor or extension spawns it for you (see [Setup in Zed](#setup-in-zed), [Setup in Xcode](#setup-in-xcode) and the [VS Code extension](vscode-extension.md)).
+You normally don't run this command yourself — the editor or extension spawns it for you (see [Setup in Zed](#setup-in-zed), [Xcode](#setup-in-xcode), [JetBrains IDEs](#setup-in-jetbrains-ides), [Neovim](#setup-in-neovim-codecompanion), [Emacs](#setup-in-emacs-agent-shell) and the [VS Code extension](vscode-extension.md)).
 
 ## ACP vs. the VS Code companion
 
@@ -165,6 +165,118 @@ Xcode versions that support custom agents in the coding assistant can run Nanoco
 The flag is `--acp`, not a bare `acp` (the form some other agents use).
 
 If the agent fails to start because `node` can't be found, set the command to the output of `which node` and **Arguments** to the Nanocoder path followed by `--acp`.
+
+## Setup in JetBrains IDEs
+
+JetBrains IDEs run custom ACP agents from the AI Chat tool window. A JetBrains AI subscription is not needed for a custom agent.
+
+1. Find the full path to Nanocoder with `which nanocoder` (`where nanocoder` on Windows). JetBrains recommends an absolute path in `command`.
+2. Trust your project folder once: open a terminal in it, run `nanocoder` and accept the trust prompt (see [Trusting a folder from a client](#trusting-a-folder-from-a-client)).
+3. In the **AI Chat** tool window, open the **⋯** menu and choose **Add Custom Agent**. This creates and opens `~/.jetbrains/acp.json`.
+4. Add Nanocoder under `agent_servers`. The key is the name shown in AI Chat:
+
+```json
+{
+  "agent_servers": {
+    "Nanocoder": {
+      "command": "/absolute/path/to/nanocoder",
+      "args": ["--acp"]
+    }
+  }
+}
+```
+
+5. Save the file, then pick **Nanocoder** from the agent selector in AI Chat.
+
+Add `--provider` and `--model` to `args` to pin them, as in the [Zed example](#setup-in-zed). The **⋯** menu also has **Get ACP Logs** for startup errors. The JetBrains AI Assistant [ACP page](https://www.jetbrains.com/help/ai-assistant/acp.html) has the full `acp.json` format, including `default_mcp_settings` for the MCP servers the IDE passes to agents.
+
+This is the supported way to use Nanocoder in JetBrains IDEs until a native plugin exists.
+
+## Setup in Neovim (CodeCompanion)
+
+[CodeCompanion.nvim](https://codecompanion.olimorris.dev) talks to ACP agents through adapters. Nanocoder has no built-in adapter, so define one under `adapters.acp` and make it the chat adapter:
+
+```lua
+require("codecompanion").setup({
+  adapters = {
+    acp = {
+      nanocoder = function()
+        local helpers = require("codecompanion.adapters.acp.helpers")
+        return {
+          name = "nanocoder",
+          formatted_name = "Nanocoder",
+          type = "acp",
+          roles = {
+            llm = "assistant",
+            user = "user",
+          },
+          commands = {
+            default = { "nanocoder", "--acp" },
+          },
+          defaults = {
+            mcpServers = {},
+            timeout = 20000, -- milliseconds
+          },
+          parameters = {
+            protocolVersion = 1,
+            clientCapabilities = {
+              fs = { readTextFile = true, writeTextFile = true },
+            },
+            clientInfo = {
+              name = "CodeCompanion.nvim",
+              version = "1.0.0",
+            },
+          },
+          handlers = {
+            lifecycle = {
+              setup = function(self)
+                return true
+              end,
+              auth = function(self)
+                return true
+              end,
+            },
+            request = {
+              build_messages = helpers.build_messages,
+            },
+          },
+        }
+      end,
+    },
+  },
+  interactions = {
+    chat = {
+      adapter = "nanocoder",
+    },
+  },
+})
+```
+
+This follows CodeCompanion's [custom ACP adapter example](https://codecompanion.olimorris.dev/configuration/adapters-acp#creating-custom-acp-adapters). Run `:CodeCompanionChat` in a trusted project folder to start a thread. To pin a provider or model, add them to `commands.default`, e.g. `{ "nanocoder", "--acp", "--provider", "ollama", "--model", "qwen2.5-coder:7b" }`.
+
+## Setup in Emacs (agent-shell)
+
+[agent-shell](https://github.com/xenodium/agent-shell) runs ACP agents in an Emacs buffer. Add a Nanocoder config and register it in `agent-shell-agent-configs`:
+
+```elisp
+(defun my/nanocoder-agent-config ()
+  (agent-shell-make-agent-config
+   :identifier 'nanocoder
+   :mode-line-name "Nanocoder"
+   :buffer-name "Nanocoder"
+   :shell-prompt "Nanocoder> "
+   :shell-prompt-regexp "Nanocoder> "
+   :client-maker (lambda (buffer)
+                   (acp-make-client :command "nanocoder"
+                                    :command-params '("--acp")
+                                    :context-buffer buffer))))
+
+(add-to-list 'agent-shell-agent-configs #'my/nanocoder-agent-config)
+```
+
+Then run `M-x agent-shell` in a trusted project folder and pick **Nanocoder**. To start it directly, evaluate `(agent-shell-start :config (my/nanocoder-agent-config))`. To pin a provider or model, add them to `:command-params`, e.g. `'("--acp" "--provider" "ollama" "--model" "qwen2.5-coder:7b")`.
+
+If you set `agent-shell-agent-configs` to a function instead of a list, add `#'my/nanocoder-agent-config` to the list that function returns.
 
 ## Requirements
 
