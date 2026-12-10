@@ -363,6 +363,14 @@ function loadRetryLimitsConfig(cwd: string): RetryLimitsConfig {
 		return fallback;
 	};
 
+	// A cycle needs two rounds of a two-call pattern, so a window under 4 turns
+	// can never show one. Read 1, 2 and 3 as 0 (off) instead of as a guard that
+	// silently never fires.
+	const normalizeCycleTurns = (value: unknown, fallback: number): number => {
+		const limit = normalizeLimit(value, 0, fallback);
+		return limit > 0 && limit < 4 ? 0 : limit;
+	};
+
 	return (
 		loadHierarchicalConfig(cwd, 'agents.config.json', 'retries', config => {
 			const retries = config.nanocoder?.retries;
@@ -388,9 +396,8 @@ function loadRetryLimitsConfig(cwd: string): RetryLimitsConfig {
 						0,
 						defaults.maxTruncatedTurns,
 					),
-					maxCycleTurns: normalizeLimit(
+					maxCycleTurns: normalizeCycleTurns(
 						retries.maxCycleTurns,
-						0,
 						defaults.maxCycleTurns,
 					),
 					maxFailuresPerTarget: normalizeLimit(

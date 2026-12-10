@@ -1827,10 +1827,15 @@ test.serial(
 	"repeated identical tool calls hard-stop at the default limit",
 	async (t) => {
 		// Default maxRepeatedToolCalls = 3: the tool executes on turns 1 and 2;
-		// turn 3's identical call trips the cap before executing.
+		// turn 3's identical call is held back with a nudge, turn 4 stops.
 		const calls: RecordedCall[] = [];
 		const client = makeRecordingClient(
-			[repeatingToolResponse(), repeatingToolResponse(), repeatingToolResponse()],
+			[
+				repeatingToolResponse(),
+				repeatingToolResponse(),
+				repeatingToolResponse(),
+				repeatingToolResponse(),
+			],
 			calls,
 		);
 		const toolManager = makeFakeToolManager({
@@ -1857,10 +1862,10 @@ test.serial(
 
 		t.is(outcome.kind, "error");
 		if (outcome.kind === "error") {
-			t.regex(outcome.message, /repeated the same tool call 3 times/i);
+			t.regex(outcome.message, /repeated the same tool call 4 times/i);
 			t.regex(outcome.message, /maxRepeatedToolCalls/);
 		}
-		t.is(calls.length, 3, "third identical turn trips the cap");
+		t.is(calls.length, 4, "fourth identical turn stops the run");
 		t.is(handlerCalls, 2, "the capped turn must not execute the tool again");
 	},
 );
@@ -2031,7 +2036,12 @@ test.serial(
 		// maxRepeatedToolCalls rather than draining tokens until maxTurns.
 		const calls: RecordedCall[] = [];
 		const client = makeRecordingClient(
-			[unknownToolResponse(), unknownToolResponse(), unknownToolResponse()],
+			[
+				unknownToolResponse(),
+				unknownToolResponse(),
+				unknownToolResponse(),
+				unknownToolResponse(),
+			],
 			calls,
 		);
 		const toolManager = makeFakeToolManager();
@@ -2048,13 +2058,13 @@ test.serial(
 
 		t.is(outcome.kind, "error");
 		if (outcome.kind === "error") {
-			t.regex(outcome.message, /repeated the same tool call 3 times/i);
+			t.regex(outcome.message, /repeated the same tool call 4 times/i);
 			t.regex(outcome.message, /maxRepeatedToolCalls/);
 		}
-		t.is(calls.length, 3, "third identical unknown-tool turn trips the cap");
+		t.is(calls.length, 4, "fourth identical unknown-tool turn stops the run");
 		t.is(
 			outcome.toolCalls.filter((c) => c.error?.includes("Unknown tool")).length,
-			3,
+			4,
 			"every unknown-tool turn is logged as an error",
 		);
 	},
@@ -2102,6 +2112,7 @@ test.serial(
 				unparsableArgumentsResponse(),
 				unparsableArgumentsResponse(),
 				unparsableArgumentsResponse(),
+				unparsableArgumentsResponse(),
 			],
 			calls,
 		);
@@ -2124,13 +2135,13 @@ test.serial(
 
 		t.is(outcome.kind, "error");
 		if (outcome.kind === "error") {
-			t.regex(outcome.message, /repeated the same tool call 3 times/i);
+			t.regex(outcome.message, /repeated the same tool call 4 times/i);
 		}
-		t.is(calls.length, 3);
-		t.is(outcome.steps, 3);
-		t.is(outcome.usage?.totalTokens, 45);
+		t.is(calls.length, 4);
+		t.is(outcome.steps, 4);
+		t.is(outcome.usage?.totalTokens, 60);
 		t.is(handlerRuns, 0, "the tool never runs with the {} placeholder");
-		t.is(outcome.toolCalls.length, 3);
+		t.is(outcome.toolCalls.length, 4);
 		for (const logged of outcome.toolCalls) {
 			t.is(logged.name, "read_file");
 			t.is(logged.result, null);
@@ -2244,7 +2255,11 @@ test.serial(
 		await withRetryLimit("maxRepeatedToolCalls", 2, async () => {
 			const calls: RecordedCall[] = [];
 			const client = makeRecordingClient(
-				[repeatingToolResponse(), repeatingToolResponse()],
+				[
+					repeatingToolResponse(),
+					repeatingToolResponse(),
+					repeatingToolResponse(),
+				],
 				calls,
 			);
 			const toolManager = makeFakeToolManager({
@@ -2267,9 +2282,9 @@ test.serial(
 
 			t.is(outcome.kind, "error");
 			if (outcome.kind === "error") {
-				t.regex(outcome.message, /repeated the same tool call 2 times/i);
+				t.regex(outcome.message, /repeated the same tool call 3 times/i);
 			}
-			t.is(calls.length, 2, "configured limit of 2 trips on the second turn");
+			t.is(calls.length, 3, "a configured limit of 2 nudges on the second turn, stops on the third");
 		});
 	},
 );

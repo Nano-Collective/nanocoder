@@ -2945,7 +2945,7 @@ test.serial('repeated-tool-call limit pauses and stops when the user declines', 
 
 	setGlobalQuestionHandler(async question => {
 		questionCount += 1;
-		t.regex(question.question, /repeated the same tool call 3 times in a row/);
+		t.regex(question.question, /repeated the same tool call 4 times in a row/);
 		// First option is the safe default: stop.
 		return question.options[0];
 	});
@@ -2960,14 +2960,14 @@ test.serial('repeated-tool-call limit pauses and stops when the user declines', 
 		await processAssistantResponse(params);
 	});
 
-	// Default maxRepeatedToolCalls = 3: turns 1 and 2 execute, turn 3 trips
-	// the limit and prompts. Declining stops the loop.
-	t.is(chatCallCount, 3, 'Loop should stop at the default limit of 3');
+	// Default maxRepeatedToolCalls = 3: turns 1 and 2 execute, turn 3 is
+	// nudged and held back, turn 4 prompts. Declining stops the loop.
+	t.is(chatCallCount, 4, 'Loop should stop after the nudge and the limit of 3');
 	t.is(questionCount, 1, 'Should pause and ask exactly once');
 	const stopMessage = queuedComponents.find(
 		(c: any) =>
 			typeof c.props?.message === 'string' &&
-			c.props.message.includes('repeated the same tool call 3 times in a row'),
+			c.props.message.includes('repeated the same tool call 4 times in a row'),
 	);
 	t.truthy(stopMessage, 'Should queue the loop-detected ErrorMessage');
 });
@@ -3074,14 +3074,14 @@ test.serial('repeated-tool-call limit grants another window when the user contin
 		await processAssistantResponse(params);
 	});
 
-	// Continuing resets the streak: 3 turns to the first prompt, then 3 more
-	// identical turns to the second prompt, where the user stops.
-	t.is(chatCallCount, 6, 'Continue should grant a full new window of turns');
+	// Continuing resets the streak: the nudge and the first prompt come at
+	// turns 3 and 4, then 3 more identical turns to the second prompt.
+	t.is(chatCallCount, 5, 'Continue should grant a full new window of turns');
 	t.is(questionCount, 2, 'Should re-prompt after the granted window is spent');
 	// The per-window streak resets on continue, but the reported count is the
-	// true cumulative streak, so the second prompt says 6 rather than 3 again.
-	t.regex(questionTexts[0], /repeated the same tool call 3 times in a row/);
-	t.regex(questionTexts[1], /repeated the same tool call 6 times in a row/);
+	// true cumulative streak, so the second prompt says 7 rather than 4 again.
+	t.regex(questionTexts[0], /repeated the same tool call 4 times in a row/);
+	t.regex(questionTexts[1], /repeated the same tool call 7 times in a row/);
 	const continueNotice = queuedComponents.find(
 		(c: any) =>
 			typeof c.props?.message === 'string' &&
@@ -3095,7 +3095,7 @@ test.serial('repeated-tool-call limit grants another window when the user contin
 	);
 	t.regex(
 		stopMessage?.props?.message ?? '',
-		/repeated the same tool call 6 times in a row/,
+		/repeated the same tool call 7 times in a row/,
 		'Stop message should report the cumulative streak, not the window count',
 	);
 });
@@ -3200,7 +3200,7 @@ test.serial('repeated-tool-call limit hard-stops without prompting in non-intera
 		await processAssistantResponse(params);
 	});
 
-	t.is(chatCallCount, 3, 'Loop should hard-stop at the limit');
+	t.is(chatCallCount, 4, 'Loop should hard-stop after the nudge and the limit');
 	t.is(questionCount, 0, 'Must not prompt when there is nobody to ask');
 	const stopMessage = queuedComponents.find(
 		(c: any) =>
@@ -3243,7 +3243,7 @@ test.serial('repeated unknown-tool calls count toward the repeated-call limit', 
 
 	setGlobalQuestionHandler(async question => {
 		questionCount += 1;
-		t.regex(question.question, /repeated the same tool call 3 times in a row/);
+		t.regex(question.question, /repeated the same tool call 4 times in a row/);
 		// Stop: the safe default.
 		return question.options[0];
 	});
@@ -3259,13 +3259,13 @@ test.serial('repeated unknown-tool calls count toward the repeated-call limit', 
 	});
 
 	// The unknown-tool self-correction branch must not recurse unbounded: the
-	// third identical unknown-tool turn trips the same cap as a real call.
-	t.is(chatCallCount, 3, 'Third identical unknown-tool turn trips the limit');
+	// third identical unknown-tool turn is nudged, the fourth trips the cap.
+	t.is(chatCallCount, 4, 'Fourth identical unknown-tool turn trips the limit');
 	t.is(questionCount, 1, 'Should pause and ask instead of recursing unbounded');
 	const stopMessage = queuedComponents.find(
 		(c: any) =>
 			typeof c.props?.message === 'string' &&
-			c.props.message.includes('repeated the same tool call 3 times in a row'),
+			c.props.message.includes('repeated the same tool call 4 times in a row'),
 	);
 	t.truthy(stopMessage, 'Should queue the loop-detected ErrorMessage');
 });
@@ -3291,10 +3291,10 @@ test.serial('repeated unknown-tool calls grant another window when the user cont
 		await processAssistantResponse(params);
 	});
 
-	t.is(chatCallCount, 6, 'Continue should grant a full new window of turns');
+	t.is(chatCallCount, 7, 'Continue should grant a full new window of turns');
 	t.is(questionCount, 2, 'Should re-prompt after the granted window is spent');
-	t.regex(questionTexts[0], /repeated the same tool call 3 times in a row/);
-	t.regex(questionTexts[1], /repeated the same tool call 6 times in a row/);
+	t.regex(questionTexts[0], /repeated the same tool call 4 times in a row/);
+	t.regex(questionTexts[1], /repeated the same tool call 7 times in a row/);
 });
 
 test.serial('unknown-tool feedback is paired with its call so it reaches the model', async t => {
@@ -3482,7 +3482,7 @@ test.serial('repeated unknown-tool calls hard-stop without prompting in non-inte
 		await processAssistantResponse(params);
 	});
 
-	t.is(chatCallCount, 3, 'Loop should hard-stop at the limit');
+	t.is(chatCallCount, 4, 'Loop should hard-stop after the nudge and the limit');
 	t.is(questionCount, 0, 'Must not prompt when there is nobody to ask');
 	const stopMessage = queuedComponents.find(
 		(c: any) =>
@@ -3623,7 +3623,7 @@ test.serial('repeated-tool-call limit hard-stops without prompting in headless m
 		await processAssistantResponse(params);
 	});
 
-	t.is(chatCallCount, 3, 'Loop should hard-stop at the limit');
+	t.is(chatCallCount, 4, 'Loop should hard-stop after the nudge and the limit');
 	t.is(questionCount, 0, 'Must not prompt in headless mode');
 	const stopMessage = queuedComponents.find(
 		(c: any) =>

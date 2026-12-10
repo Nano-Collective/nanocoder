@@ -63,6 +63,8 @@ import {capMessagesForModel} from '@/conversation/message-capping';
 import {
 	createHeadlessRetryGuards,
 	EMPTY_TURN_NUDGE,
+	type LoopGuard,
+	loopSteeringNudge,
 	malformedToolCallNudge,
 	TRUNCATED_TURN_INSTRUCTION,
 } from '@/hooks/chat-handler/utils/headless-retry-guards';
@@ -181,6 +183,8 @@ export type FinalAnswerDecision =
 export interface RepeatedToolCallsInfo {
 	/** The stop message for a run with nobody to ask. */
 	message: string;
+	/** Which loop was seen. */
+	guard: LoopGuard;
 	/** Consecutive identical turns, across windows already granted. */
 	total: number;
 	/** Valid calls this turn that will not run if the answer is stop. */
@@ -272,6 +276,12 @@ export interface TurnEngineAdapter<S> {
 	onRepeatedToolCalls?(
 		info: RepeatedToolCallsInfo,
 	): Promise<'continue' | 'stop'>;
+	/**
+	 * A loop guard tripped for the first time and the model has been told, in
+	 * its history, what it is doing wrong. The run only pauses or stops if it
+	 * keeps going, so a frontend can say so without asking anything.
+	 */
+	onLoopNudge?(guard: LoopGuard): void;
 	onTruncatedRetry?(attempt: number): void;
 	/** The truncated-turn cap was hit; the fragment stands as the answer. */
 	onTruncatedGiveUp?(message: string): void;
@@ -362,12 +372,7 @@ export type TurnEngineStop<S> =
 	| {kind: 'no-system-message'}
 	| {
 			kind: 'guard-stop';
-			guard:
-				| 'malformed'
-				| 'empty'
-				| 'repeated-tool-calls'
-				| 'tool-cycle'
-				| 'tool-failure-cluster';
+			guard: LoopGuard | 'malformed' | 'empty';
 			message: string;
 			/** Valid calls recorded in history that were never run. */
 			unrunToolCalls: ToolCall[];
@@ -448,16 +453,65 @@ export async function runTurnEngine<S>(
 	// Whether to go on past the repeated-call cap.
 	const continuePastRepeat = async (
 		message: string,
+		guard: LoopGuard,
 		unrunToolCalls: ToolCall[],
 	): Promise<boolean> => {
 		const decision = await adapter.onRepeatedToolCalls?.({
 			message,
+			guard,
 			total: guards.repeatedToolCallTotal(),
 			unrunToolCalls,
 		});
 		if (decision !== 'continue') return false;
 		guards.grantRepeatWindow();
 		return true;
+	};
+	// The guards that have already had their one nudge this run. A second trip
+	// of the same guard means the model did not take the advice, so the run is
+	// paused (interactive) or stopped instead of nudged again.
+	const nudgedGuards = new Set<LoopGuard>();
+	// Results for calls the guard held back: the assistant message carrying
+	// them is already in history, so each one needs an answer or the provider
+	// drops the turn as an unmatched tool call.
+	const skippedToolResults = (calls: ToolCall[]): ToolResult[] =>
+		calls
+			.filter(toolCall => Boolean(toolCall.id))
+			.map(toolCall => ({
+				tool_call_id: toolCall.id as string,
+				role: 'tool' as const,
+				name: toolCall.function?.name ?? '',
+				content:
+					'Not run. This call repeats one that has just been made several times with the same result; read what you already have before calling it again.',
+			}));
+	/**
+	 * What to do when a loop guard trips: `skip` carries on without the calls
+	 * (they have just been nudged on), `run` carries on and runs them (the
+	 * user granted another window), `stop` ends the run.
+	 */
+	const handleLoop = async (
+		guard: LoopGuard,
+		message: string,
+		unrunToolCalls: ToolCall[],
+		skipFromText = false,
+	): Promise<'skip' | 'run' | 'stop'> => {
+		if (!nudgedGuards.has(guard)) {
+			nudgedGuards.add(guard);
+			if (unrunToolCalls.length > 0) {
+				append(
+					...resultMessages(skippedToolResults(unrunToolCalls), skipFromText),
+				);
+			}
+			append({
+				role: 'user',
+				content: loopSteeringNudge(guard),
+				synthetic: true,
+			});
+			adapter.onLoopNudge?.(guard);
+			return 'skip';
+		}
+		return (await continuePastRepeat(message, guard, unrunToolCalls))
+			? 'run'
+			: 'stop';
 	};
 
 	for (let turn = 0; turn < maxTurns; turn++) {
@@ -689,17 +743,26 @@ export async function runTurnEngine<S>(
 				: null;
 			const cycleStop =
 				repeatedToolCallGuard && !repeatStop
-					? guards.cycleToolCalls(signatureCalls)
+					? guards.cycleToolCalls(signatureCalls, resultsForAbandonedTurn)
 					: null;
-			const repeated = repeatStop ?? cycleStop;
 			append(...resultMessages(resultsForAbandonedTurn, fromTextToolCalls));
-			if (repeated && !(await continuePastRepeat(repeated, []))) {
-				return stop({
-					kind: 'guard-stop',
-					guard: cycleStop ? 'tool-cycle' : 'repeated-tool-calls',
-					message: repeated,
-					unrunToolCalls: [],
-				});
+			if (repeatStop || cycleStop) {
+				const guard: LoopGuard = cycleStop
+					? 'tool-cycle'
+					: 'repeated-tool-calls';
+				const decision = await handleLoop(
+					guard,
+					cycleStop ?? repeatStop ?? '',
+					[],
+				);
+				if (decision === 'stop') {
+					return stop({
+						kind: 'guard-stop',
+						guard,
+						message: cycleStop ?? repeatStop ?? '',
+						unrunToolCalls: [],
+					});
+				}
 			}
 			continue;
 		}
@@ -770,22 +833,28 @@ export async function runTurnEngine<S>(
 		// Loop detection, checked before anything runs: the repeat that hits
 		// the cap is not executed. Keyed on every emitted call, matching the
 		// rejected-call branch above, so a turn mixing a valid call with an
-		// unknown one does not break the streak.
+		// unknown one does not break the streak. Cycles are checked after the
+		// calls run, because they need their results to be told apart from a
+		// poll that is moving along.
 		const repeatStop = repeatedToolCallGuard
 			? guards.toolCalls(signatureCalls)
 			: null;
-		const cycleStop =
-			repeatedToolCallGuard && !repeatStop
-				? guards.cycleToolCalls(signatureCalls)
-				: null;
-		const repeated = repeatStop ?? cycleStop;
-		if (repeated && !(await continuePastRepeat(repeated, validToolCalls))) {
-			return stop({
-				kind: 'guard-stop',
-				guard: cycleStop ? 'tool-cycle' : 'repeated-tool-calls',
-				message: repeated,
-				unrunToolCalls: validToolCalls,
-			});
+		if (repeatStop) {
+			const decision = await handleLoop(
+				'repeated-tool-calls',
+				repeatStop,
+				validToolCalls,
+				fromTextToolCalls,
+			);
+			if (decision === 'stop') {
+				return stop({
+					kind: 'guard-stop',
+					guard: 'repeated-tool-calls',
+					message: repeatStop,
+					unrunToolCalls: validToolCalls,
+				});
+			}
+			if (decision === 'skip') continue;
 		}
 
 		const execution = await adapter.executeTools(validToolCalls, context);
@@ -797,19 +866,43 @@ export async function runTurnEngine<S>(
 			return stop({kind: 'adapter-stop', payload: execution.payload});
 		}
 
+		// The same few calls coming round again with the same results: the
+		// model is not reading what it already has. Checked after the run so a
+		// rotation whose output changes between rounds is left alone.
+		const cycleStop = repeatedToolCallGuard
+			? guards.cycleToolCalls(validToolCalls, execution.results ?? [])
+			: null;
+		if (cycleStop) {
+			const decision = await handleLoop('tool-cycle', cycleStop, []);
+			if (decision === 'stop') {
+				return stop({
+					kind: 'guard-stop',
+					guard: 'tool-cycle',
+					message: cycleStop,
+					unrunToolCalls: [],
+				});
+			}
+		}
+
 		// Same tool, same file, same error, several turns running: the model is
 		// rewriting its arguments instead of re-reading what it already has.
-		const failureCluster = guards.failedToolResults(
-			validToolCalls,
-			execution.results ?? [],
-		);
-		if (failureCluster && !(await continuePastRepeat(failureCluster, []))) {
-			return stop({
-				kind: 'guard-stop',
-				guard: 'tool-failure-cluster',
-				message: failureCluster,
-				unrunToolCalls: [],
-			});
+		const failureCluster = repeatedToolCallGuard
+			? guards.failedToolResults(validToolCalls, execution.results ?? [])
+			: null;
+		if (failureCluster) {
+			const decision = await handleLoop(
+				'tool-failure-cluster',
+				failureCluster,
+				[],
+			);
+			if (decision === 'stop') {
+				return stop({
+					kind: 'guard-stop',
+					guard: 'tool-failure-cluster',
+					message: failureCluster,
+					unrunToolCalls: [],
+				});
+			}
 		}
 
 		// End the run here when cancelled: without this the loop would issue

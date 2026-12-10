@@ -117,6 +117,38 @@ test('grantRepeatWindow also clears the empty and malformed streaks', t => {
 	t.is(guards.malformed().action, 'retry');
 });
 
+test('grantRepeatWindow clears the cycle window and the failure cluster too', t => {
+	// "Continue" gives the model a fresh start: five turns of an A,B cycle are
+	// forgotten, so the next one is not the sixth.
+	const guards = createHeadlessRetryGuards(limits);
+	for (const turn of [call('/a'), call('/b'), call('/a'), call('/b'), call('/a')]) {
+		t.is(guards.cycleToolCalls([turn]), null);
+	}
+	guards.grantRepeatWindow();
+	for (const turn of [call('/b'), call('/a'), call('/b'), call('/a')]) {
+		t.is(guards.cycleToolCalls([turn]), null);
+	}
+
+	const failing = createHeadlessRetryGuards(limits);
+	const fail = (id: string): ToolResult => ({
+		tool_call_id: id,
+		role: 'tool',
+		name: 'edit',
+		content: 'Search block not found',
+		isError: true,
+	});
+	const edit = (id: string): ToolCall => ({
+		id,
+		function: {name: 'edit', arguments: {path: '/a.ts', search: id}},
+	});
+	t.is(failing.failedToolResults([edit('e1')], [fail('e1')]), null);
+	t.is(failing.failedToolResults([edit('e2')], [fail('e2')]), null);
+	failing.grantRepeatWindow();
+	t.is(failing.failedToolResults([edit('e3')], [fail('e3')]), null);
+	t.is(failing.failedToolResults([edit('e4')], [fail('e4')]), null);
+	t.regex(failing.failedToolResults([edit('e5')], [fail('e5')]) ?? '', /3 times/);
+});
+
 test('reset starts every streak again', t => {
 	const guards = createHeadlessRetryGuards(limits);
 	guards.toolCalls([call('/a')]);

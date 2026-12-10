@@ -1992,28 +1992,28 @@ test('runAcpConversation - stops a model repeating the same tool call instead of
 			return 'same content';
 		},
 	}));
-	const {client, sent} = scriptedClient([
-		{
-			choices: [
-				{
-					message: {
-						content: '',
-						tool_calls: [createMockToolCall('read_file', {path: '/a.txt'})],
-					},
+	const oneCall = {
+		choices: [
+			{
+				message: {
+					content: '',
+					tool_calls: [createMockToolCall('read_file', {path: '/a.txt'})],
 				},
-			],
-		},
-	]);
+			},
+		],
+	};
+	const {client, sent} = scriptedClient([oneCall, oneCall, oneCall, oneCall]);
 
 	const result = await runGuarded(session, conn, client);
 
-	// Default maxRepeatedToolCalls = 3: the third identical call is not run.
+	// Default maxRepeatedToolCalls = 3: the third identical call is nudged and
+	// held back, the fourth stops the turn.
 	t.is(result.stopReason, 'max_turn_requests');
-	t.is(sent.length, 3);
+	t.is(sent.length, 4);
 	t.is(reads, 2);
 	t.true(
 		updates.some(u =>
-			/repeated the same tool call 3 times/.test(u.update?.content?.text ?? ''),
+			/repeated the same tool call 4 times/.test(u.update?.content?.text ?? ''),
 		),
 	);
 	// Every stored call has a result, so the next prompt is still valid.
@@ -2023,6 +2023,41 @@ test('runAcpConversation - stops a model repeating the same tool call instead of
 		.map(m => m.tool_call_id);
 	t.deepEqual(resultIds, callIds);
 	t.true(session.messages[session.messages.length - 1].displayOnly);
+});
+
+test('runAcpConversation - a cycle of two calls ends the turn with max_turn_requests', async t => {
+	const {conn, updates} = createMockConn();
+	const session = createMockSession(conn, {devMode: 'yolo'});
+	setToolRegistryGetter(() => ({
+		read_file: async () => 'same content',
+		list_directory: async () => 'same content',
+	}));
+	const turn = (name: string, path: string) => ({
+		choices: [
+			{
+				message: {
+					content: '',
+					tool_calls: [createMockToolCall(name, {path})],
+				},
+			},
+		],
+	});
+	const a = turn('read_file', '/a.txt');
+	const b = turn('list_directory', '/');
+	// Six turns fill the cycle window, the seventh stops the turn.
+	const {client, sent} = scriptedClient([a, b, a, b, a, b, a]);
+
+	const result = await runGuarded(session, conn, client);
+
+	// A cycling model is not out of turns: it is asked to stop making them,
+	// which is what the client reports back.
+	t.is(result.stopReason, 'max_turn_requests');
+	t.true(sent.length >= 7);
+	t.true(
+		updates.some(u =>
+			/cycling through 2 different tool calls/.test(u.update?.content?.text ?? ''),
+		),
+	);
 });
 
 test('runAcpConversation - nudges an empty reply, then stops at the cap', async t => {
