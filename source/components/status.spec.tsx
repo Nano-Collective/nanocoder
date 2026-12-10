@@ -1,3 +1,8 @@
+import {stripVTControlCharacters} from 'node:util';
+import {
+	addSessionApprovalRule,
+	clearSessionApprovalRules,
+} from '../tools/runtime/session-approval-rules';
 import test, {type ExecutionContext} from 'ava';
 import {mkdtempSync, rmSync, writeFileSync} from 'fs';
 import {tmpdir} from 'os';
@@ -1013,3 +1018,25 @@ test.serial('Status lists active roots and access modes in both terminal layouts
   unmount();
  }
 });
+
+for (const columns of [50, 120]) {
+	test.serial(`Status lists session approvals only when there are some (${columns} columns)`, t => {
+		const originalColumns = process.stdout.columns;
+		process.stdout.columns = columns;
+		t.teardown(() => {
+			process.stdout.columns = originalColumns;
+			clearSessionApprovalRules();
+		});
+
+		const before = renderWithTheme(<Status {...defaultProps} />);
+		t.notRegex(before.lastFrame() ?? '', /Session approvals/);
+		before.unmount();
+
+		addSessionApprovalRule({kind: 'bash-command', command: 'pnpm test'});
+		addSessionApprovalRule({kind: 'tool', toolName: 'write_file'});
+		const after = renderWithTheme(<Status {...defaultProps} />);
+		// Colour codes (CI forces colour) would split the line.
+		const text = stripVTControlCharacters(after.lastFrame() ?? '').replace(/[│\s]+/g, ' ');
+		t.regex(text, /Session approvals: pnpm test, write_file/);
+	});
+}

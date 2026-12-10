@@ -44,6 +44,7 @@ import {
 	getGitStatusSummarySync,
 } from '@/tools/git/utils';
 import {bumpReadContentGeneration} from '@/tools/runtime/read-tracker';
+import {clearSessionApprovalRules} from '@/tools/runtime/session-approval-rules';
 import {loadTasks} from '@/tools/tasks/storage';
 import type {Task} from '@/tools/tasks/types';
 import type {
@@ -667,6 +668,10 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			if (action === 'resume') {
 				resetConversationCompactState();
 			}
+			// Session approvals belong to the conversation they were granted in.
+			// A fork is a new conversation too: re-granting is one keypress,
+			// inheriting one by surprise is not.
+			clearSessionApprovalRules();
 			setCurrentSessionId(session.id);
 			setKeyGeneratorSessionId(session.id);
 			void loadTasks(session.id).then(tasks => {

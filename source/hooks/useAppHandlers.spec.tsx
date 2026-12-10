@@ -1,3 +1,7 @@
+import {
+	addSessionApprovalRule,
+	getSessionApprovalRules,
+} from '@/tools/runtime/session-approval-rules';
 import test from 'ava';
 import {cleanup, render} from 'ink-testing-library';
 import React from 'react';
@@ -1420,3 +1424,21 @@ test.serial('/clear and /resume keep the tune aggressive-compact preset', async 
 		resetCompactState();
 	}
 });
+
+for (const action of ['resume', 'fork'] as const) {
+	test.serial(`applySession (${action}) forgets the session approvals`, t => {
+		addSessionApprovalRule({kind: 'tool', toolName: 'write_file'});
+		const {handlers} = setup();
+		handlers.applySession(
+			{
+				id: '44444444-4444-4444-8444-444444444444',
+				title: 'Another conversation',
+				messages: [{role: 'user', content: 'hello'}],
+				provider: 'openai-compatible',
+				model: 'mock-model',
+			} as never,
+			action,
+		);
+		t.deepEqual(getSessionApprovalRules(), []);
+	});
+}
