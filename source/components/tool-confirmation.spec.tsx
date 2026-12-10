@@ -573,7 +573,7 @@ test.serial(
 	},
 );
 
-// "Don't ask again this session".
+// Decline with a note, and "don't ask again this session".
 
 const DOWN = '\u001B[B';
 
@@ -595,6 +595,7 @@ test('an eligible bash call offers "don\'t ask again" for its exact command, las
 	const order = [
 		'Yes, execute this tool',
 		'No, cancel execution',
+		'No, and tell the agent what to do instead',
 		"Yes, and don't ask again this session for `pnpm test`",
 	].map(label => frame.indexOf(label));
 	t.false(order.includes(-1), frame);
@@ -605,7 +606,7 @@ test('choosing "don\'t ask again" answers with the rule', async t => {
 	const {stdin, lastFrame, record} = mountConfirmation(t, {}, {command: 'pnpm test'}, 'execute_bash');
 	await waitForPrompt(lastFrame);
 	await yieldToInputSubscription();
-	await press(stdin, DOWN, DOWN, '\r');
+	await press(stdin, DOWN, DOWN, DOWN, '\r');
 	await waitUntil(() => record.confirmations.length > 0);
 	t.deepEqual(record.confirmations, [
 		{kind: 'approve-session', rule: {kind: 'bash-command', command: 'pnpm test'}},
@@ -616,7 +617,7 @@ test('no "don\'t ask again" for an irreversible call, a multi-line command, or a
 	const deletable = mountConfirmation(t, {}, {operation: 'delete'}, 'test_confirm_deletable');
 	await waitForPrompt(deletable.lastFrame);
 	t.notRegex(deletable.lastFrame() ?? '', /don't ask again/);
-	t.regex(deletable.lastFrame() ?? '', /No, cancel execution/);
+	t.regex(deletable.lastFrame() ?? '', /tell the agent what to do instead/);
 	deletable.unmount();
 
 	const multiline = mountConfirmation(t, {}, {command: 'cat <<EOF\nx\nEOF'}, 'execute_bash');
@@ -654,4 +655,52 @@ test('an escalated prompt does not offer "don\'t ask again"', async t => {
 	});
 	await waitForPrompt(app.lastFrame);
 	t.notRegex(app.lastFrame() ?? '', /don't ask again/);
+});
+
+test('declining with a note answers with the trimmed note', async t => {
+	const {stdin, lastFrame, record} = mountConfirmation(t, {}, {command: 'npm i'}, 'execute_bash');
+	await waitForPrompt(lastFrame);
+	await yieldToInputSubscription();
+	await press(stdin, DOWN, DOWN, '\r');
+	await waitUntil(() => /Tell the agent what to do instead/.test(lastFrame() ?? ''));
+	t.regex(lastFrame() ?? '', /Enter to send, Escape to go back/);
+	t.deepEqual(record.confirmations, [], 'opening the note does not answer');
+
+	await yieldToInputSubscription();
+	await press(stdin, ' use pnpm ');
+	await waitUntil(() => /use pnpm/.test(lastFrame() ?? ''));
+	await press(stdin, '\r');
+	await waitUntil(() => record.confirmations.length > 0);
+	t.deepEqual(record.confirmations, [{kind: 'decline', note: 'use pnpm'}]);
+});
+
+test('an empty note declines like "No"', async t => {
+	const {stdin, lastFrame, record} = mountConfirmation(t, {}, {command: 'npm i'}, 'execute_bash');
+	await waitForPrompt(lastFrame);
+	await yieldToInputSubscription();
+	await press(stdin, DOWN, DOWN, '\r');
+	await waitUntil(() => /Tell the agent what to do instead/.test(lastFrame() ?? ''));
+	await yieldToInputSubscription();
+	await press(stdin, '\r');
+	await waitUntil(() => record.confirmations.length > 0);
+	t.deepEqual(record.confirmations, [{kind: 'decline'}]);
+});
+
+test('Escape in the note goes back to the options without cancelling', async t => {
+	const {stdin, lastFrame, record} = mountConfirmation(t, {}, {command: 'npm i'}, 'execute_bash');
+	await waitForPrompt(lastFrame);
+	await yieldToInputSubscription();
+	await press(stdin, DOWN, DOWN, '\r');
+	await waitUntil(() => /Tell the agent what to do instead/.test(lastFrame() ?? ''));
+	await yieldToInputSubscription();
+	await press(stdin, 'half a thought', '\u001B');
+	await waitUntil(() => /Yes, execute this tool/.test(lastFrame() ?? ''));
+	t.regex(lastFrame() ?? '', /Yes, execute this tool/, 'the options are back');
+	t.deepEqual(record.cancels, [], 'Escape in the note does not cancel');
+	t.deepEqual(record.confirmations, []);
+
+	await yieldToInputSubscription();
+	await press(stdin, '\u001B');
+	await waitUntil(() => record.cancels.length > 0);
+	t.deepEqual(record.cancels, [1], 'a second Escape cancels as before');
 });

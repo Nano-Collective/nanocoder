@@ -5,7 +5,8 @@ export type ToolApprovalDecision =
 	| {kind: 'approve'}
 	/** Approve, and skip the prompt for calls `rule` covers until the session resets. */
 	| {kind: 'approve-session'; rule: SessionApprovalRule}
-	| {kind: 'decline'};
+	/** Decline. With a note, the note goes back to the model as this call's result. */
+	| {kind: 'decline'; note?: string};
 
 /**
  * What an approval slot resolves with. `true` and `false` stay valid and mean
@@ -20,4 +21,18 @@ export function toApprovalDecision(
 	if (answer === true) return {kind: 'approve'};
 	if (answer === false) return {kind: 'decline'};
 	return answer;
+}
+
+/** Longest note sent to the model; the rest is cut and marked. */
+const MAX_DECLINE_NOTE_LENGTH = 2000;
+
+/** The note to send, trimmed and capped, or undefined when there is none. */
+export function normalizeDeclineNote(
+	note: string | undefined,
+): string | undefined {
+	const trimmed = note?.trim();
+	if (!trimmed) return undefined;
+	return trimmed.length > MAX_DECLINE_NOTE_LENGTH
+		? `${trimmed.slice(0, MAX_DECLINE_NOTE_LENGTH)}…`
+		: trimmed;
 }

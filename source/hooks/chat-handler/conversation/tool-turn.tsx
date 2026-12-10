@@ -41,6 +41,7 @@ import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
 import {
 	createApprovalUnavailableResults,
 	createCancellationResults,
+	createDeclinedWithNoteResult,
 } from '@/tools/runtime/tool-cancellation';
 import {signalToolConfirm} from '@/tools/runtime/tool-confirm-queue';
 import {precheckToolCall} from '@/tools/runtime/tool-validation';
@@ -551,7 +552,8 @@ export async function runToolTurn(
 	}
 
 	// 3) Interactive confirmation: gate each remaining tool, execute on
-	//    approval. A decline cancels the rest and returns control to the user.
+	//    approval. A decline cancels the rest and returns control to the user;
+	//    a decline with a note cancels the rest and hands the note to the model.
 	if (confirmTools.length > 0) {
 		// Flush accumulated auto-exec output before any prompt. Stay
 		// generating through the precheck so a slow validator does not look
@@ -568,8 +570,8 @@ export async function runToolTurn(
 				timelineMessageIndex,
 			});
 
-		// Decline, abort during the prompt, and abort during the precheck
-		// all end here. This call and every one after it get the cancellation
+		// A plain decline, abort during the prompt, and abort during the
+		// precheck all end here. This call and every one after it get the cancellation
 		// results, and the model is not asked again.
 		const stopDeclined = (fromIndex: number) => {
 			// Close any VS Code diff previews the formatter opened for the
@@ -671,7 +673,26 @@ export async function runToolTurn(
 			// like a decline, so nothing runs and no approval is kept.
 			if (signal.aborted) return stopDeclined(i);
 
-			if (decision.kind === 'decline') return stopDeclined(i);
+			if (decision.kind === 'decline') {
+				if (!decision.note) return stopDeclined(i);
+				// Declined with a note: this call's result is the note, the
+				// calls behind it are cancelled (they may depend on this one),
+				// and the turn carries on so the model can act on the note.
+				closeAllDiffsInVSCode();
+				turnResults.push(
+					createDeclinedWithNoteResult(toolCall, decision.note),
+					...createCancellationResults(confirmTools.slice(i + 1)),
+				);
+				addToChatQueue(
+					<InfoMessage
+						key={generateKey('tool-declined-note')}
+						message={`Declined ${toolCall.function.name}: ${decision.note}`}
+						hideBox={true}
+					/>,
+				);
+				setIsGenerating(true);
+				break;
+			}
 
 			if (decision.kind === 'approve-session') {
 				addSessionApprovalRule(decision.rule);

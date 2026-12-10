@@ -57,6 +57,7 @@ Every approval prompt, in any mode and for subagents too, offers:
 |--------|--------------|
 | **Yes, execute this tool** | The call runs. |
 | **No, cancel execution** | The call and the rest of the batch are cancelled and the turn ends. |
+| **No, and tell the agent what to do instead** | Type a short note (Enter sends it, Escape goes back to the options). The call does not run, its result is your note, and the turn carries on so the model can act on it. An empty note works like "No". |
 | **Yes, and don't ask again this session** | The call runs, and later calls it covers run without a prompt. For `execute_bash` that is the exact same command; for a file tool, that tool in the folder of the file and below it; for any other tool, the tool. |
 
 "Don't ask again" is kept in memory only, never written to config, and dropped by `/clear`, `/resume` and `/fork`. `/status` lists what is approved, and `/approvals` lists it numbered: `/approvals revoke <number>` asks again for one, `/approvals revoke all` for everything. It is not offered, and never applies, for a prompt raised because the model read [external content](external-content.md), for a delete or an overwrite (a `file_op` approval still asks before deleting), for a change outside the primary project, or in plan mode. The bash safety check still runs on every command.

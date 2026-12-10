@@ -379,7 +379,7 @@ test('a signal already aborted never reaches the screen', async t => {
 test('a decision answer reaches the waiting caller unchanged on both approval queues', async t => {
 	setup();
 
-	const decline = {kind: 'decline'} as const;
+	const decline = {kind: 'decline', note: 'use pnpm'} as const;
 	const session = {
 		kind: 'approve-session',
 		rule: {kind: 'bash-command', command: 'pnpm test'},

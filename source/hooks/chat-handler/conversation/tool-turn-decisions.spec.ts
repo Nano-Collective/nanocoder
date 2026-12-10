@@ -13,7 +13,7 @@ import {runToolTurn, type ToolTurnContext} from './tool-turn';
 
 console.log('\ntool-turn-decisions.spec.ts');
 
-// "Don't ask again this session" and plain declines in the interactive
+// Decline-with-note and "don't ask again this session" in the interactive
 // confirm loop. The bash stand-in always asks, like the real execute_bash.
 
 function bash(id: string, command: string): ToolCall {
@@ -94,6 +94,23 @@ function harness(
 	};
 	return {prompts, ran, run: calls => runToolTurn(calls, context)};
 }
+
+test.serial('a decline with a note continues the turn and hands the note to the model', async t => {
+	const h = harness(t, [{kind: 'decline', note: 'use pnpm, not npm'}]);
+	const outcome = await h.run([
+		bash('a', 'npm install lodash'),
+		bash('b', 'npm test'),
+	]);
+
+	t.is(outcome.kind, 'continue');
+	t.deepEqual(h.ran, [], 'nothing runs');
+	t.deepEqual(h.prompts, ['npm install lodash'], 'the second call is not asked about');
+	t.regex(resultFor(outcome.results, 'a').content, /said: "use pnpm, not npm"/);
+	t.is(
+		resultFor(outcome.results, 'b').content,
+		'Tool execution was cancelled by the user.',
+	);
+});
 
 test.serial('a plain decline still stops the turn', async t => {
 	const h = harness(t, [{kind: 'decline'}]);

@@ -3896,6 +3896,34 @@ test.serial('a subagent frames a per-call source the tool declared', async t => 
 	);
 });
 
+test.serial('a subagent call declined with a note returns the note as its result', async t => {
+	const toolManager = createMockToolManager({
+		git_status: {handler: async () => 'clean', readOnly: false, needsApproval: true},
+	});
+	const {setGlobalToolApprovalHandler} = await import('@/tools/runtime/tool-approval-queue.js');
+	setGlobalToolApprovalHandler(async () => ({kind: 'decline', note: 'check the diff instead'}));
+	t.teardown(() => setGlobalToolApprovalHandler(async () => true));
+
+	let toolMessage: Message | undefined;
+	const client = createMockClient(
+		[
+			{content: '', tool_calls: [{id: 'tc1', function: {name: 'git_status', arguments: '{}'}}]},
+			{content: 'Done'},
+		],
+		messages => {
+			toolMessage = messages.find(message => message.role === 'tool') ?? toolMessage;
+		},
+	);
+
+	const result = await new SubagentExecutor(toolManager, client).execute({
+		subagent_type: 'explore',
+		description: 'Decline with a note',
+	});
+
+	t.true(result.success, 'the subagent carries on after the decline');
+	t.regex(toolMessage?.content ?? '', /said: "check the diff instead"/);
+});
+
 test.serial('a session approval from a subagent prompt skips the prompt for its next call', async t => {
 	const {clearSessionApprovalRules, getSessionApprovalRules} = await import(
 		'@/tools/runtime/session-approval-rules.js'

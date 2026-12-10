@@ -1,6 +1,7 @@
 import {Box, Text, useInput} from 'ink';
 import React from 'react';
 import {RenderErrorBoundary} from '@/components/render-error-boundary';
+import TextInput from '@/components/text-input';
 import {StyledSelectInput} from '@/components/ui/styled-select-input';
 import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
 import {useTerminalWidth} from '@/hooks/useTerminalWidth';
@@ -17,7 +18,10 @@ import {
 	suggestSessionApprovalRule,
 } from '@/tools/runtime/session-approval-rules';
 import {hasIrreversibleCalls} from '@/tools/runtime/tool-approval';
-import type {ToolApprovalDecision} from '@/tools/runtime/tool-approval-decision';
+import {
+	normalizeDeclineNote,
+	type ToolApprovalDecision,
+} from '@/tools/runtime/tool-approval-decision';
 import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
 import {formatValidationError} from '@/tools/runtime/tool-validation';
 import type {ToolCall} from '@/types/core';
@@ -37,7 +41,7 @@ interface ToolConfirmationProps {
 
 interface ConfirmationOption {
 	label: string;
-	value: 'approve' | 'decline' | 'approve-session';
+	value: 'approve' | 'decline' | 'note' | 'approve-session';
 }
 
 /** Longest command shown in the "don't ask again" label; the rule keeps all of it. */
@@ -72,6 +76,13 @@ export default function ToolConfirmation({
 	// settled. The Yes/No selector stays unmounted until then so Enter cannot
 	// approve a call before it has been checked and shown. Escape still cancels.
 	const [isChecking, setIsChecking] = React.useState(true);
+	// "No, and tell the agent what to do instead": the select list gives way
+	// to a one-line input. Escape goes back to the list rather than cancelling.
+	const [isNoteMode, setIsNoteMode] = React.useState(false);
+	const [note, setNote] = React.useState('');
+	// useInput's handler reads this, so it never acts on a stale mode.
+	const noteModeRef = React.useRef(false);
+	noteModeRef.current = isNoteMode;
 
 	// One answer per request. The queue in useGlobalHandlerQueues resolves its
 	// head on every answer, so a second answer for a request that is already
@@ -96,6 +107,8 @@ export default function ToolConfirmation({
 		setHasFormatterError(false);
 		setHasValidationError(false);
 		setFormatterPreview(null);
+		setIsNoteMode(false);
+		setNote('');
 	}
 	const answerOnce = React.useCallback((settle: () => void) => {
 		if (answeredRef.current) return;
@@ -214,9 +227,13 @@ export default function ToolConfirmation({
 
 	// Handle escape key to cancel
 	useInput((_inputChar, key) => {
-		if (key.escape) {
-			answerOnce(onCancel);
+		if (!key.escape) return;
+		if (noteModeRef.current) {
+			setIsNoteMode(false);
+			setNote('');
+			return;
 		}
+		answerOnce(onCancel);
 	});
 
 	// Auto-handle formatter crashes without user interaction. Schema-validation
@@ -260,6 +277,7 @@ export default function ToolConfirmation({
 	const options: ConfirmationOption[] = [
 		{label: '✓ Yes, execute this tool', value: 'approve'},
 		{label: '✗ No, cancel execution', value: 'decline'},
+		{label: '✎ No, and tell the agent what to do instead…', value: 'note'},
 	];
 	if (sessionRule && !hasValidationError) {
 		options.push({
@@ -276,6 +294,9 @@ export default function ToolConfirmation({
 			case 'decline':
 				answerOnce(() => onConfirm({kind: 'decline'}));
 				return;
+			case 'note':
+				setIsNoteMode(true);
+				return;
 			case 'approve-session':
 				if (sessionRule) {
 					answerOnce(() =>
@@ -284,6 +305,15 @@ export default function ToolConfirmation({
 				}
 				return;
 		}
+	};
+
+	const submitNote = (value: string) => {
+		const declineNote = normalizeDeclineNote(value);
+		answerOnce(() =>
+			onConfirm(
+				declineNote ? {kind: 'decline', note: declineNote} : {kind: 'decline'},
+			),
+		);
 	};
 
 	return (
@@ -357,20 +387,40 @@ export default function ToolConfirmation({
 							</Text>
 						</Box>
 
-						<Box flexDirection="column">
-							<StyledSelectInput items={options} onSelect={handleSelect} />
-							{/* Its own line, not the label: the list cuts long labels. */}
-							{sessionRule !== undefined &&
-								sessionRule.kind !== 'bash-command' &&
-								hasIrreversibleCalls(sessionRule.toolName) && (
-									<Text color={colors.secondary}>
-										{`Don't ask again never covers ${sessionRule.toolName} deletes or overwrites.`}
-									</Text>
-								)}
-						</Box>
+						{isNoteMode ? (
+							<Box flexDirection="column">
+								<Text color={colors.tool}>
+									Tell the agent what to do instead:
+								</Text>
+								<Box>
+									<Text color={colors.secondary}>{'> '}</Text>
+									<TextInput
+										value={note}
+										onChange={setNote}
+										onSubmit={submitNote}
+									/>
+								</Box>
+							</Box>
+						) : (
+							<Box flexDirection="column">
+								<StyledSelectInput items={options} onSelect={handleSelect} />
+								{/* Its own line, not the label: the list cuts long labels. */}
+								{sessionRule !== undefined &&
+									sessionRule.kind !== 'bash-command' &&
+									hasIrreversibleCalls(sessionRule.toolName) && (
+										<Text color={colors.secondary}>
+											{`Don't ask again never covers ${sessionRule.toolName} deletes or overwrites.`}
+										</Text>
+									)}
+							</Box>
+						)}
 
 						<Box marginTop={1}>
-							<Text color={colors.secondary}>Press Escape to cancel</Text>
+							<Text color={colors.secondary}>
+								{isNoteMode
+									? 'Enter to send, Escape to go back'
+									: 'Press Escape to cancel'}
+							</Text>
 						</Box>
 					</>
 				)}
