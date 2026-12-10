@@ -71,8 +71,13 @@ export function buildProviderOptions(
 	systemContent: string,
 	modelParameters: ModelParameters | undefined,
 	modelId?: string,
+	// models.dev's `reasoning` flag for the model: false means it can't think,
+	// so no thinking controls are sent. null (unknown model) sends them.
+	supportsReasoning?: boolean | null,
 ): ProviderOptions | undefined {
 	const effort = modelParameters?.reasoningEffort;
+	const budget = modelParameters?.thinkingBudget;
+	const canThink = supportsReasoning !== false;
 	if (providerConfig.sdkProvider === 'chatgpt-codex') {
 		return {
 			openai: {
@@ -85,12 +90,24 @@ export function buildProviderOptions(
 	}
 
 	if (providerConfig.sdkProvider === 'anthropic') {
-		if (!effort) return undefined;
+		if (!canThink) return undefined;
+		const anthropic: Record<string, unknown> = {};
 		// Anthropic's effort scale starts at low.
-		return {anthropic: {effort: effort === 'minimal' ? 'low' : effort}};
+		if (effort) anthropic['effort'] = effort === 'minimal' ? 'low' : effort;
+		if (budget !== undefined) anthropic['thinking'] = anthropicThinking(budget);
+		return Object.keys(anthropic).length > 0 ? {anthropic} : undefined;
 	}
 
 	if (providerConfig.sdkProvider === 'google') {
+		if (!canThink) return undefined;
+		// An explicit budget wins over the effort mapping.
+		if (budget !== undefined) {
+			return {
+				google: {
+					thinkingConfig: {thinkingBudget: budget, includeThoughts: budget > 0},
+				},
+			};
+		}
 		if (!effort) return undefined;
 		return {google: {thinkingConfig: googleThinking(effort, modelId)}};
 	}
@@ -164,6 +181,18 @@ const GEMINI_THINKING_BUDGET: Record<
 	medium: 8192,
 	high: 24576,
 };
+
+// Anthropic rejects a budget below 1024 tokens. The SDK drops temperature,
+// topK and topP and adds the budget to max_tokens when thinking is on.
+const ANTHROPIC_MIN_THINKING_BUDGET = 1024;
+
+function anthropicThinking(budget: number): Record<string, unknown> {
+	if (budget <= 0) return {type: 'disabled'};
+	return {
+		type: 'enabled',
+		budgetTokens: Math.max(ANTHROPIC_MIN_THINKING_BUDGET, Math.floor(budget)),
+	};
+}
 
 // Gemini 3 takes a thinking level; earlier Gemini models take a token budget.
 function googleThinking(

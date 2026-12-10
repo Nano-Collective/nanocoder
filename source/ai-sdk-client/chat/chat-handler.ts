@@ -7,7 +7,10 @@ import {
 	ToolCallRepairError,
 } from 'ai';
 import {MAX_TOOL_STEPS} from '@/constants';
-import {getModelAcceptsImages} from '@/models/models-dev-client';
+import {
+	getModelAcceptsImages,
+	getModelSupportsReasoning,
+} from '@/models/models-dev-client';
 
 /**
  * Stop the SDK's step loop at an invalid tool call: one to a tool that does
@@ -320,11 +323,23 @@ export async function handleChat(
 			// models). buildProviderOptions returns undefined when nothing
 			// applies, so the SDK call site doesn't see an empty object. It gets
 			// the scrubbed prompt: Codex sends it as `instructions`.
+			// Thinking controls go only to models models.dev doesn't list as
+			// non-reasoning. Looked up only when there is something to gate.
+			const tuned = modeOverrides?.modelParameters;
+			const sendsThinking =
+				(providerConfig.sdkProvider === 'anthropic' ||
+					providerConfig.sdkProvider === 'google') &&
+				(tuned?.reasoningEffort !== undefined ||
+					tuned?.thinkingBudget !== undefined);
+			const supportsReasoning = sendsThinking
+				? await getModelSupportsReasoning(currentModel)
+				: null;
 			const providerOptions = buildProviderOptions(
 				providerConfig,
 				finalSystemContent,
-				modeOverrides?.modelParameters,
+				tuned,
 				currentModel,
+				supportsReasoning,
 			);
 
 			// Resolved out here, not inside the `modelParameters` spread below,
