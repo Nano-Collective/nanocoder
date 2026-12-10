@@ -14,11 +14,9 @@ import type {SystemPromptConfig, TuneConfig} from '@/types/config';
 import {TUNE_DEFAULTS} from '@/types/config';
 import type {DevelopmentMode} from '@/types/core';
 import {getLogger} from '@/utils/logging';
+import {getStableAgentsMdSection} from './agents-md';
 import {getGitContextSection} from './git-context';
-import {
-	loadProjectInstructionFile,
-	shouldIncludeProjectInstructions,
-} from './instruction-files.js';
+import {shouldIncludeProjectInstructions} from './instruction-files.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -80,6 +78,7 @@ export function setLastBuiltPrompt(prompt: string): void {
 	lastBuiltPrompt.set(prompt);
 }
 
+/**
 /**
  * Whether this session holds its prompt lanes still (`nanocoder.promptLanes`).
  *
@@ -146,6 +145,39 @@ function promptDateString(): string {
 	return dateStr;
 }
 
+/**
+ * Whether AGENTS.md rules belong in the prompt at all for this tune/model.
+ *
+ * The conversation loops call this before injecting the nested layer so all
+ * layers switch off together: the nano profile, `tune.includeAgentsMd: false`,
+ * and a custom prompt that replaces (rather than appends to) the built-in one.
+ * The override is resolved first. A `file` that could not be read, or an empty
+ * `content`, leaves the built-in prompt (and therefore AGENTS.md) in place.
+ */
+export function shouldIncludeAgentsMd(
+	tuneConfig: TuneConfig | undefined,
+	model?: string,
+	systemPromptOverride?: SystemPromptConfig,
+): boolean {
+	const override = systemPromptOverride
+		? {
+				content: resolveSystemPromptOverride(systemPromptOverride),
+				mode: systemPromptOverride.mode ?? 'replace',
+			}
+		: undefined;
+	if (
+		override &&
+		override.mode === 'replace' &&
+		override.content !== null &&
+		override.content.trim() !== ''
+	) {
+		return false;
+	}
+
+	const tune = tuneConfig ?? TUNE_DEFAULTS;
+	return shouldIncludeProjectInstructions(tune, model);
+}
+
 function generateSystemInfo(slim = false): string {
 	const dateStr = promptDateString();
 
@@ -195,13 +227,16 @@ function appendProjectInstructions(prompt: string): string {
 }
 
 /**
- * The project instruction block (AGENTS.md, or the first configured fallback),
- * resolved once per session under `promptLanes`.
+ * The stable project instruction section: the config-directory AGENTS.md
+ * followed by the project-root file (AGENTS.md, or the first configured
+ * fallback), read from disk once per session under `promptLanes`.
  *
- * Without the flag this is re-read on every build, so editing the file while a
- * session runs takes effect at whatever moment the caller's prompt cache next
- * happens to rebuild. With it, the session keeps the file it started with; a
- * restart picks up the edit. AGENTS.md wins even if a fallback appears later.
+ * Without the flag this is re-read on every build, so editing the files while a
+ * session runs takes effect at whatever moment the prompt is next rebuilt. With
+ * it, the session keeps the files it started with; a restart picks up the edit.
+ *
+ * Nested AGENTS.md files are excluded here; they travel in the turn context so
+ * discovery does not invalidate the system-prompt cache prefix.
  */
 function projectInstructionsSection(): string {
 	const projectRoot = getProjectRoot();
@@ -211,15 +246,11 @@ function projectInstructionsSection(): string {
 		if (cached && cached.root === projectRoot) return cached.section;
 	}
 
-	// Resolution, `@path` expansion and the head-only cap all live here so the
-	// prompt builder, /status and /doctor agree on which file was loaded.
-	const file = loadProjectInstructionFile(projectRoot);
-	const section = file ? `\n\nAdditional Context...\n\n${file.content}` : '';
+	const section = getStableAgentsMdSection();
 	if (freeze) cachedAgentsMd.set({root: projectRoot, section});
 	return section;
 }
 
-// Search/discovery tools that justify a "prefer native over bash" instruction
 // read_file alone doesn't count — the model needs search tools for the advice to be meaningful
 const NATIVE_SEARCH_TOOLS = new Set([
 	'find_files',
@@ -548,10 +579,12 @@ ${getSubagentDescriptions()}`;
 		sections.push(getGitContextSection());
 	}
 
-	// Compose and (optionally) append the project instruction file.
-	// Nano omits it by default; users can override via tune.includeAgentsMd.
+	// Compose and (optionally) append the stable project instruction layers: the
+	// config-directory file followed by the project-root file. Nested files are
+	// added at request time through the user message so this prompt stays
+	// cacheable.
 	let prompt = sections.filter(Boolean).join('\n\n');
-	if (shouldIncludeProjectInstructions(tune, model)) {
+	if (shouldIncludeAgentsMd(tune, model, systemPromptOverride)) {
 		prompt = appendProjectInstructions(prompt);
 	}
 

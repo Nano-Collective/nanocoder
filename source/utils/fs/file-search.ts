@@ -10,6 +10,7 @@ import {
 	DEFAULT_IGNORE_DIRS,
 	findNanocoderIgnoreFile,
 	loadGitignore,
+	loadNanocoderIgnore,
 } from '@/utils/fs/gitignore-loader';
 import {globMatches, MAX_GLOB_PATTERN_LENGTH} from '@/utils/fs/glob-match';
 import {resolveRipgrepPath} from '@/utils/fs/ripgrep-path';
@@ -102,20 +103,26 @@ export function matchesGlob(
 	);
 }
 
+function directoryExclusionRules(
+	cwd: string,
+	directories: readonly string[],
+): string[] {
+	return directories.map(directory => {
+		const relative = normalizePathForMatch(path.relative(cwd, directory));
+		const escaped = relative.replace(/[\\*?{}[\]]/g, '\\$&');
+		return `/${escaped}/`;
+	});
+}
+
 /** Prune separately searched roots before they consume result or traversal budgets. */
 function excludeDirectories(
 	cwd: string,
 	directories: readonly string[],
 	projectIgnore: ReturnType<typeof loadGitignore>,
 ): string[] {
-	const args: string[] = [];
-	for (const directory of directories) {
-		const relative = normalizePathForMatch(path.relative(cwd, directory));
-		const escaped = relative.replace(/[\\*?{}[\]]/g, '\\$&');
-		projectIgnore.add(`/${escaped}/`);
-		args.push('-g', `!/${escaped}`);
-	}
-	return args;
+	const rules = directoryExclusionRules(cwd, directories);
+	projectIgnore.add(rules);
+	return rules.flatMap(rule => ['-g', `!${rule.slice(0, -1)}`]);
 }
 
 function defaultIgnoreGlobs(
@@ -150,7 +157,11 @@ function nanocoderIgnoreFileArgs(cwd: string): string[] {
 interface SearchIgnore {
 	/** Directory the rules in `ig` are relative to: the project root. */
 	root: string;
+	/** Every layer, with .nanocoderignore last. */
 	ig: ReturnType<typeof loadGitignore>;
+	/** Git's layers only, for walkers that add nested .gitignore files. */
+	gitIgnore: ReturnType<typeof loadGitignore>;
+	nanocoderIgnore: ReturnType<typeof loadNanocoderIgnore>;
 }
 
 /**
@@ -167,19 +178,21 @@ async function loadSearchIgnore(
 	ignoreRoot: string = cwd,
 ): Promise<SearchIgnore> {
 	const root = ancestorRoot(cwd, ignoreRoot) ?? cwd;
-	const ig = loadGitignore(root);
+	const gitIgnore = loadGitignore(root, {nanocoderIgnore: false});
 	if (root !== cwd) {
 		const segments = path.relative(root, cwd).split(/[/\\]/).filter(Boolean);
 		for (let depth = 1; depth <= segments.length; depth++) {
 			const ancestor = segments.slice(0, depth);
 			await addNestedGitignore(
-				ig,
+				gitIgnore,
 				path.join(root, ...ancestor),
 				ancestor.join('/'),
 			);
 		}
 	}
-	return {root, ig};
+	const nanocoderIgnore = loadNanocoderIgnore(root);
+	const ig = ignore().add(gitIgnore).add(nanocoderIgnore);
+	return {root, ig, gitIgnore, nanocoderIgnore};
 }
 
 /**
@@ -442,12 +455,18 @@ async function walkEmptyDirectories(
 	seenDirs: Set<string>,
 	onEntry: (entry: ProjectEntry) => boolean | Promise<boolean>,
 	searchIgnore: SearchIgnore,
+	excludedDirectories: readonly string[],
 	signal?: AbortSignal,
 	maxDirsWalked: number = MAX_RAW_FILES_SCANNED,
 ): Promise<{truncated: boolean}> {
-	// Seeded from the search's rules for correct rule order; nested .gitignore merges in with higher precedence, same as git.
-	const ig = ignore();
-	ig.add(searchIgnore.ig);
+	// Git's layers only; nested .gitignore files merge in with higher precedence, same as git.
+	const ig = ignore().add(searchIgnore.gitIgnore);
+	const excludedIgnore = ignore().add(
+		directoryExclusionRules(searchIgnore.root, excludedDirectories),
+	);
+	// .nanocoderignore goes last so a nested .gitignore cannot override it.
+	const layer = () => ignore().add(ig).add(searchIgnore.nanocoderIgnore);
+	let layered = layer();
 	let loggedDepthCap = false;
 	let dirsWalked = 0;
 	let hitDirCap = false;
@@ -484,7 +503,9 @@ async function walkEmptyDirectories(
 			const dirPrefix = normalizePathForMatch(
 				path.relative(searchIgnore.root, absolutePath),
 			);
-			await addNestedGitignore(ig, absolutePath, dirPrefix);
+			if (await addNestedGitignore(ig, absolutePath, dirPrefix)) {
+				layered = layer();
+			}
 		}
 
 		let children: Dirent[];
@@ -505,7 +526,15 @@ async function walkEmptyDirectories(
 			);
 
 			// child is a directory; ignore needs a trailing slash to match directory-only patterns like "dist/".
-			if (isIgnoredPath(ig, searchIgnore.root, childAbsolutePath, true)) {
+			if (
+				isIgnoredPath(
+					excludedIgnore,
+					searchIgnore.root,
+					childAbsolutePath,
+					true,
+				) ||
+				isIgnoredPath(layered, searchIgnore.root, childAbsolutePath, true)
+			) {
 				continue;
 			}
 
@@ -586,6 +615,7 @@ async function walkUnsortedFileStream(
 	onEntry: ProjectEntryVisitor,
 	includeDirectories: boolean,
 	searchIgnore: SearchIgnore,
+	excludedDirectories: readonly string[],
 	signal: AbortSignal | undefined,
 	maxRawFilesScanned: number,
 ): Promise<{truncated: boolean}> {
@@ -666,6 +696,7 @@ async function walkUnsortedFileStream(
 			seenDirs,
 			onEntry,
 			searchIgnore,
+			excludedDirectories,
 			signal,
 			maxRawFilesScanned,
 		));
@@ -752,6 +783,7 @@ export async function walkProjectEntries(
 			onEntry,
 			includeDirectories,
 			searchIgnore,
+			excludedDirectories,
 			signal,
 			maxRawFilesScanned,
 		);
@@ -821,6 +853,7 @@ export async function walkProjectEntries(
 			seenDirs,
 			onEntry,
 			searchIgnore,
+			excludedDirectories,
 			signal,
 			maxRawFilesScanned,
 		));
