@@ -11,6 +11,13 @@ import {
 	getToolJsonSchema,
 	validateArgsAgainstSchema,
 } from '@/tools/runtime/schema-validate';
+import {
+	formatSessionApprovalRule,
+	type SessionApprovalRule,
+	suggestSessionApprovalRule,
+} from '@/tools/runtime/session-approval-rules';
+import {hasIrreversibleCalls} from '@/tools/runtime/tool-approval';
+import type {ToolApprovalDecision} from '@/tools/runtime/tool-approval-decision';
 import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
 import {formatValidationError} from '@/tools/runtime/tool-validation';
 import type {ToolCall} from '@/types/core';
@@ -19,7 +26,7 @@ import {getLogger} from '@/utils/logging';
 
 interface ToolConfirmationProps {
 	toolCall: ToolCall;
-	onConfirm: (confirmed: boolean) => void;
+	onConfirm: (decision: ToolApprovalDecision) => void;
 	onCancel: () => void;
 	/**
 	 * Why this call is being confirmed, when the answer is not self-evident -
@@ -30,7 +37,21 @@ interface ToolConfirmationProps {
 
 interface ConfirmationOption {
 	label: string;
-	value: boolean;
+	value: 'approve' | 'decline' | 'approve-session';
+}
+
+/** Longest command shown in the "don't ask again" label; the rule keeps all of it. */
+const MAX_RULE_LABEL_LENGTH = 40;
+
+function describeSessionRule(rule: SessionApprovalRule): string {
+	if (rule.kind === 'bash-command') {
+		const command =
+			rule.command.length > MAX_RULE_LABEL_LENGTH
+				? `${rule.command.slice(0, MAX_RULE_LABEL_LENGTH)}…`
+				: rule.command;
+		return `\`${command}\``;
+	}
+	return formatSessionApprovalRule(rule);
 }
 
 export default function ToolConfirmation({
@@ -213,7 +234,7 @@ export default function ToolConfirmation({
 	React.useEffect(() => {
 		if (hasFormatterError && !hasValidationError) {
 			// Automatically cancel the tool execution only for formatter crashes
-			answerOnce(() => onConfirm(false));
+			answerOnce(() => onConfirm({kind: 'decline'}));
 		}
 	}, [hasFormatterError, hasValidationError, onConfirm, answerOnce]);
 
@@ -222,13 +243,47 @@ export default function ToolConfirmation({
 		toolCall.function.arguments,
 	);
 
+	// The rule "don't ask again" would add, or undefined when the option must
+	// not be offered (escalated, outside the project, irreversible, ...).
+	const sessionRule = suggestSessionApprovalRule(
+		toolCall.function.name,
+		toolCall.function.arguments,
+		{
+			escalated: reason !== undefined,
+			outsideCheckpoint: checkpointWarning !== undefined,
+			knownTool: Boolean(toolManager?.getToolEntry(toolCall.function.name)),
+		},
+	);
+
+	// "No" stays second so Down+Enter still declines, and the widest grant
+	// goes last, where an extra keypress cannot reach it by accident.
 	const options: ConfirmationOption[] = [
-		{label: '✓ Yes, execute this tool', value: true},
-		{label: '✗ No, cancel execution', value: false},
+		{label: '✓ Yes, execute this tool', value: 'approve'},
+		{label: '✗ No, cancel execution', value: 'decline'},
 	];
+	if (sessionRule && !hasValidationError) {
+		options.push({
+			label: `✓ Yes, and don't ask again this session for ${describeSessionRule(sessionRule)}`,
+			value: 'approve-session',
+		});
+	}
 
 	const handleSelect = (item: ConfirmationOption) => {
-		answerOnce(() => onConfirm(item.value));
+		switch (item.value) {
+			case 'approve':
+				answerOnce(() => onConfirm({kind: 'approve'}));
+				return;
+			case 'decline':
+				answerOnce(() => onConfirm({kind: 'decline'}));
+				return;
+			case 'approve-session':
+				if (sessionRule) {
+					answerOnce(() =>
+						onConfirm({kind: 'approve-session', rule: sessionRule}),
+					);
+				}
+				return;
+		}
 	};
 
 	return (
@@ -302,7 +357,17 @@ export default function ToolConfirmation({
 							</Text>
 						</Box>
 
-						<StyledSelectInput items={options} onSelect={handleSelect} />
+						<Box flexDirection="column">
+							<StyledSelectInput items={options} onSelect={handleSelect} />
+							{/* Its own line, not the label: the list cuts long labels. */}
+							{sessionRule !== undefined &&
+								sessionRule.kind !== 'bash-command' &&
+								hasIrreversibleCalls(sessionRule.toolName) && (
+									<Text color={colors.secondary}>
+										{`Don't ask again never covers ${sessionRule.toolName} deletes or overwrites.`}
+									</Text>
+								)}
+						</Box>
 
 						<Box marginTop={1}>
 							<Text color={colors.secondary}>Press Escape to cancel</Text>

@@ -1,3 +1,4 @@
+import {stripVTControlCharacters} from 'node:util';
 import {createFileToolApproval} from '../tools/runtime/tool-approval';
 import {resolve} from 'node:path';
 import test, {type ExecutionContext} from 'ava';
@@ -5,6 +6,7 @@ import React from 'react';
 import {setToolManagerGetter} from '../message-handler';
 import {renderWithTheme} from '../test-utils/render-with-theme';
 import type {ToolManager} from '../tools/tool-manager';
+import type {ToolApprovalDecision} from '../tools/runtime/tool-approval-decision';
 import type {ToolCall} from '../types/core';
 import ToolConfirmation from './tool-confirmation';
 
@@ -41,7 +43,7 @@ function mockToolManager(overrides: MockManagerOverrides = {}): ToolManager {
 }
 
 type ConfirmationRecord = {
-	confirmations: boolean[];
+	confirmations: ToolApprovalDecision[];
 	cancels: number[];
 };
 
@@ -196,7 +198,7 @@ test('formatter crash auto-cancels without showing the approval prompt', async t
 
 	const frame = lastFrame();
 
-	t.deepEqual(record.confirmations, [false], 'formatter crash must auto-cancel');
+	t.deepEqual(record.confirmations, [{kind: 'decline'}], 'formatter crash must auto-cancel');
 	// Match only up to the wrap point: at the harness's fixed render width the
 	// message breaks mid-sentence and the hint column is interleaved after it,
 	// so anything spanning the break would be asserting on the box layout.
@@ -230,7 +232,7 @@ test('pressing Enter on the "No" option declines the tool', async t => {
 	await waitUntil(() => record.confirmations.length > 0);
 	t.deepEqual(
 		record.confirmations,
-		[false],
+		[{kind: 'decline'}],
 		'selecting "No" must decline the tool',
 	);
 });
@@ -249,7 +251,7 @@ test('Down and Enter arriving in one input chunk decline the tool instead of exe
 	await waitUntil(() => record.confirmations.length > 0);
 	t.deepEqual(
 		record.confirmations,
-		[false],
+		[{kind: 'decline'}],
 		'chunked Down+Enter must select "No, cancel execution" and not approve the tool',
 	);
 });
@@ -295,7 +297,7 @@ test('a second answer from the same instance is ignored', async t => {
 	stdin.write('\u001B');
 	await sleep(50);
 
-	t.deepEqual(record.confirmations, [true], 'the tool must be confirmed once');
+	t.deepEqual(record.confirmations, [{kind: 'approve'}], 'the tool must be confirmed once');
 	t.deepEqual(record.cancels, [], 'Escape after an answer must do nothing');
 });
 
@@ -346,7 +348,7 @@ test('the guard resets when a new request reuses the instance', async t => {
 
 	t.deepEqual(
 		record.confirmations,
-		[true],
+		[{kind: 'approve'}],
 		'the first answer must not be repeated',
 	);
 	t.deepEqual(
@@ -410,7 +412,7 @@ test('Enter is ignored while the validator is still running', async t => {
 	await yieldToInputSubscription();
 	stdin.write('\r');
 	await waitUntil(() => record.confirmations.length > 0);
-	t.deepEqual(record.confirmations, [true]);
+	t.deepEqual(record.confirmations, [{kind: 'approve'}]);
 });
 
 test('Enter is ignored while the formatter preview is loading', async t => {
@@ -494,7 +496,7 @@ test('a formatter crash does not cancel the next request in a reused instance', 
 	});
 
 	await waitUntil(() => record.confirmations.length > 0);
-	t.deepEqual(record.confirmations, [false], 'the crash must auto-cancel');
+	t.deepEqual(record.confirmations, [{kind: 'decline'}], 'the crash must auto-cancel');
 
 	crash = false;
 	advance({id: 'call-2', function: {name: 'schema_tool', arguments: {path: 'b.txt'}}});
@@ -503,7 +505,7 @@ test('a formatter crash does not cancel the next request in a reused instance', 
 	const frame = app.lastFrame() ?? '';
 	t.deepEqual(
 		record.confirmations,
-		[false],
+		[{kind: 'decline'}],
 		'the healthy request must not be auto-cancelled',
 	);
 	t.regex(frame, /healthy preview/);
@@ -570,3 +572,86 @@ test.serial(
 		t.deepEqual(app.record.confirmations, []);
 	},
 );
+
+// "Don't ask again this session".
+
+const DOWN = '\u001B[B';
+
+async function press(stdin: {write: (data: string) => void}, ...keys: string[]) {
+	for (const key of keys) {
+		stdin.write(key);
+		await sleep(50);
+	}
+}
+
+createFileToolApproval<{operation?: string}>('test_confirm_deletable', {
+	isIrreversible: args => args.operation === 'delete',
+});
+
+test('an eligible bash call offers "don\'t ask again" for its exact command, last', async t => {
+	const {lastFrame} = mountConfirmation(t, {}, {command: 'pnpm test'}, 'execute_bash');
+	await waitForPrompt(lastFrame);
+	const frame = lastFrame() ?? '';
+	const order = [
+		'Yes, execute this tool',
+		'No, cancel execution',
+		"Yes, and don't ask again this session for `pnpm test`",
+	].map(label => frame.indexOf(label));
+	t.false(order.includes(-1), frame);
+	t.deepEqual([...order].sort((a, b) => a - b), order, 'options keep their order');
+});
+
+test('choosing "don\'t ask again" answers with the rule', async t => {
+	const {stdin, lastFrame, record} = mountConfirmation(t, {}, {command: 'pnpm test'}, 'execute_bash');
+	await waitForPrompt(lastFrame);
+	await yieldToInputSubscription();
+	await press(stdin, DOWN, DOWN, '\r');
+	await waitUntil(() => record.confirmations.length > 0);
+	t.deepEqual(record.confirmations, [
+		{kind: 'approve-session', rule: {kind: 'bash-command', command: 'pnpm test'}},
+	]);
+});
+
+test('no "don\'t ask again" for an irreversible call, a multi-line command, or a validation error', async t => {
+	const deletable = mountConfirmation(t, {}, {operation: 'delete'}, 'test_confirm_deletable');
+	await waitForPrompt(deletable.lastFrame);
+	t.notRegex(deletable.lastFrame() ?? '', /don't ask again/);
+	t.regex(deletable.lastFrame() ?? '', /No, cancel execution/);
+	deletable.unmount();
+
+	const multiline = mountConfirmation(t, {}, {command: 'cat <<EOF\nx\nEOF'}, 'execute_bash');
+	await waitForPrompt(multiline.lastFrame);
+	t.notRegex(multiline.lastFrame() ?? '', /don't ask again/);
+	multiline.unmount();
+
+	const invalid = mountConfirmation(t, {getToolValidator: () => async () => ({valid: false, error: 'bad args'})}, {command: 'pnpm test'}, 'execute_bash');
+	await waitForPrompt(invalid.lastFrame);
+	t.notRegex(invalid.lastFrame() ?? '', /don't ask again/);
+});
+
+test('a reversible call of a tool with irreversible calls says those still ask, on a line of its own', async t => {
+	const {lastFrame} = mountConfirmation(t, {}, {operation: 'mkdir', path: 'src/a.ts'}, 'test_confirm_deletable');
+	await waitForPrompt(lastFrame);
+	// Colour codes (CI forces colour) would split the sentence.
+	const text = stripVTControlCharacters(lastFrame() ?? '').replace(/[│\s]+/g, ' ');
+	t.regex(text, /never covers test_confirm_deletable deletes or overwrites/);
+});
+
+test('an escalated prompt does not offer "don\'t ask again"', async t => {
+	const manager = mockToolManager();
+	setToolManagerGetter(() => manager);
+	const app = renderWithTheme(
+		<ToolConfirmation
+			toolCall={toolCall('execute_bash', {command: 'pnpm test'})}
+			reason="The model has read content from outside this workspace"
+			onConfirm={() => {}}
+			onCancel={() => {}}
+		/>,
+	);
+	t.teardown(() => {
+		app.unmount();
+		setToolManagerGetter(() => null);
+	});
+	await waitForPrompt(app.lastFrame);
+	t.notRegex(app.lastFrame() ?? '', /don't ask again/);
+});
