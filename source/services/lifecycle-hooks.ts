@@ -834,6 +834,7 @@ export function runHookCommand(
 			env,
 			shell: true,
 			detached: process.platform !== 'win32',
+			windowsHide: true,
 			// Nothing is written to a hook's stdin (see docs/features/hooks.md), so
 			// give it EOF immediately. A piped stdin that is never closed makes a
 			// command that reads input (`cat`, `jq`, a formatter run without a file
