@@ -1,7 +1,9 @@
+import {spawn} from 'node:child_process';
 import test from 'ava';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import {pathToFileURL} from 'node:url';
 import {
 	loadMCPOAuthCredential,
 	mcpOAuthCredentialKey,
@@ -93,11 +95,11 @@ test.serial(
 
 test.serial(
 	'credentials for root-path URLs differing only by trailing query slash stay isolated',
-	t => {
+	async t => {
 		const urlWithSlash = 'https://example.com/?tenant=a/';
 		const urlWithoutSlash = 'https://example.com/?tenant=a';
 
-		saveMCPOAuthCredential(urlWithSlash, {
+		await saveMCPOAuthCredential(urlWithSlash, {
 			tokens: {access_token: 'tok-with-slash', token_type: 'Bearer'},
 		});
 
@@ -107,7 +109,7 @@ test.serial(
 			'tok-with-slash',
 		);
 
-		saveMCPOAuthCredential(urlWithoutSlash, {
+		await saveMCPOAuthCredential(urlWithoutSlash, {
 			tokens: {access_token: 'tok-without-slash', token_type: 'Bearer'},
 		});
 
@@ -120,7 +122,7 @@ test.serial(
 			'tok-without-slash',
 		);
 
-		t.true(removeMCPOAuthCredential(urlWithSlash));
+		t.true(await removeMCPOAuthCredential(urlWithSlash));
 		t.is(loadMCPOAuthCredential(urlWithSlash), null);
 		t.is(
 			loadMCPOAuthCredential(urlWithoutSlash)?.tokens?.access_token,
@@ -133,11 +135,11 @@ test.serial('returns null when nothing is stored', t => {
 	t.is(loadMCPOAuthCredential(SERVER), null);
 });
 
-test.serial('save merges tokens and client information', t => {
-	saveMCPOAuthCredential(SERVER, {
+test.serial('save merges tokens and client information', async t => {
+	await saveMCPOAuthCredential(SERVER, {
 		clientInformation: {client_id: 'abc'},
 	});
-	saveMCPOAuthCredential(SERVER, {
+	await saveMCPOAuthCredential(SERVER, {
 		tokens: {access_token: 'tok', token_type: 'Bearer', expires_in: 3600},
 		tokensSavedAt: 1234,
 	});
@@ -152,8 +154,8 @@ test.serial('save merges tokens and client information', t => {
 	);
 });
 
-test.serial('credentials file is owner-only', t => {
-	saveMCPOAuthCredential(SERVER, {
+test.serial('credentials file is owner-only', async t => {
+	await saveMCPOAuthCredential(SERVER, {
 		tokens: {access_token: 'tok', token_type: 'Bearer'},
 	});
 	const credentialsPath = path.join(
@@ -166,39 +168,165 @@ test.serial('credentials file is owner-only', t => {
 	}
 });
 
-test.serial('remove supports tokens-only, client-only and all scopes', t => {
-	saveMCPOAuthCredential(SERVER, {
+test.serial('remove supports tokens-only, client-only and all scopes', async t => {
+	await saveMCPOAuthCredential(SERVER, {
 		clientInformation: {client_id: 'abc'},
 		tokens: {access_token: 'tok', token_type: 'Bearer'},
 		tokensSavedAt: 1,
 	});
 
-	t.true(removeMCPOAuthCredential(SERVER, 'tokens'));
+	t.true(await removeMCPOAuthCredential(SERVER, 'tokens'));
 	let loaded = loadMCPOAuthCredential(SERVER);
 	t.is(loaded?.tokens, undefined);
 	t.is(loaded?.tokensSavedAt, undefined);
 	t.is(loaded?.clientInformation?.client_id, 'abc');
 
-	t.true(removeMCPOAuthCredential(SERVER, 'client'));
+	t.true(await removeMCPOAuthCredential(SERVER, 'client'));
 	loaded = loadMCPOAuthCredential(SERVER);
 	t.is(loaded?.clientInformation, undefined);
 
-	t.true(removeMCPOAuthCredential(SERVER));
+	t.true(await removeMCPOAuthCredential(SERVER));
 	t.is(loadMCPOAuthCredential(SERVER), null);
-	t.false(removeMCPOAuthCredential(SERVER));
+	t.false(await removeMCPOAuthCredential(SERVER));
 });
 
-test.serial('other servers are untouched by a removal', t => {
-	saveMCPOAuthCredential(SERVER, {
+test.serial('other servers are untouched by a removal', async t => {
+	await saveMCPOAuthCredential(SERVER, {
 		tokens: {access_token: 'a', token_type: 'Bearer'},
 	});
-	saveMCPOAuthCredential('https://other.example.com/mcp', {
+	await saveMCPOAuthCredential('https://other.example.com/mcp', {
 		tokens: {access_token: 'b', token_type: 'Bearer'},
 	});
-	removeMCPOAuthCredential(SERVER);
+	await removeMCPOAuthCredential(SERVER);
 	t.is(
 		loadMCPOAuthCredential('https://other.example.com/mcp')?.tokens
 			?.access_token,
 		'b',
 	);
 });
+
+const WRITER_COUNT = 2;
+const ENTRIES_PER_WRITER = 40;
+
+const CHILD_SCRIPT = `
+import {existsSync, writeFileSync} from 'node:fs';
+const [moduleUrl, readyPath, barrierPath, prefix, countText] = process.argv.slice(2);
+const {saveMCPOAuthCredential} = await import(moduleUrl);
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+writeFileSync(readyPath, 'ready');
+const deadline = Date.now() + 30_000;
+while (!existsSync(barrierPath)) {
+	if (Date.now() > deadline) process.exit(1);
+	await sleep(2);
+}
+await Promise.all(Array.from({length: Number(countText)}, (_, i) =>
+	saveMCPOAuthCredential('https://' + prefix + '-' + i + '.example.com/mcp', {
+		tokens: {access_token: prefix + '-token-' + i, token_type: 'Bearer'},
+	}),
+));
+`;
+
+test.serial(
+	'two independent processes preserve every credential entry',
+	async t => {
+		t.timeout(120_000);
+		const repoRoot = process.cwd();
+		const modulePath = path.join(
+			repoRoot,
+			'source',
+			'config',
+			'mcp-oauth-credentials.ts',
+		);
+
+		const fixtureDir = fs.mkdtempSync(
+			path.join(os.tmpdir(), 'nanocoder-mcp-oauth-process-'),
+		);
+		const fixturePath = path.join(fixtureDir, 'child.mjs');
+		const barrierPath = path.join(fixtureDir, 'go');
+		fs.writeFileSync(fixturePath, CHILD_SCRIPT);
+		try {
+			const children = Array.from({length: WRITER_COUNT}, (_, writer) => {
+				const readyPath = path.join(fixtureDir, `writer-${writer}.ready`);
+				const prefix = `writer-${writer}`;
+				const child = spawn(
+					process.execPath,
+					[
+						'--import=tsx',
+						fixturePath,
+						pathToFileURL(modulePath).href,
+						readyPath,
+						barrierPath,
+						prefix,
+						String(ENTRIES_PER_WRITER),
+					],
+					{
+						cwd: repoRoot,
+						env: {...process.env, NANOCODER_CONFIG_DIR: testConfigDir},
+						stdio: ['ignore', 'ignore', 'pipe'],
+					},
+				);
+				let stderr = '';
+				child.stderr?.on('data', chunk => {
+					stderr += String(chunk);
+				});
+				let exitCode: number | null | undefined;
+				const exited = new Promise<number | null>(resolveExit => {
+					const finish = (code: number | null) => {
+						exitCode = code;
+						resolveExit(code);
+					};
+					child.on('error', () => finish(null));
+					child.on('exit', finish);
+				});
+				t.teardown(() => child.kill());
+				return {child, readyPath, exited, exitCode: () => exitCode, stderr: () => stderr};
+			});
+
+			const readyDeadline = Date.now() + 30_000;
+			while (!children.every(({readyPath}) => fs.existsSync(readyPath))) {
+				const failed = children.find(
+					({readyPath, exitCode}) =>
+						exitCode() !== undefined && !fs.existsSync(readyPath),
+				);
+				if (failed) {
+					t.fail(`child failed before ready: ${failed.stderr()}`);
+					return;
+				}
+				if (Date.now() > readyDeadline) {
+					t.fail('children did not report readiness in time');
+					return;
+				}
+				await new Promise(resolveWait => setTimeout(resolveWait, 10));
+			}
+
+			fs.writeFileSync(barrierPath, 'go');
+			const exits = await Promise.all(children.map(({exited}) => exited));
+			for (const [index, code] of exits.entries()) {
+				t.is(code, 0, `writer ${index} failed: ${children[index]?.stderr()}`);
+			}
+			if (exits.some(code => code !== 0)) return;
+
+			type StoredCredential = {tokens?: {access_token?: string}};
+			const store = JSON.parse(
+				fs.readFileSync(
+					path.join(testConfigDir, 'mcp-oauth-credentials.json'),
+					'utf-8',
+				),
+			) as Record<string, StoredCredential>;
+			const expectedCount = WRITER_COUNT * ENTRIES_PER_WRITER;
+			t.is(Object.keys(store).length, expectedCount);
+			for (let writer = 0; writer < WRITER_COUNT; writer++) {
+				for (let i = 0; i < ENTRIES_PER_WRITER; i++) {
+					const prefix = `writer-${writer}`;
+					t.is(
+						store[`https://${prefix}-${i}.example.com/mcp`]?.tokens
+							?.access_token,
+						`${prefix}-token-${i}`,
+					);
+				}
+			}
+		} finally {
+			fs.rmSync(fixtureDir, {recursive: true, force: true});
+		}
+	},
+);

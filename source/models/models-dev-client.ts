@@ -639,6 +639,25 @@ export async function getModelAcceptsImages(
 	return listed ? false : null;
 }
 
+export async function getModelSupportsReasoning(
+	modelId: string,
+): Promise<boolean | null> {
+	let listed = false;
+	try {
+		const data = await getModelsData();
+		for (const provider of Object.values(data ?? {})) {
+			const reasoning = provider?.models?.[modelId]?.reasoning;
+			if (reasoning === true) {
+				return true;
+			}
+			listed ||= reasoning === false;
+		}
+	} catch {
+		// Lookup failure is the same as an unlisted model.
+	}
+	return listed ? false : null;
+}
+
 /**
  * Per-model pricing memo. The lookup below scans the whole database, so the
  * result (including the negative one for local models that will never be on

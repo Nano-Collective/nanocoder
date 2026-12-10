@@ -47,6 +47,9 @@ export interface AIProviderConfig {
 	sdkProvider?: SdkProvider;
 	// Arbitrary request body fields for OpenAI-compatible chat endpoints.
 	extraBody?: Record<string, unknown>;
+	// Forces the reasoning effort option on or off for this provider's models,
+	// for servers models.dev does not know (local or self-hosted models).
+	supportsReasoningEffort?: boolean;
 	// Opt out of Anthropic prompt caching (enabled by default on that SDK).
 	// Read only when sdkProvider is 'anthropic'; setting it on any other SDK
 	// provider has no effect, since those either prefix-cache automatically
@@ -112,6 +115,7 @@ export interface ProviderConfig {
 	sdkProvider?: SdkProvider;
 	// Arbitrary request body fields for OpenAI-compatible chat endpoints.
 	extraBody?: Record<string, unknown>;
+	supportsReasoningEffort?: boolean;
 	// OpenRouter-specific request body fields. Only applied when the provider
 	// is OpenRouter (name match, case-insensitive).
 	openrouter?: OpenRouterParameters;
@@ -468,12 +472,24 @@ export interface DiskNanocoderConfig {
 	 * system information block and a `systemPrompt` file are read once per
 	 * session instead of per turn, and switching mode no longer rewrites the
 	 * prompt or the tool list — the mode travels with each message and is
-	 * enforced when a tool runs. Off by default: a masked mode offers tools it
-	 * will refuse.
+	 * enforced when a tool runs. On by default; set it to `false` to have
+	 * each mode offer only the tools it permits, at the cost of the cache.
 	 */
 	promptLanes?: boolean;
 	/** Negative-space mutation firewall. Off by default. */
 	firewall?: Partial<FirewallConfig>;
+	/**
+	 * Untrusted external content (web, browser, MCP). The frame those results
+	 * carry is always on; this block only controls what happens to approvals.
+	 */
+	untrustedContent?: {
+		/**
+		 * Confirm file writes, commands and network calls while external content
+		 * is in the model's view, in auto-accept and architect. On by default;
+		 * set to false to opt out.
+		 */
+		escalate?: boolean;
+	};
 	/**
 	 * Project-level verify policy: CI-watch trust level and poll cadence, and
 	 * `required` completion evidence (commands that must exit 0 after the last
@@ -661,6 +677,12 @@ export interface AppConfig {
 
 	// Negative-space mutation firewall
 	firewall?: Partial<FirewallConfig>;
+
+	// Untrusted external content: the frame is always on, escalation is on by
+	// default and an explicit `false` opts out.
+	untrustedContent?: {
+		escalate?: boolean;
+	};
 }
 
 // MCP Server configuration with source tracking
@@ -810,7 +832,9 @@ export interface ModelParameters {
 	// Reasoning controls. Applied as follows:
 	//   chatgpt-codex (OpenAI Responses API): mapped to providerOptions.openai.
 	//   openrouter: mapped to reasoning.effort in providerOptions.openrouter.
-	//   Other providers ignore this field.
+	//   anthropic: effort. google: thinkingLevel (Gemini 3) or thinkingBudget.
+	//   github-copilot: providerOptions.openai. openai-compatible: sent as
+	//   reasoning_effort.
 	reasoningEffort?: 'minimal' | 'low' | 'medium' | 'high';
 	reasoningSummary?: 'auto' | 'concise' | 'detailed';
 }

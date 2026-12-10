@@ -539,12 +539,14 @@ export class FileSnapshotService {
 	/**
 	 * Return HEAD contents of a tracked file, or null if git is unavailable
 	 * or the path is not in HEAD (untracked / unknown).
+	 *
+	 * Raw bytes, like `captureFiles`: the result is written back verbatim on
+	 * revert, and decoding it would corrupt a file that is not UTF-8.
 	 */
-	getHeadContent(relativePath: string): string | null {
+	getHeadContent(relativePath: string): Buffer | null {
 		try {
 			return execFileSync('git', ['show', `HEAD:${relativePath}`], {
 				cwd: this.workspaceRoot,
-				encoding: 'utf-8',
 				stdio: ['pipe', 'pipe', 'pipe'],
 			});
 		} catch {

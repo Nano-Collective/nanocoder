@@ -50,7 +50,7 @@ function parseEnhancedFrontmatter(frontmatter: string): CustomCommandMetadata {
 	let currentKey: string | null = null;
 	let currentValue: string[] = [];
 	let isMultiline = false;
-	let indentLevel = 0;
+	let indentLevel = -1;
 
 	const storeValue = (key: string, value: string) => {
 		const trimmedValue = value.trim();
@@ -67,10 +67,41 @@ function parseEnhancedFrontmatter(frontmatter: string): CustomCommandMetadata {
 		}
 	};
 
+	const flushMultiline = () => {
+		if (currentKey && currentValue.length > 0) {
+			storeValue(currentKey, currentValue.join('\n').trim());
+		}
+		isMultiline = false;
+		currentKey = null;
+		currentValue = [];
+		indentLevel = -1;
+	};
+
 	for (let i = 0; i < lines.length; i++) {
-		const line = lines[i];
-		if (!line) continue; // Skip if line is undefined
+		const line = lines[i] ?? '';
 		const trimmedLine = line.trim();
+
+		// Block scalar content comes first: inside a | or > block, blank lines
+		// and lines starting with # are content, not comments.
+		if (isMultiline && currentKey) {
+			if (!trimmedLine) {
+				currentValue.push('');
+				continue;
+			}
+
+			const lineIndent = line.length - line.trimStart().length;
+			if (indentLevel === -1 && lineIndent > 0) {
+				indentLevel = lineIndent;
+			}
+
+			if (indentLevel !== -1 && lineIndent >= indentLevel) {
+				currentValue.push(line.slice(indentLevel));
+				continue;
+			}
+
+			// Less indented line ends the block; reprocess it as a regular line
+			flushMultiline();
+		}
 
 		// Skip empty lines and comments
 		if (!trimmedLine || trimmedLine.startsWith('#')) {
@@ -101,44 +132,10 @@ function parseEnhancedFrontmatter(frontmatter: string): CustomCommandMetadata {
 					currentKey = line.slice(0, colonIndex).trim();
 					isMultiline = true;
 					currentValue = [];
-					indentLevel = 0;
+					indentLevel = -1;
 					continue;
 				}
 			}
-		}
-
-		// Handle multi-line content
-		if (isMultiline && currentKey) {
-			const lineIndent = line.length - line.trimStart().length;
-
-			if (trimmedLine && indentLevel === 0) {
-				indentLevel = lineIndent;
-			}
-
-			if (trimmedLine && lineIndent >= indentLevel) {
-				currentValue.push(line.slice(indentLevel));
-			} else if (trimmedLine && lineIndent < indentLevel) {
-				// End of multi-line block
-				const multilineContent = currentValue.join('\n').trim();
-				storeValue(currentKey, multilineContent);
-				isMultiline = false;
-				currentKey = null;
-				currentValue = [];
-				indentLevel = 0;
-				// Re-process this line as a regular key-value pair
-				i--; // Reprocess current line
-				continue;
-			} else if (!trimmedLine) {
-				currentValue.push('');
-			}
-
-			// If this is the last line, process the accumulated multi-line value
-			if (i === lines.length - 1 && currentValue.length > 0) {
-				const multilineContent = currentValue.join('\n').trim();
-				storeValue(currentKey, multilineContent);
-			}
-
-			continue;
 		}
 
 		// Handle regular key-value pairs — find colon outside quotes
@@ -155,6 +152,8 @@ function parseEnhancedFrontmatter(frontmatter: string): CustomCommandMetadata {
 			currentKey = key; // Key with no immediate value, might have array items below
 		}
 	}
+
+	if (isMultiline) flushMultiline();
 
 	return mapRawToMetadata(raw);
 }
@@ -294,7 +293,16 @@ function escapeRegExp(value: string): string {
 /**
  * Replace template variables in command content.
  *
- * Two things here are deliberate and easy to undo by accident.
+ * Three things here are deliberate and easy to undo by accident.
+ *
+ * Substitution runs in a SINGLE pass over the original template, not one
+ * `replace` per variable. Looping over variables rescans text that an
+ * earlier variable just inserted, so `{{...}}` typed by the user in
+ * `{{args}}` or a named parameter gets expanded by later passes - turning
+ * literal template examples into substituted values and leaking built-in
+ * context like `{{cwd}}` and `{{command}}`. Keys are sorted longest-first
+ * before building the alternation and looked up in a `Map` so prefix keys
+ * do not shadow longer ones and `Object.prototype` properties cannot leak.
  *
  * The replacement is passed as a FUNCTION, not a string. `String.prototype
  * .replace` treats a string replacement as a substitution template, so `$&`
@@ -305,7 +313,7 @@ function escapeRegExp(value: string): string {
  * class of bug as #1057 in `string_replace`; `custom-tools/template.ts`
  * already uses a replacer function for the identical reason.
  *
- * The key is escaped before it goes into the pattern. A parameter name is
+ * Each key is escaped before it goes into the pattern. A parameter name is
  * author-supplied frontmatter, so it can contain a regex metacharacter -
  * `a(b` used to throw `Invalid regular expression` and take the command
  * down with it.
@@ -314,13 +322,21 @@ export function substituteTemplateVariables(
 	content: string,
 	variables: Record<string, string>,
 ): string {
-	let result = content;
+	const entries = Object.entries(variables);
+	if (entries.length === 0) return content;
 
-	// Replace {{variable}} patterns
-	for (const [key, value] of Object.entries(variables)) {
-		const pattern = new RegExp(`\\{\\{\\s*${escapeRegExp(key)}\\s*\\}\\}`, 'g');
-		result = result.replace(pattern, () => value);
-	}
+	const lookup = new Map(entries);
+	const alternation = [...lookup.keys()]
+		.sort((a, b) => b.length - a.length)
+		.map(escapeRegExp)
+		.join('|');
+	// Every key in `alternation` is escaped via `escapeRegExp` above, so only
+	// literal text (no unescaped metacharacters or user input) reaches `RegExp`.
+	// nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp
+	const pattern = new RegExp(`\\{\\{\\s*(${alternation})\\s*\\}\\}`, 'g');
 
-	return result;
+	return content.replace(
+		pattern,
+		(match, key: string) => lookup.get(key) ?? match,
+	);
 }

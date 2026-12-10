@@ -183,6 +183,141 @@ test('parseMarkdown keeps the last row of a table that ends the text', t => {
 	t.true(result.trimEnd().endsWith('┘'));
 });
 
+test('parseMarkdown renders a table without outer pipes', t => {
+	// GFM allows `Name | Size` / `--- | ---:` without leading/trailing pipes;
+	// the detector used to require them, so the whole table stayed raw text.
+	const text = `Name | Size
+--- | ---:
+a.ts | 12
+b.ts | 3400`;
+	const result = stripAnsi(parseMarkdown(text, mockColors, 80));
+	const rows = result
+		.split('\n')
+		.filter(line => line.startsWith('│'))
+		.map(line => line.slice(1, -1).split('│').map(cell => cell.trim()));
+	t.deepEqual(rows, [
+		['Name', 'Size'],
+		['a.ts', '12'],
+		['b.ts', '3400'],
+	]);
+});
+
+test('parseMarkdown renders a table indented inside a list item', t => {
+	const text = [
+		'- item',
+		'  | Name | Size |',
+		'  | --- | ---: |',
+		'  | a.ts | 12 |',
+		'  | b.ts | 3400 |',
+	].join('\n');
+	const result = stripAnsi(parseMarkdown(text, mockColors, 80));
+	t.true(result.includes('• item'));
+	const tableLines = result
+		.split('\n')
+		.filter(line => /[│┌└├]/.test(line));
+	t.true(tableLines.length >= 5);
+	t.true(tableLines.every(line => line.startsWith('  ')));
+	t.true(tableLines.every(line => line.length <= 80));
+});
+
+test('parseMarkdown keeps paragraphs around a bare table outside the table', t => {
+	const text = ['Intro', 'Name | Size', '--- | ---:', 'a.ts | 12', 'After'].join('\n');
+	const result = stripAnsi(parseMarkdown(text, mockColors, 80));
+	t.true(result.includes('Intro'));
+	t.true(result.includes('After'));
+	const rows = result.split('\n').filter(line => line.startsWith('│'));
+	t.is(rows.length, 2);
+});
+
+test('parseMarkdown leaves a four-space indented table as text', t => {
+	// Four leading spaces are an indented code block in CommonMark, not a table
+	const text = [
+		'    | Name | Size |',
+		'    | --- | --- |',
+		'    | a.ts | 12 |',
+	].join('\n');
+	const result = stripAnsi(parseMarkdown(text, mockColors, 80));
+	t.false(result.includes('┌'));
+});
+
+test('parseMarkdown does not treat a standalone dash line as a separator', t => {
+	const text = ['Name | Size', '---', 'a.ts | 12'].join('\n');
+	const result = stripAnsi(parseMarkdown(text, mockColors, 80));
+	t.false(result.includes('┌'));
+});
+
+test('parseMarkdown leaves a table inside an unterminated code fence as text', t => {
+	const text = ['```', '| A | B |', '|---|---|', '| a | b |'].join('\n');
+	const result = stripAnsi(parseMarkdown(text, mockColors, 80));
+	t.false(result.includes('┌'));
+});
+
+test('parseMarkdown leaves a table inside a tilde fence as text', t => {
+	const text = ['~~~', '| A | B |', '|---|---|', '| a | b |', '~~~'].join('\n');
+	const result = stripAnsi(parseMarkdown(text, mockColors, 80));
+	t.false(result.includes('┌'));
+});
+
+test('parseMarkdown keeps an entity-encoded pipe inside a cell', t => {
+	const text = [
+		'| A | B |',
+		'|---|---|',
+		'| x | y&#124;z |',
+		'| w | v&#x7C;u |',
+	].join('\n');
+	const result = stripAnsi(parseMarkdown(text, mockColors, 80));
+	const rows = result
+		.split('\n')
+		.filter(line => line.startsWith('│'))
+		.map(line => line.slice(1, -1).split('│').map(cell => cell.trim()));
+	t.deepEqual(rows, [
+		['A', 'B'],
+		['x', 'y|z'],
+		['w', 'v|u'],
+	]);
+	// The restored pipe is planned into the column width: every table line
+	// shares the same geometry (borders and rows of equal length).
+	const tableLines = result.split('\n').filter(
+		line => line.includes('│') || line.includes('─'),
+	);
+	t.true(tableLines.length > 0);
+	const widths = new Set(tableLines.map(line => line.length));
+	t.is(widths.size, 1);
+});
+
+test('parseMarkdown renders a table after a closed tilde fence', t => {
+	const text = ['~~~', 'fenced', '~~~', '| A | B |', '|---|---|', '| a | b |'].join('\n');
+	const result = stripAnsi(parseMarkdown(text, mockColors, 80));
+	t.true(result.includes('fenced'));
+	t.true(result.includes('┌'));
+	t.true(result.includes('a'));
+});
+
+test('parseMarkdown renders a table after a closed CRLF fence', t => {
+	const text = ['~~~', 'fenced', '~~~', '| A | B |', '|---|---|', '| a | b |'].join('\r\n');
+	const result = stripAnsi(parseMarkdown(text, mockColors, 80));
+	t.true(result.includes('┌'));
+	t.true(result.includes('a'));
+});
+
+test('parseMarkdown subtracts the table indent from the default terminal width', t => {
+	const text = [
+		'  | AAAA | B |',
+		'  |---|---|',
+		'  | aaaa | b |',
+	].join('\n');
+	const previousColumns = process.stdout.columns;
+	process.stdout.columns = 12;
+	try {
+		const result = stripAnsi(parseMarkdown(text, mockColors));
+		const tableLines = result.split('\n').filter(line => line.includes('│'));
+		t.true(tableLines.length > 0);
+		t.true(tableLines.every(line => line.length <= 12));
+	} finally {
+		process.stdout.columns = previousColumns;
+	}
+});
+
 // Code block tests
 test('parseMarkdown handles code blocks with language', t => {
 	const text = '```javascript\nconst x = 5;\n```';

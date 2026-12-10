@@ -125,7 +125,8 @@ export function formatCronHuman(expression: string): string {
 		time !== null &&
 		dayMatch &&
 		monthMatch &&
-		!weekdayMatch
+		!weekdayMatch &&
+		!hasSpecialWeekdayChar(dayOfWeek)
 	) {
 		const days = formatDayOfWeek(dayOfWeek);
 		return `${days} at ${time}`;
@@ -138,6 +139,7 @@ export function formatCronHuman(expression: string): string {
 		hour !== '*' &&
 		time !== null &&
 		!dayMatch &&
+		!hasSpecialDayOfMonthChar(dayOfMonth) &&
 		monthMatch &&
 		weekdayMatch
 	) {
@@ -179,6 +181,14 @@ function isWildcard(field: string | undefined): boolean {
 
 function hasStep(field: string | undefined): boolean {
 	return field !== undefined && field.includes('/');
+}
+
+function hasSpecialDayOfMonthChar(field: string | undefined): boolean {
+	return field !== undefined && /[#LW?]/i.test(field);
+}
+
+function hasSpecialWeekdayChar(field: string | undefined): boolean {
+	return field !== undefined && /[#L?]/i.test(field);
 }
 
 function stepValue(field: string | undefined): number | null {

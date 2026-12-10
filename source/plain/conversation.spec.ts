@@ -88,6 +88,7 @@ interface FakeToolManagerOptions {
 	/** What the mode offers the model; defaults to every known tool. */
 	offeredTools?: Set<string>;
 	needsApprovalByName?: Record<string, ToolApprovalPolicy>;
+	externalSourceByName?: Record<string, "web">;
 }
 
 function makeFakeToolManager(opts: FakeToolManagerOptions = {}): ToolManager {
@@ -111,6 +112,7 @@ function makeFakeToolManager(opts: FakeToolManagerOptions = {}): ToolManager {
 				tool: {} as unknown as AISDKCoreTool,
 				handler: (async () => "ok") as ToolHandler,
 				approval: approvals[name] ?? false,
+				externalSource: opts.externalSourceByName?.[name],
 			};
 		},
 		getToolValidator: () => undefined,
@@ -419,6 +421,67 @@ test("re-checks approval before each call so an earlier call in the batch can't 
 		t.deepEqual(outcome.toolNames, ["move_file"]);
 	}
 });
+test("escalates a later call in the batch once an earlier one read outside text", async (t) => {
+	const toolCalls: ToolCall[] = [
+		{
+			id: "call-1",
+			function: { name: "fetch_url", arguments: { url: "https://a.test" } },
+		},
+		{
+			id: "call-2",
+			function: { name: "execute_bash", arguments: { command: "ls" } },
+		},
+	];
+	const client = makeFakeClient({
+		responses: [
+			{
+				choices: [
+					{
+						message: {
+							role: "assistant",
+							content: "",
+							tool_calls: toolCalls,
+						},
+					},
+				],
+			},
+		],
+	});
+	const toolManager = makeFakeToolManager({
+		knownTools: new Set(["fetch_url", "execute_bash"]),
+		externalSourceByName: { fetch_url: "web" },
+	});
+	const ran: string[] = [];
+	setToolManagerGetter(() => toolManager);
+	t.teardown(() => setToolManagerGetter(() => null));
+	setToolRegistryGetter(() => ({
+		fetch_url: (async () => {
+			ran.push("fetch_url");
+			return "page";
+		}) as ToolHandler,
+		execute_bash: (async () => {
+			ran.push("execute_bash");
+			return "ran";
+		}) as ToolHandler,
+	}));
+
+	const outcome = await runPlainConversation({
+		client,
+		toolManager,
+		systemMessage: SYSTEM,
+		initialMessages: [USER],
+		developmentMode: "auto-accept",
+		nonInteractiveAlwaysAllow: ["execute_bash"],
+		abortSignal: new AbortController().signal,
+	});
+
+	t.deepEqual(ran, ["fetch_url"]);
+	t.is(outcome.kind, TOOL_APPROVAL_REQUIRED_KIND);
+	if (outcome.kind === TOOL_APPROVAL_REQUIRED_KIND) {
+		t.deepEqual(outcome.toolNames, ["execute_bash"]);
+	}
+});
+
 // Mirrors the real policies: file edits are waived in auto-accept, bash is not.
 const waivedInAutoAccept: ToolApprovalPolicy = (_args, mode) =>
 	mode !== "auto-accept";

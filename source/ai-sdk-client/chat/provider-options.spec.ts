@@ -480,3 +480,59 @@ test('isPromptCachingEnabled stays off for non-anthropic providers that opt in',
 		),
 	);
 });
+
+test('anthropic maps reasoningEffort to effort', t => {
+	const result = buildProviderOptions(
+		makeProvider({name: 'Anthropic', sdkProvider: 'anthropic'}),
+		'sys',
+		{reasoningEffort: 'high'},
+	);
+	t.deepEqual(result, {anthropic: {effort: 'high'}});
+});
+
+test('anthropic sends nothing without a chosen effort', t => {
+	const result = buildProviderOptions(
+		makeProvider({name: 'Anthropic', sdkProvider: 'anthropic'}),
+		'sys',
+		undefined,
+	);
+	t.is(result, undefined);
+});
+
+test('google maps reasoningEffort to thinkingLevel on Gemini 3', t => {
+	const result = buildProviderOptions(
+		makeProvider({name: 'Gemini', sdkProvider: 'google'}),
+		'sys',
+		{reasoningEffort: 'low'},
+		'gemini-3-pro-preview',
+	);
+	t.deepEqual(result, {google: {thinkingConfig: {thinkingLevel: 'low'}}});
+});
+
+test('google maps reasoningEffort to a thinking budget on older Gemini models', t => {
+	const result = buildProviderOptions(
+		makeProvider({name: 'Gemini', sdkProvider: 'google'}),
+		'sys',
+		{reasoningEffort: 'high'},
+		'gemini-2.5-flash',
+	);
+	t.deepEqual(result, {google: {thinkingConfig: {thinkingBudget: 24576}}});
+});
+
+test('github-copilot maps reasoningEffort under the openai key', t => {
+	const result = buildProviderOptions(
+		makeProvider({name: 'Copilot', sdkProvider: 'github-copilot'}),
+		'sys',
+		{reasoningEffort: 'medium'},
+	);
+	t.deepEqual(result, {openai: {reasoningEffort: 'medium'}});
+});
+
+test('openai-compatible sends reasoningEffort beside extraBody', t => {
+	const result = buildProviderOptions(
+		makeProvider({name: 'vLLM', extraBody: {top_k: 20}}),
+		'sys',
+		{reasoningEffort: 'low'},
+	);
+	t.deepEqual(result, {vLLM: {top_k: 20, reasoningEffort: 'low'}});
+});

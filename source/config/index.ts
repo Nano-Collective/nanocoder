@@ -503,12 +503,12 @@ function loadPromptLanesConfig(cwd: string): boolean {
 			if (value === false) return false;
 			if (value !== undefined) {
 				notifyWarning(
-					`nanocoder.promptLanes must be true or false (got ${JSON.stringify(value)}); treating as off`,
+					`nanocoder.promptLanes must be true or false (got ${JSON.stringify(value)}); treating as on`,
 				);
-				return false;
+				return true;
 			}
 			return null;
-		}) ?? false
+		}) ?? true
 	);
 }
 
@@ -521,6 +521,31 @@ function loadFirewallConfig(cwd: string): Partial<FirewallConfig> | undefined {
 			}
 			return null;
 		}) ?? undefined
+	);
+}
+
+function loadUntrustedContentConfig(
+	cwd: string,
+): AppConfig['untrustedContent'] {
+	return (
+		loadHierarchicalConfig(
+			cwd,
+			'agents.config.json',
+			'untrustedContent',
+			config => {
+				const untrustedContent = config.nanocoder?.untrustedContent;
+				if (!untrustedContent || typeof untrustedContent !== 'object') {
+					return null;
+				}
+				const escalate = untrustedContent.escalate;
+				if (escalate === undefined) return {};
+				if (typeof escalate === 'boolean') return {escalate};
+				notifyWarning(
+					'nanocoder.untrustedContent.escalate must be true or false; ignoring it.',
+				);
+				return {};
+			},
+		) ?? undefined
 	);
 }
 
@@ -1125,6 +1150,8 @@ function loadAppConfig(cwd: string): AppConfig {
 
 	const firewall = loadFirewallConfig(cwd);
 
+	const untrustedContent = loadUntrustedContentConfig(cwd);
+
 	// Load user-defined LSP servers (auto-discovery still runs alongside)
 	const lspServers = loadLspServersConfig(cwd);
 	const lsp = loadLspConfig(cwd);
@@ -1157,6 +1184,7 @@ function loadAppConfig(cwd: string): AppConfig {
 		gitContext,
 		promptLanes,
 		firewall,
+		untrustedContent,
 	};
 }
 

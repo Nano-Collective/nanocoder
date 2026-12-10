@@ -37,7 +37,7 @@ import {PlanStore} from '@/plans/storage';
 import {readFileTool} from '@/tools/read-file';
 import {ToolManager} from '@/tools/tool-manager';
 import type {Message} from '@/types/core';
-import {appendTurnContext} from '@/utils/turn-context';
+import {appendTurnContext, stripTurnContext} from '@/utils/turn-context';
 import {
 	clearReadTracker,
 	matchReadContent,
@@ -87,6 +87,7 @@ const createMockInitContext = (): AcpInitContext => ({
 	} as any,
 	toolManager: {
 		getAvailableToolNames: () => [],
+		getOfferedToolNames: () => [],
 		getFilteredTools: () => ({}),
 		hasTool: () => false,
 		getToolEntry: () => undefined,
@@ -413,6 +414,7 @@ test('AcpAgent.loadSession - hides internal walkthrough fallback messages', asyn
 	const initContext = createMockInitContext();
 	initContext.toolManager = {
 		getAvailableToolNames: () => ['write_walkthrough'],
+		getOfferedToolNames: () => ['write_walkthrough'],
 		getFilteredTools: () => ({}),
 		hasTool: () => false,
 		getToolEntry: () => undefined,
@@ -1178,6 +1180,7 @@ test('AcpAgent.prompt - resolves cleanly on user cancellation instead of throwin
 	});
 	agent['initContext'].toolManager.hasTool = () => true;
 	agent['initContext'].toolManager.getAvailableToolNames = () => ['lookup'];
+	agent['initContext'].toolManager.getOfferedToolNames = () => ['lookup'];
 	conn.sessionUpdate = async (u: any) => {
 		if (u.update?.sessionUpdate === 'tool_call') {
 			await agent.cancel({sessionId: session.sessionId});
@@ -1334,7 +1337,7 @@ test('AcpAgent.prompt - routes text and images through to the conversation', asy
 	const internalSession = (agent as any)['sessions'].get(session.sessionId);
 	const userMessage = internalSession.messages.find((m: any) => m.role === 'user');
 	t.truthy(userMessage);
-	t.is(userMessage?.content, 'Analyze this image');
+	t.is(stripTurnContext(userMessage?.content), 'Analyze this image');
 	t.deepEqual(userMessage?.images, [
 		{data: 'base64data', mediaType: 'image/png', source: 'acp'},
 	]);
@@ -1798,7 +1801,11 @@ test.serial('AcpAgent.resumeSession - a resume during a turn leaves one live ses
 		resumed.messages.map((m: Message) => m.content),
 		live.messages.map((m: Message) => m.content),
 	);
-	t.true(resumed.messages.some((m: Message) => m.content === 'second'));
+	t.true(
+		resumed.messages.some(
+			(m: Message) => stripTurnContext(m.content) === 'second',
+		),
+	);
 	await agent.deleteSession({sessionId});
 });
 
@@ -2676,6 +2683,11 @@ test('AcpAgent.prompt - recalls relevant project memories scoped to the session 
 
 test('AcpAgent.prompt - injects the active plan graph from the session cwd', async t => {
 	const projectRoot = mkdtempSync(join(tmpdir(), 'nanocoder-acp-plan-'));
+	// Under promptLanes the plan rides in the user message instead.
+	writeFileSync(
+		join(projectRoot, 'agents.config.json'),
+		JSON.stringify({nanocoder: {promptLanes: false}}),
+	);
 	try {
 		const store = new PlanStore(projectRoot);
 		await store.createPlan({
@@ -2896,6 +2908,7 @@ function createReadAgent(file: string): AcpAgent {
 	context.toolManager = {
 		...context.toolManager,
 		getAvailableToolNames: () => ['read_file'],
+		getOfferedToolNames: () => ['read_file'],
 		hasTool: () => true,
 		getMCPToolInfo: () => ({isMCPTool: false}),
 		getToolEntry: () => ({approval: false}),
@@ -3032,6 +3045,7 @@ test.serial('AcpAgent - new, load and resume report the same approval policy', a
 	context.toolManager = {
 		...context.toolManager,
 		getAvailableToolNames: () => ['read_file', 'write_file'],
+		getOfferedToolNames: () => ['read_file', 'write_file'],
 		getMCPToolInfo: () => ({isMCPTool: false}),
 	} as any;
 	const agent = new AcpAgent(context, createMockConn());
@@ -3754,10 +3768,10 @@ test.serial('AcpAgent - session-start hook output reaches the first prompt only'
 			await agent.prompt({sessionId, prompt: [{type: 'text', text: 'two'}]});
 
 			t.is(
-				lastUserText(sent[0]),
+				stripTurnContext(lastUserText(sent[0])),
 				'<hook-context>\nbranch: main\n</hook-context>\n\none',
 			);
-			t.is(lastUserText(sent[1]), 'two');
+			t.is(stripTurnContext(lastUserText(sent[1])), 'two');
 			await agent.deleteSession({sessionId});
 		},
 	);
@@ -3964,6 +3978,94 @@ test.serial('AcpAgent.extMethod - trust/revoke removes the entry, ends the sessi
 	}
 });
 
+const waitingAgent = (
+	launchDirectory: string,
+	start: () => Promise<ReturnType<typeof createMockInitContext>>,
+) => new AcpAgent({launchDirectory, start}, createMockConn());
+
+test.serial('AcpAgent - waiting for trust refuses every request that reads the folder until it is trusted, then loads it once', async t => {
+	const launch = freshDir('waiting');
+	mkdirSync(join(launch, '.nanocoder', 'plugins'), {recursive: true});
+	writeFileSync(join(launch, '.nanocoder', 'plugins', 'a.mjs'), 'export {};');
+	const before = loadPreferences();
+	let starts = 0;
+	const agent = waitingAgent(launch, async () => {
+		starts++;
+		const context = createMockInitContext();
+		context.launchDirectory = launch;
+		return context;
+	});
+	try {
+		// The retention settings come from the folder's config, so they wait too.
+		t.deepEqual((await agent.initialize({protocolVersion: 1}))._meta, {});
+
+		const refusals = [
+			agent.newSession({cwd: launch}),
+			agent.listSessions({}),
+			agent.extMethod('_nanocoder/pinSession', {sessionId: 'a', pinned: true}),
+			agent.unstable_listProviders({}),
+		];
+		for (const refusal of refusals) {
+			const error = await t.throwsAsync(refusal);
+			t.is((error as {code?: number}).code, ACP_TRUST_REQUIRED_ERROR_CODE);
+			t.like((error as {data: Record<string, unknown>}).data, {
+				'nanocoder/trustRequired': {cwd: launch, status: 'not-trusted'},
+			});
+		}
+		t.is(starts, 0);
+
+		// Trust is still asked and granted without loading anything.
+		const shown = (await agent.extMethod('_nanocoder/trust/status', {
+			cwd: launch,
+		})) as {fingerprint: string};
+		t.is(starts, 0);
+		await agent.extMethod('_nanocoder/trust/grant', {
+			cwd: launch,
+			fingerprint: shown.fingerprint,
+		});
+		t.is(starts, 0);
+
+		await t.notThrowsAsync(
+			Promise.all([
+				agent.newSession({cwd: launch}),
+				agent.listSessions({}),
+				agent.unstable_listProviders({}),
+			]),
+		);
+		await t.notThrowsAsync(agent.newSession({cwd: launch}));
+		t.is(starts, 1);
+	} finally {
+		await agent.endAllSessions();
+		savePreferences(before);
+		rmSync(launch, {recursive: true, force: true});
+	}
+});
+
+test.serial('AcpAgent - waiting for trust tries the load again after it failed', async t => {
+	const launch = freshDir('waiting-retry');
+	const before = loadPreferences();
+	let starts = 0;
+	const agent = waitingAgent(launch, async () => {
+		starts++;
+		if (starts === 1) throw new Error('config is broken');
+		const context = createMockInitContext();
+		context.launchDirectory = launch;
+		return context;
+	});
+	try {
+		savePreferences(grantDirectoryTrust(loadPreferences(), launch));
+		await t.throwsAsync(agent.newSession({cwd: launch}), {
+			message: 'config is broken',
+		});
+		await t.notThrowsAsync(agent.newSession({cwd: launch}));
+		t.is(starts, 2);
+	} finally {
+		await agent.endAllSessions();
+		savePreferences(before);
+		rmSync(launch, {recursive: true, force: true});
+	}
+});
+
 test('AcpAgent.extMethod - the trust methods validate their params', async t => {
 	const {agent} = createAgent();
 	for (const [method, params] of [
@@ -4030,6 +4132,7 @@ test.serial('AcpAgent - a session in another folder reads that project\'s config
 	context.toolManager = {
 		...context.toolManager,
 		getAvailableToolNames: () => ['read_file', 'write_file'],
+		getOfferedToolNames: () => ['read_file', 'write_file'],
 		getMCPToolInfo: () => ({isMCPTool: false}),
 	} as any;
 	const agent = new AcpAgent(context, createMockConn());

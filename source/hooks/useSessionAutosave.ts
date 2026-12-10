@@ -4,6 +4,7 @@ import {isApprovedPlanMessage} from '@/artifacts/approved-plan';
 import {isInternalWalkthroughMessage} from '@/artifacts/walkthrough-lifecycle';
 import {getAppConfig} from '@/config/index';
 import {BASH_OUTPUT_PREFIX} from '@/constants';
+import {isCompactionSummary} from '@/conversation/compaction/llm-summariser';
 import {
 	formatCorruptSessionMessage,
 	type Session,
@@ -59,7 +60,8 @@ export function deriveSessionTitle(messages: Message[]): string {
 			message?.role !== 'user' ||
 			isApprovedPlanMessage(message) ||
 			isInternalWalkthroughMessage(message) ||
-			isBashOutputMessage(message)
+			isBashOutputMessage(message) ||
+			isCompactionSummary(message)
 		) {
 			continue;
 		}
@@ -280,7 +282,12 @@ export function useSessionAutosave({
 						if (pendingTitle !== null) {
 							session.title = pendingTitle;
 							session.titleManuallySet = true;
-						} else if (!session.titleManuallySet && !session.titleGenerated) {
+						} else if (
+							!session.titleManuallySet &&
+							!session.titleGenerated &&
+							// Compaction removed the message the title came from.
+							!(session.title && persistedMessages.some(isCompactionSummary))
+						) {
 							session.title = title;
 						}
 						session.provider = capturedProvider;

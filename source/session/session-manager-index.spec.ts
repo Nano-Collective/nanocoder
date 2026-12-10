@@ -222,3 +222,32 @@ test.serial('a run session keeps its source in the index, rebuilt or not', async
 	await restarted.initialize();
 	t.is(await sourceOf(restarted, run.id), 'run');
 });
+
+test.serial('a file whose inner id differs from its name is not indexed', async t => {
+	const fileId = '11111111-1111-4111-8111-111111111111';
+	const innerId = '22222222-2222-4222-8222-222222222222';
+	const source = new SessionManager(sessionsDir);
+	await source.initialize();
+	const made = await source.createSession(sessionData('mismatch'));
+	const raw = JSON.parse(
+		await readFile(join(sessionsDir, `${made.id}.json`), 'utf-8'),
+	) as Session;
+	await unlink(join(sessionsDir, `${made.id}.json`));
+	await unlink(join(sessionsDir, 'sessions.json'));
+	await writeFile(
+		join(sessionsDir, `${fileId}.json`),
+		JSON.stringify({...raw, id: innerId}),
+	);
+
+	// Index missing: reconcileIndex recovers from disk.
+	const first = new SessionManager(sessionsDir);
+	await first.initialize();
+	t.deepEqual(await first.listSessions(), []);
+	t.is(await first.loadSession(innerId), null);
+
+	// Index corrupt: rebuildIndex scans the files.
+	await writeFile(join(sessionsDir, 'sessions.json'), '{not json');
+	const second = new SessionManager(sessionsDir);
+	await second.initialize();
+	t.deepEqual(await second.listSessions(), []);
+});

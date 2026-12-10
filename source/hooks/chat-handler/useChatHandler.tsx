@@ -21,7 +21,7 @@ import {CommandIntegration} from '@/custom-commands/command-integration';
 import {buildProjectContextSection} from '@/memory/project-context';
 import {SemanticMemoryManager} from '@/memory/semantic-memory-manager';
 import {processToolUse} from '@/message-handler';
-import {appendActivePlanContext} from '@/plans/context';
+import {appendActivePlanContext, planTurnContext} from '@/plans/context';
 import {formatWorkingDirectoriesContext} from '@/services/working-directories';
 import {bumpReadContentGeneration} from '@/tools/runtime/read-tracker';
 import {getTuneToolMode} from '@/types/config';
@@ -74,6 +74,11 @@ export function getBaseSystemPrompt(
 			toolsDisabled,
 			systemPromptOverride,
 			model,
+			// The manager is what tells the prompt builder whether any tool
+			// reaches outside this machine; without it an MCP-only session
+			// would get no external-content guidance.
+			undefined,
+			toolManager,
 		);
 	}
 
@@ -87,6 +92,8 @@ export function getBaseSystemPrompt(
 			toolsDisabled,
 			systemPromptOverride,
 			model,
+			undefined,
+			toolManager,
 		)
 	);
 }
@@ -490,6 +497,10 @@ export function useChatHandler({
 				),
 				currentModel,
 			),
+			// The plan block travels with the message too under the flag, so an
+			// `update_plan_node` no longer rewrites the system prompt and every
+			// schema after it (#1574). Empty without the flag.
+			await planTurnContext(),
 			formatWorkingDirectoriesContext(),
 			skillsSection,
 			projectContext.content,
@@ -566,10 +577,10 @@ export function useChatHandler({
 		};
 
 		try {
-			// Skills and recalled memories are no longer appended here: they
-			// travel in the user message (see above), which is what makes the
-			// memo's "stable across turns" claim actually hold. The persisted
-			// plan block below is the one remaining per-turn addition.
+			// Skills, recalled memories and the active plan are no longer
+			// appended here: they travel in the user message (see above), which
+			// is what makes the memo's "stable across turns" claim actually
+			// hold. Without `promptLanes` the plan block below still is.
 			let systemPrompt = getBaseSystemPrompt(
 				developmentMode,
 				cachedBasePrompt,
@@ -580,10 +591,10 @@ export function useChatHandler({
 			);
 
 			// Persisted plan state changes between turns and must be visible after
-			// a restart, so it is appended here rather than baked into the cached
-			// base prompt. It costs the prefix on every turn of a session with an
-			// active plan — the same cost #1574 removes for skills and memories —
-			// but moving it is out of scope here, so it keeps main's behaviour.
+			// a restart, so it cannot be baked into the cached base prompt. Under
+			// `promptLanes` this call is a no-op and the block rides in the user
+			// message instead; without the flag it is appended here, and costs
+			// the prefix on every turn of a session with an active plan.
 			//
 			// Published after the append, not before: the memo publishes the base
 			// prompt, and the context % has to measure what is actually sent. The

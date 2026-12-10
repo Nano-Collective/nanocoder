@@ -4,6 +4,7 @@ import {
 	FILE_MENTION_PREVIEW_LINES,
 	MAX_DIRECTORY_ENTRIES,
 } from '@/constants';
+import {frameExternalText} from '@/tools/runtime/external-content';
 import type {InputState} from '../types/hooks';
 import {PlaceholderType} from '../types/hooks';
 import {findPlaceholderOccurrences} from './placeholders';
@@ -136,14 +137,14 @@ export function assemblePrompt(inputState: InputState): string {
 					const previewWithType = placeholderContent.mimeType
 						? `Content-Type: ${placeholderContent.mimeType}\n\n${previewBody}`
 						: previewBody;
-					replacementContent = `${header}\n${previewWithType}\n${footer}`;
+					replacementContent = `${header}\n${frameExternalText(previewWithType, {kind: 'mcp', server: placeholderContent.serverName})}\n${footer}`;
 				} else {
 					const header = `=== MCP Resource: ${resourceName} (from ${placeholderContent.serverName}) ===`;
 					const footer = '='.repeat(header.length);
 					const contentWithType = placeholderContent.mimeType
 						? `Content-Type: ${placeholderContent.mimeType}\n\n${placeholderContent.content}`
 						: placeholderContent.content;
-					replacementContent = `${header}\n${contentWithType}\n${footer}`;
+					replacementContent = `${header}\n${frameExternalText(contentWithType, {kind: 'mcp', server: placeholderContent.serverName})}\n${footer}`;
 				}
 				break;
 			}

@@ -10,6 +10,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import test from 'ava';
+import {stripTurnContext} from '@/utils/turn-context';
 
 const cliPath = fileURLToPath(new URL('./cli.tsx', import.meta.url));
 
@@ -228,12 +229,13 @@ const isWindows = process.platform === 'win32';
 			t.is(result.status, 0, result.stderr);
 			t.is(requests.length, 1, result.stderr);
 			t.is(requests[0]?.path, '/v1/chat/completions');
-			const prompt = requests[0]?.messages?.find(
+			const raw = requests[0]?.messages?.find(
 				message =>
 					message.role === 'user' &&
 					typeof message.content === 'string' &&
 					message.content.includes('<stdin>'),
 			)?.content;
+			const prompt = raw === undefined ? undefined : stripTurnContext(raw);
 			t.truthy(prompt, 'the user prompt reaches the local provider');
 			if (!prompt) return;
 			t.true(

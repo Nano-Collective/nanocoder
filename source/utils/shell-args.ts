@@ -16,16 +16,27 @@ const CMD_SCRIPT_ENV = 'NC_CMD_SCRIPT';
  * by absolute path. `%SystemRoot%` and `%ComSpec%` expand in the outer
  * cmd.exe's own parse of this fixed text, which never contains the command.
  */
-const CMD_UTF8_WRAPPER = `""%SystemRoot%\\System32\\chcp.com" 65001 >nul 2>&1 & "%ComSpec%" /d /v:off /s /c !${CMD_SCRIPT_ENV}!"`;
+const CMD_CHCP = '"%SystemRoot%\\System32\\chcp.com" 65001 >nul 2>&1';
+const CMD_UTF8_WRAPPER = `"${CMD_CHCP} & "%ComSpec%" /d /v:off /s /c !${CMD_SCRIPT_ENV}!"`;
+
+/**
+ * A `start` job must be a direct child of the spawned cmd.exe, or the bash
+ * executor cannot find it once the shell exits. Such a command runs without
+ * the inner cmd.exe, at the cost of cmd.exe's own built-ins keeping the OEM
+ * code page.
+ */
+const CMD_START_JOB =
+	/(?:^|[&|(\r\n]|\b(?:do|else))\s*@?start\s|\bstart\s+\/b\b/i;
 
 /**
  * cmd.exe: disable AutoRun, switch the console to UTF-8, then run one wrapped
  * command (with delayed expansion off) given by {@link shellEnv}.
  */
 export function shellArgs(shell: string, script: string): string[] {
-	return isWindowsCmd(shell)
-		? ['/d', '/v:on', '/s', '/c', CMD_UTF8_WRAPPER]
-		: ['-c', script];
+	if (!isWindowsCmd(shell)) return ['-c', script];
+	return CMD_START_JOB.test(script)
+		? ['/d', '/v:off', '/s', '/c', `"${CMD_CHCP} & ${script}"`]
+		: ['/d', '/v:on', '/s', '/c', CMD_UTF8_WRAPPER];
 }
 
 /** Environment the shell from {@link shellArgs} needs to run `script`. */
@@ -33,7 +44,9 @@ export function shellEnv(
 	shell: string,
 	script: string,
 ): Record<string, string> {
-	return isWindowsCmd(shell) ? {[CMD_SCRIPT_ENV]: `"${script}"`} : {};
+	return isWindowsCmd(shell) && !CMD_START_JOB.test(script)
+		? {[CMD_SCRIPT_ENV]: `"${script}"`}
+		: {};
 }
 
 export function isWindowsCmd(shell: string): boolean {

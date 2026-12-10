@@ -153,6 +153,7 @@ async function createAISDKClient(
 			providers.find(p => p.name === targetProvider) || providers[0];
 		if (
 			resolvedProviderConfig &&
+			resolvedProviderConfig.sdkProvider !== 'chatgpt-codex' &&
 			resolvedProviderConfig.models.length > 0 &&
 			!resolvedProviderConfig.models.includes(requestedModel)
 		) {
@@ -194,6 +195,17 @@ async function createAISDKClient(
 
 			// Set model if specified
 			if (requestedModel) {
+				if (
+					effectiveProviderConfig.sdkProvider === 'chatgpt-codex' &&
+					!(await client.getAvailableModels()).includes(requestedModel)
+				) {
+					throw new ConfigurationError(
+						`Model '${requestedModel}' not available for provider '${effectiveProviderConfig.name}'. Available models: ${(await client.getAvailableModels()).join(', ')}`,
+						configPath,
+						cwdPath,
+						false,
+					);
+				}
 				client.setModel(requestedModel);
 			}
 
@@ -254,6 +266,7 @@ export function loadProviderConfigs(): AIProviderConfig[] {
 		// SDK provider package to use
 		sdkProvider: provider.sdkProvider,
 		extraBody: provider.extraBody,
+		supportsReasoningEffort: provider.supportsReasoningEffort,
 		// OpenRouter-specific request body fields (provider routing, plugins,
 		// reasoning, etc.). Always-on for the OpenRouter provider — never gated
 		// by tune so users get consistent routing across sessions.

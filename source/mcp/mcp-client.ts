@@ -751,6 +751,7 @@ export class MCPClient {
 						tool: coreTool,
 						handler,
 						approval,
+						externalSource: {kind: 'mcp', server: serverName},
 					});
 				}
 			}
@@ -1439,7 +1440,7 @@ export class MCPClient {
 				`MCP server "${serverName}" has no stored OAuth credentials; nothing to sign out of.`,
 			);
 		}
-		provider.invalidateCredentials('all');
+		await provider.invalidateCredentials('all');
 
 		await this.dropServer(serverName, 'Signed out');
 		this.authRequired.set(serverName, config);

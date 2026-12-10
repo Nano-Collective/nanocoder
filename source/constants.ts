@@ -79,6 +79,9 @@ export const COMPACTION_RETRY_NOTICE =
 
 // === LIMITS ===
 export const MAX_CHECKPOINT_FILES = 50;
+// The daemon saves a checkpoint before every triggered run; only the newest
+// ones are kept.
+export const MAX_TRIGGER_CHECKPOINTS = 20;
 export const MAX_TIMELINE_ENTRIES = 50;
 export const MAX_TIMELINE_SESSIONS = 20;
 export const MAX_TIMELINE_SESSION_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -119,7 +122,6 @@ export const EMPTY_CONTENT_MARKER = '[file is empty]';
 // === TERMINAL AND UI ===
 export const PATH_LENGTH_NARROW_TERMINAL = 30;
 export const PATH_LENGTH_NORMAL_TERMINAL = 60;
-export const TABLE_COLUMN_MIN_WIDTH = 10;
 export const WIZARD_ROW_CHROME_CHARS = 10;
 export const MIN_PATH_BUDGET_CHARS = 10;
 
