@@ -561,6 +561,89 @@ function initGitRepo(cwd: string): void {
 	});
 }
 
+for (const committed of [true, false]) {
+	test.serial(
+		`FileSnapshotService scans nested workspaces with ${committed ? 'committed' : 'unborn'} HEAD`,
+		async t => {
+			const tempDir = await createTempDir();
+			try {
+				initGitRepo(tempDir);
+				await createTestFile(tempDir, 'packages/app/index.ts', 'original');
+				await createTestFile(tempDir, 'outside.ts', 'outside');
+				execFileSync('git', ['add', '.'], {cwd: tempDir});
+				if (committed) {
+					execFileSync(
+						'git',
+						[
+							'-c',
+							'user.name=Test',
+							'-c',
+							'user.email=test@example.com',
+							'-c',
+							'core.hooksPath=',
+							'commit',
+							'--no-gpg-sign',
+							'-qm',
+							'initial',
+						],
+						{cwd: tempDir},
+					);
+				}
+				await createTestFile(tempDir, 'packages/app/index.ts', 'user work');
+				await createTestFile(tempDir, 'outside.ts', 'outside work');
+				await createTestFile(tempDir, 'packages/app/new.ts', 'untracked');
+				const service = new FileSnapshotService(
+					path.join(tempDir, 'packages/app'),
+				);
+				const result = service.getModifiedFilesResult();
+				t.true(result.available);
+				t.deepEqual(result.files.sort(), ['index.ts', 'new.ts']);
+				const {snapshots, skipped} = await service.captureFiles(result.files);
+				t.deepEqual(skipped, []);
+				t.is(snapshots.get('index.ts')?.toString(), 'user work');
+			} finally {
+				await cleanupTempDir(tempDir);
+			}
+		},
+	);
+}
+
+test.serial(
+	'FileSnapshotService reads HEAD relative to a nested workspace',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			initGitRepo(tempDir);
+			await createTestFile(tempDir, 'index.ts', 'root content');
+			await createTestFile(tempDir, 'packages/app/index.ts', 'nested content');
+			execFileSync('git', ['add', '.'], {cwd: tempDir});
+			execFileSync(
+				'git',
+				[
+					'-c',
+					'user.name=Test',
+					'-c',
+					'user.email=test@example.com',
+					'-c',
+					'core.hooksPath=',
+					'commit',
+					'--no-gpg-sign',
+					'-qm',
+					'initial',
+				],
+				{cwd: tempDir},
+			);
+			const service = new FileSnapshotService(
+				path.join(tempDir, 'packages/app'),
+			);
+			t.is(service.getHeadContent('index.ts'), 'nested content');
+			t.is(service.getHeadContent('missing.ts'), null);
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
 test.serial(
 	'FileSnapshotService returns untracked files from a repository without commits',
 	async t => {
