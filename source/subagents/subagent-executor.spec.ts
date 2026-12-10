@@ -888,9 +888,8 @@ test.serial('repeated identical tool calls trip the retry cap', async t => {
 		read_file: {handler: async () => 'same output', readOnly: true},
 	});
 	// Default maxRepeatedToolCalls = 3: the identical call executes on turns 1
-	// and 2; the third is held back with a nudge, the fourth stops the run.
+	// and 2; the third consecutive emission stops the run before executing.
 	const client = createMockClient([
-		repeatedCallResponse(),
 		repeatedCallResponse(),
 		repeatedCallResponse(),
 		repeatedCallResponse(),
@@ -904,7 +903,7 @@ test.serial('repeated identical tool calls trip the retry cap', async t => {
 	});
 
 	t.false(result.success);
-	t.regex(result.error || '', /repeated the same tool call 4 times/i);
+	t.regex(result.error || '', /repeated the same tool call 3 times/i);
 	t.regex(result.error || '', /maxRepeatedToolCalls/);
 });
 
@@ -915,7 +914,6 @@ test.serial('a tripped retry cap still returns the work done before the stop', a
 	const client = createMockClient([
 		{...repeatedCallResponse(), content: 'found the config file'},
 		{...repeatedCallResponse(), content: 'it sets the timeout to 30s'},
-		repeatedCallResponse(),
 		repeatedCallResponse(),
 	]);
 	const executor = new SubagentExecutor(toolManager, client);
@@ -958,7 +956,6 @@ test.serial('repeated unknown-tool calls trip the retry cap', async t => {
 		repeatedCallResponse('ghost_tool'),
 		repeatedCallResponse('ghost_tool'),
 		repeatedCallResponse('ghost_tool'),
-		repeatedCallResponse('ghost_tool'),
 		{content: 'never reached'},
 	]);
 	const executor = new SubagentExecutor(toolManager, client);
@@ -969,7 +966,7 @@ test.serial('repeated unknown-tool calls trip the retry cap', async t => {
 	});
 
 	t.false(result.success);
-	t.regex(result.error || '', /repeated the same tool call 4 times/i);
+	t.regex(result.error || '', /repeated the same tool call 3 times/i);
 });
 
 test.serial('repeated calls with unparsable arguments trip the retry cap', async t => {
@@ -1000,7 +997,6 @@ test.serial('repeated calls with unparsable arguments trip the retry cap', async
 		brokenCall(20),
 		brokenCall(31),
 		brokenCall(44),
-		brokenCall(57),
 		{content: 'never reached'},
 	]);
 	const executor = new SubagentExecutor(toolManager, client);
@@ -1011,7 +1007,7 @@ test.serial('repeated calls with unparsable arguments trip the retry cap', async
 	});
 
 	t.false(result.success);
-	t.regex(result.error || '', /repeated the same tool call 4 times/i);
+	t.regex(result.error || '', /repeated the same tool call 3 times/i);
 	t.false(ran);
 });
 
@@ -1030,7 +1026,6 @@ test.serial('retry cap honors a custom configured maxRepeatedToolCalls', async t
 		const client = createMockClient([
 			repeatedCallResponse(),
 			repeatedCallResponse(),
-			repeatedCallResponse(),
 			{content: 'never reached'},
 		]);
 		const executor = new SubagentExecutor(toolManager, client);
@@ -1041,7 +1036,7 @@ test.serial('retry cap honors a custom configured maxRepeatedToolCalls', async t
 		});
 
 		t.false(result.success);
-		t.regex(result.error || '', /repeated the same tool call 3 times/i);
+		t.regex(result.error || '', /repeated the same tool call 2 times/i);
 	} finally {
 		retries.maxRepeatedToolCalls = original;
 	}

@@ -25,7 +25,6 @@ import {buildCompletionNote} from '@/conversation/completion-note';
 import {MessageBuilder} from '@/conversation/message-builder';
 import {modeTurnContext} from '@/conversation/prompt-builder';
 import {markRunFailed} from '@/conversation/run-outcome';
-import type {LoopGuard} from '@/hooks/chat-handler/utils/headless-retry-guards';
 import {planTurnContext} from '@/plans/context';
 import {
 	formatVerificationSummary,
@@ -334,6 +333,9 @@ export const processAssistantResponse = async (
 
 	// Per-run state.
 	let compactRetryCount = 0;
+	// The repeat cap reports the cumulative streak, and the stop payload carries
+	// no total, so the last one seen is kept for the final message.
+	let repeatedToolCallTotal = 0;
 	let finalContent = '';
 
 	// `turn-end` scope is one user prompt, not one model round-trip: the files
@@ -346,6 +348,18 @@ export const processAssistantResponse = async (
 	// repetition may be legitimate, e.g. polling a long-running job, and the
 	// user is the only one who can tell). Headless and non-interactive runs
 	// have nobody to ask, so they never continue.
+	// The repeat cap reports the whole streak ("6 times in a row") because the
+	// window it grants resets only the per-window count; the two guards added for
+	// #2713 have no streak to report and carry their own sentence instead.
+	const guardQuestion = (
+		info: Pick<RepeatedToolCallsInfo, 'guard' | 'message'> & {total?: number},
+	): string => {
+		if (typeof info.total === 'number') repeatedToolCallTotal = info.total;
+		return info.guard === 'repeated-tool-calls'
+			? `The model has repeated the same tool call ${repeatedToolCallTotal} times in a row without making progress.`
+			: info.message;
+	};
+
 	const promptContinueRepeatedCalls = async (
 		info: RepeatedToolCallsInfo,
 	): Promise<boolean> => {
@@ -362,7 +376,7 @@ export const processAssistantResponse = async (
 		// question nobody is left to answer.
 		const answer = await signalQuestion(
 			{
-				question: `${info.message} It may be stuck in a loop that drains tokens. Continue anyway?`,
+				question: `${guardQuestion(info)} It may be stuck in a loop that drains tokens. Continue anyway?`,
 				options: [stopOption, continueOption],
 				allowFreeform: false,
 				questionType: 'confirmation',
@@ -387,14 +401,16 @@ export const processAssistantResponse = async (
 
 	// Surface the loop-detected stop. Callers must have paired this turn's
 	// tool calls with results in history before stopping.
-	const stopForRepeatedCalls = (info: {guard: LoopGuard; message: string}) => {
+	const stopForRepeatedCalls = (
+		info: Pick<RepeatedToolCallsInfo, 'guard' | 'message'>,
+	) => {
 		// One reason per guard: a cycling run and a failing edit are not the
 		// same failure, and the run report should say which one happened.
 		markRunFailed(info.guard);
 		addToChatQueue(
 			<ErrorMessage
 				key={generateKey('tool-loop-detected')}
-				message={`${info.message} Try rephrasing the request, breaking it into smaller steps, or switching models.`}
+				message={`${guardQuestion(info)} Try rephrasing the request, breaking it into smaller steps, or switching models.`}
 				hideBox={true}
 			/>,
 		);

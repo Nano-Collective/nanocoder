@@ -470,6 +470,12 @@ export async function runTurnEngine<S>(
 	// of the same guard means the model did not take the advice, so the run is
 	// paused (interactive) or stopped instead of nudged again.
 	const nudgedGuards = new Set<LoopGuard>();
+	// A repeated call stops before it runs, as it always has; the cycle and the
+	// failure cluster are the ones that get a steering turn first.
+	const NUDGEABLE_GUARDS = new Set<LoopGuard>([
+		'tool-cycle',
+		'tool-failure-cluster',
+	]);
 	// Results for calls the guard held back: the assistant message carrying
 	// them is already in history, so each one needs an answer or the provider
 	// drops the turn as an unmatched tool call.
@@ -494,7 +500,9 @@ export async function runTurnEngine<S>(
 		unrunToolCalls: ToolCall[],
 		skipFromText = false,
 	): Promise<'skip' | 'run' | 'stop'> => {
-		if (!nudgedGuards.has(guard)) {
+		// Only the two guards added for #2713 nudge first. The repeat cap keeps
+		// its documented shape: the repeat that hits it is not run at all.
+		if (NUDGEABLE_GUARDS.has(guard) && !nudgedGuards.has(guard)) {
 			nudgedGuards.add(guard);
 			if (unrunToolCalls.length > 0) {
 				append(

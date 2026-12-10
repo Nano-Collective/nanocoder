@@ -535,15 +535,7 @@ test('onEmptyTurnsExhausted returning nothing stops at the cap', async t => {
 test('onRepeatedToolCalls continue grants a fresh window and counts the total', async t => {
 	const asked: Array<{guard: string; total: number; unrun: string[]}> = [];
 	const {run, history} = setup(
-		[
-			call('a'),
-			call('a'),
-			call('a'),
-			call('a'),
-			call('a'),
-			call('a'),
-			call('a'),
-		],
+		[call('a'), call('a'), call('a'), call('a'), call('a'), call('a')],
 		{
 			onRepeatedToolCalls: async info => {
 				asked.push({
@@ -557,14 +549,14 @@ test('onRepeatedToolCalls continue grants a fresh window and counts the total', 
 	);
 	const result = await run();
 	t.is(result.kind, 'guard-stop');
-	// The 3rd identical turn is the nudge, so the first question comes at the
-	// 4th; the granted window then runs three more before asking again.
+	// Asked at the 3rd identical turn, then again 3 turns later (the 6th). The
+	// repeat cap is not nudged: the call that trips it is never run.
 	t.deepEqual(asked, [
-		{guard: 'repeated-tool-calls', total: 4, unrun: ['a']},
-		{guard: 'repeated-tool-calls', total: 7, unrun: ['a']},
+		{guard: 'repeated-tool-calls', total: 3, unrun: ['a']},
+		{guard: 'repeated-tool-calls', total: 6, unrun: ['a']},
 	]);
-	// The granted 4th call ran, and so did the 5th, 6th and 7th.
-	t.is(executedIds(history()).length, 6);
+	// The granted 3rd call ran, and so did the 4th and 5th.
+	t.is(executedIds(history()).length, 5);
 });
 
 test('a final-answer continue can reset the retry guards', async t => {
@@ -1116,13 +1108,15 @@ test('the failure cluster follows repeatedToolCallGuard off', async t => {
 });
 
 test('a loop nudge is sent once, then the run stops on the next trip', async t => {
+	// A cycle, not a repeat: the repeat cap stops the repeated call without
+	// running it, as it always has, and never nudges.
 	const nudges: string[] = [];
 	const {run, requests} = setup(
-		[call('a'), call('a'), call('a'), call('a')],
+		[call('a'), call('b'), call('a'), call('b'), call('a'), call('b'), call('a')],
 		{onLoopNudge: guard => nudges.push(guard)},
 	);
 	const result = await run();
-	t.deepEqual(nudges, ['repeated-tool-calls']);
+	t.deepEqual(nudges, ['tool-cycle']);
 	t.is(result.kind, 'guard-stop');
 	// The nudge is in the history the model sees on its next turn.
 	t.true(
