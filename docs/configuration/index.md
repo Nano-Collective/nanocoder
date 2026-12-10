@@ -307,7 +307,8 @@ Automatically compress context when it reaches a percentage of the model's conte
       "threshold": 60,
       "strategy": "llm",
       "mode": "conservative",
-      "notifyUser": true
+      "notifyUser": true,
+      "clearToolResults": true
     }
   }
 }
@@ -320,6 +321,7 @@ Automatically compress context when it reaches a percentage of the model's conte
 | `strategy` | string | `"llm"` | Compaction strategy: `"llm"` (model writes a structured summary) or `"mechanical"` (regex truncation) |
 | `mode` | string | `"conservative"` | Mechanical compression mode: `"default"`, `"conservative"`, `"aggressive"` (ignored when strategy is `"llm"`) |
 | `notifyUser` | boolean | `true` | Show a notification when auto-compact runs |
+| `clearToolResults` | boolean | `true` | Before summarising, replace tool-result bodies older than the last 6 model turns with one-line stubs, and skip the summary when that frees enough context |
 
 You can also override these per-session with `/compact --auto-on`, `/compact --auto-off`, `/compact --threshold <n>`, and `/compact --strategy llm|mechanical`.
 

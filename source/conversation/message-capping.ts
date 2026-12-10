@@ -9,6 +9,7 @@ import {
 	isReadStub,
 } from '@/tools/runtime/read-tracker';
 import type {Message, ToolCall} from '@/types/core';
+import {isClearedToolResult} from './compaction/tool-result-clearing';
 
 type ReadRange = {path: string; startLine?: number; endLine?: number};
 
@@ -32,7 +33,8 @@ function optionalLine(value: unknown): number | undefined {
 /**
  * The path + range of every read_file result in `messages` that carries the
  * file body (not a stub, which only points at an earlier body, and not a
- * metadata_only read, which shows the file's size and type but no content).
+ * metadata_only read, which shows the file's size and type but no content,
+ * and not a result compaction cleared to a one-line stub).
  */
 function readBodies(
 	messages: Message[],
@@ -44,6 +46,7 @@ function readBodies(
 		const call = calls.get(message.tool_call_id);
 		if ((message.name ?? call?.function.name) !== 'read_file') continue;
 		if (isReadStub(message.content)) continue;
+		if (isClearedToolResult(message.content)) continue;
 		const args = call?.function.arguments;
 		if (typeof args?.path !== 'string') continue;
 		if (args.metadata_only === true) continue;
@@ -117,7 +120,8 @@ function searchedPaths(
  * When the cap drops that body, forget its stub entry so the next read
  * returns the content again. Bodies still present in the kept window (a
  * fresh re-read) keep their entry, so a long capped session does not lose
- * every stub each turn the way a global generation bump would.
+ * every stub each turn the way a global generation bump would. Compaction's
+ * tool-result clearing passes the bodies it replaced with stubs as `dropped`.
  *
  * The same holds for the read-before-edit guard: a visibility receipt says
  * the model has seen those lines, which stops being true once the body is
@@ -126,7 +130,10 @@ function searchedPaths(
  * successful write or edit of it) loses its receipt, so the edit tools ask
  * for a fresh read instead of allowing a blind edit.
  */
-function forgetDroppedReadBodies(dropped: Message[], kept: Message[]): void {
+export function forgetDroppedReadBodies(
+	dropped: Message[],
+	kept: Message[],
+): void {
 	const calls = new Map<string, ToolCall>();
 	for (const message of [...dropped, ...kept]) {
 		for (const call of message.tool_calls ?? []) {

@@ -850,6 +850,10 @@
 		},
 		"AutoCompactConfig": {
 			"properties": {
+				"clearToolResults": {
+					"description": "Before summarising, replace old tool-result bodies with one-line stubs,\nand skip the summary when that frees enough context. Default true.",
+					"type": "boolean"
+				},
 				"enabled": {
 					"type": "boolean"
 				},
