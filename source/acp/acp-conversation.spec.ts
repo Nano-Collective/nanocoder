@@ -2006,14 +2006,13 @@ test('runAcpConversation - stops a model repeating the same tool call instead of
 
 	const result = await runGuarded(session, conn, client);
 
-	// Default maxRepeatedToolCalls = 3: the third identical call is nudged and
-	// held back, the fourth stops the turn.
+	// Default maxRepeatedToolCalls = 3: the third identical call is not run.
 	t.is(result.stopReason, 'max_turn_requests');
-	t.is(sent.length, 4);
+	t.is(sent.length, 3);
 	t.is(reads, 2);
 	t.true(
 		updates.some(u =>
-			/repeated the same tool call 4 times/.test(u.update?.content?.text ?? ''),
+			/repeated the same tool call 3 times/.test(u.update?.content?.text ?? ''),
 		),
 	);
 	// Every stored call has a result, so the next prompt is still valid.
