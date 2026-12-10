@@ -7,6 +7,7 @@ import {getProfessionalTone} from '@/config/preferences';
 import {getSubagentDescriptions} from '@/input/prompt-processor';
 import {defineSessionValue} from '@/services/session-context';
 import {getProjectRoot} from '@/services/session-cwd';
+import {toLocalDateKey} from '@/stats/date-utils';
 import type {ToolManager} from '@/tools/tool-manager';
 import {isNanoProfile, isSingleToolProfile} from '@/tools/tool-profiles';
 import type {SystemPromptConfig, TuneConfig} from '@/types/config';
@@ -128,12 +129,12 @@ export function resetFrozenPromptInputs(): void {
 /**
  * The date the prompt reports, frozen for the session under `promptLanes`.
  *
- * It is a UTC date, so a session still running after UTC midnight would
+ * It is the user's local date. A session still running after midnight would
  * otherwise rewrite the system block on its next rebuild — a prefix break for
  * a fact the model has no use for mid-conversation.
  */
 function promptDateString(): string {
-	const today = () => new Date().toISOString().split('T')[0];
+	const today = () => toLocalDateKey();
 	if (!promptLanesEnabled()) return today();
 
 	const root = getProjectRoot();
