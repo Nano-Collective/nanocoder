@@ -267,7 +267,7 @@ Features include live diff previews of proposed changes, right-click "Ask Nanoco
 
 ### ACP (Zed and other editors)
 
-Run Nanocoder as an [Agent Client Protocol server](acp.md) so ACP-compatible editors like Zed can drive it as a native agent — with diffs, tool cards, permission prompts, and model switching rendered in the editor:
+Run Nanocoder as an [Agent Client Protocol server](acp.md) so ACP-compatible editors like Zed, JetBrains IDEs, Neovim (CodeCompanion) and Emacs (agent-shell) can drive it as a native agent — with diffs, tool cards, permission prompts, and model switching rendered in the editor:
 
 ```bash
 nanocoder --acp
