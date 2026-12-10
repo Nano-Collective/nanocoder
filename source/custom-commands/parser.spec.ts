@@ -1119,3 +1119,18 @@ Content`;
 
 	t.deepEqual(result.metadata.aliases, ["it's", 'foo']);
 });
+
+test('parseEnhancedFrontmatter keeps unmatched trailing quote in block list item', t => {
+	const filePath = join(testDir, 'block-list-unmatched-quote.md');
+	const content = `---
+aliases:
+  - Rename 'foo'
+---
+Content`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.deepEqual(result.metadata.aliases, ["Rename 'foo'"]);
+});

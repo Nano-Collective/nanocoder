@@ -160,10 +160,7 @@ function parseEnhancedFrontmatter(frontmatter: string): CustomCommandMetadata {
 			currentKey &&
 			ARRAY_KEYS.has(currentKey)
 		) {
-			const arrayItem = trimmedLine
-				.slice(2)
-				.trim()
-				.replace(/^["']|["']$/g, '');
+			const arrayItem = stripMatchingQuotes(trimmedLine.slice(2).trim());
 			const arr = (raw[currentKey] as string[]) ?? [];
 			arr.push(arrayItem);
 			raw[currentKey] = arr;
