@@ -837,6 +837,10 @@ export interface ModelParameters {
 	//   reasoning_effort.
 	reasoningEffort?: 'minimal' | 'low' | 'medium' | 'high';
 	reasoningSummary?: 'auto' | 'concise' | 'detailed';
+	// Thinking budget in tokens for the native anthropic and google SDKs; 0
+	// turns thinking off. Wins over reasoningEffort on google. Not sent to
+	// models whose models.dev entry has reasoning=false.
+	thinkingBudget?: number;
 }
 
 export type ToolMode = 'native' | 'xml' | 'json';
