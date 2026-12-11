@@ -4,7 +4,7 @@ import {
 	isModelFacing,
 } from '@/conversation/message-visibility';
 import {getLastBuiltPrompt} from '@/conversation/prompt-builder';
-import {getModelContextLimit} from '@/models/index';
+import {canImproveContextLimit, resolveModelContextLimit} from '@/models/index';
 import type {ToolManager} from '@/tools/tool-manager';
 import type {AIProviderConfig, TuneConfig} from '@/types/config';
 import {getTuneToolMode} from '@/types/config';
@@ -57,6 +57,12 @@ export function useContextPercentage({
 	tune,
 }: UseContextPercentageProps): void {
 	const lastResolvedKeyRef = useRef<string>('');
+	// Whether the published limit came from the catalogue (or nowhere) and may
+	// still be replaced by what the server reports once the model is loaded.
+	const canImproveRef = useRef(false);
+	// The snapshot Effect 1b last acted on, so a model switch alone (which keeps
+	// the old snapshot) does not trigger a refresh.
+	const lastRefreshedUsageRef = useRef<ApiUsageSnapshot | null>(null);
 
 	// Effect 1: Resolve context limit when model or provider changes. The
 	// resolved limit is published to `contextLimit` (state), which Effect 2
@@ -65,6 +71,7 @@ export function useContextPercentage({
 	useEffect(() => {
 		if (!currentModel) {
 			lastResolvedKeyRef.current = '';
+			canImproveRef.current = false;
 			setContextLimit(null);
 			setContextPercentUsed(null);
 			setContextSource(null);
@@ -77,10 +84,11 @@ export function useContextPercentage({
 
 		let cancelled = false;
 
-		void getModelContextLimit(currentModel, {
+		void resolveModelContextLimit(currentModel, {
 			providerConfig: currentProviderConfig ?? undefined,
-		}).then(limit => {
+		}).then(({limit, source}) => {
 			if (cancelled) return;
+			canImproveRef.current = canImproveContextLimit(source);
 			setContextLimit(limit);
 			if (!limit) {
 				setContextPercentUsed(null);
@@ -99,6 +107,36 @@ export function useContextPercentage({
 		setContextPercentUsed,
 		setContextSource,
 	]);
+
+	// Effect 1b: Re-resolve once a response has arrived. The first lookup runs
+	// before any chat request, when a server such as Ollama has not loaded the
+	// model yet and cannot report the window it serves. Effect 1 only re-runs
+	// on a provider or model change, so this one is keyed on the latest API
+	// usage snapshot (a new object per response) and publishes the refreshed
+	// limit, which Effect 2 then recomputes the percentage against. It stops
+	// retrying once the limit is explicit or came from a successful probe.
+	useEffect(() => {
+		if (!lastApiUsage || lastApiUsage === lastRefreshedUsageRef.current) return;
+		lastRefreshedUsageRef.current = lastApiUsage;
+		if (!currentModel || !canImproveRef.current) return;
+
+		let cancelled = false;
+
+		void resolveModelContextLimit(currentModel, {
+			providerConfig: currentProviderConfig ?? undefined,
+			refreshServerProbe: true,
+		}).then(({limit, source}) => {
+			if (cancelled) return;
+			canImproveRef.current = canImproveContextLimit(source);
+			if (limit) {
+				setContextLimit(limit);
+			}
+		});
+
+		return () => {
+			cancelled = true;
+		};
+	}, [lastApiUsage, currentModel, currentProviderConfig, setContextLimit]);
 
 	// Effect 2: Recalculate percentage. Mirrors the /usage command exactly:
 	// the tool-definition overhead counts only the tools actually exposed to

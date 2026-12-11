@@ -6,7 +6,10 @@ import {
 	TIMEOUT_SOCKET_DEFAULT_MS,
 	TIMEOUT_SOCKET_LOCAL_DEFAULT_MS,
 } from '@/constants';
-import {getModelContextLimit} from '@/models/index.js';
+import {
+	canImproveContextLimit,
+	resolveModelContextLimit,
+} from '@/models/index.js';
 import type {
 	AIProviderConfig,
 	AISDKCoreTool,
@@ -38,6 +41,9 @@ export class AISDKClient implements LLMClient {
 	private providerConfig: AIProviderConfig;
 	private undiciAgent: Dispatcher;
 	private cachedContextSize: number;
+	// True while the held size came from the catalogue or nowhere, so it is
+	// worth re-resolving once a response shows the server has loaded the model.
+	private contextSizeCanImprove = true;
 	private maxRetries: number;
 	// Placeholder map for callers that do not supply their own. The TUI hands
 	// in its session map; --plain, ACP, subagents and helper calls (titles,
@@ -102,19 +108,25 @@ export class AISDKClient implements LLMClient {
 	/**
 	 * Fetch and cache context size from models.dev
 	 */
-	private async updateContextSize(): Promise<void> {
+	private async updateContextSize(refreshServerProbe = false): Promise<void> {
 		const logger = getLogger();
+		const model = this.currentModel;
 		try {
-			const contextSize = await getModelContextLimit(this.currentModel, {
+			const resolved = await resolveModelContextLimit(model, {
 				providerConfig: this.providerConfig,
+				refreshServerProbe,
 			});
-			this.cachedContextSize = contextSize || 0;
+			// The model may have changed while the lookup was in flight.
+			if (model !== this.currentModel) return;
+			this.cachedContextSize = resolved.limit || 0;
+			this.contextSizeCanImprove = canImproveContextLimit(resolved.source);
 		} catch (error) {
 			logger.debug('Failed to get model context size', {
 				model: this.currentModel,
 				error,
 			});
 			this.cachedContextSize = 0;
+			this.contextSizeCanImprove = true;
 		}
 	}
 
@@ -149,6 +161,7 @@ export class AISDKClient implements LLMClient {
 		});
 
 		// Update context size when model changes
+		this.contextSizeCanImprove = true;
 		void this.updateContextSize();
 	}
 
@@ -207,7 +220,7 @@ export class AISDKClient implements LLMClient {
 		})();
 
 		// Delegate to chat handler
-		return await handleChat({
+		const response = await handleChat({
 			model,
 			currentModel: this.currentModel,
 			providerConfig: this.providerConfig,
@@ -225,6 +238,14 @@ export class AISDKClient implements LLMClient {
 			onPrivacyEvent: callbacks.onPrivacyEvent,
 			prefixTracker: this.prefixTracker,
 		});
+
+		// Ollama reports the served window only once the model is loaded, which
+		// the startup lookup could not know. Now that a response has arrived,
+		// look again (fire and forget; the probe never throws).
+		if (this.contextSizeCanImprove) {
+			void this.updateContextSize(true);
+		}
+		return response;
 	}
 
 	clearContext(): Promise<void> {

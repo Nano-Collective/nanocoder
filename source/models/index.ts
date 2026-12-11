@@ -1,5 +1,6 @@
 export {
 	bindSessionContextLimit,
+	canImproveContextLimit,
 	getModelContextLimit,
 	getModelPricing,
 	getSessionContextLimit,

@@ -126,6 +126,22 @@ Set it below whatever the endpoint actually permits - an oversized value is reje
 
 A `/tune` max-tokens value, where one is set, takes priority. Headless runs (`nanocoder run "..."`) never carry `/tune` parameters, so on those this provider setting is the only way to raise the ceiling.
 
+### Detected Context Window
+
+When neither a session override nor a configured value is set, Nanocoder asks the server which context window it is actually serving and uses that instead of the models.dev value. The servers it understands:
+
+- **Ollama**: an explicit `num_ctx` from `/api/show`, otherwise the `context_length` of the loaded model from `/api/ps`. The model's trained maximum is never used, because Ollama usually serves a much smaller window (its default, or `OLLAMA_CONTEXT_LENGTH`). If the model is not loaded yet, or the server does not report `context_length`, the models.dev value and built-in table apply until the server can answer (see below).
+- **llama.cpp**: `/props`.
+- **vLLM**: `/v1/models` (`max_model_len`).
+
+The server is recognised from the provider name or its default port, which costs a single request. An unrecognised local or private-network host is probed for all three at once and the first valid answer wins, with one overall cap of two seconds. If nothing answers in time, Nanocoder falls back to the models.dev value. Set `contextWindow` or `contextWindows` to pin a value.
+
+**Retries.** A failed or empty probe is not remembered for the session. Ollama only reports the window once the model is loaded, which is usually after the first message, and a server may simply be down or slow at startup. So Nanocoder uses the models.dev value at first, asks again as soon as the first response arrives (updating the context percentage and the value auto-compaction uses), and otherwise retries on a lookup after 30 seconds. It stops asking once the server has answered, or when a session override or configured value applies.
+
+**A successful answer is kept for the session.** If you reload a model with a different window (for example a new `num_ctx`), restart Nanocoder or pin the value with `/context-max` to pick it up.
+
+Not yet supported: LM Studio's loaded context length, and a one-time notice when the served window is smaller than the models.dev one.
+
 ### Context Window Overrides
 
 `contextWindows` overrides `contextWindow` for exact model matches. Both are used only when no session override has been set with `/context-max` or `--context-max`.
