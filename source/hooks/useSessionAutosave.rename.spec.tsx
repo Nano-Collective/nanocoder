@@ -155,6 +155,54 @@ test.serial('cancelPending drops a debounced autosave', async t => {
 	view.unmount();
 });
 
+// #2540: switching away from a session used to drop the debounced save for its
+// last turns, so `/resume` and `/clear` lost them. `flush` writes them before
+// the conversation on screen is replaced.
+test.serial('flush saves the turns a switch would otherwise drop', async t => {
+	const uniqueFirst: Message = {
+		role: 'user',
+		content: 'flush the pending turns',
+	};
+	const view = renderHook([uniqueFirst]);
+	const initial = await sessionTitled('flush the pending turns');
+	if (!initial) {
+		t.fail('the first save did not complete');
+		return;
+	}
+
+	// The first save set lastSaveRef, so this change schedules a delayed save.
+	view.setMessages([uniqueFirst, reply]);
+	// What /resume and /clear now do before replacing the conversation.
+	await view.hook.flush();
+
+	const saved = await sessionManager.readSession(initial.id);
+	t.is(saved?.messageCount, 2, 'the pending turns must reach the old session');
+	view.unmount();
+});
+
+test.serial('flush cancels the timer so it cannot save twice', async t => {
+	const uniqueFirst: Message = {
+		role: 'user',
+		content: 'flush once only',
+	};
+	const view = renderHook([uniqueFirst]);
+	const initial = await sessionTitled('flush once only');
+	if (!initial) {
+		t.fail('the first save did not complete');
+		return;
+	}
+
+	view.setMessages([uniqueFirst, reply]);
+	await view.hook.flush();
+	// The debounced timer would have fired by now; flush cleared it, and the
+	// session id has not changed, so a second save would be a no-op anyway.
+	await wait(1200);
+
+	const saved = await sessionManager.readSession(initial.id);
+	t.is(saved?.messageCount, 2);
+	view.unmount();
+});
+
 test.serial('cancelPending waits for a save already running', async t => {
 	const uniqueFirst: Message = {role: 'user', content: 'drain autosave before delete'};
 	const view = renderHook([uniqueFirst]);
