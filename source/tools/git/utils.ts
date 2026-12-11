@@ -8,9 +8,9 @@
 import {execFileSync, spawn} from 'node:child_process';
 import {existsSync, readFileSync} from 'node:fs';
 import {devNull} from 'node:os';
-import {isAbsolute, join} from 'node:path';
+import {isAbsolute, join, resolve} from 'node:path';
 import {TIMEOUT_GH_METADATA_MS, TIMEOUT_GIT_PUSH_MS} from '@/constants';
-import {getProjectRoot} from '@/services/session-cwd';
+import {getContainedSessionCwd, getProjectRoot} from '@/services/session-cwd';
 import {getLogger} from '@/utils/logging';
 import {resolveBinaryOnPath} from '@/utils/resolve-binary-on-path';
 
@@ -295,6 +295,28 @@ const GIT_ENV = {...process.env, GIT_TERMINAL_PROMPT: '0'};
 interface ExecOptions {
 	signal?: AbortSignal;
 	env?: Record<string, string>;
+}
+
+/**
+ * Resolve a path a git tool received from the model the way every file tool
+ * resolves one: against the session cwd, not the project root.
+ *
+ * `execProcessRaw` runs git in the project root, so a bare `a.txt` in a tool
+ * argument used to mean `<root>/a.txt` even after `cd pkg`, while `read_file`
+ * meant `<root>/pkg/a.txt`. Passing an absolute path here and letting git's
+ * pathspec matching handle the rest keeps the two halves of the session on the
+ * same file (#2569). Pathspec magic (`:(exclude)…`) and globs stay relative to
+ * the repository when they are not absolute, so only plain relative paths gain
+ * a prefix.
+ */
+export function resolveGitPathspec(filePath: string): string {
+	const trimmed = filePath.trim();
+	if (!trimmed || isAbsolute(trimmed) || trimmed.startsWith(':')) {
+		return filePath;
+	}
+	// Contained, so a `cd` outside the project falls back to the project root
+	// instead of handing git a path outside the repository it runs in.
+	return resolve(getContainedSessionCwd(), trimmed);
 }
 
 /**
@@ -813,7 +835,7 @@ export async function getCommits(
 		// with a file or folder (a `docs` branch next to `docs/`) is otherwise
 		// rejected as ambiguous, which would surface here as "no commits".
 		args.push('--');
-		if (options.file) args.push(options.file);
+		if (options.file) args.push(resolveGitPathspec(options.file));
 
 		const output = await execGitReadOnly(args);
 		if (!output.trim()) return [];

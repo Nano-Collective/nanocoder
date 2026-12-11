@@ -17,6 +17,7 @@ import {
 	formatStatusChar,
 	getDiffStats,
 	parseGitStatus,
+	resolveGitPathspec,
 } from './utils';
 
 // ============================================================================
@@ -42,7 +43,9 @@ const executeGitAdd = async (args: GitAddInput): Promise<string> => {
 		} else if (args.update) {
 			gitArgs.push('-u');
 		} else if (args.files && args.files.length > 0) {
-			gitArgs.push(...args.files);
+			// `--` so a path can never be read as an option, and each path is
+			// resolved against the session cwd like the file tools do (#2569).
+			gitArgs.push('--', ...args.files.map(resolveGitPathspec));
 		} else {
 			// Default to staging all changes
 			gitArgs.push('-A');
