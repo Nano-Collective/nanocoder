@@ -157,19 +157,19 @@ test('missing and empty values of non-port flags retain unset behavior', t => {
 	}
 });
 
-test('--vscode-port rejects missing and empty values', t => {
+test('--vscode-port ignores missing and empty values inside the prompt', t => {
 	for (const option of [
 		['--vscode-port'],
 		['--vscode-port', ''],
 		['--vscode-port='],
 	]) {
 		const result = runCli(['run', 'analyze code', ...option]);
-		t.is(result.status, 1, option.join(' '));
+		t.is(result.status, 0, option.join(' '));
 		t.true(result.stderr.includes('--vscode-port'), result.stderr);
 	}
 
 	// The shared scan runs before `run` too: an empty argument there is this
-	// flag's value, not an unknown command.
+	// flag's value, not an unknown command, and stays a hard error.
 	const beforeRun = runCli(['--vscode-port', '', 'run', 'hello']);
 	t.is(beforeRun.status, 1, beforeRun.stderr);
 	t.true(
@@ -215,24 +215,32 @@ test('fused values preserve additional equals signs for existing validation', t 
 			result.stderr,
 		);
 	}
-	// Port parsing is strict: the numeric prefix is not silently accepted.
+	// Port parsing is strict: the numeric prefix is not silently accepted,
+	// but inside the prompt the pair is a mention and the run goes ahead.
 	const result = runCli(['run', 'hello', '--vscode-port=3000=extra', 'world']);
-	t.is(result.status, 1);
+	t.is(result.status, 0);
 	t.true(
 		result.stderr.includes('Invalid --vscode-port value: "3000=extra"'),
 		result.stderr,
 	);
 });
 
-test('--vscode-port rejects non-numeric and out-of-range values', t => {
+test('--vscode-port ignores non-numeric and out-of-range values inside the prompt', t => {
 	for (const value of ['abc', '99999', '8080abc', '0', '-1']) {
 		const result = runCli(['run', 'hello', `--vscode-port=${value}`]);
-		t.is(result.status, 1, value);
+		t.is(result.status, 0, value);
 		t.true(
 			result.stderr.includes(`Invalid --vscode-port value: "${value}"`),
 			result.stderr,
 		);
 	}
+
+	const beforeRun = runCli(['--vscode-port=abc', 'run', 'hello']);
+	t.is(beforeRun.status, 1, beforeRun.stderr);
+	t.true(
+		beforeRun.stderr.includes('Invalid --vscode-port value: "abc"'),
+		beforeRun.stderr,
+	);
 });
 
 test('all four fused flags are removed without consuming prompt words', t => {
@@ -324,6 +332,29 @@ test('Ink render receives configured maxFps in render options', t => {
 	t.is(result.status, 0, result.stderr);
 	const output = JSON.parse(result.stdout);
 	t.is(output.inkOptions?.maxFps, 15);
+});
+
+test('a prompt that only mentions --vscode-port does not abort', t => {
+	// https://github.com/Nano-Collective/nanocoder/issues/2308 — the flag
+	// extraction used to scan the whole argv, so prompt words that mentioned
+	// the option aborted the run on value validation.
+	for (const args of [
+		['run', 'explain', 'the', '--vscode-port', 'option'],
+		['run', 'fix it', '--vscode-port', 'abc'],
+	]) {
+		const result = runCli(args);
+		t.is(result.status, 0, `${args.join(' ')}: ${result.stderr}`);
+		t.true(result.stderr.includes('--vscode-port'), result.stderr);
+		t.is(JSON.parse(result.stdout).vscodePort, undefined);
+	}
+});
+
+test('--acp inside the run prompt stays prompt text', t => {
+	const result = runCli(['run', 'explain', '--acp', 'usage']);
+	t.is(result.status, 0, result.stderr);
+	const props = JSON.parse(result.stdout);
+	t.is(props.acpOptions, undefined);
+	t.is(props.nonInteractivePrompt, 'explain --acp usage');
 });
 
 test('--acp hands --mode to the ACP server as the starting mode', t => {

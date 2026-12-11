@@ -15,6 +15,7 @@ import nodeModule from 'node:module';
 import type {JsonSchemaDocument} from '@/tools/runtime/schema-validate.js';
 import {applyNoColor} from './color-env.js';
 import {
+	argsBeforeRun,
 	composePromptWithStdin,
 	parseRunPrompt,
 	readStdinText,
@@ -498,6 +499,11 @@ async function main(): Promise<void> {
 
 	const vscodeMode = args.includes('--vscode');
 
+	// `--vscode-port` is not a `run` option. The extraction below still scans
+	// the whole argv, so an unusable value after `run` is a prompt mention and
+	// is ignored with a warning; before `run` it stays a hard error.
+	const runCommandIndex = args.indexOf('run');
+
 	// Extract VS Code port if specified
 	let vscodePort: number | undefined;
 	const portArgIndex = args.findIndex(
@@ -507,24 +513,32 @@ async function main(): Promise<void> {
 		const value = args[portArgIndex].startsWith('--vscode-port=')
 			? args[portArgIndex].slice('--vscode-port='.length)
 			: args[portArgIndex + 1];
+		const reportValueProblem = (message: string): void => {
+			if (runCommandIndex !== -1 && portArgIndex > runCommandIndex) {
+				console.error(`Ignoring option inside the run prompt: ${message}`);
+				return;
+			}
+			console.error(message);
+			process.exit(1);
+		};
 		// The flag is present, so a value is required. An explicitly empty or
 		// missing value must fail instead of quietly asking for a random port.
 		if (value === undefined || value === '') {
-			console.error(
+			reportValueProblem(
 				'--vscode-port requires a value. Use an integer between 1 and 65535.',
 			);
-			process.exit(1);
+		} else {
+			// Strict integer: a numeric prefix like `8080abc` or an out-of-range
+			// value must be reported, not silently rounded down.
+			const port = /^\d+$/.test(value) ? Number(value) : Number.NaN;
+			if (!Number.isInteger(port) || port < 1 || port > 65535) {
+				reportValueProblem(
+					`Invalid --vscode-port value: "${value}". Use an integer between 1 and 65535.`,
+				);
+			} else {
+				vscodePort = port;
+			}
 		}
-		// Strict integer: a numeric prefix like `8080abc` or an out-of-range
-		// value must be reported, not silently rounded down.
-		const port = /^\d+$/.test(value) ? Number(value) : Number.NaN;
-		if (!Number.isInteger(port) || port < 1 || port > 65535) {
-			console.error(
-				`Invalid --vscode-port value: "${value}". Use an integer between 1 and 65535.`,
-			);
-			process.exit(1);
-		}
-		vscodePort = port;
 	}
 
 	// Extract --profile if specified
@@ -752,8 +766,8 @@ async function main(): Promise<void> {
 
 	// Check for non-interactive mode (run command). The filtering lives in
 	// ./run-prompt-args so it exists exactly once — a hand-written copy of it
-	// in cli.spec.ts had drifted six flags behind this.
-	const runCommandIndex = args.indexOf('run');
+	// in cli.spec.ts had drifted six flags behind this. `runCommandIndex` was
+	// computed with the option extraction above.
 	const isRunCommand = runCommandIndex !== -1;
 	let nonInteractivePrompt = parseRunPrompt(args);
 	try {
@@ -1095,7 +1109,7 @@ async function main(): Promise<void> {
 		(outputFormat === 'json' || !process.stdout.isTTY || ciDetected);
 
 	// --acp: Agent Client Protocol server mode for editor integration
-	const acpMode = args.includes('--acp');
+	const acpMode = argsBeforeRun(args).includes('--acp');
 
 	if (outputFormat === 'json' && acpMode) {
 		console.error('Error: --json cannot be combined with --acp.');
