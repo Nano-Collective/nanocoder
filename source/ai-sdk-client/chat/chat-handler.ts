@@ -414,14 +414,30 @@ export async function handleChat(
 			// Tokens reach the UI in frames rather than one render per token, and
 			// the loop reading the stream is time-sliced, so neither rendering
 			// nor a backlog of buffered chunks starves input and paints.
+			let flushingOnAbort = false;
 			const frames = new StreamFramer({
-				onText: text => callbacks.onToken?.(text),
-				onReasoning: text => callbacks.onReasoningToken?.(text),
+				onText: text => {
+					if (!signal?.aborted || flushingOnAbort) callbacks.onToken?.(text);
+				},
+				onReasoning: text => {
+					if (!signal?.aborted || flushingOnAbort)
+						callbacks.onReasoningToken?.(text);
+				},
 			});
+			const flushOnAbort = () => {
+				flushingOnAbort = true;
+				try {
+					frames.flush();
+				} finally {
+					flushingOnAbort = false;
+				}
+			};
+			signal?.addEventListener('abort', flushOnAbort, {once: true});
 			const yieldIfDue = createStreamYielder();
 
 			try {
 				for await (const chunk of result.fullStream) {
+					if (signal?.aborted) break;
 					switch (chunk.type) {
 						// The delta type is the source of truth for routing (see
 						// StreamFramer.push).
@@ -446,12 +462,14 @@ export async function handleChat(
 					await yieldIfDue();
 				}
 			} finally {
-				// Hand over whatever is still buffered however the stream ended:
-				// without a matching text-end / reasoning-end, on abort or on
-				// error. Otherwise a pending frame would fire after the caller
-				// has already seen the failure, and the interrupted text it
-				// keeps would be missing that last frame.
-				frames.flush();
+				signal?.removeEventListener('abort', flushOnAbort);
+				if (signal?.aborted) {
+					frames.discard();
+				} else {
+					// Preserve buffered output when a stream fails without being
+					// cancelled, even if it never sent a matching end marker.
+					frames.flush();
+				}
 			}
 
 			// After streaming completes, collect final results.

@@ -110,6 +110,21 @@ test('StreamFramer flush() hands over immediately and cancels the pending frame'
 	t.deepEqual(frames, [['text', 'part one']], 'no empty or duplicate frame later');
 });
 
+test('StreamFramer discard() cancels the pending frame without emitting it', t => {
+	const {clock, advance, pending} = fakeClock();
+	const {framer, frames} = recordingFramer(clock);
+
+	framer.push('text', 'cancelled text');
+	framer.discard();
+	t.is(pending(), 0);
+	t.deepEqual(frames, []);
+
+	advance(BASE_FRAME_INTERVAL_MS * 4);
+	t.deepEqual(frames, [], 'discarded text never reaches the sink later');
+	framer.flush();
+	t.deepEqual(frames, [], 'discard also clears the buffered text');
+});
+
 test('StreamFramer never loses or reorders text across frames and flushes', t => {
 	const {clock, advance} = fakeClock();
 	const {framer, frames} = recordingFramer(clock);
