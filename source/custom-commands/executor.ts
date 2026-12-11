@@ -3,6 +3,7 @@ import {
 	parseCommandParameterSpec,
 	substituteTemplateVariables,
 } from '@/custom-commands/parser';
+import {getSafeSessionCwd} from '@/services/session-cwd';
 import type {CustomCommand} from '@/types/index';
 import {expandSections} from '@/utils/template-sections';
 
@@ -48,8 +49,12 @@ export class CustomCommandExecutor {
 		// Also provide all args as a single variable
 		variables['args'] = rawArgs ?? args.join(' ');
 
-		// Add some default context variables
-		variables['cwd'] = process.cwd();
+		// Add some default context variables. `{{cwd}}` is the session's working
+		// directory, not the directory the process started in: an ACP server
+		// serves sessions for whichever folder the client opened, and a bash
+		// `cd` moves a single session's cwd. Same getter the bash and file tools
+		// use, so a command points at the files the session is actually editing.
+		variables['cwd'] = getSafeSessionCwd();
 		variables['command'] = command.fullName;
 
 		// Expand optional sections first so the body can drop clauses tied to an
