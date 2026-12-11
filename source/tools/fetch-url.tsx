@@ -203,7 +203,7 @@ const readPageResponse = async (response: Response): Promise<Buffer> => {
 const fetchPageResponse = async (
 	url: string,
 	abortSignal?: AbortSignal,
-): Promise<Buffer> => {
+): Promise<{body: Buffer; contentType: string | null}> => {
 	for (let attempt = 0; attempt < MAX_FETCH_ATTEMPTS; attempt++) {
 		let response: Response;
 		try {
@@ -251,49 +251,74 @@ const fetchPageResponse = async (
 			continue;
 		}
 
-		return await readPageResponse(response);
+		return {
+			body: await readPageResponse(response),
+			contentType: response.headers.get('content-type'),
+		};
 	}
 	throw new Error('Failed to fetch URL');
 };
 
+const parseContentType = (
+	contentType: string | null,
+): {mediaType: string; charset: string | undefined} => {
+	const mediaType = contentType?.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+	const charsetMatch = contentType?.match(
+		/(?:^|;)\s*charset\s*=\s*(?:"([^"]+)"|([^;\s]+))/i,
+	);
+	return {mediaType, charset: charsetMatch?.[1] ?? charsetMatch?.[2]};
+};
+
+const decodeResponseText = (body: Buffer, charset?: string): string => {
+	try {
+		return new TextDecoder(charset || 'utf-8').decode(body);
+	} catch (error) {
+		if (!(error instanceof RangeError)) throw error;
+		// An invalid or unsupported charset should not hide otherwise useful text.
+		return new TextDecoder().decode(body);
+	}
+};
+
+const looksLikeHtml = (text: string): boolean =>
+	/^\s*(?:<!doctype\s+html\b|<!--|<\/?(?:html|head|body|title|main|article|section|h[1-6]|p|div|span|a|table|ul|ol|li|script|meta)\b)/i.test(
+		text,
+	);
+
 /**
- * Converted pages kept briefly so paging through one does not download and
- * convert it again for every chunk. Short and small on purpose: a stale page
+ * Converted HTML/PDF or decoded text kept briefly so paging through one does
+ * not download and process it again for every chunk. Short and small: stale text
  * is worse than a refetch.
  *
- * The markdown is the only thing kept. Every call still walks the redirect
+ * The content is the only thing kept. Every call still walks the redirect
  * chain and validates each hop, so the cache can never be the reason an
  * address gets through that a fresh call would have refused.
  */
 const URL_CACHE_TTL_MS = 90_000;
 const URL_CACHE_MAX_ENTRIES = 5;
-const urlMarkdownCache = new Map<
-	string,
-	{markdown: string; expiresAt: number}
->();
+const urlContentCache = new Map<string, {content: string; expiresAt: number}>();
 
-const getCachedMarkdown = (url: string): string | undefined => {
-	const entry = urlMarkdownCache.get(url);
+const getCachedContent = (url: string): string | undefined => {
+	const entry = urlContentCache.get(url);
 	if (!entry) return undefined;
 	if (entry.expiresAt <= Date.now()) {
-		urlMarkdownCache.delete(url);
+		urlContentCache.delete(url);
 		return undefined;
 	}
-	return entry.markdown;
+	return entry.content;
 };
 
-const cacheMarkdown = (url: string, markdown: string): void => {
+const cacheContent = (url: string, content: string): void => {
 	// Re-inserting makes a refreshed page the newest entry: a Map iterates in
 	// insertion order, so the first key is the one to evict.
-	urlMarkdownCache.delete(url);
-	urlMarkdownCache.set(url, {
-		markdown,
+	urlContentCache.delete(url);
+	urlContentCache.set(url, {
+		content,
 		expiresAt: Date.now() + URL_CACHE_TTL_MS,
 	});
-	while (urlMarkdownCache.size > URL_CACHE_MAX_ENTRIES) {
-		const oldest = urlMarkdownCache.keys().next().value;
+	while (urlContentCache.size > URL_CACHE_MAX_ENTRIES) {
+		const oldest = urlContentCache.keys().next().value;
 		if (oldest === undefined) break;
-		urlMarkdownCache.delete(oldest);
+		urlContentCache.delete(oldest);
 	}
 };
 
@@ -380,35 +405,55 @@ const executeFetchUrl = async (
 
 		// Keyed by where the redirects landed, so a chain that now ends
 		// elsewhere converts that page instead of the one it used to reach.
-		const cached = getCachedMarkdown(safeUrl);
+		const cached = getCachedContent(safeUrl);
 		if (cached !== undefined) {
 			return windowContent(cached, args);
 		}
 
 		// get-md's URL fetcher does not accept AbortSignal; fetch the bounded
 		// response here so cancelling the turn also closes its network request.
-		const {convertToMarkdown} = await import('@nanocollective/get-md');
 		// The redirect chain was validated hop by hop above. Keep redirects off
-		// for the conversion fetch as well, so a changed response cannot escape
-		// validation between the probe and conversion requests. The conversion
-		// runs guarded to protect `globalThis.process` from happy-dom overwrites.
-		const body = await fetchPageResponse(safeUrl, abortSignal);
-		const result = await withPreservedProcess(() =>
-			new URL(safeUrl).pathname.toLowerCase().endsWith('.pdf')
-				? convertToMarkdown(body, {baseUrl: safeUrl})
-				: convertToMarkdown(new TextDecoder().decode(body), {
-						inputType: 'html',
-						baseUrl: safeUrl,
-					}),
-		);
+		// for the final GET as well, so a changed response cannot escape
+		// validation between the probe and this request.
+		const {body, contentType} = await fetchPageResponse(safeUrl, abortSignal);
+		const {mediaType, charset} = parseContentType(contentType);
+		const genericType =
+			mediaType === '' || mediaType === 'application/octet-stream';
+		const isPdf =
+			mediaType === 'application/pdf' ||
+			(genericType &&
+				(body.subarray(0, 5).toString('ascii') === '%PDF-' ||
+					new URL(safeUrl).pathname.toLowerCase().endsWith('.pdf')));
 
-		const content = result.markdown;
+		let content: string;
+		if (isPdf) {
+			const {convertToMarkdown} = await import('@nanocollective/get-md');
+			const result = await withPreservedProcess(() =>
+				convertToMarkdown(body, {baseUrl: safeUrl}),
+			);
+			content = result.markdown;
+		} else {
+			const text = decodeResponseText(body, charset);
+			const isHtml =
+				mediaType === 'text/html' ||
+				mediaType === 'application/xhtml+xml' ||
+				(genericType && looksLikeHtml(text));
+			if (isHtml) {
+				const {convertToMarkdown} = await import('@nanocollective/get-md');
+				const result = await withPreservedProcess(() =>
+					convertToMarkdown(text, {inputType: 'html', baseUrl: safeUrl}),
+				);
+				content = result.markdown;
+			} else {
+				content = text;
+			}
+		}
 
 		if (!content || content.length === 0) {
 			throw new Error('No content returned from URL');
 		}
 
-		cacheMarkdown(safeUrl, content);
+		cacheContent(safeUrl, content);
 
 		return windowContent(content, args);
 	} catch (error: unknown) {
@@ -424,7 +469,7 @@ const executeFetchUrl = async (
 
 const fetchUrlCoreTool = tool({
 	description:
-		'Fetch a URL and return its content as cleaned markdown. HTML is converted to readable text. Use for reading documentation pages, blog posts, or any web content. Long pages are returned in parts: when the result ends with a "[Content truncated ...]" note, call fetch_url again with the start_index it gives to read the next part.',
+		'Fetch a URL and return its content. HTML and PDFs are converted to readable markdown; source code, JSON, Markdown, and other text are preserved. Long content is returned in parts: when the result ends with a "[Content truncated ...]" note, call fetch_url again with the start_index it gives to read the next part.',
 	inputSchema: jsonSchema<FetchArgs>({
 		type: 'object',
 		properties: {
@@ -435,7 +480,7 @@ const fetchUrlCoreTool = tool({
 			start_index: {
 				type: 'number',
 				description:
-					'Optional: Character offset into the converted markdown to start from (default 0). Use the start_index from a previous truncation note to continue reading a long page.',
+					'Optional: Character offset into the returned content to start from (default 0). Use the start_index from a previous truncation note to continue reading a long page.',
 			},
 			max_length: {
 				type: 'number',

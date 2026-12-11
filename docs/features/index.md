@@ -99,6 +99,8 @@ Toggle between modes with **Shift+Tab** (normal → auto-accept → yolo → pla
 
 `fetch_url` refuses loopback, private-network, `*.localhost`, and cloud metadata addresses in every mode, including redirect hops, so a no-approval fetch can't reach internal services.
 
+`fetch_url` converts HTML pages and PDFs into readable Markdown. For source files, JSON, Markdown, and other text responses, it preserves the text instead of treating it as HTML. It uses the response's `Content-Type` and charset when provided, and checks the content when the type is missing or generic. Long results can be read in parts with `start_index`.
+
 ## Non-Interactive Mode
 
 For scripting and automation, run Nanocoder without an interactive session:
