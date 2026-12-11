@@ -266,7 +266,7 @@ interface MCPLoginProps {
 	flow: MCPLoginFlow;
 }
 
-export function MCPLogin({flow}: MCPLoginProps) {
+function MCPLogin({flow}: MCPLoginProps) {
 	const [state, setState] = useState<LoginState>(flow.getState());
 	useEffect(() => flow.subscribe(setState), [flow]);
 	useInput(
