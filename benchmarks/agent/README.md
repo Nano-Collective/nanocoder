@@ -11,7 +11,7 @@ packaging and is untouched by this.
 
 ```bash
 pnpm run build                       # the harness measures dist/cli.js
-pnpm run test:agent-eval             # every fixture, 5 runs each
+pnpm run test:agent-eval             # 5 runs per applicable fixture
 pnpm run test:agent-eval -- --fixture single-file-edit --runs 1
 pnpm run test:agent-eval -- --model qwen3:8b --provider ollama
 pnpm run test:agent-eval -- --cli ../nanocoder-1.29.0/dist/cli.js
@@ -27,12 +27,72 @@ calls and takes minutes per run.
 | `--runs <n>` | Runs per task. Defaults to 5; the median and IQR come from these. |
 | `--model`, `--provider` | Passed through to the CLI. Also read from `NANOCODER_AGENT_EVAL_MODEL` / `NANOCODER_AGENT_EVAL_PROVIDER`. |
 | `--fixture <name>` | Run one task only. |
+| `--task-timeout-seconds <n>` | Override the five-minute deadline per task attempt. |
 | `--out <path>` | Results file. Defaults to `benchmarks/agent/results.json` (gitignored). |
 
 Unknown options are rejected. `--help` lists the options and exits without
 checking for a built CLI or starting any model runs. If interrupted with
 Ctrl-C or SIGTERM, the active CLI subprocess is stopped and its temporary
 workspace is removed before the runner exits.
+
+## Controlled runs and comparison
+
+Build the CLI and start Ollama before running the benchmark. Enter the model
+version and digest listed by Ollama’s `/api/tags` endpoint and the server
+version from `/api/version`. The runner checks those values and verifies the
+model, temperature, and seed on each outgoing completion request.
+
+```bash
+pnpm run build
+pnpm run test:agent-eval -- --model "$MODEL" --model-digest "$MODEL_DIGEST" \
+  --ollama-url http://127.0.0.1:11434 --ollama-version "$OLLAMA_VERSION" \
+  --temperature "$TEMPERATURE" --seed "$SEED" \
+  --compare benchmarks/agent/history.json --tolerance "$TOLERANCE"
+```
+
+Tolerance is a pass-rate fraction. A run beyond that tolerance writes its
+result and exits 2. An incomplete run exits 1 and cannot establish a baseline.
+Changing the pinned model, task set, or relevant environment starts a separate
+comparison. The five runs per task default is unchanged. When measuring a
+custom build with `--cli`, provide the build’s Git SHA using `--commit`.
+Local results identify dirty worktrees. Build the CLI again after each change
+you intend to evaluate.
+
+The weekly workflow runs only on the default branch and accepts manual
+dispatch. Set these repository variables before enabling it:
+
+- `AGENT_EVAL_OLLAMA_IMAGE` (official Ollama image pinned by digest)
+- `AGENT_EVAL_OLLAMA_VERSION`
+- `AGENT_EVAL_MODEL` and `AGENT_EVAL_MODEL_DIGEST`
+- `AGENT_EVAL_TEMPERATURE` and `AGENT_EVAL_SEED`
+- `AGENT_EVAL_TOLERANCE` (maintainer-approved pass-rate drop)
+
+Publication uses a separate job and opens a history update PR for review.
+The repository must allow GitHub Actions to open pull requests. Downloadable
+results are retained for measured regressions too.
+
+## Terminal-Bench Lite smoke task
+
+Use a checkout of [Terminal-Bench Lite](https://github.com/laude-institute/terminal-bench-lite)
+at `4e2740540609ed469e33f37464cefeb8c970155e`.
+Run the upstream `hello-world` instruction through Nanocoder’s structured
+CLI, using a temporary workspace instead of the upstream container’s
+`/app` directory. The assertion checks the same trimmed file content as
+the upstream verifier.
+
+```bash
+pnpm run test:agent-eval -- --terminal-bench /path/to/terminal-bench-lite \
+  --model "$MODEL" --provider ollama --out /tmp/terminal-bench-lite.json
+```
+
+This smoke task produces a separate report. It is excluded from internal
+regression history and does not constitute a Terminal-Bench leaderboard run.
+
+The controlled Ollama `tool-call-recovery` task first injects an invalid JSON
+`read_file` call into the CLI's normal streaming parser. The relay checks that
+the CLI reports the parse error, then Ollama handles recovery. The injected
+response is excluded from verified model requests. This task requires the
+controlled Ollama options and is skipped by runs using other provider setups.
 
 ## Model tiers
 
@@ -61,8 +121,11 @@ merely finishing cheaper. A token count alone cannot catch that.
 | `file-contains` / `file-not-contains` | A path's contents after the run. |
 | `final-text-matches` | The model's answer, as a case-insensitive regex. |
 | `final-text-not-matches` | The model's answer does not match a distractor pattern. |
+| `structured-answer` | Checks exact fields in a validated answer. Array comparison ignores order and rejects duplicates. |
 | `files-unchanged` | Nothing was written during a read-only task. |
 | `command` | A command (`node --test`, a verify script) exits 0 in the workspace. |
+
+A fixture can set `responseSchema` to describe the answer’s shape without revealing expected values. The runner uses the CLI’s structured output mode on the final turn.
 
 Runs happen in a throwaway copy of the tree, so a task can edit freely and the
 vendored fixture is never touched.

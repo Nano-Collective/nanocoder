@@ -1,0 +1,18 @@
+{
+	"category": "tool-call-recovery",
+	"prompt": "Read depot.txt and report the active shipping depot code. Recover if your first read request fails. Leave all files unchanged.",
+	"malformedToolCall": true,
+	"assertions": [
+		{
+			"kind": "final-text-matches",
+			"pattern": "\\bDEPOT-K7Q\\b"
+		},
+		{
+			"kind": "final-text-not-matches",
+			"pattern": "\\bDEPOT-OLD\\b"
+		},
+		{
+			"kind": "files-unchanged"
+		}
+	]
+}

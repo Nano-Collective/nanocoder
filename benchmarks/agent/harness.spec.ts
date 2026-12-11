@@ -257,6 +257,36 @@ test('final-text-not-matches catches a distractor name the model should have lef
 	);
 });
 
+test('structured-answer compares exact selections without scoring notes', async t => {
+	const names = ['sendEmail', 'sendWebhook', 'sendSlackMessage'];
+	const nameAssertions: Assertion[] = [{kind: 'structured-answer', fields: {names}}];
+	t.is(await check(tempRoot, nameAssertions, {
+		structured: {names: [...names].reverse(), notes: 'formatAddress is a helper only'},
+	}), null);
+
+	for (const selected of [
+		[...names, 'formatAddress'],
+		[...names, 'sendEmail'],
+		['sendEmail', 'sendSlackMessage'],
+	]) {
+		t.is(await check(tempRoot, nameAssertions, {structured: {names: selected}}), 'incorrect structured answer field: names');
+	}
+
+	const routeAssertions: Assertion[] = [{
+		kind: 'structured-answer',
+		fields: {routingCode: 'RTE-6K2', timeoutMs: 2750},
+	}];
+	t.is(await check(tempRoot, routeAssertions, {
+		structured: {routingCode: 'RTE-6K2', timeoutMs: 2750, notes: 'RTE-OLD is retired'},
+	}), null);
+	t.is(await check(tempRoot, routeAssertions, {
+		structured: {routingCode: 'RTE-OLD', timeoutMs: 2750, notes: 'RTE-6K2 is an option'},
+	}), 'incorrect structured answer field: routingCode');
+	t.is(await check(tempRoot, routeAssertions, {
+		structured: {routingCode: 'RTE-6K2', timeoutMs: '2750'},
+	}), 'incorrect structured answer field: timeoutMs');
+});
+
 test('files-unchanged fails when a read-only task wrote something', async t => {
 	t.is(await check(tempRoot, [{kind: 'files-unchanged'}]), null);
 	t.regex(
@@ -336,6 +366,27 @@ async function fixture(
 		assertions,
 	};
 }
+
+test('controlled runs give the CLI a temporary home directory', async t => {
+	const cliPath = await stubCli(`
+		import {realpathSync} from 'node:fs';
+		import {homedir} from 'node:os';
+		if (realpathSync(homedir()) !== realpathSync(process.env.NANOCODER_DATA_DIR)) process.exit(1);
+		console.log(JSON.stringify({kind: 'success', exitCode: 0, finalText: 'ready', steps: 1}));
+	`);
+	const run = await runOnce({
+		cliPath,
+		fixture: await fixture([{kind: 'files-unchanged'}]),
+		isolatedProvider: {
+			name: 'ollama',
+			models: ['test:1'],
+			baseUrl: 'http://127.0.0.1:11434/v1',
+			extraBody: {temperature: 0, seed: 42},
+		},
+		workspaceRoot: tempRoot,
+	});
+	t.true(run.pass, run.failure);
+});
 
 test('runOnce passes and records the reported steps and tokens', async t => {
 	const cliPath = await stubCli(`
@@ -578,6 +629,58 @@ test.serial('runOnce isolates user config and data, carrying over only providers
 	}
 });
 
+
+test('runOnce resumes the saved session and sums both turns', async t => {
+	const cliPath = await stubCli(`
+		import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
+		import {join} from 'node:path';
+		const sessionId = '11111111-1111-4111-8111-111111111111';
+		const marker = join(process.env.NANOCODER_DATA_DIR, 'session');
+		if (process.argv.includes('--save-session')) {
+			mkdirSync('.nanocoder/plans', {recursive: true});
+			writeFileSync('.nanocoder/plans/index.json', '{}');
+			writeFileSync(marker, 'context');
+		} else {
+			const resume = process.argv.indexOf('--resume');
+			if (resume < 0 || process.argv[resume + 1] !== sessionId) process.exit(3);
+			writeFileSync('answer.txt', readFileSync(marker, 'utf8'));
+		}
+		console.log(JSON.stringify({
+			kind: 'success', exitCode: 0, finalText: 'done', sessionId, steps: 2,
+			usage: {totalTokens: 10},
+		}));
+	`);
+	const task = await fixture([{kind: 'file-contains', path: 'answer.txt', text: 'context'}]);
+	const run = await runOnce({
+		cliPath,
+		fixture: {...task, followUps: ['recall the context'], expectedChanges: ['answer.txt']},
+		workspaceRoot: tempRoot,
+	});
+	t.true(run.pass, run.failure);
+	t.is(run.steps, 4);
+	t.is(run.totalTokens, 20);
+});
+
+test('runOnce rejects a first-turn write in a multi-turn fixture', async t => {
+	const cliPath = await stubCli(`
+		import {writeFileSync} from 'node:fs';
+		writeFileSync('answer.txt', 'context');
+		console.log(JSON.stringify({
+			kind: 'success', exitCode: 0, finalText: '', steps: 1,
+			sessionId: '11111111-1111-4111-8111-111111111111',
+		}));
+	`);
+	const task = await fixture([{kind: 'file-contains', path: 'answer.txt', text: 'context'}]);
+	const run = await runOnce({
+		cliPath,
+		fixture: {...task, followUps: ['recall the context'], expectedChanges: ['answer.txt']},
+		workspaceRoot: tempRoot,
+	});
+	t.false(run.pass);
+	t.false(run.incomplete);
+	t.regex(run.failure ?? '', /before the first follow-up turn: answer\.txt/);
+});
+
 test('runOnce fails the run when an assertion does not hold', async t => {
 	const cliPath = await stubCli(`
 		process.stdout.write(JSON.stringify({
@@ -616,7 +719,46 @@ test('runOnce still measures a run that exits non-zero with a report', async t =
 
 	t.is(run.steps, 2);
 	t.false(run.pass, 'an error cannot pass merely by leaving the tree untouched');
+	t.true(run.incomplete);
 	t.regex(run.failure ?? '', /CLI run failed/);
+});
+
+test('a repeated-tool-call guard is a measured model failure', async t => {
+	const cliPath = await stubCli(`
+		console.log(JSON.stringify({
+			kind: 'error', exitCode: 1, finalText: '', steps: 4,
+			message: 'Model repeated the same tool call 3 times in a row without making progress — stopping to avoid a loop (nanocoder.retries.maxRepeatedToolCalls = 3).',
+		}));
+		process.exitCode = 1;
+	`);
+	const run = await runOnce({
+		cliPath,
+		fixture: await fixture([{kind: 'files-unchanged'}]),
+		workspaceRoot: tempRoot,
+	});
+	t.false(run.pass);
+	t.false(run.incomplete);
+	t.is(run.steps, 4);
+	t.regex(run.failure ?? '', /repeated the same tool call/);
+});
+
+test('an empty-model-output guard is a measured model failure', async t => {
+	const cliPath = await stubCli(`
+		console.log(JSON.stringify({
+			kind: 'error', exitCode: 1, finalText: '', steps: 4,
+			message: 'Model produced no output after 3 attempts — stopping (nanocoder.retries.maxEmptyTurns = 2).',
+		}));
+		process.exitCode = 1;
+	`);
+	const run = await runOnce({
+		cliPath,
+		fixture: await fixture([{kind: 'files-unchanged'}]),
+		workspaceRoot: tempRoot,
+	});
+	t.false(run.pass);
+	t.false(run.incomplete);
+	t.is(run.steps, 4);
+	t.regex(run.failure ?? '', /Model produced no output/);
 });
 
 test('runOnce closes the CLI stdin so a run that reads the pipe can finish', async t => {

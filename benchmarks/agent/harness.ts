@@ -30,7 +30,7 @@ const execFileAsync = promisify(execFile);
  * can never be read as a change in the agent. The content hash beside it
  * catches an edit that forgot to bump this.
  */
-export const FIXTURE_PACK_ID = 'agent-eval-2026-09-29';
+export const FIXTURE_PACK_ID = 'agent-eval-2026-12-11-v4';
 
 /** Per-run wall-clock ceiling. A wedged model must not hang the suite. */
 const DEFAULT_RUN_TIMEOUT_MS = 300_000;
@@ -41,8 +41,13 @@ export const DEFAULT_RUNS_PER_TASK = 5;
 export type Assertion =
 	| {kind: 'file-contains'; path: string; text: string}
 	| {kind: 'file-not-contains'; path: string; text: string}
+	| {kind: 'file-content-matches'; path: string; pattern: string}
 	| {kind: 'final-text-matches'; pattern: string}
 	| {kind: 'final-text-not-matches'; pattern: string}
+	| {
+			kind: 'structured-answer';
+			fields: Record<string, string | number | string[]>;
+	  }
 	| {kind: 'files-unchanged'}
 	| {kind: 'command'; command: string; args: string[]};
 
@@ -53,6 +58,10 @@ export interface Fixture {
 	/** Free-form label: navigation, single-file-edit, multi-file, question. */
 	category: string;
 	prompt: string;
+	followUps?: string[];
+	responseSchema?: Record<string, unknown>;
+	expectedChanges?: string[];
+	malformedToolCall?: boolean;
 	assertions: Assertion[];
 }
 
@@ -61,6 +70,9 @@ export interface JsonReport {
 	kind: 'success' | 'error' | 'tool-approval-required';
 	exitCode: number;
 	finalText: string;
+	message?: string;
+	structured?: unknown;
+	sessionId?: string;
 	steps: number;
 	usage?: {
 		inputTokens?: number;
@@ -76,6 +88,7 @@ export interface TaskRun {
 	pass: boolean;
 	/** Why the assertions (or the run itself) failed; absent on a pass. */
 	failure?: string;
+	incomplete?: boolean;
 	steps: number;
 	inputTokens: number;
 	outputTokens: number;
@@ -109,6 +122,12 @@ export interface RunOptions {
 	fixture: Fixture;
 	model?: string;
 	provider?: string;
+	isolatedProvider?: {
+		name: string;
+		models: string[];
+		baseUrl: string;
+		extraBody: {temperature: number; seed: number};
+	};
 	/** Defaults to yolo: an unattended run must never wait for approval. */
 	mode?: string;
 	timeoutMs?: number;
@@ -295,7 +314,11 @@ export function parseJsonReport(stdout: string): JsonReport {
 		kind: report.kind as JsonReport['kind'],
 		exitCode: report.exitCode,
 		finalText: typeof report.finalText === 'string' ? report.finalText : '',
+		message: typeof report.message === 'string' ? report.message : undefined,
+		structured: report.structured,
 		steps: report.steps,
+		sessionId:
+			typeof report.sessionId === 'string' ? report.sessionId : undefined,
 		usage: report.usage,
 	};
 }
@@ -317,13 +340,56 @@ async function listFiles(dir: string): Promise<string[]> {
  * Content hash of a directory tree: every file's path and bytes. Used both for
  * the fixture-set version and for the `files-unchanged` assertion.
  */
-export async function hashTree(dir: string): Promise<string> {
+export async function hashTree(
+	dir: string,
+	ignore?: (relative: string) => boolean,
+): Promise<string> {
 	const hash = createHash('sha256');
 	for (const relative of await listFiles(dir)) {
+		if (ignore?.(relative)) continue;
 		hash.update(relative);
 		hash.update(await fs.readFile(path.join(dir, relative)));
 	}
 	return hash.digest('hex').slice(0, 12);
+}
+
+function isRuntimeState(relative: string): boolean {
+	return (
+		relative === '.nanocoder' ||
+		relative === '.nanocoder/.gitignore' ||
+		/^\.nanocoder\/(?:plans|checkpoints|timeline)(?:\/|$)/u.test(relative)
+	);
+}
+
+async function snapshotTree(dir: string): Promise<Map<string, string>> {
+	const entries = await fs.readdir(dir, {withFileTypes: true, recursive: true});
+	const snapshot = new Map<string, string>();
+	for (const entry of entries) {
+		const absolute = path.join(entry.parentPath, entry.name);
+		const relative = path.relative(dir, absolute).split(path.sep).join('/');
+		if (isRuntimeState(relative)) continue;
+		const value = entry.isFile()
+			? createHash('sha256')
+					.update(await fs.readFile(absolute))
+					.digest('hex')
+			: entry.isSymbolicLink()
+				? `link:${await fs.readlink(absolute)}`
+				: entry.isDirectory()
+					? 'directory'
+					: 'special';
+		snapshot.set(relative, value);
+	}
+	return snapshot;
+}
+
+function changedPaths(
+	before: Map<string, string>,
+	after: Map<string, string>,
+	allowed?: ReadonlySet<string>,
+): string[] {
+	return [...new Set([...before.keys(), ...after.keys()])]
+		.filter(file => !allowed?.has(file) && before.get(file) !== after.get(file))
+		.sort();
 }
 
 export async function loadFixtures(fixturesDir: string): Promise<Fixture[]> {
@@ -339,11 +405,31 @@ export async function loadFixtures(fixturesDir: string): Promise<Fixture[]> {
 		if (!manifest.prompt || !Array.isArray(manifest.assertions)) {
 			throw new Error(`${entry.name}/task.json needs a prompt and assertions`);
 		}
+		for (const field of ['followUps', 'expectedChanges'] as const) {
+			const entries = manifest[field];
+			if (
+				entries &&
+				(!Array.isArray(entries) ||
+					entries.some(item => typeof item !== 'string' || !item.trim()))
+			) {
+				throw new Error(`${entry.name}/task.json has invalid ${field}`);
+			}
+		}
+		if (
+			manifest.malformedToolCall !== undefined &&
+			typeof manifest.malformedToolCall !== 'boolean'
+		) {
+			throw new Error(`${entry.name}/task.json has invalid malformedToolCall`);
+		}
 		fixtures.push({
 			name: entry.name,
 			dir,
 			category: manifest.category ?? 'uncategorized',
 			prompt: manifest.prompt,
+			followUps: manifest.followUps,
+			responseSchema: manifest.responseSchema,
+			expectedChanges: manifest.expectedChanges,
+			malformedToolCall: manifest.malformedToolCall,
 			assertions: manifest.assertions,
 		});
 	}
@@ -367,11 +453,13 @@ export async function checkAssertions(
 	assertions: Assertion[],
 	report: JsonReport,
 	tree: {before: string; after: string},
+	env?: NodeJS.ProcessEnv,
 ): Promise<string | null> {
 	for (const assertion of assertions) {
 		switch (assertion.kind) {
 			case 'file-contains':
-			case 'file-not-contains': {
+			case 'file-not-contains':
+			case 'file-content-matches': {
 				let content: string;
 				try {
 					content = await fs.readFile(
@@ -380,6 +468,11 @@ export async function checkAssertions(
 					);
 				} catch {
 					return `${assertion.path} is missing`;
+				}
+				if (assertion.kind === 'file-content-matches') {
+					if (!new RegExp(assertion.pattern, 'u').test(content))
+						return `unexpected contents in ${assertion.path}`;
+					break;
 				}
 				const found = content.includes(assertion.text);
 				if (assertion.kind === 'file-contains' && !found) {
@@ -407,6 +500,21 @@ export async function checkAssertions(
 				}
 				break;
 			}
+			case 'structured-answer': {
+				const answer = report.structured;
+				if (!isRecord(answer))
+					return 'the answer is missing the structured result';
+				for (const [field, expected] of Object.entries(assertion.fields)) {
+					const selected = answer[field];
+					const matches = Array.isArray(expected)
+						? Array.isArray(selected) &&
+							JSON.stringify([...selected].sort()) ===
+								JSON.stringify([...expected].sort())
+						: selected === expected;
+					if (!matches) return `incorrect structured answer field: ${field}`;
+				}
+				break;
+			}
 			case 'files-unchanged': {
 				if (tree.before !== tree.after) {
 					return 'files changed during a read-only task';
@@ -418,8 +526,11 @@ export async function checkAssertions(
 					await execFileAsync(assertion.command, assertion.args, {
 						cwd: workspace,
 						timeout: 60_000,
+						env,
 					});
 				} catch (error) {
+					if (env && typeof (error as {code?: unknown}).code !== 'number')
+						throw error;
 					const message = (error as Error).message.split('\n')[0];
 					return `${assertion.command} ${assertion.args.join(' ')} failed: ${message}`;
 				}
@@ -441,6 +552,7 @@ function failedRun(
 		fixture,
 		pass: false,
 		failure,
+		incomplete: true,
 		steps: 0,
 		inputTokens: 0,
 		outputTokens: 0,
@@ -469,18 +581,35 @@ export async function runOnce(options: RunOptions): Promise<TaskRun> {
 		configDir = await fs.mkdtemp(
 			path.join(tempRoot, `agent-eval-config-${fixture.name}-`),
 		);
-		const providerConfigFailure = await copyProviderConfig(
-			configDir,
-			options.provider,
-		);
-		if (providerConfigFailure) {
-			return failedRun(fixture.name, 0, providerConfigFailure);
+		if (options.isolatedProvider) {
+			await fs.writeFile(
+				path.join(configDir, 'agents.config.json'),
+				JSON.stringify({nanocoder: {providers: [options.isolatedProvider]}}),
+				{mode: 0o600},
+			);
+		} else {
+			const providerConfigFailure = await copyProviderConfig(
+				configDir,
+				options.provider,
+			);
+			if (providerConfigFailure)
+				return failedRun(fixture.name, 0, providerConfigFailure);
 		}
 		dataDir = await fs.mkdtemp(
 			path.join(tempRoot, `agent-eval-data-${fixture.name}-`),
 		);
 		await copyFixture(fixture.dir, workspace);
-		const before = await hashTree(workspace);
+		const before = await hashTree(workspace, isRuntimeState);
+		const expectedChanges = fixture.expectedChanges
+			? new Set(fixture.expectedChanges)
+			: undefined;
+		const readOnly = fixture.assertions.some(
+			assertion => assertion.kind === 'files-unchanged',
+		);
+		const protectedBefore =
+			expectedChanges || readOnly || fixture.followUps?.length
+				? await snapshotTree(workspace)
+				: undefined;
 
 		const args = [
 			cliPath,
@@ -492,14 +621,21 @@ export async function runOnce(options: RunOptions): Promise<TaskRun> {
 		];
 		if (options.provider) args.push('--provider', options.provider);
 		if (options.model) args.push('--model', options.model);
-		args.push('run', fixture.prompt);
-
 		const startedAt = Date.now();
-		let stdout = '';
-		let spawnFailure: string | undefined;
-		let processFailed = false;
-		const env = {
-			...process.env,
+		const env: NodeJS.ProcessEnv = {
+			...(options.isolatedProvider
+				? {
+						PATH: process.env.PATH,
+						HOME: dataDir,
+						USERPROFILE: dataDir,
+						SystemRoot: process.env.SystemRoot,
+						ComSpec: process.env.ComSpec,
+						PATHEXT: process.env.PATHEXT,
+						TEMP: process.env.TEMP,
+						TMP: process.env.TMP,
+						TMPDIR: process.env.TMPDIR,
+					}
+				: process.env),
 			NANOCODER_CONFIG_DIR: configDir,
 			NANOCODER_DATA_DIR: dataDir,
 			NO_COLOR: '1',
@@ -511,56 +647,147 @@ export async function runOnce(options: RunOptions): Promise<TaskRun> {
 		delete env.NANOCODER_MCPSERVERS_FILE;
 		delete env.NANOCODER_PROVIDERS;
 		delete env.NANOCODER_PROVIDERS_FILE;
-		try {
-			const pending = execFileAsync('node', args, {
-				cwd: workspace,
-				timeout: timeoutMs,
-				signal: options.signal,
-				maxBuffer: 64 * 1024 * 1024,
-				env,
+		const schemaPath = fixture.responseSchema
+			? path.join(configDir, 'answer-schema.json')
+			: undefined;
+		if (schemaPath)
+			await fs.writeFile(schemaPath, JSON.stringify(fixture.responseSchema), {
+				mode: 0o600,
 			});
-			// `run` reads piped stdin to EOF, and execFile always opens a pipe
-			// (it ignores a `stdio` option), so close it or the run never starts.
+		const turns = [fixture.prompt, ...(fixture.followUps ?? [])];
+		let report: JsonReport | undefined;
+		let incomplete = false;
+		let steps = 0;
+		const usage = {
+			inputTokens: 0,
+			outputTokens: 0,
+			totalTokens: 0,
+			cacheReadTokens: 0,
+			cacheWriteTokens: 0,
+		};
+		let failure: string | null = null;
+		for (const [index, prompt] of turns.entries()) {
+			const sessionArgs: string[] = [];
+			if (schemaPath && index === turns.length - 1)
+				sessionArgs.push('--json-schema', schemaPath);
+			if (index === 0 && turns.length > 1) sessionArgs.push('--save-session');
+			if (index > 0) {
+				const sessionId = report?.sessionId;
+				if (!sessionId || !/^[\da-f-]{36}$/iu.test(sessionId)) {
+					return failedRun(
+						fixture.name,
+						Date.now() - startedAt,
+						'CLI did not return a valid saved session ID',
+					);
+				}
+				sessionArgs.push('--resume', sessionId);
+			}
+			let stdout: string;
+			let processFailed = false;
+			const remaining = timeoutMs - (Date.now() - startedAt);
+			if (remaining <= 0)
+				return failedRun(
+					fixture.name,
+					Date.now() - startedAt,
+					'Task timed out',
+				);
+			const pending = execFileAsync(
+				process.execPath,
+				[...args, ...sessionArgs, 'run', prompt],
+				{
+					cwd: workspace,
+					timeout: remaining,
+					signal: options.signal,
+					maxBuffer: 64 * 1024 * 1024,
+					env,
+				},
+			);
+			const closed = new Promise<void>(resolve =>
+				pending.child.once('close', resolve),
+			);
+			// The CLI reads piped stdin to EOF before starting a run.
 			pending.child.stdin?.end();
-			const result = await pending;
-			stdout = result.stdout;
-		} catch (error) {
-			if (options.signal?.aborted) throw error;
-			processFailed = true;
-			// An error report exits non-zero but still measures the run, so only a
-			// missing report counts as a harness failure.
-			const failed = error as {stdout?: string; message?: string};
-			stdout = failed.stdout ?? '';
-			if (!stdout.trim()) {
-				spawnFailure = failed.message ?? 'the CLI produced no output';
+			try {
+				stdout = (await pending).stdout;
+			} catch (error) {
+				if (options.signal?.aborted) {
+					await closed;
+					throw error;
+				}
+				processFailed = true;
+				const failed = error as {stdout?: string; message?: string};
+				stdout = failed.stdout ?? '';
+				if (!stdout.trim()) {
+					return failedRun(
+						fixture.name,
+						Date.now() - startedAt,
+						failed.message ?? 'the CLI produced no output',
+					);
+				}
+			}
+			try {
+				report = parseJsonReport(stdout);
+			} catch (error) {
+				return failedRun(
+					fixture.name,
+					Date.now() - startedAt,
+					(error as Error).message,
+				);
+			}
+			steps += report.steps;
+			usage.inputTokens += report.usage?.inputTokens ?? 0;
+			usage.outputTokens += report.usage?.outputTokens ?? 0;
+			usage.totalTokens += report.usage?.totalTokens ?? 0;
+			usage.cacheReadTokens += report.usage?.cacheReadTokens ?? 0;
+			usage.cacheWriteTokens += report.usage?.cacheWriteTokens ?? 0;
+			const unsuccessful =
+				report.kind !== 'success' || report.exitCode !== 0 || processFailed;
+			if (unsuccessful) {
+				const modelStopped =
+					report.kind === 'error' &&
+					report.exitCode === 1 &&
+					report.steps > 0 &&
+					/^(?:Model repeated the same tool call \d+ times in a row without making progress|Model produced no output after \d+ attempts? — stopping \(nanocoder\.retries\.maxEmptyTurns = \d+\)\.|Conversation exceeded \d+ turns without a final answer|Final answer did not validate against the JSON Schema after \d+ attempts?:)/u.test(
+						report.message ?? '',
+					);
+				incomplete = !modelStopped;
+				const detail = report.message?.split(/\r?\n/u)[0]?.slice(0, 240);
+				failure = `CLI run failed (${report.kind}, reported exit ${report.exitCode}${processFailed ? ', process exited unsuccessfully' : ''})${detail && (modelStopped || options.isolatedProvider) ? `: ${detail}` : ''}`;
+				break;
+			}
+			if (index === 0 && turns.length > 1 && protectedBefore) {
+				const changed = changedPaths(
+					protectedBefore,
+					await snapshotTree(workspace),
+				);
+				if (changed.length) {
+					failure = `files changed before the first follow-up turn: ${changed.slice(0, 5).join(', ')}`;
+					break;
+				}
+			}
+		}
+		if (report && !incomplete && !failure) {
+			failure = await checkAssertions(
+				workspace,
+				fixture.assertions,
+				report,
+				{
+					before,
+					after: await hashTree(workspace, isRuntimeState),
+				},
+				options.isolatedProvider ? env : undefined,
+			);
+			if ((expectedChanges || readOnly) && protectedBefore) {
+				const changed = changedPaths(
+					protectedBefore,
+					await snapshotTree(workspace),
+					expectedChanges,
+				);
+				if (changed.length)
+					failure ??= `unexpected workspace changes: ${changed.slice(0, 5).join(', ')}`;
 			}
 		}
 		const durationMs = Date.now() - startedAt;
-
-		if (spawnFailure) return failedRun(fixture.name, durationMs, spawnFailure);
-
-		let report: JsonReport;
-		try {
-			report = parseJsonReport(stdout);
-		} catch (error) {
-			return failedRun(fixture.name, durationMs, (error as Error).message);
-		}
-
-		const after = await hashTree(workspace);
-		const assertionFailure = await checkAssertions(
-			workspace,
-			fixture.assertions,
-			report,
-			{before, after},
-		);
-		// Completion is part of pass/fail: a crash or approval exit must not
-		// pass merely because it left files untouched or made a partial edit.
-		const failure =
-			report.kind !== 'success' || report.exitCode !== 0 || processFailed
-				? `CLI run failed (${report.kind}, reported exit ${report.exitCode}${processFailed ? ', process exited unsuccessfully' : ''})`
-				: assertionFailure;
-
-		const usage = report.usage ?? {};
 		let costUsd: number | null = null;
 		if (options.getPricing && options.model) {
 			try {
@@ -575,7 +802,8 @@ export async function runOnce(options: RunOptions): Promise<TaskRun> {
 			fixture: fixture.name,
 			pass: failure === null,
 			failure: failure ?? undefined,
-			steps: report.steps,
+			incomplete,
+			steps,
 			inputTokens: usage.inputTokens ?? 0,
 			outputTokens: usage.outputTokens ?? 0,
 			totalTokens: usage.totalTokens ?? 0,
@@ -583,9 +811,15 @@ export async function runOnce(options: RunOptions): Promise<TaskRun> {
 			durationMs,
 		};
 	} finally {
-		if (configDir) await fs.rm(configDir, {recursive: true, force: true});
-		if (dataDir) await fs.rm(dataDir, {recursive: true, force: true});
-		await fs.rm(workspace, {recursive: true, force: true});
+		const cleanup = {
+			recursive: true,
+			force: true,
+			maxRetries: 5,
+			retryDelay: 75,
+		};
+		if (configDir) await fs.rm(configDir, cleanup);
+		if (dataDir) await fs.rm(dataDir, cleanup);
+		await fs.rm(workspace, cleanup);
 	}
 }
 
