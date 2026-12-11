@@ -11,30 +11,80 @@
 
 export const REDACTED = '[REDACTED]';
 
-const SECRET_PATTERNS: readonly RegExp[] = [
+/**
+ * One redaction rule. `replace` is a replacement string or a function, so a
+ * rule can keep the part of the match that makes the line readable (the
+ * `Bearer` scheme, the name of an assignment) and mask only the credential.
+ */
+interface RedactionRule {
+	pattern: RegExp;
+	replace?: string | ((substring: string, ...args: string[]) => string);
+}
+
+const SECRET_PATTERNS: readonly RedactionRule[] = [
 	// PEM private key blocks (RSA, EC, OPENSSH, PGP, plain).
-	/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g,
+	{
+		pattern:
+			/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g,
+	},
 	// GitHub tokens: classic/OAuth/app/refresh, and fine-grained PATs.
-	/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g,
-	/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+	{pattern: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g},
+	{pattern: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g},
 	// OpenAI / Anthropic style keys (sk-..., sk-ant-..., sk-proj-...).
-	/\bsk-[A-Za-z0-9_-]{16,}/g,
+	{pattern: /\bsk-[A-Za-z0-9_-]{16,}/g},
 	// AWS access key ids.
-	/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g,
+	{pattern: /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g},
 	// Slack bot/user/app tokens.
-	/\bxox[abposr]-[A-Za-z0-9-]{10,}/g,
+	{pattern: /\bxox[abposr]-[A-Za-z0-9-]{10,}/g},
 	// Google API keys: AIza plus exactly 35 key characters.
-	/\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])/g,
+	{pattern: /\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])/g},
 	// GitLab personal, deploy, runner, trigger and service-account tokens.
-	/\bgl(?:pat|dt|rt|ptt|soat)-[0-9A-Za-z_-]{20,}/g,
+	{pattern: /\bgl(?:pat|dt|rt|ptt|soat)-[0-9A-Za-z_-]{20,}/g},
 	// Stripe secret and restricted keys, live and test.
-	/\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}/g,
+	{pattern: /\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}/g},
 	// JWTs: base64url header and payload that both decode to a JSON object
 	// (`{"` encodes as `eyJ`), plus a signature.
-	/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+	{pattern: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g},
+	// npm automation tokens.
+	{pattern: /\bnpm_[A-Za-z0-9]{36}\b/g},
+	// Hugging Face user access tokens.
+	{pattern: /\bhf_[A-Za-z0-9]{30,}\b/g},
+	// Twilio API key SIDs: SK followed by exactly 32 hex characters. The word
+	// boundary keeps an identifier such as `task<32 hex>` out.
+	{pattern: /\bSK[0-9a-fA-F]{32}\b/g},
+	// SendGrid API keys: SG.<22>.<43>.
+	{pattern: /\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b/g},
+	// Azure storage account keys: base64, with up to two padding characters.
+	// The name is kept because `AccountKey=…` is what identifies the line.
+	{
+		pattern: /\b(AccountKey\s*=\s*)[A-Za-z0-9+/]{40,}={0,2}/g,
+		replace: (_match, name) => `${name}${REDACTED}`,
+	},
+	// `Authorization: Bearer <token>`. Only the credential is masked, so the
+	// line still reads as an auth header. 16 characters is longer than any
+	// ordinary word, so prose that merely mentions the scheme is untouched.
+	{
+		pattern: /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{16,}/g,
+		replace: (_match, scheme) => `${scheme} ${REDACTED}`,
+	},
+	// An AWS secret access key written next to its name, with `=` or `:`.
+	{
+		pattern:
+			/\baws_?secret_?access_?key(["']?\s*[:=]\s*["']?)[A-Za-z0-9/+=]{40}\b/gi,
+		replace: (_match, separator) =>
+			`aws_secret_access_key${separator}${REDACTED}`,
+	},
+	// The password in a URL that carries credentials, as in
+	// `postgres://user:password@host`. The user and host stay readable: that is
+	// what makes the leaked line diagnosable without the credential in it.
+	{
+		pattern: /(?<=\/\/[^\s/:@]+:)[^\s/@]+(?=@)/g,
+	},
 ];
 
-const SECRET_ENV_NAME = /TOKEN|KEY|SECRET|PASSWORD/i;
+// `PASS`, `PWD`, `CREDENTIAL` and `AUTH` cover `DB_PASS`, `PGPASS`-style
+// spellings and `AWS_CREDENTIALS`, which the longer words alone miss (#2328).
+const SECRET_ENV_NAME = /TOKEN|KEY|SECRET|PASSWORD|PASS|PWD|CREDENTIAL|AUTH/i;
 const MIN_ENV_SECRET_LENGTH = 8;
 
 /**
@@ -73,8 +123,13 @@ export function redactSecrets(
 	for (const value of secretLiteralValues(env, extraValues)) {
 		result = result.replaceAll(value, REDACTED);
 	}
-	for (const pattern of SECRET_PATTERNS) {
-		result = result.replace(pattern, REDACTED);
+	for (const rule of SECRET_PATTERNS) {
+		// Split rather than pass a union: `String.replace` has separate
+		// overloads for a string and for a replacer function.
+		result =
+			typeof rule.replace === 'function'
+				? result.replace(rule.pattern, rule.replace)
+				: result.replace(rule.pattern, rule.replace ?? REDACTED);
 	}
 	return result;
 }

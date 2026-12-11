@@ -64,6 +64,102 @@ test('redacts a PEM private key block', t => {
 	t.is(redactSecrets(`x\n${key}\ny`, EMPTY_ENV), 'x\n[REDACTED]\ny');
 });
 
+// #2328: every shape below reached a CI report or a PR comment unchanged.
+test('redacts an Authorization: Bearer token but keeps the scheme', t => {
+	t.is(
+		redactSecrets(
+			'Authorization: Bearer abcdef0123456789abcdef0123456789',
+			EMPTY_ENV,
+		),
+		'Authorization: Bearer [REDACTED]',
+	);
+});
+
+test('redacts npm, Hugging Face, Twilio and SendGrid token shapes', t => {
+	const samples = [
+		'npm_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8',
+		'hf_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789',
+		'SK0123456789abcdef0123456789abcdef',
+		'SG.abcdefghijklmnopqrstuv.abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG',
+	];
+	for (const secret of samples) {
+		t.is(
+			redactSecrets(`before ${secret} after`, EMPTY_ENV),
+			'before [REDACTED] after',
+			secret,
+		);
+	}
+});
+
+test('redacts an AWS secret access key written next to its name', t => {
+	t.is(
+		redactSecrets(
+			'aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+			EMPTY_ENV,
+		),
+		'aws_secret_access_key = [REDACTED]',
+	);
+	t.is(
+		redactSecrets(
+			'"aws_secret_access_key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"',
+			EMPTY_ENV,
+		),
+		'"aws_secret_access_key": "[REDACTED]"',
+	);
+});
+
+test('redacts an Azure storage AccountKey', t => {
+	t.is(
+		redactSecrets(
+			'AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==',
+			EMPTY_ENV,
+		),
+		'AccountKey=[REDACTED]',
+	);
+});
+
+test('redacts the password in a URL and keeps the user and host', t => {
+	t.is(
+		redactSecrets(
+			'DATABASE_URL=postgres://admin:S3cretPassw0rd@db.internal:5432/app',
+			EMPTY_ENV,
+		),
+		'DATABASE_URL=postgres://admin:[REDACTED]@db.internal:5432/app',
+	);
+	t.is(
+		redactSecrets(
+			'git clone https://deploy:ghx-S3cretToken99@example.com/org/repo.git',
+			EMPTY_ENV,
+		),
+		'git clone https://deploy:[REDACTED]@example.com/org/repo.git',
+	);
+});
+
+test('masks DB_PASS and other env names the longer words miss', t => {
+	const env = {DB_PASS: 'hunter2hunter2', AWS_CREDENTIALS: 'longenoughvalue'};
+	t.is(
+		redactSecrets(
+			'env DB_PASS=hunter2hunter2, then "connecting with hunter2hunter2" and longenoughvalue',
+			env,
+		),
+		'env DB_PASS=[REDACTED], then "connecting with [REDACTED]" and [REDACTED]',
+	);
+});
+
+test('the new credential shapes leave ordinary text alone', t => {
+	const text = [
+		// The scheme word without a credential.
+		'Stop sending Bearer tokens in logs.',
+		// Twilio SIDs sit next to identifiers that merely start with SK.
+		'const SKU_012345 = task0123456789abcdef0123456789abcdef;',
+		// A URL without credentials, and a relative path with a colon.
+		'see https://example.com/org/repo and src/a:b.ts',
+		// An env name that looks secret but whose value is too short to mask.
+		'GIT_AUTHOR_NAME=flow',
+	].join('\n');
+	t.is(redactSecrets(text, EMPTY_ENV), text);
+});
+
 test('redacts values of secret-looking env vars of length >= 8', t => {
 	const env = {
 		MY_API_KEY: 'hunter2hunter2',
