@@ -1829,3 +1829,163 @@ test('string_replace formatter: previews overlapping matches as ambiguous', asyn
 
 	t.regex(lastFrame() ?? '', /Found 2 matches/);
 });
+
+// ============================================================================
+// Whitespace-only edits (#2661)
+// ============================================================================
+
+async function renderIndentationPreview(
+	fileName: string,
+	content: string,
+	oldStr: string,
+	newStr: string,
+): Promise<string> {
+	const filePath = await createTestFile(fileName, content);
+	const formatter = stringReplaceTool.formatter;
+	if (!formatter) {
+		throw new Error('Formatter not defined');
+	}
+
+	const element = await formatter({
+		path: filePath,
+		old_str: oldStr,
+		new_str: newStr,
+	});
+	const {lastFrame} = render(<TestThemeProvider>{element}</TestThemeProvider>);
+	return stripAnsi(lastFrame() ?? '');
+}
+
+const indentationOnlyCases = [
+	{
+		name: '4 to 5 spaces',
+		fileName: 'spaces.ts',
+		content: 'function f(x) {\n    return x;\n}\n',
+		oldStr: '    return x;',
+		newStr: '     return x;',
+		oldIndent: '····',
+		newIndent: '·····',
+	},
+	{
+		name: 'a tab to 2 spaces',
+		fileName: 'tabs.ts',
+		content: 'function f(x) {\n\treturn x;\n}\n',
+		oldStr: '\treturn x;',
+		newStr: '  return x;',
+		oldIndent: '→',
+		newIndent: '··',
+	},
+	{
+		name: '2 to 3 spaces in YAML',
+		fileName: 'config.yaml',
+		content: 'server:\n  port: 8080\n  host: localhost\n',
+		oldStr: '  port: 8080',
+		newStr: '   port: 8080',
+		oldIndent: '··',
+		newIndent: '···',
+	},
+];
+
+for (const c of indentationOnlyCases) {
+	test(`string_replace formatter: shows an indentation-only edit (${c.name}) as removed and added`, async t => {
+		const output = await renderIndentationPreview(
+			c.fileName,
+			c.content,
+			c.oldStr,
+			c.newStr,
+		);
+
+		t.regex(output, /Replacing 1 line with 1 line/);
+		// The edited line is drawn as a -/+ pair, not as an unchanged context line,
+		// and each row shows its real leading whitespace.
+		t.true(output.includes(`2 -${c.oldIndent}`), output);
+		t.true(output.includes(`2 +${c.newIndent}`), output);
+	});
+}
+
+test('string_replace formatter: keeps lines with unchanged indentation as context', async t => {
+	const output = await renderIndentationPreview(
+		'mixed.ts',
+		'function f(x) {\n    const y = x;\n    return y;\n}\n',
+		'    const y = x;\n    return y;',
+		'    const y = x;\n     return y;',
+	);
+
+	t.regex(output, /Replacing 2 lines with 2 lines/);
+	t.false(/2 [-+]/.test(output), output);
+	t.true(output.includes('3 -····return y;'), output);
+	t.true(output.includes('3 +·····return y;'), output);
+});
+
+const edgeWhitespaceCases = [
+	{
+		name: 'a trailing space removed',
+		content: 'function f(x) {\n    return x; \n}\n',
+		oldStr: '    return x; ',
+		newStr: '    return x;',
+		oldRow: '2 -····return x;·',
+		newRow: '2 +····return x;',
+	},
+	{
+		name: 'a trailing tab added',
+		content: 'function f(x) {\n    return x;\n}\n',
+		oldStr: '    return x;',
+		newStr: '    return x;\t',
+		oldRow: '2 -····return x;',
+		newRow: '2 +····return x;→',
+	},
+	{
+		name: 'a trailing tab replaced by a space',
+		content: 'function f(x) {\n    return x;\t\n}\n',
+		oldStr: '    return x;\t',
+		newStr: '    return x; ',
+		oldRow: '2 -····return x;→',
+		newRow: '2 +····return x;·',
+	},
+	{
+		name: 'leading spaces to a tab and a trailing space removed',
+		content: 'function f(x) {\n    return x; \n}\n',
+		oldStr: '    return x; ',
+		newStr: '\treturn x;',
+		oldRow: '2 -····return x;·',
+		newRow: '2 +→return x;',
+	},
+	{
+		name: 'leading and trailing whitespace both removed',
+		content: 'function f(x) {\n  return x;  \n}\n',
+		oldStr: '  return x;  ',
+		newStr: 'return x;',
+		oldRow: '2 -··return x;··',
+		newRow: '2 +return x;',
+	},
+];
+
+for (const c of edgeWhitespaceCases) {
+	test(`string_replace formatter: shows a whitespace-only edit (${c.name}) as removed and added`, async t => {
+		const output = await renderIndentationPreview(
+			'edge-whitespace.ts',
+			c.content,
+			c.oldStr,
+			c.newStr,
+		);
+		const rows = output.split('\n').map(row => row.trim());
+
+		t.regex(output, /Replacing 1 line with 1 line/);
+		// Compare whole rows, so a mark missing from either end of the line fails.
+		t.true(rows.includes(c.oldRow), output);
+		t.true(rows.includes(c.newRow), output);
+	});
+}
+
+test('string_replace formatter: leaves whitespace inside a line unmarked', async t => {
+	const output = await renderIndentationPreview(
+		'inner.ts',
+		'function f(x) {\n    return x + 1;\n}\n',
+		'    return x + 1;',
+		'    return x  + 1;',
+	);
+
+	// Not a whitespace-only edit at the edges: the normal inline diff is used 
+	// and no whitespace is drawn as marks.
+	t.false(output.includes('·'), output);
+	t.false(output.includes('→'), output);
+});

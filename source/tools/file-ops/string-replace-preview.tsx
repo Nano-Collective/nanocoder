@@ -42,6 +42,16 @@ export function stringReplaceDisplayPath(path: string): string {
 const truncateLine = (line: string, maxWidth: number): string =>
 	truncateText(line, maxWidth, {unit: 'code-units'});
 
+/**
+ * Draw a line's leading and trailing whitespace as visible marks (· for a
+ * space, → for a tab). Used for rows whose only change is whitespace at the
+ * start or end, which would otherwise draw as two identical lines.
+ */
+const showEdgeWhitespace = (line: string): string =>
+	line.replace(/^[ \t]+|[ \t]+$/g, whitespace =>
+		whitespace.replace(/ /g, '·').replace(/\t/g, '→'),
+	);
+
 export async function formatStringReplacePreview(
 	args: StringReplaceArgs,
 	result?: string,
@@ -199,6 +209,17 @@ export async function formatStringReplacePreview(
 		lineIndex += newStrLines.length;
 		const normalizedContextAfter = normalizedLines.slice(lineIndex);
 
+		// The diff compares the raw lines: normalized lines that differ only in
+		// indentation are equal, which would hide an indentation-only edit.
+		const rawOldLines = linesToNormalize.slice(
+			contextBeforeCount,
+			contextBeforeCount + oldStrLines.length,
+		);
+		const rawNewLines = linesToNormalize.slice(
+			contextBeforeCount + oldStrLines.length,
+			contextBeforeCount + oldStrLines.length + newStrLines.length,
+		);
+
 		// Render context before
 		const contextBefore = normalizedContextBefore.map((line, i) => {
 			const actualLineNum = showStart + i;
@@ -237,7 +258,12 @@ export async function formatStringReplacePreview(
 			const newLine =
 				newIdx < normalizedNewLines.length ? normalizedNewLines[newIdx] : null;
 
-			if (oldLine !== null && newLine !== null && oldLine === newLine) {
+			const rawOldLine =
+				oldIdx < rawOldLines.length ? rawOldLines[oldIdx] : null;
+			const rawNewLine =
+				newIdx < rawNewLines.length ? rawNewLines[newIdx] : null;
+
+			if (oldLine !== null && newLine !== null && rawOldLine === rawNewLine) {
 				unchangedDiffRows.add(diffLines.length);
 				const lineNumStr = String(startLine + oldIdx).padStart(4, ' ');
 				diffLines.push(
@@ -255,8 +281,19 @@ export async function formatStringReplacePreview(
 				newLine !== null &&
 				areLinesSimilar(oldLine, newLine)
 			) {
-				const truncatedOldLine = truncateLine(oldLine, availableWidth);
-				const truncatedNewLine = truncateLine(newLine, availableWidth);
+				// Only whitespace at the start or end changed, so show it.
+				const whitespaceOnly =
+					rawOldLine !== null &&
+					rawNewLine !== null &&
+					rawOldLine.trim() === rawNewLine.trim();
+				const shownOldLine = whitespaceOnly
+					? showEdgeWhitespace(rawOldLine)
+					: oldLine;
+				const shownNewLine = whitespaceOnly
+					? showEdgeWhitespace(rawNewLine)
+					: newLine;
+				const truncatedOldLine = truncateLine(shownOldLine, availableWidth);
+				const truncatedNewLine = truncateLine(shownNewLine, availableWidth);
 				const segments = computeInlineDiff(truncatedOldLine, truncatedNewLine);
 				const lineNumStr = String(startLine + oldIdx).padStart(4, ' ');
 
