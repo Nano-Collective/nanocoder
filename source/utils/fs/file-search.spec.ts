@@ -107,6 +107,79 @@ test.serial('findMatchingPaths matches patterns written with a leading "./"', as
 	}
 });
 
+test('matchesGlob supports [...] character classes', t => {
+	t.true(matchesGlob('a.ts', '*.[jt]s', true));
+	t.true(matchesGlob('b.js', '*.[jt]s', true));
+	t.false(matchesGlob('c.cs', '*.[jt]s', true));
+	t.false(matchesGlob('d.jts', '*.[jt]s', true));
+	t.true(matchesGlob('src/a.ts', 'src/*.[jt]s'));
+	t.true(matchesGlob('src/deep/b.js', 'src/**/*.[jt]s'));
+	// Ranges, and a dash at either end is literal.
+	t.true(matchesGlob('file5.txt', 'file[0-9].txt'));
+	t.false(matchesGlob('filex.txt', 'file[0-9].txt'));
+	t.true(matchesGlob('a-b', 'a[-x]b'));
+	t.true(matchesGlob('a-b', 'a[x-]b'));
+	t.false(matchesGlob('ayb', 'a[x-]b'));
+	// `!` and `^` negate.
+	t.true(matchesGlob('b.ts', '[!a].ts'));
+	t.false(matchesGlob('a.ts', '[!a].ts'));
+	t.false(matchesGlob('b.ts', '[^a-c0].ts', true));
+	t.true(matchesGlob('d.ts', '[^a-c0].ts', true));
+	// A `]` first in the class is a member, not the end.
+	t.true(matchesGlob('].md', '[]a].md'));
+	t.true(matchesGlob('a.md', '[]a].md'));
+	t.false(matchesGlob('].md', '[!]a].md'));
+	t.true(matchesGlob('b.md', '[!]a].md'));
+	// Regex-special characters inside a class are plain members.
+	t.true(matchesGlob('a.b', 'a[.]b'));
+	t.false(matchesGlob('axb', 'a[.]b'));
+	t.true(matchesGlob('a*b', 'a[*?]b'));
+	t.false(matchesGlob('axb', 'a[*?]b'));
+	// A class never matches a directory separator, even when negated.
+	t.false(matchesGlob('a/b', 'a[!x]b'));
+	t.false(matchesGlob('a/b', 'a[/]b'));
+	// Classes combine with brace alternation.
+	t.true(matchesGlob('a.ts', '*.{[jt]s,md}', true));
+	t.true(matchesGlob('a.md', '*.{[jt]s,md}', true));
+});
+
+test('matchesGlob matches a literal [ written as [[]', t => {
+	// Next.js-style route folders: a closed `[id]` is a class, so the literal
+	// folder name needs `[[]`.
+	t.true(matchesGlob('app/[id]/page.tsx', 'app/[[]id]/page.tsx'));
+	t.false(matchesGlob('app/[id]/page.tsx', 'app/[id]/page.tsx'));
+	t.true(matchesGlob('app/i/page.tsx', 'app/[id]/page.tsx'));
+	t.false(matchesGlob('app/i/page.tsx', 'app/[[]id]/page.tsx'));
+	t.true(matchesGlob('app/[...slug]/page.tsx', 'app/**/page.tsx'));
+});
+
+test('matchesGlob keeps an unclosed [ literal', t => {
+	t.true(matchesGlob('a[b', 'a[b'));
+	t.false(matchesGlob('ab', 'a[b'));
+	t.true(matchesGlob('[]', '[]'));
+	t.true(matchesGlob('[!]', '[!]'));
+	t.true(matchesGlob('x[.ts', '*[.ts', true));
+});
+
+test.serial('findMatchingPaths matches character-class patterns', async t => {
+	const testDir = createTempDir('test-file-search-char-class');
+
+	try {
+		mkdirSync(join(testDir, 'src'), {recursive: true});
+		writeFileSync(join(testDir, 'src', 'a.ts'), 'export const a = 1;');
+		writeFileSync(join(testDir, 'src', 'b.js'), 'exports.b = 1;');
+		writeFileSync(join(testDir, 'src', 'c.css'), 'body {}');
+
+		const basename = await findMatchingPaths('*.[jt]s', testDir, 50);
+		t.deepEqual(basename.files.sort(), ['src/a.ts', 'src/b.js']);
+
+		const withDir = await findMatchingPaths('src/*.[jt]s', testDir, 50);
+		t.deepEqual(withDir.files.sort(), ['src/a.ts', 'src/b.js']);
+	} finally {
+		rmSync(testDir, {recursive: true, force: true});
+	}
+});
+
 test('matchesGlob stays fast on a pattern shape that hangs a naive regex engine', t => {
 	// This shape hung for 20+ seconds against the old regex-based implementation.
 	const pathologicalPattern = `${'*a'.repeat(25)}b`;
