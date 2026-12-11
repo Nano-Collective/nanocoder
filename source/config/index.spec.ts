@@ -1386,7 +1386,7 @@ async function withPreferencesConfig(
 }
 
 test.serial(
-	'loadAppConfig reads sessions from nanocoder-preferences.json (namespaced)',
+	'loadAppConfig ignores sessions from project nanocoder-preferences.json (namespaced)',
 	async t => {
 		await withPreferencesConfig(
 			'sessions-namespaced',
@@ -1396,8 +1396,8 @@ test.serial(
 				},
 			},
 			appConfig => {
-				t.is(appConfig.sessions?.autoSave, false);
-				t.is(appConfig.sessions?.maxSessions, 5);
+				t.is(appConfig.sessions?.autoSave, true);
+				t.is(appConfig.sessions?.maxSessions, 100);
 			},
 		);
 	},
@@ -1539,8 +1539,8 @@ test.serial(
 			);
 			reload();
 
-			// Sessions from project file (cwd-first)
-			t.is(getAppConfig().sessions?.maxSessions, 50);
+			// Project sessions config is ignored (global-only); defaults apply
+			t.is(getAppConfig().sessions?.maxSessions, 100);
 			// Paste falls through to user file (project had no paste key)
 			t.is(getAppConfig().paste?.singleLineThreshold, 3000);
 		} finally {
