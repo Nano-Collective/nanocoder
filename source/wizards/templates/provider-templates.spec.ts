@@ -888,7 +888,7 @@ test('major providers have correct default models', t => {
 		'github-copilot': 'gpt-6.1-sol',
 		'poe': 'claude-sonnet-5.5',
 		'atlas-cloud': 'openai/gpt-6.1-sol',
-		'together': 'deepseek-ai/DeepSeek-V4-Pro-0813',
+		'together': 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
 	};
 
 	for (const [providerId, expectedModel] of Object.entries(expectedDefaults)) {
