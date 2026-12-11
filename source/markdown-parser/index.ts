@@ -63,41 +63,68 @@ function _parseMarkdownCore(
 	const codeMarkers: string[] = [];
 	const inlineMarkers: string[] = [];
 
-	// Extract and protect fenced code blocks BEFORE HTML processing
+	// Extract and protect fenced code blocks BEFORE HTML processing. CommonMark
+	// allows either fence character (``` or ~~~), any run of three or more, a
+	// free-form info string whose first word is the language, and CRLF line
+	// ends; a fence closes only with the same character and at least as many of
+	// them, which is why the closer is back-referenced.
+	//
+	// A backtick fence may not carry a backtick in its info string — that is
+	// what stops an inline ```` ```npm test``` ```` on a line from opening a
+	// block and swallowing the prose up to the next opener. A tilde fence has
+	// no such rule, so it keeps the free-form info string.
+	const protectFencedBlock = (
+		_match: string,
+		indent: string,
+		_fence: string,
+		info: string,
+		code: string,
+	) => {
+		const dedented = indent
+			? code
+					.split('\n')
+					.map(line =>
+						line.startsWith(indent) ? line.slice(indent.length) : line,
+					)
+					.join('\n')
+			: code;
+		// CommonMark: the info string is free-form; its first word is the
+		// language, so `python title="main.py"` and `python:main.py` both
+		// highlight as python.
+		const lang = info.trim().split(/[\s:]/)[0] ?? '';
+		try {
+			// Convert tabs to 2 spaces to prevent terminal rendering at 8-space width
+			const codeStr = dedented.trim().replace(/\t/g, '  ');
+			// Apply syntax highlighting with detected language
+			const highlighted = highlight(codeStr, {
+				language: lang || 'plaintext',
+				theme: getSyntaxTheme(themeColors),
+			});
+			const placeholder = `${codePrefix}${codeBlocks.length}__`;
+			codeMarkers.push(placeholder);
+			codeBlocks.push(highlighted);
+			return placeholder;
+		} catch {
+			// Fallback to plain colored text if highlighting fails
+			const formatted = chalk.hex(themeColors.tool)(
+				dedented.trim().replace(/\t/g, '  '),
+			);
+			const placeholder = `${codePrefix}${codeBlocks.length}__`;
+			codeMarkers.push(placeholder);
+			codeBlocks.push(formatted);
+			return placeholder;
+		}
+	};
+	// The two fence characters run as separate patterns because only the
+	// backtick one forbids a backtick in its info string. The order does not
+	// matter: neither pattern can match a block the other already replaced.
 	result = result.replace(
-		/^([ \t]*)```([a-zA-Z0-9\-+#]+)?\n([\s\S]*?)^\1```/gm,
-		(_match, indent: string, lang: string | undefined, code: string) => {
-			const dedented = indent
-				? code
-						.split('\n')
-						.map(line =>
-							line.startsWith(indent) ? line.slice(indent.length) : line,
-						)
-						.join('\n')
-				: code;
-			try {
-				// Convert tabs to 2 spaces to prevent terminal rendering at 8-space width
-				const codeStr = dedented.trim().replace(/\t/g, '  ');
-				// Apply syntax highlighting with detected language
-				const highlighted = highlight(codeStr, {
-					language: lang || 'plaintext',
-					theme: getSyntaxTheme(themeColors),
-				});
-				const placeholder = `${codePrefix}${codeBlocks.length}__`;
-				codeMarkers.push(placeholder);
-				codeBlocks.push(highlighted);
-				return placeholder;
-			} catch {
-				// Fallback to plain colored text if highlighting fails
-				const formatted = chalk.hex(themeColors.tool)(
-					dedented.trim().replace(/\t/g, '  '),
-				);
-				const placeholder = `${codePrefix}${codeBlocks.length}__`;
-				codeMarkers.push(placeholder);
-				codeBlocks.push(formatted);
-				return placeholder;
-			}
-		},
+		/^([ \t]*)(`{3,})([^`\r\n]*)\r?\n([\s\S]*?)^\1\2`*[ \t]*$/gm,
+		protectFencedBlock,
+	);
+	result = result.replace(
+		/^([ \t]*)(~{3,})([^\r\n]*)\r?\n([\s\S]*?)^\1\2~*[ \t]*$/gm,
+		protectFencedBlock,
 	);
 
 	// Entity-encoded pipes decode into structural pipes before the table

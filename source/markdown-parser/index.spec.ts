@@ -326,6 +326,40 @@ test('parseMarkdown handles code blocks with language', t => {
 	t.true(plainResult.includes('const x = 5'));
 });
 
+// #2568: CommonMark allows any fence character, any run of three or more, a
+// free-form info string, and CRLF line ends. Each of these used to fall through
+// to plain text, so the block rendered as prose.
+for (const [name, text] of Object.entries({
+	'info string with a title': '```python title="main.py"\nx = 1\n```',
+	'info string with a colon': '```python:main.py\nx = 1\n```',
+	'trailing space after the language': '```python \nx = 1\n```',
+	'tilde fence': '~~~python\nx = 1\n~~~',
+	'CRLF line ends': '```python\r\nx = 1\r\n```',
+})) {
+	test(`parseMarkdown reads a fenced block with ${name}`, t => {
+		const parts = parseMarkdownParts(text, mockColors, 80);
+		t.deepEqual(
+			parts.map(p => p.type),
+			['code'],
+			`${name} did not parse as one code block`,
+		);
+		t.true(
+			parts[0]?.content.includes('x = 1'),
+			`${name} lost the block content`,
+		);
+	});
+}
+
+test('parseMarkdown keeps an inner shorter fence inside a longer one', t => {
+	const parts = parseMarkdownParts(
+		'````md\n```\ninner\n```\n````',
+		mockColors,
+		80,
+	);
+	const code = parts.filter(p => p.type === 'code').map(p => p.content).join('');
+	t.true(code.includes('inner'), 'the inner fence closed the outer block');
+});
+
 test('parseMarkdown handles code blocks without language', t => {
 	const text = '```\nPlain code\n```';
 	const result = parseMarkdown(text, mockColors);
@@ -573,4 +607,53 @@ test('parseMarkdownParts preserves namespaced literal markers after entity decod
 	t.true(textContent.includes('inline code'));
 	t.true(codeContent.includes('real code'));
 	t.false(`${textContent}${codeContent}`.includes('__NANOCODER_MD_2__'));
+});
+
+// A backtick fence may not carry a backtick in its info string (CommonMark),
+// so a line that only mentions inline triple backticks must stay text and must
+// not swallow the prose up to the next real opener.
+test('parseMarkdownParts leaves a line starting with inline backticks as text', t => {
+	const text = [
+		'```npm test``` runs the suite.',
+		'',
+		'Then:',
+		'',
+		'```sh',
+		'npm test',
+		'```',
+	].join('\n');
+	const parts = parseMarkdownParts(text, mockColors, 80);
+	t.deepEqual(
+		parts.map(p => p.type),
+		['text', 'code'],
+		'an inline ``` on a line must not open a block',
+	);
+	t.true(
+		parts[0]?.content.includes('runs the suite.'),
+		'the mentioning line must stay text',
+	);
+	t.true(parts[1]?.content.includes('npm test'), 'the real block must render');
+});
+
+// The closer pattern must not consume newlines, or the blank lines that
+// separate a block from the next paragraph are eaten.
+test('parseMarkdownParts keeps the blank lines after a block', t => {
+	const parts = parseMarkdownParts('```sh\nls\n```\n\n\nNext para.', mockColors, 80);
+	const tail = parts[parts.length - 1];
+	t.true(
+		tail?.content.startsWith('\n\n'),
+		`the two blank lines were eaten: ${JSON.stringify(tail?.content)}`,
+	);
+});
+
+// The closing fence may be longer than the opening one.
+test('parseMarkdownParts closes a fence with a longer run of the same character', t => {
+	for (const text of ['~~~sh\nls\n~~~~', '```sh\nls\n````']) {
+		const parts = parseMarkdownParts(text, mockColors, 80);
+		t.deepEqual(
+			parts.map(p => p.type),
+			['code'],
+			`${JSON.stringify(text)} did not close as one code block`,
+		);
+	}
 });

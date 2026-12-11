@@ -167,6 +167,29 @@ test('copyCommand code copies the last block when multiple exist', async t => {
 	t.true(output.includes('2 lines'));
 });
 
+// The fence forms a model actually emits. Only the first was recognised
+// before, so a reply written with `~~~`, an info string, or a `lang:file`
+// info string copied nothing at all.
+for (const [name, block, expected] of [
+	['a tilde fence', '~~~bash\nnpm install foo\n~~~', 'npm install foo'],
+	[
+		'an info string with a title',
+		'```json title="config.json"\n{"a":1}\n```',
+		'{"a":1}',
+	],
+	['a colon info string', '```python:main.py\nx = 1\n```', 'x = 1'],
+	['a plain fence', '```\nplain\n```', 'plain'],
+] as const) {
+	test(`copyCommand code copies a block written with ${name}`, async t => {
+		const messages: Message[] = [
+			{role: 'assistant', content: `Here:\n\n${block}\n\nDone.`},
+		];
+
+		await copyCommand.handler(['code'], messages, testMetadata);
+		t.is(lastWritten, expected);
+	});
+}
+
 test('copyCommand CODE works case-insensitively', async t => {
 	const messages: Message[] = [
 		{role: 'assistant', content: '```js\nconst x = 1;\n```'},
@@ -357,4 +380,43 @@ test.serial('copyCommand says when only the remote machine clipboard was set', a
 			process.env.SSH_CLIENT = original;
 		}
 	}
+});
+
+// A backtick fence may not carry a backtick in its info string, so a line that
+// merely mentions inline triple backticks must not open a block here either.
+test.serial('copyCommand code ignores a line that starts with inline backticks', async t => {
+	const messages: Message[] = [
+		{
+			role: 'assistant',
+			content:
+				'```npm test``` runs the suite.\n\nThen:\n\n```sh\nnpm test\n```',
+		},
+	];
+
+	await copyCommand.handler(['code'], messages, testMetadata);
+	t.is(lastWritten, 'npm test');
+});
+
+// The two fence characters are matched by separate patterns, so the blocks
+// have to be put back in reading order before "last block" or an index means
+// anything.
+test.serial('copyCommand code keeps reading order across fence characters', async t => {
+	const messages: Message[] = [
+		{
+			role: 'assistant',
+			content: '~~~bash\nTILDE\n~~~\n\n```js\nBACKTICK\n```',
+		},
+	];
+
+	await copyCommand.handler(['code'], messages, testMetadata);
+	t.is(lastWritten, 'BACKTICK');
+});
+
+test.serial('copyCommand code closes a tilde block with a longer tilde run', async t => {
+	const messages: Message[] = [
+		{role: 'assistant', content: '~~~sh\nls\n~~~~\nafter'},
+	];
+
+	await copyCommand.handler(['code'], messages, testMetadata);
+	t.is(lastWritten, 'ls');
 });
