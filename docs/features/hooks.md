@@ -66,7 +66,7 @@ Every hook is one object with:
 |-------|----------|---------|
 | `command` | yes | Shell command to run. Runs through `sh -c` (`cmd.exe` on Windows). |
 | `matchTools` | no | Tool names this hook applies to. A single string is accepted as a one-item list. Omitted means every tool; an empty list also means every tool and logs a warning. Ignored by non-tool events. |
-| `matchPaths` | no | Globs the acted-on file must match. A single string is accepted as a one-item list. Omitted means every file. See [Scoping by file](#scoping-by-file). |
+| `matchPaths` | no | Globs a relevant file path must match. A single string is accepted as a one-item list. Omitted means every file. See [Scoping by file](#scoping-by-file). |
 | `timeout` | no | Milliseconds before the hook is killed. Defaults to 30000, except `session-end` (see below). |
 | `name` | no | Label shown in transcripts, error messages, and `/doctor`. Defaults to the command. |
 
@@ -74,7 +74,7 @@ Entries without a usable `command` string are dropped with an error in the log r
 
 ## Scoping by file
 
-`matchTools` narrows a hook to a set of tools; `matchPaths` narrows it to the file those tools acted on. That is what lets one formatter per language be declared directly, instead of dispatching inside the command:
+`matchTools` narrows a hook to a set of tools; `matchPaths` narrows it to relevant file paths. That is what lets one formatter per language be declared directly, instead of dispatching inside the command:
 
 ```json
 "post-tool-use": [
@@ -93,7 +93,7 @@ Entries without a usable `command` string are dropped with an error in the log r
 
 For plain formatting, [`nanocoder.formatters`](../configuration/index.md#formatters) is the shorter form: it runs only after a successful write, runs before these hooks, and tells the model when the file changed under it.
 
-The patterns use the same dialect as [skill subscriptions](skills.md#event-subscriptions) — `**` across directories, `*` within one, `?` for a single character, and `{a,b}` alternation. The file is whichever of `path`, `file_path`, or `filePath` the tool was called with, which is every file tool.
+The patterns use the same dialect as [skill subscriptions](skills.md#event-subscriptions) — `**` across directories, `*` within one, `?` for a single character, and `{a,b}` alternation. File tools match whichever of `path`, `file_path`, or `filePath` they were called with. For `file_op` copy and move, `destination` is also matched. For example, a `pre-tool-use` hook scoped to `config/**` runs before a copy from `scratch.json` to `config/prod.json` and can veto the copy. Source matching remains available for copy and move hooks.
 
 Two behaviours are worth knowing:
 
@@ -146,7 +146,8 @@ Each hook is run with the relevant context in its environment. Nothing is passed
 | `NANOCODER_SESSION_ID` | always | Identifier for this session, stable until `/clear` or `/resume` |
 | `NANOCODER_TOOL_NAME` | tool events | The tool being called, e.g. `write_file` |
 | `NANOCODER_TOOL_ARGS` | tool events | The tool's arguments as JSON |
-| `NANOCODER_FILE` | tool events with a path argument | The file the tool acts on |
+| `NANOCODER_FILE` | tool events with a path argument | The `path`, `file_path`, or `filePath` argument; for `file_op` copy and move, this is the source |
+| `NANOCODER_DESTINATION` | `file_op` copy and move | The destination path as passed to the tool |
 | `NANOCODER_COMMAND` | `execute_bash` | The shell command the model wants to run |
 | `NANOCODER_TOOL_RESULT` | `post-tool-use` | The tool's result (capped to the hook environment limit) |
 | `NANOCODER_PROMPT` | `user-prompt-submit` | The submitted prompt |
@@ -181,7 +182,7 @@ still blocks the action.
 
 Hook commands are **not** env-substituted when the config is read, so `$NANOCODER_FILE` in your `command` reaches the shell intact.
 
-On Windows the command runs through `cmd.exe`, which expands `%VAR%` rather than `$VAR`. So the examples on this page work unchanged, references to the path variables (`$NANOCODER_FILE`, `$NANOCODER_CWD`, `$NANOCODER_SESSION_CWD`, in either `$VAR` or `${VAR}` form) are rewritten to `%VAR%` before the command runs, and wrapped in double quotes when you left them unquoted. A path containing a `"` or a line break, which cmd.exe cannot quote, makes the hook fail to run rather than run with a broken command line. The free-text variables (`NANOCODER_TOOL_ARGS`, `NANOCODER_COMMAND`, `NANOCODER_TOOL_RESULT`, `NANOCODER_PROMPT`) are never rewritten, because they can contain quotes; read them from a script instead of putting them in the command line.
+On Windows the command runs through `cmd.exe`, which expands `%VAR%` rather than `$VAR`. So the examples on this page work unchanged, references to the path variables (`$NANOCODER_FILE`, `$NANOCODER_DESTINATION`, `$NANOCODER_CWD`, `$NANOCODER_SESSION_CWD`, in either `$VAR` or `${VAR}` form) are rewritten to `%VAR%` before the command runs, and wrapped in double quotes when you left them unquoted. A path containing a `"` or a line break, which cmd.exe cannot quote, makes the hook fail to run rather than run with a broken command line. The free-text variables (`NANOCODER_TOOL_ARGS`, `NANOCODER_COMMAND`, `NANOCODER_TOOL_RESULT`, `NANOCODER_PROMPT`) are never rewritten, because they can contain quotes; read them from a script instead of putting them in the command line.
 
 Hooks run in config order, sequentially, **with the project root as their cwd** — not the agent's current shell directory. A hook is defined in project config, so a relative `command` like `.nanocoder/hooks/guard.sh` has to keep resolving after the model has `cd`-ed somewhere else. Read `NANOCODER_SESSION_CWD` when you want to act on where the shell actually is.
 
