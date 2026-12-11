@@ -413,16 +413,25 @@ export async function handleChat(
 			// Tokens reach the UI in frames rather than one render per token, and
 			// the loop reading the stream is time-sliced, so neither rendering
 			// nor a backlog of buffered chunks starves input and paints.
+			let flushingOnAbort = false;
 			const frames = new StreamFramer({
 				onText: text => {
-					if (!signal?.aborted) callbacks.onToken?.(text);
+					if (!signal?.aborted || flushingOnAbort) callbacks.onToken?.(text);
 				},
 				onReasoning: text => {
-					if (!signal?.aborted) callbacks.onReasoningToken?.(text);
+					if (!signal?.aborted || flushingOnAbort)
+						callbacks.onReasoningToken?.(text);
 				},
 			});
-			const discardFrames = () => frames.discard();
-			signal?.addEventListener('abort', discardFrames, {once: true});
+			const flushOnAbort = () => {
+				flushingOnAbort = true;
+				try {
+					frames.flush();
+				} finally {
+					flushingOnAbort = false;
+				}
+			};
+			signal?.addEventListener('abort', flushOnAbort, {once: true});
 			const yieldIfDue = createStreamYielder();
 
 			try {
@@ -452,7 +461,7 @@ export async function handleChat(
 					await yieldIfDue();
 				}
 			} finally {
-				signal?.removeEventListener('abort', discardFrames);
+				signal?.removeEventListener('abort', flushOnAbort);
 				if (signal?.aborted) {
 					frames.discard();
 				} else {

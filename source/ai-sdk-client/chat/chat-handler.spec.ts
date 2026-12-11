@@ -926,7 +926,7 @@ test('a stream that fails mid-reply hands over its buffered text before the erro
 	t.deepEqual(events, ['token:partial answer', 'failed']);
 });
 
-test('a cancelled stream does not flush buffered text after abort', async t => {
+test('an interrupted stream keeps buffered text at abort but sends no later callbacks', async t => {
 	const controller = new AbortController();
 	const events: string[] = [];
 	const model = {
@@ -968,10 +968,11 @@ test('a cancelled stream does not flush buffered text after abort', async t => {
 	// The first delta is buffered, but its 50ms frame has not fired yet.
 	await new Promise(resolve => setTimeout(resolve, 10));
 	controller.abort();
+	t.deepEqual(events, ['partial'], 'the buffered frame reaches the caller during abort');
 	await t.throwsAsync(pending);
 	await new Promise(resolve => setTimeout(resolve, 60));
 
-	t.deepEqual(events, []);
+	t.deepEqual(events, ['partial']);
 });
 
 test('streams reasoning and text to their own callbacks', async t => {
