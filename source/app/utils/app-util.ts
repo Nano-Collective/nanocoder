@@ -13,6 +13,7 @@ import {
 } from '@/tools/execute-bash';
 import {clearSessionExternalContent} from '@/tools/runtime/external-content';
 import {clearReadTracker} from '@/tools/runtime/read-tracker';
+import {clearSessionApprovalRules} from '@/tools/runtime/session-approval-rules';
 import type {ImageAttachment, LLMClient} from '@/types/core';
 import type {Message, MessageSubmissionOptions} from '@/types/index';
 import {formatError} from '@/utils/error-formatter';
@@ -134,6 +135,8 @@ export function createClearMessagesHandler(
 		// Neither may the /compact backup or overrides: a restore would bring
 		// the cleared conversation back (#2654).
 		resetConversationCompactState();
+		// "Don't ask again" was granted for the conversation being cleared.
+		clearSessionApprovalRules();
 		if (client) {
 			await client.clearContext();
 		}

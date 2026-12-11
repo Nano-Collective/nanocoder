@@ -3,7 +3,7 @@
  *
  * When the conversation loop reaches a tool that needs user approval, it calls
  * signalToolConfirm() which suspends until the UI resolves the promise with the
- * user's decision (true = approved, false = declined). This lets the single
+ * user's answer (see ToolApprovalAnswer). This lets the single
  * tool-execution routine gate each call inline instead of handing off to a
  * separate confirmation state machine.
  *
@@ -13,6 +13,7 @@
  * while the parent agent is mid-turn, so the two must not collide.
  */
 
+import type {ToolApprovalAnswer} from '@/tools/runtime/tool-approval-decision';
 import type {ToolCall} from '@/types/core';
 import {createGlobalHandlerSlot} from '@/utils/global-handler-slot';
 
@@ -27,15 +28,16 @@ export interface PendingToolConfirmation {
 }
 
 // No handler registered (e.g. non-interactive contexts) → default to declined.
-const confirmSlot = createGlobalHandlerSlot<PendingToolConfirmation, boolean>(
-	() => false,
-);
+const confirmSlot = createGlobalHandlerSlot<
+	PendingToolConfirmation,
+	ToolApprovalAnswer
+>(() => false);
 
 /** Called once from the UI to wire up the confirmation handler. */
 export const setGlobalToolConfirmHandler = confirmSlot.set;
 
 /**
  * Called from the conversation loop when a tool needs approval.
- * Returns a Promise that resolves to true (approved) or false (declined).
+ * Resolves with the user's answer: a decision, or a plain true/false.
  */
 export const signalToolConfirm = confirmSlot.signal;

@@ -73,10 +73,16 @@ import {
 	runWithReadContentScope,
 } from '@/tools/runtime/read-tracker';
 import {
+	addSessionApprovalRule,
+	getSessionApprovalRules,
+} from '@/tools/runtime/session-approval-rules';
+import {toApprovalDecision} from '@/tools/runtime/tool-approval-decision';
+import {
 	getSubagentToolBridge,
 	signalToolApproval,
 } from '@/tools/runtime/tool-approval-queue';
 import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
+import {declinedWithNoteText} from '@/tools/runtime/tool-cancellation';
 import {toolErrorToContent} from '@/tools/runtime/tool-validation';
 import {
 	filterToolNamesByAccess,
@@ -1150,6 +1156,7 @@ export class SubagentExecutor {
 				inContext: externalContentTouched,
 				escalate: isUntrustedContentEscalationEnabled(),
 			},
+			sessionRules: getSessionApprovalRules(),
 		});
 	}
 
@@ -1283,6 +1290,7 @@ export class SubagentExecutor {
 				inContext: externalContentTouched,
 				escalate: isUntrustedContentEscalationEnabled(),
 			},
+			sessionRules: getSessionApprovalRules(),
 		};
 		const needsApproval = await this.needsApprovalForTool(
 			toolName,
@@ -1313,6 +1321,8 @@ export class SubagentExecutor {
 			// them and joins with `Promise.allSettled`, so one subagent parked
 			// on an unanswerable approval kept the whole turn open. On abort
 			// the queue settles this with a denial.
+			// What the user said when declining, sent back as this call's result.
+			let declineNote: string | undefined;
 			const decision = bridge
 				? await bridge.approve(
 						toolCall,
@@ -1320,16 +1330,27 @@ export class SubagentExecutor {
 						executionContext?.subagentRunId,
 						escalation,
 					)
-				: (await signalToolApproval(
-							{
-								toolCall,
-								subagentName: config.name,
-								reason: escalation,
-							},
-							signal,
-						))
-					? 'approved'
-					: 'denied';
+				: await (async () => {
+						const answer = toApprovalDecision(
+							await signalToolApproval(
+								{
+									toolCall,
+									subagentName: config.name,
+									reason: escalation,
+								},
+								signal,
+							),
+						);
+						if (answer.kind === 'decline') {
+							declineNote = answer.note;
+							return 'denied' as const;
+						}
+						// A turn that died while the prompt was up keeps no approval.
+						if (answer.kind === 'approve-session' && !signal?.aborted) {
+							addSessionApprovalRule(answer.rule);
+						}
+						return 'approved' as const;
+					})();
 
 			if (decision !== 'approved') {
 				return finish(
@@ -1337,7 +1358,9 @@ export class SubagentExecutor {
 						content:
 							decision === 'cancelled'
 								? 'Tool execution was cancelled by the user.'
-								: 'Tool execution was denied by the user.',
+								: declineNote
+									? declinedWithNoteText(declineNote)
+									: 'Tool execution was denied by the user.',
 					},
 					true,
 				);

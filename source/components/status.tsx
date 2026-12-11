@@ -1,6 +1,5 @@
 import {Box, Text} from 'ink';
 import {memo, useMemo} from 'react';
-
 import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
 import {confDirMap} from '@/config/index';
 import {getThemeColors, themes} from '@/config/themes';
@@ -16,6 +15,10 @@ import {useResponsiveTerminal} from '@/hooks/useTerminalWidth';
 import {getProjectRoot} from '@/services/session-cwd';
 import {getWorkingDirectories} from '@/services/working-directories';
 import {formatGitStatusSummary, type GitStatusSummary} from '@/tools/git/utils';
+import {
+	formatSessionApprovalRule,
+	getSessionApprovalRules,
+} from '@/tools/runtime/session-approval-rules';
 import {formatToolAccessSummary, getRunToolAccess} from '@/tools/tool-access';
 import type {TuneConfig} from '@/types/config';
 import type {LSPConnectionStatus, MCPConnectionStatus} from '@/types/core';
@@ -112,6 +115,11 @@ export default memo(function Status({
 	const toolAccessSummary = runToolAccess
 		? formatToolAccessSummary(runToolAccess)
 		: undefined;
+	// "Don't ask again this session" approvals, so a call that ran without a
+	// prompt has a visible reason.
+	const sessionApprovals = getSessionApprovalRules()
+		.map(formatSessionApprovalRule)
+		.join(', ');
 
 	// Get status color
 	const getStatusColor = (connected: number, total: number) => {
@@ -197,6 +205,11 @@ export default memo(function Status({
 					)}
 					{toolAccessSummary && (
 						<Text color={colors.secondary}>Tools: {toolAccessSummary}</Text>
+					)}
+					{sessionApprovals && (
+						<Text color={colors.secondary}>
+							Session approvals: {sessionApprovals}
+						</Text>
 					)}
 					{vscodeMode && vscodePort && (
 						<Text color={showPortWarning ? colors.warning : colors.secondary}>
@@ -320,6 +333,12 @@ export default memo(function Status({
 						<Text color={colors.secondary}>
 							<Text bold={true}>Tool access: </Text>
 							{toolAccessSummary}
+						</Text>
+					)}
+					{sessionApprovals && (
+						<Text color={colors.secondary}>
+							<Text bold={true}>Session approvals: </Text>
+							{sessionApprovals}
 						</Text>
 					)}
 					{vscodeMode && vscodePort && (

@@ -4795,3 +4795,60 @@ test.serial('Escape during a turn-end hook starts no continuation', async t => {
 
 	t.is(chatCalls, 1, 'a cancelled turn must not get another model round');
 });
+
+// A decline with a note is the opposite of #2048: the turn goes on, and the
+// model's next request carries the note as the declined call's result.
+test.serial('a confirmation declined with a note goes back to the model in the same turn', async t => {
+	const ran: string[] = [];
+	setToolRegistryGetter(() => ({
+		first_tool: async () => {
+			ran.push('first_tool');
+			return 'first';
+		},
+	}));
+	setGlobalToolConfirmHandler(async () => ({kind: 'decline', note: 'use the other file'}));
+	const requests: Message[][] = [];
+	let completions = 0;
+	try {
+		await processAssistantResponse(
+			createDefaultParams({
+				client: {
+					getProviderConfig: () => ({config: {}}),
+					chat: async (messages: Message[]): Promise<LLMChatResponse> => {
+						requests.push(messages);
+						return {
+							choices: [
+								{
+									message:
+										requests.length === 1
+											? {
+													role: 'assistant',
+													content: '',
+													tool_calls: [
+														{id: 'call_first', function: {name: 'first_tool', arguments: '{}'}},
+													],
+												}
+											: {role: 'assistant', content: 'Switching to the other file.'},
+								},
+							],
+							toolsDisabled: false,
+						};
+					},
+				},
+				toolManager: createMockToolManager({tools: ['first_tool'], needsApproval: true}),
+				onConversationComplete: () => {
+					completions++;
+				},
+			}),
+		);
+	} finally {
+		setToolRegistryGetter(() => ({}));
+		setGlobalToolConfirmHandler(async () => true);
+	}
+
+	t.deepEqual(ran, [], 'the declined call does not run');
+	t.is(requests.length, 2, 'the model is asked again in the same turn');
+	const result = requests[1].find(m => m.role === 'tool' && m.tool_call_id === 'call_first');
+	t.regex(String(result?.content), /said: "use the other file"/);
+	t.is(completions, 1, 'completion is signalled once, at the real end');
+});
