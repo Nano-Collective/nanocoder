@@ -1082,6 +1082,7 @@ export async function searchProjectContents(
 	signal?: AbortSignal,
 	excludedDirectories: readonly string[] = [],
 	ignoreRoot?: string,
+	literal?: boolean,
 ): Promise<{matches: SearchMatch[]; truncated: boolean}> {
 	if (maxResults <= 0) {
 		return {matches: [], truncated: false};
@@ -1114,10 +1115,14 @@ export async function searchProjectContents(
 	if (wholeWord) {
 		args.push('--word-regexp');
 	}
-	args.push(
-		'--engine',
-		POSSESSIVE_QUANTIFIER_PATTERN.test(query) ? 'pcre2' : 'auto',
-	);
+	if (literal) {
+		args.push('--fixed-strings');
+	} else {
+		args.push(
+			'--engine',
+			POSSESSIVE_QUANTIFIER_PATTERN.test(query) ? 'pcre2' : 'auto',
+		);
+	}
 	// Must precede the exclude globs: rg's `-g` is last-wins, so an include after would re-include them.
 	if (include) {
 		args.push('-g', include);
@@ -1137,13 +1142,24 @@ export async function searchProjectContents(
 	// No --max-count (overshoots with --context) - headroom of contextLines covers each match's own trailing context.
 	const rgMaxCount = Math.max(0, maxResults) + normalizedContextLines;
 
-	const {stdout} = await runRipgrep(
-		args,
-		searchIgnore.root,
-		timeoutMs,
-		signal,
-		rgMaxCount,
-	);
+	let stdout: string;
+	try {
+		({stdout} = await runRipgrep(
+			args,
+			searchIgnore.root,
+			timeoutMs,
+			signal,
+			rgMaxCount,
+		));
+	} catch (error: unknown) {
+		const message = error instanceof Error ? error.message : String(error);
+		if (!literal && /regex/i.test(message)) {
+			throw new Error(
+				`The query is not a valid regex. Set literal: true to search for it as plain text. (${message})`,
+			);
+		}
+		throw error;
+	}
 	const rgLines = parseRgJsonLines(stdout).filter(
 		line =>
 			!isIgnoredPath(
