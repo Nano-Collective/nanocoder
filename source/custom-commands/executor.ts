@@ -3,6 +3,7 @@ import {
 	parseCommandParameterSpec,
 	substituteTemplateVariables,
 } from '@/custom-commands/parser';
+import {getSafeSessionCwd} from '@/services/session-cwd';
 import type {CustomCommand} from '@/types/index';
 import {expandSections} from '@/utils/template-sections';
 
@@ -48,8 +49,11 @@ export class CustomCommandExecutor {
 		// Also provide all args as a single variable
 		variables['args'] = rawArgs ?? args.join(' ');
 
-		// Add some default context variables
-		variables['cwd'] = process.cwd();
+		// Add some default context variables. The session's folder, not the
+		// launch folder: ACP serves sessions for any folder the editor sends,
+		// and after a `cd` the file tools and bash use the session cwd, so
+		// process.cwd() would name a different folder than the one in use.
+		variables['cwd'] = getSafeSessionCwd();
 		variables['command'] = command.fullName;
 
 		// Expand optional sections first so the body can drop clauses tied to an
