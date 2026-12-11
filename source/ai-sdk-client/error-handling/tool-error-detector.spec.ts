@@ -15,52 +15,65 @@ test('isToolSupportError returns false for generic errors without tool patterns'
 	t.false(isToolSupportError(new Error('Rate limit exceeded')));
 });
 
-test('isToolSupportError detects 400 Bad Request with tool keyword', t => {
-	t.true(
-		isToolSupportError(
-			new Error('400 Bad Request: invalid parameter "tools"'),
-		),
-	);
-	t.true(
-		isToolSupportError(
-			new Error('400 bad request: unexpected field "tools"'),
-		),
-	);
+test('isToolSupportError detects 400 Bad Request rejections of tools', t => {
+	for (const message of [
+		'400 Bad Request: invalid parameter "tools"',
+		'400 bad request: unexpected field "tools"',
+		'400 Bad Request: invalid parameter tools',
+	]) {
+		t.true(isToolSupportError(new Error(message)), message);
+	}
 });
 
-test('isToolSupportError detects 400 Bad Request with function keyword', t => {
-	t.true(
+test('isToolSupportError ignores 400 Bad Request with function keyword', t => {
+	t.false(
 		isToolSupportError(
 			new Error('400 Bad Request: invalid parameter "functions"'),
 		),
 	);
-	t.true(
+	t.false(
 		isToolSupportError(
 			new Error('400 bad request: unrecognized field "function_calls"'),
 		),
 	);
 });
 
-test('isToolSupportError detects 400 Bad Request with invalid parameter', t => {
-	t.true(
+test('isToolSupportError ignores 400 Bad Request with invalid parameter', t => {
+	t.false(
 		isToolSupportError(
 			new Error('400 Bad Request: invalid parameter found'),
 		),
 	);
 });
 
-test('isToolSupportError detects 400 Bad Request with unexpected field', t => {
-	t.true(
+test('isToolSupportError ignores 400 Bad Request with unexpected field', t => {
+	t.false(
 		isToolSupportError(
 			new Error('400 bad request: unexpected field in request'),
 		),
 	);
 });
 
-test('isToolSupportError detects 400 Bad Request with unrecognized keyword', t => {
-	t.true(
+test('isToolSupportError ignores 400 Bad Request with unrecognized keyword', t => {
+	t.false(
 		isToolSupportError(
 			new Error('400 Bad Request: unrecognized parameter'),
+		),
+	);
+});
+
+test('isToolSupportError ignores invalid tool-related validation errors', t => {
+	for (const message of [
+		"Invalid schema for function 'mcp_broken': 'additionalProperties' is required",
+		'Invalid function call arguments in message history',
+		'Invalid tool_choice value',
+		'400 Bad Request: invalid parameter tools[0].function.parameters',
+	]) {
+		t.false(isToolSupportError(new Error(message)), message);
+	}
+	t.false(
+		isToolSupportError(
+			new Error('Invalid parameter: tools[0].function.parameters'),
 		),
 	);
 });
@@ -78,17 +91,20 @@ test('isToolSupportError detects direct tool not supported messages', t => {
 	t.true(isToolSupportError(new Error('tool not supported')));
 	t.true(isToolSupportError(new Error('Tool not supported by model')));
 	t.true(isToolSupportError(new Error('This tool is not supported')));
+	t.true(isToolSupportError(new Error('This model does not support tools')));
 });
 
 test('isToolSupportError detects function not supported messages', t => {
 	t.true(isToolSupportError(new Error('function not supported')));
 	t.true(isToolSupportError(new Error('Function calling not supported')));
+	t.true(isToolSupportError(new Error('Function calling is not supported')));
 	t.true(isToolSupportError(new Error('This function is not supported')));
 });
 
 test('isToolSupportError detects tool unsupported messages', t => {
 	t.true(isToolSupportError(new Error('tool unsupported')));
 	t.true(isToolSupportError(new Error('Tools are unsupported')));
+	t.true(isToolSupportError(new Error('Tool calling is unsupported')));
 });
 
 test('isToolSupportError detects function unsupported messages', t => {
@@ -96,30 +112,52 @@ test('isToolSupportError detects function unsupported messages', t => {
 	t.true(isToolSupportError(new Error('Function calling unsupported')));
 });
 
-test('isToolSupportError detects invalid tool messages', t => {
-	t.true(isToolSupportError(new Error('invalid tool')));
-	t.true(isToolSupportError(new Error('Invalid tool definition')));
+test('isToolSupportError ignores invalid tool messages', t => {
+	t.false(isToolSupportError(new Error('invalid tool')));
 });
 
-test('isToolSupportError detects invalid function messages', t => {
-	t.true(isToolSupportError(new Error('invalid function')));
-	t.true(isToolSupportError(new Error('Invalid function definition')));
+test('isToolSupportError detects invalid tool definition server rejections', t => {
+	for (const message of [
+		'Invalid tool definition',
+		'Invalid parameter: tools',
+		"Invalid parameter: 'tools'",
+		'Invalid parameter: tools.',
+		'400 Bad Request: invalid parameter: tools',
+		'400 Bad Request invalid parameter tools',
+		'Invalid parameter: `tools`',
+		"Unknown parameter: 'tools'.",
+		'unexpected field: "tools"',
+		'unexpected field tools',
+		'unknown parameter: tools',
+		'Unrecognized request argument supplied: tools',
+		'unexpected field: tools',
+		'invalid request: unknown field "tools"',
+		'tool_choice is not supported by this API',
+		'does not support tools. Remove tools and tool_choice.',
+	]) {
+		t.true(isToolSupportError(new Error(message)), message);
+	}
 });
 
-test('isToolSupportError detects tool parameter invalid messages', t => {
-	t.true(
+test('isToolSupportError ignores invalid function messages', t => {
+	t.false(isToolSupportError(new Error('invalid function')));
+	t.false(isToolSupportError(new Error('Invalid function definition')));
+});
+
+test('isToolSupportError ignores tool parameter invalid messages', t => {
+	t.false(
 		isToolSupportError(new Error('tool parameter invalid')),
 	);
-	t.true(
+	t.false(
 		isToolSupportError(new Error('Invalid tool parameters provided')),
 	);
 });
 
-test('isToolSupportError detects function parameter invalid messages', t => {
-	t.true(
+test('isToolSupportError ignores function parameter invalid messages', t => {
+	t.false(
 		isToolSupportError(new Error('function parameter invalid')),
 	);
-	t.true(
+	t.false(
 		isToolSupportError(
 			new Error('Invalid function parameters in request'),
 		),
@@ -158,14 +196,7 @@ test('isToolSupportError requires both invalid character and top-level value pat
 	);
 });
 
-test('isToolSupportError detects mixed provider error messages', t => {
-	// OpenAI-style
-	t.true(
-		isToolSupportError(
-			new Error('400 Bad Request: invalid parameter tools'),
-		),
-	);
-
+test('isToolSupportError handles provider-specific tool messages', t => {
 	// Anthropic-style
 	t.true(
 		isToolSupportError(new Error('function calling not supported')),
@@ -181,7 +212,7 @@ test('isToolSupportError detects mixed provider error messages', t => {
 	);
 
 	// Generic
-	t.true(
+	t.false(
 		isToolSupportError(new Error('tool parameter invalid')),
 	);
 });
