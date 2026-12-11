@@ -584,7 +584,13 @@ export class FileSnapshotService {
 	}
 
 	/**
-	 * Validate that all files in the snapshot can be written to their locations
+	 * Validate that all files in the snapshot can be written to their locations.
+	 *
+	 * Read-only on purpose. A path outside the workspace is reported invalid with
+	 * the same refusal the restore uses, and a missing directory is checked
+	 * against its nearest existing ancestor instead of being created here: the
+	 * create made this check the thing that wrote outside the workspace, and the
+	 * restore path already makes parents before writing.
 	 */
 	async validateRestorePath(
 		snapshots: Map<string, Buffer>,
@@ -593,106 +599,78 @@ export class FileSnapshotService {
 
 		for (const relativePath of snapshots.keys()) {
 			const absolutePath = path.resolve(this.workspaceRoot, relativePath); // nosemgrep
+
+			// Snapshot keys are read back from user-writable metadata on disk
+			// (checkpoint / timeline index files), so a tampered index must be
+			// reported as unrestorable here, not only refused by the write.
+			if (!this.isInsideWorkspace(absolutePath)) {
+				errors.push(
+					`Refusing to restore path outside workspace: ${relativePath}`,
+				);
+				continue;
+			}
+
 			const directory = path.dirname(absolutePath);
 
 			try {
-				let dirWritable = true;
-				let directoryExists = false;
+				let directoryMode: number | null = null;
 
 				try {
-					const dirStats = await fs.stat(directory);
-					directoryExists = dirStats.isDirectory();
+					directoryMode = (await fs.stat(directory)).mode;
 				} catch {
-					const parentDir = path.dirname(directory);
-					let parentWritable = true;
-
-					if (parentDir !== directory) {
-						try {
-							const parentStats = await fs.stat(parentDir);
-							const parentMode = parentStats.mode;
-
-							// Check if any write permission bit is set - owner: 0o200, group: 0o020, others: 0o002
-							const parentHasWritePermission =
-								(parentMode & 0o200) !== 0 ||
-								(parentMode & 0o020) !== 0 ||
-								(parentMode & 0o002) !== 0;
-
-							if (!parentHasWritePermission) {
-								parentWritable = false;
-								dirWritable = false;
-								errors.push(
-									`Cannot create directory "${directory}": parent directory "${parentDir}" is read-only`,
-								);
-							}
-						} catch (_parentStatError) {
-							parentWritable = true;
-						}
+					// Missing directory is the normal case for a file the turn
+					// creates. Ask the nearest existing ancestor whether it is
+					// writable rather than making the directory to find out.
+					let existing = directory;
+					while (!existsSync(existing)) {
+						const parent = path.dirname(existing);
+						if (parent === existing) break;
+						existing = parent;
 					}
 
-					if (parentWritable) {
-						try {
-							await fs.mkdir(directory, {recursive: true});
-
-							try {
-								const verifyStats = await fs.stat(directory);
-								directoryExists = verifyStats.isDirectory();
-							} catch {
-								dirWritable = false;
-								directoryExists = false;
-								errors.push(
-									`Cannot create directory "${directory}": directory creation failed`,
-								);
-							}
-						} catch (mkdirError) {
-							dirWritable = false;
-							directoryExists = false;
-							errors.push(
-								`Cannot create directory "${directory}": ${formatError(mkdirError)}`,
-							);
-						}
-					} else {
-						directoryExists = false;
-					}
-				}
-
-				if (dirWritable && directoryExists) {
+					let ancestorWritable = true;
 					try {
-						const dirStats = await fs.stat(directory);
-						const mode = dirStats.mode;
+						const ancestorMode = (await fs.stat(existing)).mode;
+						ancestorWritable =
+							(ancestorMode & 0o200) !== 0 ||
+							(ancestorMode & 0o020) !== 0 ||
+							(ancestorMode & 0o002) !== 0;
+					} catch {
+						// Unstattable ancestor: the write reports the filesystem
+						// error rather than a guess made at validation time.
+						ancestorWritable = true;
+					}
 
-						const hasWritePermission =
-							(mode & 0o200) !== 0 ||
-							(mode & 0o020) !== 0 ||
-							(mode & 0o002) !== 0;
-
-						if (!hasWritePermission) {
-							dirWritable = false;
-							errors.push(
-								`Directory "${directory}" is not writable: read-only permissions detected`,
-							);
-						}
-					} catch (statError) {
-						dirWritable = false;
+					if (!ancestorWritable) {
 						errors.push(
-							`Directory "${directory}" is not writable: ${formatError(statError)}`,
+							`Cannot create directory "${directory}": parent directory "${existing}" is read-only`,
 						);
+						continue;
 					}
 				}
 
-				// If directory is not writable or was not successfully created, skip further checks for this file
-				if (!dirWritable) {
-					continue;
+				if (directoryMode !== null) {
+					const hasWritePermission =
+						(directoryMode & 0o200) !== 0 ||
+						(directoryMode & 0o020) !== 0 ||
+						(directoryMode & 0o002) !== 0;
+
+					if (!hasWritePermission) {
+						errors.push(
+							`Directory "${directory}" is not writable: read-only permissions detected`,
+						);
+						continue;
+					}
 				}
 
 				if (existsSync(absolutePath)) {
 					try {
-						const fileStats = await fs.stat(absolutePath);
-						const mode = fileStats.mode;
+						const fileMode = (await fs.stat(absolutePath)).mode;
 
 						const hasWritePermission =
-							(mode & 0o200) !== 0 ||
-							(mode & 0o020) !== 0 ||
-							(mode & 0o002) !== 0;
+							(fileMode & 0o200) !== 0 ||
+							(fileMode & 0o020) !== 0 ||
+							(fileMode & 0o002) !== 0;
 
 						if (!hasWritePermission) {
 							errors.push(
