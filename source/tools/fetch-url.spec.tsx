@@ -762,6 +762,228 @@ const callFetchUrl = async (args: {
 }): Promise<string> =>
 	await fetchUrlTool.tool.execute!(args, {toolCallId: 'test', messages: []});
 
+/** A small, valid PDF so the tests exercise the real PDF converter. */
+const makePdf = (): Uint8Array => {
+	const stream = 'BT /F1 12 Tf 20 100 Td (PDF content) Tj ET\n';
+	const objects = [
+		'<< /Type /Catalog /Pages 2 0 R >>',
+		'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+		'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+		'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+		`<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}endstream`,
+	];
+	let pdf = '%PDF-1.4\n';
+	const offsets = [0];
+	for (const [index, object] of objects.entries()) {
+		offsets.push(Buffer.byteLength(pdf));
+		pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
+	}
+	const xrefOffset = Buffer.byteLength(pdf);
+	pdf += `xref\n0 ${offsets.length}\n0000000000 65535 f \n`;
+	for (const offset of offsets.slice(1)) {
+		pdf += `${String(offset).padStart(10, '0')} 00000 n \n`;
+	}
+	pdf += `trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+	return Buffer.from(pdf);
+};
+
+test.serial('fetch_url preserves non-HTML text and converts HTML', async t => {
+	if (!fetchUrlTool) {
+		t.pass('Skipping test - fetch-url module not available');
+		return;
+	}
+
+	const originalFetch = globalThis.fetch;
+	const cases = [
+		{
+			name: 'source file',
+			contentType: 'text/plain; charset=utf-8',
+			body: 'export function load(): Promise<Config> {\n  return a * b_c;\n}\n',
+		},
+		{
+			name: 'JSON',
+			contentType: 'application/json',
+			body: '{"my_pkg":"<b>x</b>"}\n',
+		},
+		{
+			name: 'Markdown',
+			contentType: 'text/markdown',
+			body: '# Title\n\n<b>keep this HTML</b>\n',
+		},
+		{
+			name: 'JavaScript',
+			contentType: 'application/javascript',
+			body: 'const my_pkg = "<b>x</b>";\n',
+		},
+		{
+			name: 'text/x-typescript',
+			contentType: 'text/x-typescript',
+			body: 'type Result = Promise<Config>;\n',
+		},
+		{
+			name: 'missing type with plain text',
+			contentType: null,
+			body: 'plain * text_with_underscores\n',
+		},
+	];
+	let current = cases[0]!;
+	globalThis.fetch = async (_input, init) => {
+		if (init?.method === 'HEAD') return new Response(null, {status: 200});
+		return new Response(new TextEncoder().encode(current.body), {
+			status: 200,
+			headers: current.contentType
+				? {'content-type': current.contentType}
+				: undefined,
+		});
+	};
+
+	try {
+		for (const [index, entry] of cases.entries()) {
+			current = entry;
+			t.is(
+				await callFetchUrl({url: `https://pages.example.test/raw-${index}`}),
+				entry.body,
+				entry.name,
+			);
+		}
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+
+test.serial('fetch_url converts typed and sniffed HTML', async t => {
+	if (!fetchUrlTool) {
+		t.pass('Skipping test - fetch-url module not available');
+		return;
+	}
+
+	const originalFetch = globalThis.fetch;
+	const html = '<html><body><h1>Readable title</h1></body></html>';
+	let contentType: string | null = 'text/html';
+	globalThis.fetch = async (_input, init) =>
+		init?.method === 'HEAD'
+			? new Response(null, {status: 200})
+			: new Response(new TextEncoder().encode(html), {
+					status: 200,
+					headers: contentType ? {'content-type': contentType} : undefined,
+				});
+
+	try {
+		for (const [index, type] of [
+			'text/html',
+			'application/xhtml+xml',
+			null,
+			'application/octet-stream',
+		].entries()) {
+			contentType = type;
+			const result = await callFetchUrl({
+				url: `https://pages.example.test/html-${index}`,
+			});
+			t.regex(result, /Readable title/, String(type));
+			t.notRegex(result, /<h1>/, String(type));
+		}
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+
+test.serial('fetch_url uses declared character encodings', async t => {
+	if (!fetchUrlTool) {
+		t.pass('Skipping test - fetch-url module not available');
+		return;
+	}
+
+	const originalFetch = globalThis.fetch;
+	let body = Uint8Array.from([0x63, 0x61, 0x66, 0xe9, 0x0a]);
+	let contentType = 'text/plain; charset="iso-8859-1"';
+	globalThis.fetch = async (_input, init) =>
+		init?.method === 'HEAD'
+			? new Response(null, {status: 200})
+			: new Response(body, {headers: {'content-type': contentType}});
+
+	try {
+		t.is(await callFetchUrl({url: 'https://pages.example.test/latin1'}), 'café\n');
+		body = Uint8Array.from([0x82, 0xa0, 0x0a]);
+		contentType = 'text/plain; charset=shift_jis';
+		t.is(await callFetchUrl({url: 'https://pages.example.test/sjis'}), 'あ\n');
+		body = Uint8Array.from([
+			...new TextEncoder().encode('<html><body><h1>caf'),
+			0xe9,
+			...new TextEncoder().encode('</h1></body></html>'),
+		]);
+		contentType = 'text/html; charset=iso-8859-1';
+		t.regex(
+			await callFetchUrl({url: 'https://pages.example.test/latin1-html'}),
+			/café/,
+		);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+
+test.serial('fetch_url routes extensionless and generic PDFs to the PDF converter', async t => {
+	if (!fetchUrlTool) {
+		t.pass('Skipping test - fetch-url module not available');
+		return;
+	}
+
+	const originalFetch = globalThis.fetch;
+	const pdf = makePdf();
+	let contentType: string | null = 'application/pdf';
+	globalThis.fetch = async (_input, init) =>
+		init?.method === 'HEAD'
+			? new Response(null, {status: 200})
+			: new Response(pdf, {
+					headers: contentType ? {'content-type': contentType} : undefined,
+				});
+
+	try {
+		for (const [index, type] of [
+			'application/pdf',
+			'application/octet-stream',
+			null,
+		].entries()) {
+			contentType = type;
+			const result = await callFetchUrl({
+				url: `https://pages.example.test/pdf/${index}`,
+			});
+			t.regex(result, /PDF content/, String(type));
+		}
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+
+test.serial('fetch_url paginates and caches unchanged plain text', async t => {
+	if (!fetchUrlTool) {
+		t.pass('Skipping test - fetch-url module not available');
+		return;
+	}
+
+	const originalFetch = globalThis.fetch;
+	const source = 'type Value = Promise<Config>;\n'.repeat(5_000);
+	let getCount = 0;
+	globalThis.fetch = async (_input, init) => {
+		if (init?.method === 'HEAD') return new Response(null, {status: 200});
+		getCount++;
+		return new Response(new TextEncoder().encode(source), {
+			headers: {'content-type': 'text/plain'},
+		});
+	};
+
+	try {
+		const url = 'https://pages.example.test/long-source';
+		const first = await callFetchUrl({url});
+		const note = first.match(NOTE);
+		t.truthy(note);
+		const rest = await callFetchUrl({url, start_index: Number(note?.[4])});
+		t.is(first.slice(0, note?.index) + rest, source);
+		t.is(getCount, 1);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+
 test.serial('fetch_url aborts the page request when the turn is cancelled', async t => {
 	if (!fetchUrlTool) {
 		t.pass('Skipping test - fetch-url module not available');
