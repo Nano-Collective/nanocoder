@@ -181,6 +181,7 @@ export const DEFAULT_AUTO_COMPACT_CONFIG: AutoCompactConfig = {
 	mode: 'conservative',
 	strategy: 'llm',
 	notifyUser: true,
+	clearToolResults: true,
 };
 
 // Load auto-compact configuration and Returns default config if not specified
@@ -211,6 +212,10 @@ function loadAutoCompactConfig(cwd: string): AutoCompactConfig {
 							autoCompact.notifyUser !== undefined
 								? Boolean(autoCompact.notifyUser)
 								: defaults.notifyUser,
+						clearToolResults:
+							autoCompact.clearToolResults !== undefined
+								? Boolean(autoCompact.clearToolResults)
+								: defaults.clearToolResults,
 					};
 				}
 				return null;

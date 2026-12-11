@@ -635,8 +635,8 @@ test('findEntries accepts exact keys, blocks, and the bare suffix', t => {
 
 		t.is(findEntries(config, 'nanocoder.autoCompact.threshold').length, 1);
 		t.is(findEntries(config, 'autoCompact.threshold').length, 1);
-		t.is(findEntries(config, 'nanocoder.autoCompact').length, 5);
-		t.is(findEntries(config, 'autoCompact').length, 5);
+		t.is(findEntries(config, 'nanocoder.autoCompact').length, 6);
+		t.is(findEntries(config, 'autoCompact').length, 6);
 		t.is(findEntries(config, 'no-such-key').length, 0);
 	});
 });
