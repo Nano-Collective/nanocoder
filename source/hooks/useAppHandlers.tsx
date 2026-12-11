@@ -1003,6 +1003,52 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 		releaseArchitectCheckpoint,
 	]);
 
+	// Runs the user-prompt-submit hook on `prompt` and folds in buffered
+	// session-start context plus the hook's own stdout. Returns the text to
+	// send, or null when a hook blocked it (the denial is already shown).
+	// `shownAs` is what the transcript echoes for a blocked prompt.
+	const gatePrompt = React.useCallback(
+		async (
+			prompt: string,
+			shownAs: string,
+			images?: ImageAttachment[],
+		): Promise<string | null> => {
+			const gate = await runLifecycleHooks('user-prompt-submit', {
+				prompt,
+			});
+			if (gate.blocked) {
+				// Echo the prompt first, so the denial that follows has a visible
+				// cause in the scrollback instead of appearing on its own.
+				addToChatQueue(
+					<UserMessage
+						key={generateKey('user')}
+						message={shownAs}
+						tokenContent={prompt}
+						imageCount={images?.length ?? 0}
+					/>,
+				);
+				addToChatQueue(
+					<ErrorMessage
+						key={generateKey('hook-blocked-prompt')}
+						message={gate.reason ?? 'Prompt blocked by a hook.'}
+						hideBox={true}
+					/>,
+				);
+				setIsConversationComplete(true);
+				return null;
+			}
+
+			// displayValue keeps the user's original text on screen.
+			const injected = [await takePendingHookContext(), gate.output]
+				.filter(Boolean)
+				.join('\n\n');
+			return injected
+				? `<hook-context>\n${injected}\n</hook-context>\n\n${prompt}`
+				: prompt;
+		},
+		[addToChatQueue, setIsConversationComplete],
+	);
+
 	const handleArchitectRevertAndRevise = React.useCallback(
 		async (instructions: string) => {
 			const reviewState = architectReviewState;
@@ -1012,6 +1058,17 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			}
 
 			try {
+				// Gate before touching anything. A blocked prompt leaves files, the
+				// checkpoint and the review bar as they were, so the user can edit
+				// the instructions or pick another action, and the model's history
+				// never disagrees with the disk.
+				// The instructions are user-typed text bound for the model, so they
+				// pass user-prompt-submit like a typed prompt. Hook context rides
+				// with the model's copy only; the transcript shows the instructions.
+				const gated = await gatePrompt(instructions, instructions);
+				if (gated === null) return;
+				const hookContext = gated.slice(0, gated.length - instructions.length);
+
 				const manager = new CheckpointManager(getProjectRoot());
 
 				const checkpointData = await manager.loadCheckpoint(
@@ -1036,7 +1093,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 				// changes are gone, and the old wording pointed the model at a
 				// disk state that no longer existed.
 				await handleChatMessage(
-					`Your previous changes were reverted and are no longer on disk. Re-read any file before editing it, then redo the work with these instructions:\n\n${instructions}`,
+					`${hookContext}Your previous changes were reverted and are no longer on disk. Re-read any file before editing it, then redo the work with these instructions:\n\n${instructions}`,
 					instructions,
 				);
 			} catch (error) {
@@ -1056,6 +1113,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			addToChatQueue,
 			releaseArchitectCheckpoint,
 			handleChatMessage,
+			gatePrompt,
 		],
 	);
 
@@ -1100,39 +1158,13 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			const isLocalAction = isSlashCommand || trimmedMessage.startsWith('!');
 			let submittedMessage = message;
 			if (!isLocalAction) {
-				const gate = await runLifecycleHooks('user-prompt-submit', {
-					prompt: message,
-				});
-				if (gate.blocked) {
-					// Echo the prompt first, so the denial that follows has a visible
-					// cause in the scrollback instead of appearing on its own.
-					addToChatQueue(
-						<UserMessage
-							key={generateKey('user')}
-							message={displayValue ?? message}
-							tokenContent={message}
-							imageCount={images?.length ?? 0}
-						/>,
-					);
-					addToChatQueue(
-						<ErrorMessage
-							key={generateKey('hook-blocked-prompt')}
-							message={gate.reason ?? 'Prompt blocked by a hook.'}
-							hideBox={true}
-						/>,
-					);
-					setIsConversationComplete(true);
-					return;
-				}
-
-				// Fold in whatever session-start left buffered plus this hook's own
-				// stdout. displayValue keeps the user's original text on screen.
-				const injected = [await takePendingHookContext(), gate.output]
-					.filter(Boolean)
-					.join('\n\n');
-				if (injected) {
-					submittedMessage = `<hook-context>\n${injected}\n</hook-context>\n\n${message}`;
-				}
+				const gated = await gatePrompt(
+					message,
+					displayValue ?? message,
+					images,
+				);
+				if (gated === null) return;
+				submittedMessage = gated;
 			}
 
 			await handleMessageSubmission(
@@ -1158,6 +1190,9 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 					onSetSessionPinned: setSessionPinned,
 					onShowStatus: handleShowStatus,
 					onHandleChatMessage: handleChatMessage,
+					// A custom command or MCP prompt expands to text the model
+					// receives, so it passes the same gate as a typed prompt.
+					gateExpandedPrompt: prompt => gatePrompt(prompt, message.trim()),
 					onSwitchModel: handleModelSelect,
 					onSwitchMode: setDevelopmentMode,
 					onAddToChatQueue: addToChatQueue,
@@ -1201,6 +1236,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			enterIdeSelectionMode,
 			enterTune,
 			handleChatMessage,
+			gatePrompt,
 			addToChatQueue,
 			setLiveComponent,
 			setBtwPanel,

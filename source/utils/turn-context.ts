@@ -113,6 +113,27 @@ function stripTrailingBlock(content: string): string | null {
 	return null;
 }
 
+const HOOK_CONTEXT_OPEN_TAG = '<hook-context>\n';
+const HOOK_CONTEXT_CLOSE = '\n</hook-context>\n\n';
+
+/**
+ * Strip the `<hook-context>` blocks a prompt gate prepends (session-start
+ * context and `user-prompt-submit` stdout). Only blocks at the very start of
+ * the message are removed, so a tag the user typed later in their text stays.
+ *
+ * Used before a stored user turn is re-submitted (`/retry`), so the hook sees
+ * only what the user typed and its own earlier output is not stacked again.
+ */
+export function stripHookContext(content: string): string {
+	let current = content;
+	while (current.startsWith(HOOK_CONTEXT_OPEN_TAG)) {
+		const end = current.indexOf(HOOK_CONTEXT_CLOSE);
+		if (end < 0) break;
+		current = current.slice(end + HOOK_CONTEXT_CLOSE.length);
+	}
+	return current;
+}
+
 /**
  * Re-state a turn-context section after compaction rewrote history (#1574).
  *

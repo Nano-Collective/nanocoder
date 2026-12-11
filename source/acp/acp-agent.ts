@@ -407,6 +407,10 @@ export class AcpAgent implements Agent {
 			// Prepend active workspace context (e.g. the file focused in VS Code) so
 			// the model always knows what the user is looking at.
 			let contextualUserText = userText;
+			// What user-prompt-submit sees: the typed prompt, or for a custom
+			// command the text it expanded to.
+			let gatedText = userText;
+			let isGatedCommand = false;
 
 			// Slash command interception
 			const trimmedUserText = userText.trim();
@@ -426,6 +430,8 @@ export class AcpAgent implements Agent {
 							command,
 							sections,
 						);
+						gatedText = contextualUserText;
+						isGatedCommand = true;
 					} else {
 						// Check for built-in commands that have special ACP handling
 						const sendBuiltinReply = (msg: string) => {
@@ -483,20 +489,21 @@ export class AcpAgent implements Agent {
 			}
 
 			// user-prompt-submit gates what goes to the model as the user's own
-			// words, as in the TUI: a custom slash command is left alone.
+			// words, as in the TUI: a custom slash command is gated on the text it
+			// expands to; built-in commands never reach this point.
 			const isCommand =
 				trimmedUserText.startsWith('/') &&
 				!trimmedUserText.split(/\s+/)[0].substring(1).includes('/');
-			if (!isCommand) {
+			if (!isCommand || isGatedCommand) {
 				const gate = await this.runSessionHooks(session, 'user-prompt-submit', {
-					prompt: userText,
+					prompt: gatedText,
 				});
 				if (gate.blocked) {
 					const reason = gate.reason ?? 'Prompt blocked by a hook.';
 					// Neither the prompt nor the reason ever reaches the model.
 					session.messages = [
 						...session.messages,
-						{role: 'user', content: userText, displayOnly: true},
+						{role: 'user', content: gatedText, displayOnly: true},
 						{role: 'assistant', content: reason, displayOnly: true},
 					];
 					this.conn.sessionUpdate({

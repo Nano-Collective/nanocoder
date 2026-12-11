@@ -117,7 +117,7 @@ Two behaviours are worth knowing:
 
 `user-prompt-submit` fires for chat prompts only. A slash command (`/compact`) and a `!` bash passthrough (`!ls`) are local actions that never reach the model, and prefixing either one would break the routing that recognises it. Neither fires the hook, and neither consumes buffered context — it stays queued for the next prompt that actually goes to the model. Leading whitespace makes no difference: `  /compact` is still a slash command.
 
-"Chat prompt" means anything dispatched to the model as a user turn, including the prompt Nanocoder sends on your behalf when you approve a plan in plan mode. A `user-prompt-submit` veto stops that turn the same way it stops one you typed.
+"Chat prompt" means anything dispatched to the model as a user turn, including the prompt Nanocoder sends on your behalf when you approve a plan in plan mode. A `user-prompt-submit` veto stops that turn the same way it stops one you typed. An MCP prompt (`/mcp:<server>:<prompt>`) is checked as a whole: `NANOCODER_PROMPT` holds the text of every turn the server returns, assistant turns included, since all of it reaches the model.
 
 Surfaces:
 

@@ -1,5 +1,9 @@
 import test from 'ava';
-import {appendTurnContext, stripTurnContext} from './turn-context.js';
+import {
+	appendTurnContext,
+	stripHookContext,
+	stripTurnContext,
+} from './turn-context.js';
 
 console.log('\nturn-context.spec.ts');
 
@@ -130,4 +134,14 @@ test('an unterminated tag the user typed on its own line is left alone', t => {
 test('a block at the end of a user message that quotes a block earlier is removed once', t => {
 	const typed = 'compare:\n\n<turn-context>\nsample\n</turn-context>\n\nwith the real one';
 	t.is(stripTurnContext(appendTurnContext(typed, [MEMORIES])), typed);
+});
+
+test('stripHookContext removes every leading hook block and nothing else', t => {
+	t.is(
+		stripHookContext(
+			'<hook-context>\na\n</hook-context>\n\n<hook-context>\nb\n</hook-context>\n\nhi <hook-context>\nx\n</hook-context>\n\n',
+		),
+		'hi <hook-context>\nx\n</hook-context>\n\n',
+	);
+	t.is(stripHookContext('plain'), 'plain');
 });
