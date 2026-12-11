@@ -1890,6 +1890,87 @@ test.serial(
 	},
 );
 
+test.serial(
+	'AcpAgent.extMethod - models/list answers without opening a session',
+	async t => {
+		await withProviders(async () => {
+			const {agent} = createAgent();
+			const before = (await sessionManager.listSessions()).length;
+			const result = (await agent.extMethod('_nanocoder/models/list', {
+				cwd: testConfigDir,
+			})) as any;
+			t.is(result.provider, 'test-provider');
+			t.is(result.model, 'test-model');
+			t.deepEqual(result.providers, ['test-provider', 'second-provider']);
+			t.deepEqual(result.models, ['test-model', 'other-model']);
+			t.is((await sessionManager.listSessions()).length, before);
+			t.is(mockCurrentModel, 'test-model');
+		});
+	},
+);
+
+test.serial(
+	'AcpAgent.extMethod - models/list for another provider leaves the current one alone',
+	async t => {
+		await withProviders(async () => {
+			const {agent} = createAgent();
+			const error = await t.throwsAsync(
+				agent.extMethod('_nanocoder/models/list', {
+					cwd: testConfigDir,
+					provider: 'no-such-provider',
+				}),
+			);
+			t.regex(error?.message ?? '', /Unknown provider/);
+			const next = await agent.newSession({cwd: testConfigDir});
+			t.is(optionValue(next.configOptions, 'provider'), 'test-provider');
+		});
+	},
+);
+
+test('AcpAgent.extMethod - models/list needs an absolute cwd', async t => {
+	const {agent} = createAgent();
+	for (const params of [{}, {cwd: 'relative/dir'}, {cwd: 3}]) {
+		await t.throwsAsync(agent.extMethod('_nanocoder/models/list', params));
+	}
+});
+
+test.serial(
+	'AcpAgent.newSession - starts on the provider and model the client asked for',
+	async t => {
+		await withProviders(async () => {
+			const {agent} = createAgent();
+			const created = await agent.newSession({
+				cwd: testConfigDir,
+				_meta: {
+					'nanocoder/startWith': {
+						provider: 'second-provider',
+						model: 'other-model',
+					},
+				},
+			});
+			t.is(optionValue(created.configOptions, 'provider'), 'second-provider');
+			t.is(optionValue(created.configOptions, 'model'), 'other-model');
+		});
+	},
+);
+
+test.serial(
+	'AcpAgent.newSession - a starting choice it cannot use is skipped, not an error',
+	async t => {
+		await withProviders(async () => {
+			const {agent} = createAgent();
+			const created = await agent.newSession({
+				cwd: testConfigDir,
+				_meta: {
+					'nanocoder/startWith': {provider: 'nope', model: 'also-nope'},
+				},
+			});
+			t.is(optionValue(created.configOptions, 'provider'), 'test-provider');
+			t.is(optionValue(created.configOptions, 'model'), 'test-model');
+		});
+	},
+);
+
 test('AcpAgent.extMethod - an unknown method is "Method not found"', async t => {
 	const {agent} = createAgent();
 	for (const method of ['bogus', '_nanocoder/bogus', '_other/renameSession']) {

@@ -55,6 +55,7 @@ export const ACP_EXT_METHODS = [
 	'trust/status',
 	'trust/grant',
 	'trust/revoke',
+	'models/list',
 ] as const;
 
 /**
@@ -150,6 +151,28 @@ export function acpMcpServersToConfig(servers: McpServer[] = []): {
  * list in effect.
  */
 export const ACP_DISABLED_TOOLS_META = 'nanocoder/disabledTools';
+
+/**
+ * `_meta` key on `session/new`: the provider and model the session should start
+ * on, instead of the folder's default. A choice that cannot be used is logged
+ * and left out, and the response's config options show what is in effect.
+ */
+const ACP_START_SELECTION_META = 'nanocoder/startWith';
+
+export interface StartSelection {
+	provider?: string;
+	model?: string;
+}
+
+/** The starting provider and model a client asked for; anything but non-empty strings is ignored. */
+export function parseStartSelection(meta: unknown): StartSelection {
+	const requested = (meta as Record<string, unknown> | null | undefined)?.[
+		ACP_START_SELECTION_META
+	] as Record<string, unknown> | null | undefined;
+	const text = (value: unknown) =>
+		typeof value === 'string' && value.length > 0 ? value : undefined;
+	return {provider: text(requested?.provider), model: text(requested?.model)};
+}
 
 /** The tool names a client asked to disable; anything but a list of strings is ignored. */
 export function parseDisabledTools(meta: unknown): string[] {
