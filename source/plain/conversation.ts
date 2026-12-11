@@ -1,4 +1,4 @@
-import {NO_RESPONSE_MESSAGE, runTurnEngine} from '@/agent-loop/turn-engine';
+﻿import {NO_RESPONSE_MESSAGE, runTurnEngine} from '@/agent-loop/turn-engine';
 import {
 	createWalkthroughLifecycle,
 	observeSuccessfulLifecycleTool,
@@ -40,7 +40,8 @@ import {
 import {
 	type ExternalContentApproval,
 	getFileMutationCheckpointWarning,
-	resolveToolApproval,
+	resolveToolPermission,
+	type ToolPermissionResult,
 } from '@/tools/approval-policy';
 import {fileMutationPaths} from '@/tools/file-ops/file-mutating-tools';
 import type {JsonSchemaDocument} from '@/tools/runtime/schema-validate';
@@ -158,7 +159,7 @@ interface ApprovalRequired {
  * Headless conversation loop. Streams assistant text to stdout, runs tools
  * via processToolUse, and runs the shared turn engine until the model produces a content-only
  * response or hits a tool that needs human approval (which exits early in
- * plain mode — there's no interactive prompt).
+ * plain mode â€” there's no interactive prompt).
  *
  * The turn ceiling guards against a wedged model looping unbounded in an
  * unattended run. It defaults to DEFAULT_HEADLESS_MAX_TURNS and is overridable
@@ -189,7 +190,7 @@ export async function runPlainConversation(
 	try {
 		return await runPlainConversationBody(options, initialMessages, model);
 	} finally {
-		// Debounced stats writes use an unref'd timer — flush before exit so
+		// Debounced stats writes use an unref'd timer â€” flush before exit so
 		// --plain / headless runs don't lose the ledger.
 		try {
 			const {finalizeStatsForExit} = await import('@/stats/record');
@@ -263,7 +264,7 @@ async function runPlainConversationBody(
 	};
 
 	// The client always returns a `usage` object, but every field inside it is
-	// optional — providers that report nothing leave all three undefined, and
+	// optional â€” providers that report nothing leave all three undefined, and
 	// OpenAI-compatible local servers commonly report input/output without a
 	// total. Only count a turn as reporting usage when at least one field is a
 	// finite number, so the block stays absent (rather than an all-zero block
@@ -493,13 +494,15 @@ async function runPlainConversationBody(
 				if (!isJson) {
 					// Count attempts, not nudges, so the denominator matches the
 					// "no output after N attempts" stop message.
-					writeStatus(`empty response — retry ${attempt}/${maxEmptyTurns + 1}`);
+					writeStatus(
+						`empty response â€” retry ${attempt}/${maxEmptyTurns + 1}`,
+					);
 				}
 			},
 			onTruncatedRetry: attempt => {
 				if (!isJson) {
 					writeStatus(
-						`response truncated at the output limit — continuing ${attempt}/${maxTruncatedTurns}`,
+						`response truncated at the output limit â€” continuing ${attempt}/${maxTruncatedTurns}`,
 					);
 				}
 			},
@@ -605,7 +608,7 @@ async function runPlainConversationBody(
 				// the hook failure instead of continuing into a generic max-turns
 				// error.
 				if (finalTurn || turnEndRetryCount >= maxMalformedRetries) {
-					turnEndGiveUpMessage = `The turn-end hook failed ${turnEndRetryCount + 1} time${turnEndRetryCount === 0 ? '' : 's'} in a row and the model could not resolve it — stopping (nanocoder.retries.maxMalformedRetries = ${maxMalformedRetries}).`;
+					turnEndGiveUpMessage = `The turn-end hook failed ${turnEndRetryCount + 1} time${turnEndRetryCount === 0 ? '' : 's'} in a row and the model could not resolve it â€” stopping (nanocoder.retries.maxMalformedRetries = ${maxMalformedRetries}).`;
 					return {kind: 'finish'};
 				}
 				turnEndRetryCount++;
@@ -628,17 +631,23 @@ async function runPlainConversationBody(
 					escalate: isUntrustedContentEscalationEnabled(),
 				};
 				const toolsNeedingApproval: ToolCall[] = [];
-				const toolsToExecute: ToolCall[] = [];
+				const deniedToolResults = new Map<string, ToolResult>();
 				for (const toolCall of toolCalls) {
-					// Approval (including the yolo bypass) is resolved centrally.
-					const needsApproval = await evaluateNeedsApproval(
+					// Approval (including the yolo bypass and command permissions)
+					// is resolved centrally.
+					const permission = await evaluateToolPermission(
 						toolCall,
 						toolManager,
 						nonInteractiveAlwaysAllow,
 						developmentMode,
 						externalContent,
 					);
-					if (needsApproval) {
+					if (permission.decision === 'deny') {
+						deniedToolResults.set(
+							toolCall.id,
+							deniedToolResult(toolCall, permission),
+						);
+					} else if (permission.decision === 'ask') {
 						if (!isJson && developmentMode === 'architect') {
 							const warning = getFileMutationCheckpointWarning(
 								toolCall.function.name,
@@ -647,8 +656,6 @@ async function runPlainConversationBody(
 							if (warning) writeError(warning);
 						}
 						toolsNeedingApproval.push(toolCall);
-					} else {
-						toolsToExecute.push(toolCall);
 					}
 				}
 
@@ -671,8 +678,9 @@ async function runPlainConversationBody(
 				}
 
 				const toolResults: ToolResult[] = [];
+				let executedCalls = 0;
 				const refuse = (toolCall: ToolCall) => {
-					const content = `⚒ ${toolCall.function.name} needs approval, which this run cannot give. Finish the task without it.`;
+					const content = `âœ— ${toolCall.function.name} needs approval, which this run cannot give. Finish the task without it.`;
 					toolResults.push({
 						tool_call_id: toolCall.id,
 						role: 'tool',
@@ -687,48 +695,74 @@ async function runPlainConversationBody(
 						error: content,
 					});
 				};
-				for (const toolCall of toolsNeedingApproval) refuse(toolCall);
-				for (const [index, toolCall] of toolsToExecute.entries()) {
+				for (const toolCall of toolCalls) {
+					// A denied call is a refusal, not a reason to stop: its error
+					// goes back to the model alongside the results of any allowed
+					// calls, so it can pick another command. Every tool call still
+					// gets exactly one result.
+					let denied = deniedToolResults.get(toolCall.id);
 					// Approval can depend on the disk (a file_op move onto an
 					// existing destination), so a call that ran earlier in this
-					// batch can change it; re-check before running the rest.
+					// batch can change it; re-check before running the rest. The
+					// re-check goes through the same resolver so a deny rule still
+					// applies to the later calls in a batch.
 					// An earlier call in this batch can also have brought outside
 					// text in, which the batch-start mark does not know about.
-					const batchExternalContent: ExternalContentApproval = {
+					const batchExternalContent = {
 						...externalContent,
 						inContext:
 							externalContent.inContext ||
 							toolResults.some(result => result.externalSource !== undefined),
 					};
-					if (
-						index > 0 &&
-						(await evaluateNeedsApproval(
+					if (!denied && executedCalls > 0) {
+						const permission = await evaluateToolPermission(
 							toolCall,
 							toolManager,
 							nonInteractiveAlwaysAllow,
 							developmentMode,
 							batchExternalContent,
-						))
-					) {
-						if (refuseUnapproved) {
-							refuse(toolCall);
-							continue;
+						);
+						if (permission.decision === 'deny') {
+							denied = deniedToolResult(toolCall, permission);
+						} else if (permission.decision === 'ask') {
+							if (refuseUnapproved) {
+								refuse(toolCall);
+								continue;
+							}
+							return {
+								kind: 'stop',
+								payload: {
+									toolNames: [toolCall.function.name],
+									autoAcceptWouldRun: await evaluateAutoAcceptWouldRun(
+										[toolCall],
+										toolManager,
+										nonInteractiveAlwaysAllow,
+										developmentMode,
+										batchExternalContent,
+									),
+								},
+								results: toolResults,
+							};
 						}
-						return {
-							kind: 'stop',
-							payload: {
-								toolNames: [toolCall.function.name],
-								autoAcceptWouldRun: await evaluateAutoAcceptWouldRun(
-									[toolCall],
-									toolManager,
-									nonInteractiveAlwaysAllow,
-									developmentMode,
-									batchExternalContent,
-								),
-							},
-							results: toolResults,
-						};
 					}
+					if (!denied && toolsNeedingApproval.includes(toolCall)) {
+						refuse(toolCall);
+						continue;
+					}
+					if (denied) {
+						toolResults.push(denied);
+						toolCallsLog.push({
+							name: toolCall.function.name,
+							arguments: toolCall.function.arguments || {},
+							result: null,
+							error: String(denied.content),
+						});
+						if (!isJson) {
+							writeError(String(denied.content));
+						}
+						continue;
+					}
+					executedCalls++;
 					options.onProgress?.({
 						type: 'tool',
 						name: toolCall.function.name,
@@ -764,7 +798,7 @@ async function runPlainConversationBody(
 						: null;
 
 					// processToolUse signals failure via `isError`, not a separate
-					// `.error` field — the failure message itself still lives in
+					// `.error` field â€” the failure message itself still lives in
 					// `content` (it has to, since that's what gets sent back to the
 					// model as the tool message). `isError` just tells us how to
 					// bucket it for the JSON telemetry report.
@@ -866,19 +900,37 @@ async function runPlainConversationBody(
 	}
 }
 
-async function evaluateNeedsApproval(
+function deniedToolResult(
+	toolCall: ToolCall,
+	permission: ToolPermissionResult,
+): ToolResult {
+	return {
+		tool_call_id: toolCall.id,
+		role: 'tool',
+		name: toolCall.function.name,
+		content: `Error: ${permission.reason ?? 'Denied by nanocoder.permissions.'}`,
+		isError: true,
+	};
+}
+
+async function evaluateToolPermission(
 	toolCall: ToolCall,
 	toolManager: ToolManager,
 	nonInteractiveAlwaysAllow: string[],
 	mode: DevelopmentMode,
 	externalContent?: ExternalContentApproval,
-): Promise<boolean> {
+): Promise<ToolPermissionResult> {
 	const toolEntry = toolManager.getToolEntry(toolCall.function.name);
-	return resolveToolApproval(
+	return resolveToolPermission(
 		toolCall.function.name,
 		toolEntry,
 		toolCall.function.arguments,
-		{mode, alwaysAllow: nonInteractiveAlwaysAllow, externalContent},
+		{
+			mode,
+			alwaysAllow: nonInteractiveAlwaysAllow,
+			permissions: getAppConfig().permissions,
+			externalContent,
+		},
 	);
 }
 
@@ -894,14 +946,14 @@ async function evaluateAutoAcceptWouldRun(
 ): Promise<boolean> {
 	if (mode === 'auto-accept') return false;
 	for (const toolCall of blockedToolCalls) {
-		const needsApproval = await evaluateNeedsApproval(
+		const permission = await evaluateToolPermission(
 			toolCall,
 			toolManager,
 			nonInteractiveAlwaysAllow,
 			'auto-accept',
 			externalContent,
 		);
-		if (needsApproval) return false;
+		if (permission.decision !== 'allow') return false;
 	}
 	return true;
 }

@@ -622,6 +622,40 @@ One thing outranks it: with [`nanocoder.untrustedContent.escalate`](#untrusted-e
 }
 ```
 
+### Command Permissions
+
+`nanocoder.permissions` narrows or widens approval per tool call. It is finer-grained than `alwaysAllow`: instead of trusting a whole tool, you can allow or deny specific shell commands.
+
+```json
+{
+  "nanocoder": {
+    "permissions": {
+      "allow": ["execute_bash(git status)", "execute_bash(git diff *)", "read_file"],
+      "deny": ["execute_bash(rm -rf *)", "execute_bash(curl *)"]
+    }
+  }
+}
+```
+
+Rules are either a bare tool name (`read_file`) or `tool(pattern)` (`execute_bash(git status)`). In a pattern, `*` matches any run of characters and every other character is literal; the pattern must match the whole command text. An `execute_bash` line is split on `;`, newlines, `&&`, `||`, and `|`, respecting quotes. An allow rule only skips the prompt when the line splits cleanly and it covers **every** simple command; otherwise the normal prompt remains.
+
+Deny is deliberately broader, because it is a refusal rather than a grant. A deny rule is tested against the whole line and every simple command, and it also looks past a leading privilege wrapper (`sudo curl …`), a leading path (`/bin/rm …`), extra whitespace (`rm  -rf …`), and `sh -c`/`bash -c`/`eval` strings. That means `execute_bash(curl *)` also refuses `sudo curl …`, but it does **not** catch a command hidden in an arbitrary argument or script (for example `find -exec`, `python -c`, or text merely mentioned in an echo). To refuse a command wherever it appears, use a pattern with wildcards on both sides, such as `execute_bash(*curl*)`; that form also matches when the line cannot be split. Deny does not normalize command forms either: `execute_bash(rm -rf *)` misses `rm -fr x` and `rm -r -f x`, and `execute_bash(curl *)` misses `timeout 5 curl x` and `echo curl x | sh`. Use `*…*` patterns when those variants matter.
+
+Patterns are matched literally, so `execute_bash(git diff *)` also matches `git diff --output=patch.txt`, which writes a file. A broad rule such as `execute_bash(git *)` also permits `git -c core.pager=...` and `git -c alias.<name>=...`, which can run arbitrary commands. Prefer the narrowest pattern that covers the commands you trust.
+
+Precedence (first match wins):
+
+1. A matching `deny` rule refuses the call. This happens before the approval prompt, before `alwaysAllow`, and before every development mode (including `yolo` and headless runs). A deny cannot be approved by hand.
+2. In architect mode, a file mutation outside the primary project still prompts, because checkpoints cannot restore those files.
+3. A matching `allow` rule runs the call without a prompt.
+4. `alwaysAllow`, then the development mode, then the tool's own approval policy.
+
+Rules do not bypass the built-in safety checks: a command still runs through `execute_bash`'s validator (for example, catastrophic `rm` targets and fork bombs remain blocked) even when an allow rule matches.
+
+The splitter refuses to reason about constructs that can hide another command: command or process substitution (including `$(...)` and backticks inside double quotes), subshells, braces, redirections, background `&`, comments, and ANSI-C `$'…'` quoting. An allow rule never covers such a line, so it falls back to the normal prompt. On Windows, `execute_bash` runs through cmd.exe, which does not honour POSIX quoting or backslash escapes, so a pattern allow rule is also inert for any line containing `&`, `|`, `<`, `>`, `^`, `%`, `(`, `)`, or a newline. Deny still checks the raw line and a conservative split, but treat it as best-effort on those lines and use `*…*` patterns when in doubt. A malformed rule is ignored rather than applied with a different meaning.
+
+Project and user permission lists are combined: a project `agents.config.json` cannot remove a deny rule from your user-level config. Edits to a project's `permissions` block are part of the directory trust fingerprint, so they ask for approval again.
+
 ### Untrusted External Content
 
 Text from `fetch_url`, `web_search`, `browser` and MCP servers reaches the model inside an `<external_content source="..." url="...">` frame, and the system prompt says that everything inside it is data rather than instructions. That framing is always on.
@@ -639,6 +673,7 @@ Text from `fetch_url`, `web_search`, `browser` and MCP servers reaches the model
 ```
 
 It covers file writes, `fetch_url` / `web_search` / `browser`, MCP tools, and `agent` delegation. It does not cover `yolo` ("never ask"), normal mode (it already asks), or `headless` runs (nobody to ask). `ask_user`, the task list and the plan tools are not escalated: asking a question is not a change to the workspace. See [External Content](../features/external-content.md) for the full behaviour and its limits.
+
 
 ### Disabling Tools
 

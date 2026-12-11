@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Subagent Executor
  *
  * Handles execution of subagent tasks with isolated context and tool filtering.
@@ -61,7 +61,8 @@ import {
 import {formatWorkingDirectoriesContext} from '@/services/working-directories';
 import {
 	escalationExplainsApproval,
-	resolveToolApproval,
+	resolveToolPermission,
+	type ToolPermissionResult,
 } from '@/tools/approval-policy';
 import {
 	boundedToolResult,
@@ -268,8 +269,8 @@ export class SubagentExecutor {
 	 *                  `source/verify/trust-level.ts`) without needing a second,
 	 *                  hand-maintained tool list in the subagent's own file.
 	 *                  `alwaysAllow` additionally skips the approval prompt
-	 *                  for the named tools (see `resolveToolApproval`'s
-	 *                  `ctx.alwaysAllow`) — for tools whose `approval` policy
+	 *                  for the named tools (see `resolveToolPermission`'s
+	 *                  `ctx.alwaysAllow`) â€” for tools whose `approval` policy
 	 *                  isn't mode-aware and would otherwise be silently
 	 *                  auto-denied in headless mode (no approval-queue
 	 *                  handler is ever registered there). When given, it
@@ -423,7 +424,7 @@ export class SubagentExecutor {
 				),
 			];
 
-			// Get the client for this subagent — either a new one for a
+			// Get the client for this subagent â€” either a new one for a
 			// different provider, or the parent client with model switching.
 			// When agentId is set (concurrent mode), always create a new client
 			// for non-inherit models to avoid mutating the shared parent.
@@ -727,7 +728,7 @@ export class SubagentExecutor {
 			return {client, restoreParent: () => {}};
 		}
 
-		// Different provider — create a new client entirely
+		// Different provider â€” create a new client entirely
 		if (config.provider) {
 			const model =
 				config.model && config.model !== 'inherit' ? config.model : undefined;
@@ -1019,7 +1020,7 @@ export class SubagentExecutor {
 					finalAnswer = content;
 					return {kind: 'finish'};
 				},
-				// Execute each tool call — yield between each so Ink can render
+				// Execute each tool call â€” yield between each so Ink can render
 				executeTools: async (toolCalls, context) => {
 					sawExternalContent =
 						sawExternalContent || context.externalContent.inContext;
@@ -1119,7 +1120,7 @@ export class SubagentExecutor {
 			case 'max-turns':
 				emitProgress('error');
 				throw new SubagentLoopStopError(
-					`Subagent reached its turn limit (${result.maxTurns}) without a final answer — stopping (nanocoder.headless.subagentMaxTurns).`,
+					`Subagent reached its turn limit (${result.maxTurns}) without a final answer â€” stopping (nanocoder.headless.subagentMaxTurns).`,
 					assistantTranscript.join('\n\n'),
 				);
 			// Unreachable: execute() always puts the system prompt first, and
@@ -1132,20 +1133,22 @@ export class SubagentExecutor {
 	}
 
 	/**
-	 * Check if a tool needs user approval.
-	 * Uses the same logic as the main conversation loop.
+	 * Resolve the permission decision for a tool call.
+	 * Uses the same logic as the main conversation loop, including command-level
+	 * allow/deny rules. A deny is a hard refusal and cannot be approved by hand.
 	 */
-	private async needsApprovalForTool(
+	private async permissionForTool(
 		toolName: string,
 		rawArguments: unknown,
 		alwaysAllow?: string[],
 		mode: DevelopmentMode = this.currentMode(),
 		externalContentTouched = false,
-	): Promise<boolean> {
+	): Promise<ToolPermissionResult> {
 		const toolEntry = this.toolManager.getToolEntry(toolName);
-		return resolveToolApproval(toolName, toolEntry, rawArguments, {
+		return resolveToolPermission(toolName, toolEntry, rawArguments, {
 			mode,
 			alwaysAllow: alwaysAllow ?? getAppConfig().alwaysAllow ?? [],
+			permissions: getAppConfig().permissions,
 			externalContent: {
 				inContext: externalContentTouched,
 				escalate: isUntrustedContentEscalationEnabled(),
@@ -1209,7 +1212,7 @@ export class SubagentExecutor {
 		// Enforce the allow-list at the execution boundary, not just when
 		// choosing which tools to offer. `getToolHandler` resolves a handler for
 		// every *registered* tool, so a subagent that names a filtered tool
-		// anyway — hallucinated, or coaxed there by its own prompt — would
+		// anyway â€” hallucinated, or coaxed there by its own prompt â€” would
 		// otherwise run it. That let a read-only agent like `explore` write
 		// files, and let any subagent overwrite the parent session's plan, task
 		// list, or walkthrough (subagents run with the parent's session id).
@@ -1263,7 +1266,7 @@ export class SubagentExecutor {
 		}
 
 		// Subagents run their own loop rather than going through processToolUse,
-		// so the lifecycle gate has to be applied here too — a policy hook must
+		// so the lifecycle gate has to be applied here too â€” a policy hook must
 		// hold for delegated work as much as for the main conversation. It runs
 		// before the approval prompt so a vetoed tool never asks the user to
 		// approve something that is about to be refused anyway.
@@ -1272,26 +1275,33 @@ export class SubagentExecutor {
 			return finish({content: `Error: ${gate.reason}`}, true);
 		}
 
-		// Check if this tool needs user approval. A bridge supplies its own
-		// session's mode: the executor is shared, so its mode can't be right for
-		// every session at once.
+		// its mode can't be right for every session at once.
 		const approvalMode = bridge?.getMode();
 		const approvalContext = {
 			mode: approvalMode ?? this.currentMode(),
 			alwaysAllow: alwaysAllow ?? getAppConfig().alwaysAllow ?? [],
+			permissions: getAppConfig().permissions,
 			externalContent: {
 				inContext: externalContentTouched,
 				escalate: isUntrustedContentEscalationEnabled(),
 			},
 		};
-		const needsApproval = await this.needsApprovalForTool(
+		const permission = await this.permissionForTool(
 			toolName,
 			rawArguments,
 			alwaysAllow,
 			approvalMode,
 			externalContentTouched,
 		);
-		if (needsApproval) {
+		if (permission.decision === 'deny') {
+			return finish(
+				{
+					content: `Error: ${permission.reason ?? 'Denied by nanocoder.permissions.'}`,
+				},
+				true,
+			);
+		}
+		if (permission.decision === 'ask') {
 			const vote = await consultPluginPermission(toolName, parsedArgs);
 			if (vote.decision === 'deny') {
 				return finish({content: `Error: ${vote.reason}`}, true);
