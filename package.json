@@ -86,7 +86,7 @@
 		"ai": "6.0.193",
 		"ajv": "^8.20.0",
 		"chalk": "^6.0.1",
-		"chokidar": "^5.0.0",
+		"chokidar": "^6.0.0",
 		"cli-highlight": "^2.1.11",
 		"cli-table3": "^0.6.5",
 		"cli-truncate": "^5.2.0",
