@@ -41,7 +41,7 @@ test('the real CLI recovers from invalid tool JSON before reporting the depot', 
 					index: 0, id: 'read-depot', type: 'function',
 					function: {name: 'read_file', arguments: '{"path":"depot.txt"}'},
 				}]}
-			: {role: 'assistant', content: 'The active depot is DEPOT-K7Q.'};
+			: {role: 'assistant', content: '{"depotCode":"DEPOT-K7Q"}'};
 		const base = {id: 'fixture-reply', object: 'chat.completion.chunk', created: 0, model};
 		response.setHeader('content-type', 'text/event-stream');
 		for (const choice of [
