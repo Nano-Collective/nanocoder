@@ -1162,3 +1162,13 @@ test('parseToolCalls - a custom tool on a conditionally registered name keeps wh
 
 	t.is(result[0].parameters.file, ' report.md ');
 });
+
+test('parseToolCalls - parses tool and parameter names containing hyphens and dots', t => {
+	const content =
+		'<mcp-server.read-file><file-path>/a.txt</file-path><max.lines>5</max.lines></mcp-server.read-file>';
+	const result = XMLToolCallParser.parseToolCalls(content);
+
+	t.is(result.length, 1);
+	t.is(result[0].toolName, 'mcp-server.read-file');
+	t.deepEqual(result[0].parameters, {'file-path': '/a.txt', 'max.lines': 5});
+});
