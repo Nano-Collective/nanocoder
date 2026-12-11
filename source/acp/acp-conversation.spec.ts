@@ -432,6 +432,108 @@ test('runAcpConversation - onToken sends agent_message_chunk updates', async t =
 	t.is(messageUpdates[0].update.content.text, 'Hello ');
 });
 
+// Local models stream reasoning as literal <think> text. The editor only
+// sees agent_message_chunk, and the next turn reads session.messages, so
+// both have to drop the block — including when the tag is split across tokens.
+test('runAcpConversation - strips <think> blocks from ACP chat chunks and session history', async t => {
+	const {conn, updates} = createMockConn();
+	const session = createMockSession(conn);
+	const client = {
+		chat: async (_msgs: any, _tools: any, callbacks: any) => {
+			for (const token of ['<TH', 'INK>Secret</THI', 'NK>The answer.']) {
+				callbacks.onToken(token);
+			}
+			return {
+				choices: [
+					{message: {content: '<THINK>Secret</THINK>The answer.'}},
+				],
+			};
+		},
+	} as unknown as LLMClient;
+
+	const result = await runAcpConversation({
+		session,
+		client,
+		toolManager: createMockToolManager() as any,
+		conn,
+		nonInteractiveAlwaysAllow: [],
+	});
+
+	t.is(result.stopReason, 'end_turn');
+	const shown = updates
+		.filter((u: any) => u.update.sessionUpdate === 'agent_message_chunk')
+		.map((u: any) => u.update.content.text)
+		.join('');
+	t.false(shown.toLowerCase().includes('<think'));
+	t.false(shown.includes('Secret'));
+	t.true(shown.includes('The answer.'));
+	const assistant = [...session.messages]
+		.reverse()
+		.find((message: any) => message.role === 'assistant');
+	t.is(assistant?.content, 'The answer.');
+});
+
+test('runAcpConversation - a reserve plan does not keep a <think> block', async t => {
+	const {conn, updates} = createMockConn();
+	const session = createMockSession(conn, {
+		devMode: 'plan',
+		sessionId: '00000000-0000-4000-8000-0000000000c1',
+	});
+	const toolManager = {
+		...createMockToolManager(),
+		getAvailableToolNames: () => ['read_file', 'write_plan'],
+		getOfferedToolNames: () => ['read_file', 'write_plan'],
+		hasTool: () => true,
+		getToolEntry: () => ({approval: false}),
+	};
+	let persistedContent: unknown;
+	setToolRegistryGetter(() => ({
+		write_plan: async (args: unknown) => {
+			persistedContent = (args as {content?: unknown}).content;
+			return 'Plan saved';
+		},
+	}));
+	const client = {
+		chat: async (_msgs: any, _tools: any, callbacks: any) => {
+			callbacks.onToken('<think>weighing ');
+			callbacks.onToken('options</think># Plan\n\n1. Build it.');
+			return {
+				choices: [
+					{
+						message: {
+							content:
+								'<think>weighing options</think># Plan\n\n1. Build it.',
+							tool_calls: [],
+						},
+					},
+				],
+			};
+		},
+	} as unknown as LLMClient;
+
+	const result = await runAcpConversation({
+		session,
+		client,
+		toolManager: toolManager as any,
+		conn,
+		nonInteractiveAlwaysAllow: [],
+	});
+
+	t.is(result.stopReason, 'end_turn');
+	t.is(persistedContent, '# Plan\n\n1. Build it.');
+	const shown = updates
+		.filter((u: any) => u.update.sessionUpdate === 'agent_message_chunk')
+		.map((u: any) => u.update.content.text)
+		.join('');
+	t.false(shown.toLowerCase().includes('<think'));
+	t.false(shown.includes('weighing'));
+	t.true(shown.includes('# Plan'));
+	const assistant = [...session.messages]
+		.reverse()
+		.find((message: any) => message.role === 'assistant');
+	t.is(assistant?.content, '# Plan\n\n1. Build it.');
+});
+
 // Streams the reasoning tokens from inside chat(), the way the real client
 // does, so the assertions run against a live turn rather than a closure that
 // happens to outlive it.
