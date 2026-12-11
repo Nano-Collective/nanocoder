@@ -810,6 +810,52 @@ for (const command of [
 	});
 }
 
+// Raw-disk writes destroy the disk whether they arrive through a redirect or a
+// `dd of=`, with or without `if=`, directly or behind a pipe. Recursive chmod
+// of `/` or `~` is just as destructive whatever the flag order or mode.
+for (const command of [
+	'echo hi | dd of=/dev/sda',
+	'dd of=/dev/nvme0n1 if=img',
+	'cat x > /dev/nvme0n1',
+	'cat x >> /dev/sdb',
+	'cat x > /dev/vda',
+	'cat x > /dev/hda',
+	'cat x > /dev/mmcblk0',
+	'chmod -R 0 /',
+	'chmod 000 -R ~',
+	'chmod 777 -R /',
+	'chmod -R 755 $HOME',
+	'chmod -R 644 /*',
+	'sudo chmod 0 -R ~/',
+]) {
+	test(`execute_bash validator blocks raw-device write ${JSON.stringify(command)}`, async t => {
+		const result = await executeBashTool.validator!({command});
+		t.false(result.valid);
+	});
+}
+
+// Ordinary redirects to pseudo-devices and ordinary chmod calls stay allowed,
+// and quoted text mentioning one of the patterns is still only text.
+for (const command of [
+	'echo ok > /dev/null',
+	'echo ok 2> /dev/null',
+	'cat x > /dev/stdout',
+	'echo hi | dd of=./out.img',
+	'chmod -R 755 ./src',
+	'chmod -R 755 /tmp/build',
+	'chmod 644 notes.txt',
+	'chmod +x ~/bin/tool',
+	'ls /dev/sda',
+	'echo "cat x > /dev/nvme0n1"',
+	'grep "chmod -R 0 /" notes.txt',
+	'git commit -m "block dd of=/dev/sda"',
+]) {
+	test(`execute_bash validator allows ${JSON.stringify(command)}`, async t => {
+		const result = await executeBashTool.validator!({command});
+		t.true(result.valid);
+	});
+}
+
 // ============================================================================
 // Tests for execute_bash Tool Handler - Failure Capsules
 // ============================================================================
