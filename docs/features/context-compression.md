@@ -47,6 +47,8 @@ The text is trimmed to 500 characters and added to the summariser's prompt as us
 
 The mechanical strategy ignores focus text, and `/compact --mechanical <text>` says so. A word that starts with `-` or `?` must still be a known flag or override, so a typo such as `--prevew` is reported instead of being treated as focus text.
 
+The first focus word also must not be a flag name without its dashes: `restore`, `preview`, `llm`, `mechanical`, `default`, `conservative`, `aggressive`, `auto-on`, `auto-off`, `threshold`, `strategy` or `help`. `/compact restore` is rejected with the usage line instead of compacting, and `/compact help` prints the usage. A flag name later in the text is fine, so `/compact keep the preview tests` is focus text.
+
 `/compact` also takes one-shot [inline overrides](commands.md#inline-overrides) that apply to that command only:
 
 ```bash
