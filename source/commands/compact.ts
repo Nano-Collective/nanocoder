@@ -119,8 +119,25 @@ async function checkOnceThresholdGate(
  *
  * Any other word that does not start with `-` or `?` is focus text for the
  * LLM summariser (`/compact keep the auth decisions`). It overrides
- * `autoCompact.instructions` for this run only.
+ * `autoCompact.instructions` for this run only. A first focus word that names
+ * a flag (`/compact restore`) is rejected: it is a missing `--`, and running a
+ * real compaction there would rewrite the history by mistake.
  */
+const FLAG_WORDS = new Set([
+	'restore',
+	'preview',
+	'llm',
+	'mechanical',
+	'default',
+	'conservative',
+	'aggressive',
+	'auto-on',
+	'auto-off',
+	'threshold',
+	'strategy',
+	'help',
+]);
+
 const COMPACT_USAGE =
 	'Usage: /compact [--llm | --mechanical] [--aggressive | --conservative | --default] [--preview] [focus text], or one of --restore, --auto-on, --auto-off, --threshold <n>, --strategy llm|mechanical';
 
@@ -262,6 +279,20 @@ export const compactCommand: StatefulCommand = {
 			} else if (!arg.startsWith('-') && !arg.startsWith('?')) {
 				// Free text steers the LLM summary. Anything that looks like a flag
 				// or an inline override still has to be a recognised one (#2437).
+				// Only the first word is checked, so `/compact keep the preview
+				// tests` is still focus text.
+				const word = arg.toLowerCase();
+				if (focusWords.length === 0 && FLAG_WORDS.has(word)) {
+					onAddToChatQueue(
+						word === 'help'
+							? infoMsg(COMPACT_USAGE, 'compact-usage')
+							: errorMsg(
+									`Unknown argument "${arg}". Did you mean --${word}? ${COMPACT_USAGE}`,
+									'compact-args-error',
+								),
+					);
+					return 'done-after-render';
+				}
 				focusWords.push(arg);
 			} else {
 				// An argument /compact cannot use (a typo of --preview, say, or
@@ -279,10 +310,6 @@ export const compactCommand: StatefulCommand = {
 		}
 
 		const inlineFocus = focusWords.join(' ');
-		if (inlineFocus.toLowerCase() === 'help') {
-			onAddToChatQueue(infoMsg(COMPACT_USAGE, 'compact-usage'));
-			return 'done-after-render';
-		}
 
 		try {
 			if (messages.length === 0) {

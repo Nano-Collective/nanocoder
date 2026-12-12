@@ -213,3 +213,50 @@ test('compact still rejects a mistyped flag next to focus text', async t => {
 	t.is(written(), null);
 	t.regex(queuedText(queued), /Unknown argument \\"--prevew\\"/);
 });
+
+// A flag name without its dashes used to run a real compaction with the word
+// as focus text. It must be rejected like a mistyped flag.
+for (const argText of [
+	'restore',
+	'preview',
+	'llm',
+	'mechanical',
+	'default',
+	'conservative',
+	'aggressive',
+	'auto-on',
+	'auto-off',
+	'threshold 90',
+	'strategy mechanical',
+	'Preview the auth work',
+	'--llm restore',
+]) {
+	test(`compact rejects the flag word in "${argText}"`, async t => {
+		const {context, requests, queued, written} = llmContextFor(argText);
+		t.is(await compactCommand.run(context), 'done-after-render');
+		t.is(requests.length, 0);
+		t.is(written(), null);
+		t.is(queued.length, 1);
+		t.regex(queuedText(queued), /Did you mean --/);
+	});
+}
+
+test('compact help prints the usage without compacting', async t => {
+	const {context, requests, queued, written} = llmContextFor('help');
+	t.is(await compactCommand.run(context), 'done-after-render');
+	t.is(requests.length, 0);
+	t.is(written(), null);
+	t.regex(queuedText(queued), /Usage: \/compact/);
+});
+
+test('compact keeps a flag word that is not the first focus word', async t => {
+	const {context, requests, written} = llmContextFor(
+		'--llm keep the preview tests',
+	);
+	t.is(await compactCommand.run(context), 'done-after-render');
+	t.truthy(written());
+	t.regex(
+		summariserPrompt(requests),
+		/<focus>\nkeep the preview tests\n<\/focus>/,
+	);
+});
