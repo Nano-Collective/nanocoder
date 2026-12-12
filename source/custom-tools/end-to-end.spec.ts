@@ -198,6 +198,7 @@ test.serial(
 		rmSync(projectToolsDir, {recursive: true, force: true});
 		mkdirSync(projectToolsDir, {recursive: true});
 
+		// echo keeps the quotes on Windows cmd.exe, so print the value with node instead.
 		writeTool(
 			'echo.md',
 			`---
@@ -209,7 +210,7 @@ parameters:
     required: true
 approval: never
 ---
-echo {{ msg }}`,
+node -e "console.log(process.argv[1])" {{ msg }}`,
 		);
 
 		const manager = new ToolManager();
