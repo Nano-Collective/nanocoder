@@ -211,6 +211,10 @@ function loadAutoCompactConfig(cwd: string): AutoCompactConfig {
 							autoCompact.notifyUser !== undefined
 								? Boolean(autoCompact.notifyUser)
 								: defaults.notifyUser,
+						...(typeof autoCompact.instructions === 'string' &&
+						autoCompact.instructions.trim()
+							? {instructions: autoCompact.instructions}
+							: {}),
 					};
 				}
 				return null;

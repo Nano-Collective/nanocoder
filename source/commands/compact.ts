@@ -116,14 +116,35 @@ async function checkOnceThresholdGate(
  * --auto-on       - Enable auto-compact for this session
  * --auto-off      - Disable auto-compact for this session
  * --threshold <n> - Set auto-compact threshold (50-95%) for this session
+ *
+ * Any other word that does not start with `-` or `?` is focus text for the
+ * LLM summariser (`/compact keep the auth decisions`). It overrides
+ * `autoCompact.instructions` for this run only. A first focus word that names
+ * a flag (`/compact restore`) is rejected: it is a missing `--`, and running a
+ * real compaction there would rewrite the history by mistake.
  */
+const FLAG_WORDS = new Set([
+	'restore',
+	'preview',
+	'llm',
+	'mechanical',
+	'default',
+	'conservative',
+	'aggressive',
+	'auto-on',
+	'auto-off',
+	'threshold',
+	'strategy',
+	'help',
+]);
+
 const COMPACT_USAGE =
-	'Usage: /compact [--llm | --mechanical] [--aggressive | --conservative | --default] [--preview], or one of --restore, --auto-on, --auto-off, --threshold <n>, --strategy llm|mechanical';
+	'Usage: /compact [--llm | --mechanical] [--aggressive | --conservative | --default] [--preview] [focus text], or one of --restore, --auto-on, --auto-off, --threshold <n>, --strategy llm|mechanical';
 
 export const compactCommand: StatefulCommand = {
 	name: 'compact',
 	description:
-		'Compress message history (default LLM summary; use --mechanical, --preview, --restore, --auto-on/off, --threshold <n>, --strategy llm|mechanical)',
+		'Compress message history (default LLM summary; add focus text to steer it, or use --mechanical, --preview, --restore, --auto-on/off, --threshold <n>, --strategy llm|mechanical)',
 	// `onceThreshold` is only set when the user typed `?threshold=` on this
 	// invocation (see `getOnceThreshold`). Unlike the session-override store,
 	// which cannot tell a once-override from a persisted `/compact
@@ -159,6 +180,7 @@ export const compactCommand: StatefulCommand = {
 		let mode: CompressionMode | null = null;
 		let preview = false;
 		let strategy: CompressionStrategy | null = null;
+		const focusWords: string[] = [];
 
 		for (let i = 0; i < args.length; i++) {
 			const arg = args[i];
@@ -254,6 +276,24 @@ export const compactCommand: StatefulCommand = {
 					),
 				);
 				return 'done-after-render';
+			} else if (!arg.startsWith('-') && !arg.startsWith('?')) {
+				// Free text steers the LLM summary. Anything that looks like a flag
+				// or an inline override still has to be a recognised one (#2437).
+				// Only the first word is checked, so `/compact keep the preview
+				// tests` is still focus text.
+				const word = arg.toLowerCase();
+				if (focusWords.length === 0 && FLAG_WORDS.has(word)) {
+					onAddToChatQueue(
+						word === 'help'
+							? infoMsg(COMPACT_USAGE, 'compact-usage')
+							: errorMsg(
+									`Unknown argument "${arg}". Did you mean --${word}? ${COMPACT_USAGE}`,
+									'compact-args-error',
+								),
+					);
+					return 'done-after-render';
+				}
+				focusWords.push(arg);
 			} else {
 				// An argument /compact cannot use (a typo of --preview, say, or
 				// --strategy / --threshold with no value) must not fall through to
@@ -268,6 +308,8 @@ export const compactCommand: StatefulCommand = {
 				return 'done-after-render';
 			}
 		}
+
+		const inlineFocus = focusWords.join(' ');
 
 		try {
 			if (messages.length === 0) {
@@ -356,6 +398,7 @@ export const compactCommand: StatefulCommand = {
 								contextLimit === null
 									? undefined
 									: summaryAnchorBudget(contextLimit),
+							focus: inlineFocus || autoCompactConfig?.instructions,
 						})
 					).messages;
 				} finally {
@@ -404,6 +447,14 @@ export const compactCommand: StatefulCommand = {
 			}
 
 			// Mechanical path (also covers LLM failure / no client)
+			if (inlineFocus) {
+				onAddToChatQueue(
+					infoMsg(
+						'Focus text ignored: mechanical compaction does not use it.',
+						'compact-focus-ignored',
+					),
+				);
+			}
 			const result = compressMessages(allMessages, tokenizer, {
 				mode: effectiveMode,
 			});
