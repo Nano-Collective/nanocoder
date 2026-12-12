@@ -3,7 +3,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {findPlaceholderOccurrences} from '@/input/placeholders';
 import {type InputState, PlaceholderType} from '@/types/hooks';
-import {openInEditor} from '@/utils/editor';
+import {runEditor} from '@/utils/editor';
 import {stripUtf8Bom} from '@/utils/strip-utf8-bom';
 
 /**
@@ -48,11 +48,12 @@ export function stateAfterEdit(state: InputState, edited: string): InputState {
  * (which most editors add) is dropped and CRLF line breaks become LF.
  *
  * Throws when the editor cannot start or exits non-zero; the draft is kept.
- * The temp file is removed either way.
+ * The temp file is removed either way. The default launcher leaves the
+ * terminal alone, so call it inside Ink's `suspendTerminal`.
  */
 export function editTextInEditor(
 	text: string,
-	launch: (filePath: string) => void = openInEditor,
+	launch: (filePath: string) => void = runEditor,
 ): string | null {
 	const dir = mkdtempSync(join(tmpdir(), 'nanocoder-prompt-'));
 	const filePath = join(dir, 'prompt.md');

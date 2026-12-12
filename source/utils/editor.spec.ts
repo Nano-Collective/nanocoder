@@ -8,6 +8,7 @@ import {
 	editorArgs,
 	getEditor,
 	openInEditor,
+	runEditor,
 } from './editor';
 
 test.serial('editor arguments and literal paths survive without shell expansion', t => {
@@ -50,6 +51,27 @@ test.serial('missing editors report the spawn error and restore raw mode', t => 
 		process.stdin.setRawMode = mode => { modes.push(mode); return process.stdin; };
 		t.throws(() => openInEditor('/tmp/config.json'), {message: /ENOENT/});
 		t.deepEqual(modes, [false, true]);
+	} finally {
+		process.env = saved;
+		process.stdin.setRawMode = original;
+		process.stdin.isRaw = raw;
+	}
+});
+
+test.serial('runEditor leaves raw mode to the caller', t => {
+	const saved = {...process.env};
+	const original = process.stdin.setRawMode;
+	const raw = process.stdin.isRaw;
+	const modes: boolean[] = [];
+	try {
+		process.env.VISUAL = 'nanocoder-editor-that-does-not-exist';
+		process.stdin.isRaw = true;
+		process.stdin.setRawMode = mode => {
+			modes.push(mode);
+			return process.stdin;
+		};
+		t.throws(() => runEditor('/tmp/config.json'), {message: /ENOENT/});
+		t.deepEqual(modes, []);
 	} finally {
 		process.env = saved;
 		process.stdin.setRawMode = original;

@@ -364,8 +364,11 @@ export default function UserInput({
 			} finally {
 				editorOpenRef.current = false;
 			}
-			if (result.edited !== null) {
-				setInputState(stateAfterEdit(state, result.edited));
+			// `/edit some text` starts from text that is not in the composer yet,
+			// so a quit without changes (or a failed editor) loads the seed.
+			const edited = result.edited ?? (seed?.trim() ? seed : null);
+			if (edited !== null) {
+				setInputState(stateAfterEdit(state, edited));
 				promptHistory.resetIndex();
 			}
 			// Remount either way: TextInput saw the chord's Ctrl+E as end-of-line.
@@ -679,6 +682,12 @@ export default function UserInput({
 	}, [currentState.displayValue, updateMentionWarning]);
 
 	useInput((inputChar, key) => {
+		// The Ctrl+X Ctrl+E chord only holds for the very next key. Read and
+		// clear it before any handler below can return early, so a key in
+		// between (Ctrl+T, say) breaks the chord.
+		const imagesBeforeChord = editorChordRef.current;
+		editorChordRef.current = null;
+
 		// Ink's App resets the active focus id on every Escape, and TextInput only
 		// accepts keys while focused. Every Escape that leaves the composer on
 		// screen (dismissing a suggestion, closing the legend or a menu, arming
@@ -784,8 +793,6 @@ export default function UserInput({
 		}
 
 		// Ctrl+X Ctrl+E: edit the prompt in $VISUAL / $EDITOR.
-		const imagesBeforeChord = editorChordRef.current;
-		editorChordRef.current = null;
 		if (imagesBeforeChord && isComposerKey('openInEditor', inputChar, key)) {
 			images.replace(imagesBeforeChord);
 			void openInExternalEditor();
