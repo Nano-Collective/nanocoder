@@ -40,6 +40,10 @@ import {
 	recordToolOutcome,
 	takeEvidenceRejection,
 } from '@/services/completion-ledger';
+import {
+	hookRequestedApproval,
+	runPreToolUseGate,
+} from '@/services/lifecycle-hooks';
 import {runInSessionContext} from '@/services/session-context';
 import {
 	onSubagentRunEvent,
@@ -62,6 +66,7 @@ import {
 	registerSubagentToolBridge,
 	type SubagentToolBridge,
 } from '@/tools/runtime/tool-approval-queue';
+import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
 import {createCancellationResults} from '@/tools/runtime/tool-cancellation';
 import type {ToolManager} from '@/tools/tool-manager';
 import type {
@@ -652,7 +657,7 @@ async function runTurn(
 
 					// Enrich the call with ACP metadata (kind, file locations, and a diff
 					// for edits) so the client can render rich tool cards and previews.
-					const meta = await buildToolCallMeta(toolCall);
+					let meta = await buildToolCallMeta(toolCall);
 
 					// Notify client about tool call. Already-announced calls get an
 					// update rather than a second tool_call: clients that append on
@@ -679,6 +684,43 @@ async function runTurn(
 						);
 						toolResults.push(answer);
 						continue;
+					}
+
+					// The lifecycle gate runs ahead of the permission request, as in
+					// the interactive loop: a vetoed call is never put to the user,
+					// and a json-io hook's rewrite or `decision: "ask"` reaches the
+					// approval decision. processToolUse gates again, which is free
+					// once this has run.
+					const gate = await runPreToolUseGate(
+						toolCall,
+						parseToolArguments<Record<string, unknown>>(
+							toolCall.function.arguments,
+						),
+					);
+					if (gate.blocked) {
+						const reason = `Error: ${gate.reason}`;
+						await emitToolCallUpdate(session, conn, toolCall, 'failed', reason);
+						toolResults.push({
+							tool_call_id: toolCall.id,
+							role: 'tool',
+							name: toolCall.function.name,
+							content: reason,
+							isError: true,
+						});
+						continue;
+					}
+					// The card, and any permission request below, must show what will
+					// run, not what the model sent.
+					if (gate.updatedInput) {
+						meta = await buildToolCallMeta(toolCall);
+						await emitToolCall(
+							session,
+							conn,
+							toolCall,
+							'pending',
+							meta,
+							'tool_call_update',
+						);
 					}
 
 					// Check if approval is needed. resolveToolApproval is the single
@@ -1090,6 +1132,8 @@ async function evaluateNeedsApproval(
 	mode: DevelopmentMode,
 	externalContent?: ExternalContentApproval,
 ): Promise<boolean> {
+	// A json-io hook's `decision: "ask"` forces the prompt in every mode.
+	if (hookRequestedApproval(toolCall)) return true;
 	const toolEntry = toolManager.getToolEntry(toolCall.function.name);
 	return resolveToolApproval(
 		toolCall.function.name,

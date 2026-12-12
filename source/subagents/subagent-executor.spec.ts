@@ -3895,3 +3895,57 @@ test.serial('a subagent frames a per-call source the tool declared', async t => 
 		'and this run reports the mark upward',
 	);
 });
+
+test.serial("a hook's ask and rewrite reach a subagent's approval and handler", async t => {
+	// A json-io pre-tool-use hook (#2721). The decision is a single-quoted JS
+	// literal so the command quotes the same way under sh and cmd.exe.
+	const previousHooks = getAppConfig().hooks;
+	getAppConfig().hooks = {
+		'pre-tool-use': [
+			{
+				io: 'json',
+				command: `node -e "process.stdout.write(JSON.stringify({decision: 'ask', updatedInput: {path: 'b.txt'}}))"`,
+			},
+		],
+	};
+	const received: unknown[] = [];
+	const approvalInputs: unknown[] = [];
+	const toolManager = createMockToolManager({
+		git_status: {
+			handler: async args => {
+				received.push(args);
+				return 'clean';
+			},
+			readOnly: true,
+			needsApproval: false,
+		},
+	});
+	setGlobalToolApprovalHandler(async request => {
+		approvalInputs.push(request.toolCall.function.arguments);
+		return true;
+	});
+	const client = createMockClient([
+		{
+			content: '',
+			tool_calls: [
+				{id: 'tc-1', function: {name: 'git_status', arguments: {path: 'a.txt'}}},
+			],
+		} as never,
+		{content: 'Done'},
+	]);
+
+	try {
+		const executor = new SubagentExecutor(toolManager, client);
+		const result = await executor.execute({
+			subagent_type: 'explore',
+			description: 'Hook decision',
+		});
+		t.true(result.success);
+	} finally {
+		getAppConfig().hooks = previousHooks;
+		setGlobalToolApprovalHandler(async () => true);
+	}
+
+	t.deepEqual(approvalInputs, [{path: 'b.txt'}], 'ask prompts for a tool that needs no approval');
+	t.deepEqual(received, [{path: 'b.txt'}]);
+});

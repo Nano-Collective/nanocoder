@@ -804,6 +804,14 @@ function parseHookDefinition(raw: unknown): HookDefinition | null {
 		definition.name = entry.name.trim();
 	}
 
+	if (entry.io === 'json') {
+		definition.io = 'json';
+	} else if (entry.io !== undefined) {
+		notifyWarning(
+			`Hook "${command}" has an unknown io value, so it gets env vars only. Use "io": "json" for JSON on stdin and stdout.`,
+		);
+	}
+
 	return definition;
 }
 

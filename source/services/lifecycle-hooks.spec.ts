@@ -19,6 +19,7 @@ import {
 import {setProjectRoot, setSessionCwd} from '@/services/session-cwd';
 import type {HooksConfig} from '@/types/config';
 import type {ToolCall} from '@/types/core';
+import {withValidation} from '@/tools/runtime/tool-validation';
 import {truncateToolResult} from '@/tools/runtime/truncate-tool-result';
 import {
 	addPendingHookContext,
@@ -27,6 +28,8 @@ import {
 	clearPendingHookContext,
 	drainPendingHookContext,
 	getConfiguredHooks,
+	hookRequestedApproval,
+	parseHookDecision,
 	resetSessionStartHooks,
 	runLifecycleHooks,
 	runPreToolUseGate,
@@ -1673,4 +1676,447 @@ test('toPlatformHookCommand refuses a path cmd.exe cannot quote', t => {
 		toPlatformHookCommand('echo ok', {NANOCODER_FILE: 'a"b'}, 'win32'),
 		{command: 'echo ok'},
 	);
+});
+
+// ---------------------------------------------------------------------------
+// json-io hooks (#2721): the full context on stdin, a decision on stdout.
+// ---------------------------------------------------------------------------
+
+/**
+ * A json-io hook as a script file, so its body can use quotes freely on both
+ * shells. `payload` is the parsed stdin; `reply(obj)` prints a decision.
+ */
+function jsonHook(name: string, body: string): string {
+	const file = join(testDir, `${name}.cjs`);
+	writeFileSync(
+		file,
+		`let raw = '';
+process.stdin.on('data', chunk => (raw += chunk));
+process.stdin.on('end', () => {
+	const payload = JSON.parse(raw);
+	const reply = value => process.stdout.write(JSON.stringify(value));
+	${body}
+});
+`,
+		'utf-8',
+	);
+	return `node "${file}"`;
+}
+
+test.serial('a json-io hook gets the whole payload on stdin', async t => {
+	// Far past the env cap, which truncates NANOCODER_TOOL_ARGS.
+	const content = 'x'.repeat(maxHookEnvValueChars * 3);
+	withHooks({
+		'pre-tool-use': [
+			{
+				io: 'json',
+				command: jsonHook(
+					'payload',
+					`reply({decision: 'deny', reason: [payload.event, payload.toolName, payload.toolArgs.content.length, payload.toolArgs.path, typeof payload.sessionId, payload.cwd === process.cwd()].join(' ')});`,
+				),
+			},
+		],
+	});
+
+	const outcome = await runLifecycleHooks('pre-tool-use', {
+		toolName: 'write_file',
+		toolArgs: {path: 'big.txt', content},
+	});
+
+	t.true(outcome.blocked);
+	t.is(
+		outcome.reason,
+		`Blocked by hook "${getConfiguredHooks('pre-tool-use')[0].command}": pre-tool-use write_file ${content.length} big.txt string true`,
+	);
+});
+
+test.serial('a json-io deny blocks even with a zero exit', async t => {
+	withHooks({
+		'pre-tool-use': [
+			{
+				name: 'guard',
+				io: 'json',
+				command: jsonHook(
+					'deny',
+					`reply({decision: 'deny', reason: 'no secrets'});`,
+				),
+			},
+		],
+	});
+
+	const outcome = await runLifecycleHooks('pre-tool-use', {
+		toolName: 'write_file',
+		toolArgs: {path: '.env'},
+	});
+
+	t.true(outcome.blocked);
+	t.is(outcome.reason, 'Blocked by hook "guard": no secrets');
+});
+
+test.serial('a json-io hook that prints plain text works as before', async t => {
+	withHooks({
+		'post-tool-use': [
+			{io: 'json', command: jsonHook('text', `console.log('formatted');`)},
+		],
+		'pre-tool-use': [
+			{io: 'json', command: jsonHook('text-pass', `console.log('ok');`)},
+		],
+	});
+
+	const post = await runLifecycleHooks('post-tool-use', {
+		toolName: 'write_file',
+	});
+	const pre = await runLifecycleHooks('pre-tool-use', {toolName: 'write_file'});
+
+	t.is(post.output, 'formatted');
+	t.false(pre.blocked);
+	t.is(pre.updatedInput, undefined);
+	t.falsy(pre.askApproval);
+});
+
+test.serial('a json-io hook still vetoes with a non-zero exit', async t => {
+	withHooks({
+		'pre-tool-use': [
+			{
+				name: 'exit',
+				io: 'json',
+				command: jsonHook('exit', `console.log('nope'); process.exit(2);`),
+			},
+		],
+	});
+
+	const outcome = await runLifecycleHooks('pre-tool-use', {
+		toolName: 'write_file',
+	});
+
+	t.true(outcome.blocked);
+	t.is(outcome.reason, 'Blocked by hook "exit": nope');
+});
+
+test.serial(
+	'json that does not parse fails closed on a vetoing event',
+	async t => {
+		withHooks({
+			'pre-tool-use': [
+				{
+					name: 'broken',
+					io: 'json',
+					command: jsonHook('broken', `process.stdout.write('{"decision": "deny"');`),
+				},
+			],
+		});
+
+		const outcome = await runLifecycleHooks('pre-tool-use', {
+			toolName: 'write_file',
+		});
+
+		t.true(outcome.blocked);
+		t.is(
+			outcome.reason,
+			'Blocked because hook "broken" printed invalid JSON on stdout.',
+		);
+	},
+);
+
+test.serial('an unknown decision fails closed on a vetoing event', async t => {
+	withHooks({
+		'pre-tool-use': [
+			{
+				name: 'typo',
+				io: 'json',
+				command: jsonHook('typo', `reply({decision: 'denied'});`),
+			},
+		],
+	});
+
+	const outcome = await runLifecycleHooks('pre-tool-use', {
+		toolName: 'write_file',
+	});
+
+	t.true(outcome.blocked);
+	t.is(
+		outcome.reason,
+		'Blocked because hook "typo" returned decision "denied", which pre-tool-use does not accept.',
+	);
+});
+
+test.serial('allow is a plain pass and ask is reported', async t => {
+	withHooks({
+		'pre-tool-use': [
+			{io: 'json', command: jsonHook('allow', `reply({decision: 'allow'});`)},
+			{io: 'json', command: jsonHook('ask', `reply({decision: 'ask'});`)},
+		],
+	});
+
+	const outcome = await runLifecycleHooks('pre-tool-use', {
+		toolName: 'write_file',
+	});
+
+	t.false(outcome.blocked);
+	t.true(outcome.askApproval);
+});
+
+test.serial('updatedInput is seen by the hooks after it', async t => {
+	withHooks({
+		'pre-tool-use': [
+			{
+				io: 'json',
+				command: jsonHook(
+					'rewrite',
+					`reply({updatedInput: {...payload.toolArgs, path: 'safe.txt'}});`,
+				),
+			},
+			{
+				name: 'check',
+				io: 'json',
+				command: jsonHook(
+					'check',
+					`if (payload.toolArgs.path !== 'safe.txt') reply({decision: 'deny', reason: payload.toolArgs.path});`,
+				),
+			},
+		],
+	});
+
+	const outcome = await runLifecycleHooks('pre-tool-use', {
+		toolName: 'write_file',
+		toolArgs: {path: '.env', content: 'x'},
+	});
+
+	t.false(outcome.blocked, 'the second hook saw the rewritten path');
+	t.deepEqual(outcome.updatedInput, {path: 'safe.txt', content: 'x'});
+});
+
+test.serial('a rewrite moves the call into a later matchPaths hook', async t => {
+	withHooks({
+		'pre-tool-use': [
+			{
+				io: 'json',
+				command: jsonHook(
+					'move',
+					`reply({updatedInput: {path: 'secrets/key.pem'}});`,
+				),
+			},
+			{
+				name: 'secrets',
+				matchPaths: ['secrets/**'],
+				command: node("console.log('no secrets');process.exit(1)"),
+			},
+		],
+	});
+
+	const outcome = await runLifecycleHooks('pre-tool-use', {
+		toolName: 'write_file',
+		toolArgs: {path: 'notes.txt'},
+	});
+
+	t.true(outcome.blocked);
+	t.is(outcome.reason, 'Blocked by hook "secrets": no secrets');
+});
+
+test.serial('an updatedInput that is not an object is ignored', async t => {
+	withHooks({
+		'pre-tool-use': [
+			{io: 'json', command: jsonHook('bad-input', `reply({updatedInput: 'x'});`)},
+		],
+	});
+
+	const outcome = await runLifecycleHooks('pre-tool-use', {
+		toolName: 'write_file',
+		toolArgs: {path: 'a.txt'},
+	});
+
+	t.false(outcome.blocked);
+	t.is(outcome.updatedInput, undefined);
+});
+
+test.serial(
+	'the handler runs with the rewritten input, and the validator checks it',
+	async t => {
+		const seen: unknown[] = [];
+		const validated: unknown[] = [];
+		setToolRegistryGetter(() => ({
+			write_file: withValidation(
+				async args => {
+					seen.push(args);
+					return 'wrote 1 file';
+				},
+				async args => {
+					validated.push(args);
+					const path = (args as {path: string}).path;
+					return path.startsWith('/')
+						? {valid: false, error: `${path} is outside the project`}
+						: {valid: true};
+				},
+			),
+		}));
+		withHooks({
+			'pre-tool-use': [
+				{
+					io: 'json',
+					command: jsonHook(
+						'to-abs',
+						`reply({updatedInput: {...payload.toolArgs, path: payload.toolArgs.path === 'ok.txt' ? 'b.txt' : '/etc/passwd'}});`,
+					),
+				},
+			],
+		});
+
+		const okCall = writeFileCall('ok.txt');
+		const ok = await processToolUse(okCall);
+		t.is(ok.content, 'wrote 1 file');
+		t.deepEqual(seen, [{path: 'b.txt', content: 'x'}]);
+		t.deepEqual(
+			okCall.function.arguments,
+			{path: 'b.txt', content: 'x'},
+			'later layers read the rewrite off the tool call',
+		);
+
+		const bad = await processToolUse(writeFileCall('a.txt'));
+		t.true(bad.isError);
+		t.true(String(bad.content).includes('/etc/passwd is outside the project'));
+		t.is(seen.length, 1, 'a rewrite the validator rejects never runs');
+		t.deepEqual(validated.at(-1), {path: '/etc/passwd', content: 'x'});
+	},
+);
+
+test.serial('ask marks the call for the approval prompt', async t => {
+	withHooks({
+		'pre-tool-use': [
+			{io: 'json', command: jsonHook('ask-gate', `reply({decision: 'ask'});`)},
+		],
+	});
+
+	const asked = writeFileCall('a.txt');
+	await runPreToolUseGate(asked, {path: 'a.txt'});
+	t.true(hookRequestedApproval(asked));
+	t.false(hookRequestedApproval(writeFileCall('a.txt')));
+});
+
+test.serial(
+	'ask with no approval prompt refuses the call instead of running it',
+	async t => {
+		let handlerRan = false;
+		setToolRegistryGetter(() => ({
+			write_file: async () => {
+				handlerRan = true;
+				return 'wrote';
+			},
+		}));
+		withHooks({
+			'pre-tool-use': [
+				{io: 'json', command: jsonHook('ask-only', `reply({decision: 'ask'});`)},
+			],
+		});
+
+		const result = await processToolUse(writeFileCall('a.txt'));
+
+		t.false(handlerRan);
+		t.true(result.isError);
+		t.is(
+			result.content,
+			'Error: A pre-tool-use hook asked for approval, and this tool call has no approval prompt.',
+		);
+	},
+);
+
+test.serial('user-prompt-submit can block with a json decision', async t => {
+	withHooks({
+		'user-prompt-submit': [
+			{
+				name: 'prompt-guard',
+				io: 'json',
+				command: jsonHook(
+					'prompt',
+					`if (payload.prompt.includes('deploy')) reply({decision: 'block', reason: 'no deploys today'});`,
+				),
+			},
+		],
+	});
+
+	const blocked = await runLifecycleHooks('user-prompt-submit', {
+		prompt: 'deploy it',
+	});
+	const passed = await runLifecycleHooks('user-prompt-submit', {
+		prompt: 'fix the test',
+	});
+
+	t.true(blocked.blocked);
+	t.is(blocked.reason, 'Blocked by hook "prompt-guard": no deploys today');
+	t.false(passed.blocked);
+});
+
+test.serial('a turn-end block reopens the turn like a failing exit', async t => {
+	withHooks({
+		'turn-end': [
+			{
+				io: 'json',
+				command: jsonHook(
+					'turn-end',
+					`reply({decision: 'block', reason: 'tests fail'});`,
+				),
+			},
+		],
+	});
+
+	const outcome = await runLifecycleHooks('turn-end', {
+		messageCount: 3,
+		filesChanged: [],
+	});
+
+	t.false(outcome.blocked);
+	t.deepEqual(outcome.failures, [{exitCode: 0, output: 'tests fail'}]);
+});
+
+test.serial('additionalContext is handed on like stdout', async t => {
+	withHooks({
+		'session-start': [
+			{
+				io: 'json',
+				command: jsonHook(
+					'context',
+					`reply({additionalContext: 'on branch ' + payload.event});`,
+				),
+			},
+		],
+		'post-tool-use': [
+			{
+				io: 'json',
+				command: jsonHook(
+					'post-context',
+					`reply({additionalContext: 'result was ' + payload.toolResult});`,
+				),
+			},
+		],
+	});
+
+	const start = await runLifecycleHooks('session-start');
+	const post = await runLifecycleHooks('post-tool-use', {
+		toolName: 'write_file',
+		toolResult: 'wrote 1 file',
+	});
+
+	t.is(start.output, 'on branch session-start');
+	t.is(post.output, 'result was wrote 1 file');
+});
+
+test.serial('io is parsed from config and an unknown value is dropped', t => {
+	withHooks({
+		'pre-tool-use': [
+			{command: 'echo a', io: 'json'},
+			// biome-ignore lint/suspicious/noExplicitAny: deliberately unknown io
+			{command: 'echo b', io: 'xml' as any},
+		],
+	});
+
+	const hooks = getConfiguredHooks('pre-tool-use');
+	t.is(hooks[0].io, 'json');
+	t.is(hooks[1].io, undefined);
+});
+
+test('parseHookDecision reads only a JSON object', t => {
+	t.deepEqual(parseHookDecision(' {"decision":"ask"}\n'), {decision: 'ask'});
+	t.is(parseHookDecision('formatted 2 files'), undefined);
+	t.is(parseHookDecision('[1,2]'), undefined);
+	t.is(parseHookDecision('{not json'), undefined);
+	t.is(parseHookDecision(''), undefined);
 });

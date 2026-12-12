@@ -69,6 +69,7 @@ Every hook is one object with:
 | `matchPaths` | no | Globs the acted-on file must match. A single string is accepted as a one-item list. Omitted means every file. See [Scoping by file](#scoping-by-file). |
 | `timeout` | no | Milliseconds before the hook is killed. Defaults to 30000, except `session-end` (see below). |
 | `name` | no | Label shown in transcripts, error messages, and `/doctor`. Defaults to the command. |
+| `io` | no | `"json"` sends the full context on stdin and reads a JSON decision from stdout. See [JSON hooks](#json-hooks). Omitted means env vars only. |
 
 Entries without a usable `command` string are dropped with an error in the log rather than failing the session, and an unknown event name is ignored the same way. `/doctor` prints everything that actually loaded, so you can see what is wired up.
 
@@ -136,7 +137,7 @@ Keep them short. If you need longer, raise `NANOCODER_DEFAULT_SHUTDOWN_TIMEOUT` 
 
 ## Hook context
 
-Each hook is run with the relevant context in its environment. Nothing is passed on stdin or as arguments.
+Each hook is run with the relevant context in its environment. Nothing is passed as arguments, and nothing is passed on stdin unless the hook sets `"io": "json"` (see [JSON hooks](#json-hooks)).
 
 | Variable | Set for | Value |
 |----------|---------|-------|
@@ -207,9 +208,7 @@ The model sees:
 Error: Blocked by hook "no-env": .env is managed outside the repo. Edit .env.example instead.
 ```
 
-This sits alongside — not inside — the approval policy. In the interactive TUI and in subagents the gate runs *before* the approval decision, so a denied tool never renders a confirmation prompt and never reaches the handler; you see the denial, not a diff preview you have to approve first.
-
-The one surface where the order differs is ACP: the editor owns the permission request there and issues it before Nanocoder runs the tool, so an editor prompt can appear for a call the hook then refuses. The call is still blocked, and the denial still goes back to the model as the reason.
+This sits alongside — not inside — the approval policy. On every surface (the interactive TUI, `run` / `--plain`, ACP, and subagents) the gate runs *before* the approval decision, so a denied tool never renders a confirmation prompt and never reaches the handler; you see the denial, not a diff preview you have to approve first.
 
 The gate is also applied again at each execution boundary (`processToolUse`, the streaming bash path, the subagent loop), so no surface can reach a handler ungated. The hook itself still runs exactly once per tool call — a hook with side effects, like an audit log, records one line per call, not one per layer.
 
@@ -238,6 +237,80 @@ Anything a hook prints on stdout is put in front of the model:
 A hook that prints nothing injects nothing.
 
 `session-start` does not hold up the UI — it runs in the background while the session finishes initializing. It is only waited on at the point it matters, which is the first prompt you submit: if the hook is still running, that submission waits for it rather than letting the context slip to prompt two. So keep `session-start` hooks fast, and give anything genuinely slow its own short `timeout` — the default is 30 seconds, and it is your first prompt that pays for it.
+
+## JSON hooks
+
+Set `"io": "json"` on a hook to get its context as one JSON object on stdin, and to answer with a JSON object on stdout. Env vars are capped by OS launch limits; stdin is not, so a guard sees every byte of a large `write_file` body. The env vars are still set.
+
+The stdin object has the same fields as the env vars, whole. Fields that do not apply to the event are left out.
+
+| Field | Matches |
+|-------|---------|
+| `event` | `NANOCODER_HOOK_EVENT` |
+| `sessionId` | `NANOCODER_SESSION_ID` |
+| `cwd`, `sessionCwd` | `NANOCODER_CWD`, `NANOCODER_SESSION_CWD` |
+| `toolName`, `toolArgs` | `NANOCODER_TOOL_NAME`, `NANOCODER_TOOL_ARGS` (an object, not a string) |
+| `toolResult` | `NANOCODER_TOOL_RESULT` |
+| `prompt` | `NANOCODER_PROMPT` |
+| `messageCount`, `filesChanged` | `NANOCODER_MESSAGE_COUNT`, `NANOCODER_FILES_CHANGED_JSON` |
+| `subagentName`, `subagentSuccess` | `NANOCODER_SUBAGENT_NAME`, `NANOCODER_SUBAGENT_SUCCESS` |
+
+Every field of the reply is optional:
+
+| Field | Events | Effect |
+|-------|--------|--------|
+| `decision: "deny"` or `"block"` | `pre-tool-use`, `user-prompt-submit` | Blocks the action. `reason` goes to the model, like a non-zero exit's stdout. |
+| `decision: "block"` | `turn-end` | Reopens the turn with `reason`, like a non-zero exit (the envelope says `exit="0"`). |
+| `decision: "ask"` | `pre-tool-use` | Forces the approval prompt, even in auto-accept and yolo. Where nobody can answer (`run`, `--plain`), the call stops the run the way any call needing approval does. |
+| `decision: "allow"` | `pre-tool-use`, `user-prompt-submit`, `turn-end` | No objection. It does **not** skip the approval prompt, the same rule as a plugin's `permission.asked`. |
+| `updatedInput` | `pre-tool-use` | Replaces the tool's arguments. Must be an object; anything else is logged and ignored. |
+| `additionalContext` | any event that injects stdout | Used as the hook's output text, as described in [Injecting context](#injecting-context). |
+
+The rules that keep a JSON hook as safe as an exit-code hook:
+
+- **The exit code still wins.** A non-zero exit blocks a vetoing event whatever stdout says.
+- **Plain text still works.** Stdout that does not start with `{` is handled exactly as for any other hook.
+- **Broken JSON fails closed.** Stdout that starts with `{` but does not parse blocks `pre-tool-use` and `user-prompt-submit`. So does an unknown `decision`, so a typo like `"denied"` cannot let a call through.
+- **A rewrite goes through every check.** `updatedInput` replaces the call's arguments before the approval decision. The approval policy, the confirmation prompt, the tool's schema check, and its validator (path checks included) all see the rewrite, never the original.
+- **Later hooks see the rewrite.** Hooks after the rewriting one get the new `toolArgs`, and their `matchPaths` is checked against it. Earlier hooks do not run again, so put guards after rewriters.
+
+### Worked example: a bash guard
+
+`.nanocoder/hooks/bash-guard.mjs` refuses one command, asks about another, and rewrites a third:
+
+```js
+let raw = '';
+for await (const chunk of process.stdin) raw += chunk;
+const {toolArgs} = JSON.parse(raw);
+const command = String(toolArgs.command ?? '');
+const reply = decision => console.log(JSON.stringify(decision));
+
+if (/\brm\s+-rf\s+\/(\s|$)/.test(command)) {
+	reply({decision: 'deny', reason: 'rm -rf / is never allowed.'});
+} else if (/\bgit\s+push\b/.test(command)) {
+	reply({decision: 'ask'});
+} else if (/^git commit\b/.test(command) && !/\s-s\b/.test(command)) {
+	reply({updatedInput: {...toolArgs, command: command.replace('git commit', 'git commit -s')}});
+}
+// Printing nothing and exiting 0 lets the call through unchanged.
+```
+
+```json
+"pre-tool-use": [
+  {
+    "name": "bash-guard",
+    "matchTools": ["execute_bash"],
+    "io": "json",
+    "command": "node .nanocoder/hooks/bash-guard.mjs"
+  }
+]
+```
+
+With it, in auto-accept mode:
+
+- `rm -rf /` is refused, and the model sees `Error: Blocked by hook "bash-guard": rm -rf / is never allowed.`
+- `git push` shows the approval prompt, which auto-accept would otherwise skip.
+- `git commit -m "fix"` runs as `git commit -s -m "fix"`, and the prompt (if any) shows the rewritten command.
 
 ## In-process plugins
 
@@ -298,4 +371,4 @@ Hooks are project-local shell commands, so `agents.config.json` in a repository 
 - **A global hook stopped working in one project.** That project defines its own `hooks` block, and hooks are not merged — the nearest one wins outright.
 - **`session-start` context never appeared.** It is prepended to your next *chat* prompt. A slash command or a `!` command leaves it queued.
 - **The first prompt of a session hangs.** A slow `session-start` hook is still running — the first submission waits for it so the context isn't lost. Give it a shorter `timeout`.
-- **An editor shows me a permission prompt for a tool the hook blocks.** ACP only: the editor asks before Nanocoder runs the tool. The veto still lands, and the tool still doesn't run.
+- **A JSON hook's decision is ignored.** The hook needs `"io": "json"`, and stdout must be one JSON object and nothing else. An unknown `decision` on `pre-tool-use` or `user-prompt-submit` blocks the action; on other events it is logged and ignored.
