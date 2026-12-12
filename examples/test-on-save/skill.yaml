@@ -1,0 +1,13 @@
+name: test-on-save
+description: Run the tests that cover a source file whenever it changes, and explain failures.
+version: 0.1.0
+tags: [testing, file-watch]
+
+# The daemon fires the agent when a source file is added or changed.
+# It runs headless (no prompts). Its tool list has no file editors, and its
+# prompt tells it not to edit, so it only reports.
+subscribe:
+  - kind: file.changed
+    target: agent:test-runner
+    paths: ["src/**/*.ts"]
+    eventKinds: [add, change]

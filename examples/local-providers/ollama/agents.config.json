@@ -1,0 +1,12 @@
+{
+	"$schema": "https://raw.githubusercontent.com/Nano-Collective/nanocoder/main/schemas/agents.config.schema.json",
+	"nanocoder": {
+		"providers": [
+			{
+				"name": "Ollama",
+				"baseUrl": "http://localhost:11434/v1",
+				"models": ["qwen3-coder:30b"]
+			}
+		]
+	}
+}

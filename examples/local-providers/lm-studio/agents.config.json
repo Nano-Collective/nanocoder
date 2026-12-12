@@ -1,0 +1,12 @@
+{
+	"$schema": "https://raw.githubusercontent.com/Nano-Collective/nanocoder/main/schemas/agents.config.schema.json",
+	"nanocoder": {
+		"providers": [
+			{
+				"name": "LM Studio",
+				"baseUrl": "http://localhost:1234/v1",
+				"models": ["local-model"]
+			}
+		]
+	}
+}

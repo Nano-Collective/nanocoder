@@ -81,6 +81,7 @@ Full documentation is available online at **[docs.nanocollective.org](https://do
 - **[Features](docs/features/index.md)** - Skills (commands, subagents, tools, event triggers), lifecycle hooks, the per-project daemon, checkpointing, development modes, task management, and more
 - **[Commands Reference](docs/features/commands.md)** - Complete list of built-in slash commands
 - **[Keyboard Shortcuts](docs/features/keyboard-shortcuts.md)** - Full shortcut reference
+- **[Examples](examples/README.md)** - Tested recipes to copy: skill bundles, custom tools, hooks, plugins, CI, and local provider configs
 - **[Community](docs/community.md)** - Contributing, Discord, and how to help
 
 ## Why a collective

@@ -327,6 +327,11 @@ Flags:
 --index <url>     use a different skills.json for name resolution
 ```
 
+To try one, the repository's
+[examples/](https://github.com/Nano-Collective/nanocoder/tree/main/examples)
+folder has tested bundles: from a checkout, run
+`nanocoder skills add ./examples/pr-reviewer`.
+
 Without `--subdir`, the manifest is looked for at the repo root, then at
 `skills/<name>/`, then across a one-directory-per-bundle layout. A repo with
 several bundles and no `--subdir` lists the candidates rather than guessing.

@@ -1,0 +1,35 @@
+# Review every pull request with `nanocoder verify` and post the review.
+# Copy to .github/workflows/ in your repository.
+#
+# Set the OPENROUTER_API_KEY secret, and commit an agents.config.json that
+# defines an "OpenRouter" provider using $OPENROUTER_API_KEY.
+#
+# Fork PRs: trusting the directory runs the fork's agents.config.json in this
+# job. Keep this on plain `pull_request` (never `pull_request_target`), with a
+# read-only token and no other secrets. See docs/features/verify.md.
+name: nanocoder verify
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      # verify compares the checkout with the PR head commit, so check out the
+      # head, not the default merge commit.
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - run: npm install -g @nanocollective/nanocoder
+      - run: nanocoder verify --pr ${{ github.event.pull_request.number }} --post-review --trust-directory
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}

@@ -1,0 +1,10 @@
+name: nightly-report
+description: Write a short report of the last day's commits every weekday morning.
+version: 0.1.0
+tags: [schedule, git]
+
+# The daemon fires this at 08:00 on weekdays (`nanocoder daemon start`).
+subscribe:
+  - kind: schedule.cron
+    target: command:nightly-report
+    cron: "0 8 * * 1-5"
