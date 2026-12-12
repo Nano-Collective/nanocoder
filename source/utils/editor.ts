@@ -92,24 +92,35 @@ export function buildEditorCommand(
 	};
 }
 
-export function openInEditor(filePath: string): void {
+/**
+ * Run the user's editor on `filePath` and wait for it to exit. It leaves the
+ * terminal as it is: use it when the caller has already handed the terminal
+ * over (Ink's `suspendTerminal` owns raw mode and the cursor), and
+ * `openInEditor` otherwise.
+ */
+export function runEditor(filePath: string): void {
 	const [editor, ...args] = editorArgs(getEditor());
 	if (!editor) throw new Error('Empty editor command');
+	const launch = buildEditorCommand(editor, [...args, filePath]);
+	const result = spawnSync(launch.command, launch.args, {
+		stdio: 'inherit',
+		windowsVerbatimArguments: launch.verbatim,
+	});
+	if (result.error) throw result.error;
+	if (result.status !== 0) {
+		throw new EditorExitError(
+			`Editor exited with ${result.signal ?? `status ${result.status}`}; changes may not be saved`,
+		);
+	}
+}
+
+/** `runEditor` with raw mode off and the cursor shown while the editor runs. */
+export function openInEditor(filePath: string): void {
 	const wasRaw = process.stdin.isRaw;
 	try {
 		if (wasRaw) process.stdin.setRawMode(false);
 		if (process.stdout.isTTY) process.stdout.write('\x1B[?25h');
-		const launch = buildEditorCommand(editor, [...args, filePath]);
-		const result = spawnSync(launch.command, launch.args, {
-			stdio: 'inherit',
-			windowsVerbatimArguments: launch.verbatim,
-		});
-		if (result.error) throw result.error;
-		if (result.status !== 0) {
-			throw new EditorExitError(
-				`Editor exited with ${result.signal ?? `status ${result.status}`}; changes may not be saved`,
-			);
-		}
+		runEditor(filePath);
 	} finally {
 		if (wasRaw) process.stdin.setRawMode(true);
 		if (process.stdout.isTTY) process.stdout.write('\x1B[?25l');

@@ -1,5 +1,10 @@
 import test from 'ava';
-import {prefillComposer, subscribeComposerPrefill} from './composer-draft';
+import {
+	prefillComposer,
+	requestComposerEditor,
+	subscribeComposerEditor,
+	subscribeComposerPrefill,
+} from './composer-draft';
 
 console.log('\ncomposer-draft.spec.ts');
 
@@ -29,4 +34,16 @@ test('an unsubscribed listener is not called', t => {
 	unsubscribe();
 
 	t.is(calls, 0);
+});
+
+test('requestComposerEditor reaches the composer and says whether one listened', t => {
+	t.false(requestComposerEditor('nobody listening'));
+
+	const received: string[] = [];
+	const unsubscribe = subscribeComposerEditor(text => received.push(text));
+	t.true(requestComposerEditor('draft text'));
+	unsubscribe();
+
+	t.deepEqual(received, ['draft text']);
+	t.false(requestComposerEditor('after unsubscribe'));
 });

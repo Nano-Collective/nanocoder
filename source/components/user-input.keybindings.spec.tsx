@@ -10,6 +10,7 @@ import {ThemeContext} from '../hooks/useTheme';
 import {TitleShapeContext} from '../hooks/useTitleShape';
 import {UIStateProvider} from '../hooks/useUIState';
 import {promptHistory} from '../prompt-history';
+import {requestComposerEditor} from '../utils/composer-draft';
 import {KEYBOARD_SHORTCUTS} from './composer/keymap';
 import UserInput from './user-input';
 
@@ -37,6 +38,7 @@ const KEY = {
 	ctrlK: '\u000b',
 	ctrlO: '\u000f',
 	ctrlS: '\u0013',
+	ctrlT: '\u0014',
 	ctrlU: '\u0015',
 	ctrlV: '\u0016',
 	ctrlW: '\u0017',
@@ -413,6 +415,100 @@ binding(
 		// must never reach the text.
 		await composer.press(KEY.ctrlV);
 		t.is(await composer.submit(), 'with image');
+	},
+);
+
+/** Point $VISUAL at a node one-liner that saves `text` over the prompt file. */
+function scriptEditor(t: {teardown: (fn: () => void) => void}, text: string) {
+	const saved = process.env.VISUAL;
+	process.env.VISUAL = `"${process.execPath}" -e "require('fs').writeFileSync(process.argv[1],'${text}')"`;
+	t.teardown(() => {
+		if (saved === undefined) delete process.env.VISUAL;
+		else process.env.VISUAL = saved;
+	});
+}
+
+binding(
+	'Ctrl+X Ctrl+E',
+	'Ctrl+X Ctrl+E loads the text saved in the editor and keeps the image',
+	async t => {
+		scriptEditor(t, 'edited in editor');
+		const composer = renderComposer({
+			restoreSubmittedDraft: {
+				id: 1,
+				inputState: {displayValue: 'first draft', placeholderContent: {}},
+				attachments: [{data: 'abc', mediaType: 'image/png'}],
+			},
+		});
+		t.teardown(composer.unmount);
+
+		await waitForFrame(composer.lastFrame, /\[image #1: image\]/);
+		await composer.press(KEY.ctrlX, KEY.ctrlE);
+		await waitForFrame(composer.lastFrame, /edited in editor/);
+		// The chord's Ctrl+X put the image it dropped back.
+		t.regex(frameText(composer.lastFrame), /\[image #1: image\]/);
+		t.is(await composer.submit(), 'edited in editor');
+	},
+);
+
+binding(
+	'Ctrl+X Ctrl+E',
+	'a key between Ctrl+X and Ctrl+E breaks the chord',
+	async t => {
+		scriptEditor(t, 'should not appear');
+		let taskListToggles = 0;
+		const composer = renderComposer({
+			restoreSubmittedDraft: {
+				id: 1,
+				inputState: {displayValue: 'keep me', placeholderContent: {}},
+				attachments: [{data: 'abc', mediaType: 'image/png'}],
+			},
+			onToggleTaskList: () => {
+				taskListToggles++;
+			},
+		});
+		t.teardown(composer.unmount);
+
+		await waitForFrame(composer.lastFrame, /\[image #1: image\]/);
+		// Ctrl+T returns early from the input handler, before the chord check.
+		await composer.press(KEY.ctrlX, KEY.ctrlT, KEY.ctrlE);
+		await wait(150);
+		t.is(taskListToggles, 1);
+		// The editor did not open and the image Ctrl+X dropped stays dropped.
+		t.notRegex(frameText(composer.lastFrame), /\[image #1: image\]/);
+		t.is(await composer.submit(), 'keep me');
+	},
+);
+
+test('/edit loads its seed text when the editor quits without changes', async t => {
+	// An editor that exits at once leaves the file as it was written.
+	const saved = process.env.VISUAL;
+	process.env.VISUAL = `"${process.execPath}" -e ""`;
+	t.teardown(() => {
+		if (saved === undefined) delete process.env.VISUAL;
+		else process.env.VISUAL = saved;
+	});
+	const composer = renderComposer();
+	t.teardown(composer.unmount);
+	await wait();
+
+	t.true(requestComposerEditor('seed from slash edit'));
+	await waitForFrame(composer.lastFrame, /seed from slash edit/);
+	t.is(await composer.submit(), 'seed from slash edit');
+});
+
+binding(
+	'Ctrl+X Ctrl+E',
+	'Ctrl+E without Ctrl+X does not open the editor',
+	async t => {
+		scriptEditor(t, 'should not appear');
+		const composer = renderComposer();
+		t.teardown(composer.unmount);
+
+		await composer.type('keep me');
+		await composer.press(KEY.ctrlE);
+		await wait(150);
+		t.is(await composer.submit(), 'keep me');
 	},
 );
 
