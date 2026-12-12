@@ -80,3 +80,5 @@ Sometimes you want to browse your project and pick files visually rather than ty
 The explorer respects your `.gitignore`, so you won't see `node_modules`, `dist`, or other ignored directories.
 
 It also respects an optional `.nanocoderignore`, which uses the same pattern syntax and is for files that are tracked in git (and so aren't covered by `.gitignore`) but still aren't worth the context, like `package-lock.json` or generated fixtures. See [Ignoring Files](../configuration/index.md#ignoring-files).
+
+Files matching your [read-deny rules](../configuration/index.md#read-deny-rules) (`nanocoder.permissions.denyRead`, which by default include `.env*`, `*.pem` and SSH keys) are hidden from the explorer and cannot be previewed or attached.

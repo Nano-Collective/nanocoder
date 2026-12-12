@@ -400,7 +400,7 @@ When on:
 
 Inside the project, `.git`, `.nanocoder/`, `agents.config.json` and `.mcp.json` stay read-only, and can't be created if missing. Git runs hooks and config-named programs (such as `core.fsmonitor`) from `.git`, and nanocoder loads plugins, tools, lifecycle hooks and MCP server commands from the others, all outside the jail. So `git add`, `git commit`, `git checkout` and similar fail inside sandboxed `execute_bash`; use the git tools, which run outside it and ask for approval. On Linux a missing entry is covered by an empty placeholder that bwrap creates in the project and nanocoder removes once the command, and anything it left running in the background, has exited.
 
-This is not a full confinement or a secrets boundary. Network is blocked and writes outside the project and the jail temp dir are blocked, but the command can still read the rest of the filesystem and print it into the conversation, and it can still reach any host service that listens on a socket or IPC endpoint not listed above. A program that detaches into a new session (`setsid`) and outlives its command can create the protected entries on Linux once the placeholders are removed.
+This is not a full confinement or a secrets boundary. Network is blocked and writes outside the project and the jail temp dir are blocked, but the command can still read the rest of the filesystem (including files listed in [`denyRead`](#read-deny-rules)) and print it into the conversation, and it can still reach any host service that listens on a socket or IPC endpoint not listed above. A program that detaches into a new session (`setsid`) and outlives its command can create the protected entries on Linux once the placeholders are removed.
 
 Timeouts and cancel are unchanged. This does not sandbox custom tools or MCP.
 
@@ -861,6 +861,45 @@ Use `/firewall` in chat to inspect or modify session overrides at runtime.
 
 > **Operational boundaries:** The content rules (`blockAnyTypes`, `protectTestCases`, `preserveExportSignatures`) apply to `write_file`, `string_replace` and `diff_edit`. `file_op` carries no new content, so only `protectedPatterns` applies to it: a `delete` or `move` of a protected file, and a `move` or `copy` onto one, count as modifying it; copying a protected file somewhere else does not. Document formatting via `lsp_format_document`, configured `formatters`, and `execute_bash` bypass the mutation firewall.
 
+### Read-Deny Rules
+
+`nanocoder.permissions.denyRead` lists files Nanocoder's file tools must never read, so their contents are never sent to the model provider. It covers `read_file`, `search_file_contents`, `find_files`, `list_directory`, `@file` mentions, ACP resource links and the file explorer.
+
+A conservative set of defaults is always on:
+
+| Pattern | Covers |
+|---|---|
+| `.env*` | `.env`, `.env.local`, `.env.production`, ... at any depth |
+| `*.pem` | certificates and private keys |
+| `id_rsa*` | SSH keys such as `~/.ssh/id_rsa` |
+| `.aws/credentials` | AWS credentials, in the project or in `~` |
+| `.npmrc` | npm auth tokens |
+| `.netrc` | machine passwords |
+| `~/.kube/config` | the Kubernetes client config |
+
+`*.example` is always excluded from the defaults, so `.env.example` and other templates stay readable.
+
+Add your own entries in your user-level `agents.config.json`:
+
+```json
+{
+  "nanocoder": {
+    "permissions": {
+      "denyRead": ["secrets/", "*.key", "~/.config/gh/hosts.yml", "!.env.test"]
+    }
+  }
+}
+```
+
+- **Syntax.** Patterns are `.gitignore`-style globs. A pattern starting with `~/` is anchored at your home directory. Any other pattern is matched against the path relative to the project root and relative to `~` (and, if unanchored, at any depth anywhere), so `id_rsa*` catches `~/.ssh/id_rsa` and `.aws/credentials` catches both `<project>/.aws/credentials` and `~/.aws/credentials`. A `dir/` pattern denies the directory and everything in it. Symlinks are followed, so a link to `.env` is denied too.
+- **Negation.** `!pattern` re-allows a path. In your user-level config it can undo a default: `"!.npmrc"` drops that default, `"!.env.test"` re-allows just that one file. As in `.gitignore`, a file inside a denied directory cannot be re-allowed.
+- **A project cannot remove your rules.** The project `agents.config.json` can only **add** entries. A `!pattern` there only undoes the project's own entries; it can never re-allow a path that the defaults or your user-level config deny, whether or not you have trusted the folder. Project `denyRead` entries are also part of the folder's [trust fingerprint](../getting-started/index.md#directory-trust), so changing them asks you to approve the folder again. `denyRead` cannot be set in a [profile](#named-configuration-profiles).
+- **What a denied read looks like.** The tool returns an error that names the matching rule and its source, for example `Read denied: ".env" matches the denyRead rule ".env*" (built-in default, nanocoder.permissions.denyRead)`, and never the contents. The model is told to ask you for the values it needs. `search_file_contents` and `find_files` leave denied paths out of their results. `list_directory` still shows a denied file, marked `[read denied by rule "..."]`, and refuses to list a denied directory. The file explorer hides denied files. An `@.env` mention is not attached; the prompt shows `Could not attach @.env: read denied by rule ".env*" ...` instead.
+
+> **`execute_bash` is only covered best-effort.** Before a command runs, Nanocoder looks for `cat`, `head`, `tail`, `less`, `more` and `cp` (source arguments) with a literal path, and for `< file` redirection, and refuses the command if one of those paths matches `denyRead`. Anything else, such as `grep '' .env`, `base64 .env`, a script, a variable holding the path or a `cd` into another directory first, is not detected. The [OS sandbox](#os-sandbox) does not enforce `denyRead` either: it restricts writes and network, not reads. Treat `denyRead` as defence in depth for the file tools, keep approval prompts on for `execute_bash` (they are on in every mode except yolo, headless and an `alwaysAllow` entry), and keep real secrets out of the workspace where you can.
+
+The edit tools are not covered: `write_file`, `string_replace` and `diff_edit` can still change a denied file, and `string_replace` / `diff_edit` reply with the lines around the edit (or near matches when the search text is not found), so editing a denied file can show part of it to the model. Use the [mutation firewall](#mutation-firewall)'s `protectedPatterns` to block edits to those files, and confirm edits to them yourself.
+
 ## Ignoring Files
 
 Nanocoder already respects your `.gitignore`, so `node_modules`, `dist` and friends stay out of the way. But some files are tracked in git and still not worth spending context on: lockfiles, generated fixtures, vendored bundles, big snapshot files.
@@ -879,7 +918,7 @@ docs/generated/
 
 **What it does not affect:** `read_file` and `execute_bash`. If the model is given an exact path it can still read the file, and nothing stops a `cat` in a shell command.
 
-> **Important:** `.nanocoderignore` is a context-hygiene tool, not a secrets boundary. Listing `.env` in it makes the file harder for the model to stumble across, but it does not prevent the file being read. Keep real secrets out of the workspace, or out of files the agent has any reason to open.
+> **Important:** `.nanocoderignore` is a context-hygiene tool, not a secrets boundary. Listing `.env` in it makes the file harder for the model to stumble across, but it does not prevent the file being read. To stop the file tools reading a file, use [read-deny rules](#read-deny-rules) (`nanocoder.permissions.denyRead`), which already cover `.env*` and other common secret files by default.
 
 Patterns are applied after `.gitignore` and Nanocoder's built-in defaults, so a leading `!` can un-ignore something:
 

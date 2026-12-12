@@ -9,6 +9,7 @@ import {
 	TOOL_OUTPUT_DISPLAY_LINES,
 } from '@/constants';
 import {ThemeContext} from '@/hooks/useTheme';
+import {isReadDenied, readDenyError} from '@/services/read-deny';
 import {getContainedSessionCwd, getSessionCwd} from '@/services/session-cwd';
 import {
 	createWorkingDirectoryFilter,
@@ -77,6 +78,11 @@ const executeSearchFileContents = async (
 		} catch {
 			return `Error: Path escapes project directory: ${args.path}`;
 		}
+		// Searching a denied file (or directory) by name would print its lines.
+		const denied = readDenyError(searchPath, args.path);
+		if (denied) {
+			return `Error: ${denied}`;
+		}
 		try {
 			searchPath = await realpath(searchPath);
 		} catch (error) {
@@ -129,6 +135,8 @@ const executeSearchFileContents = async (
 			for (const match of result.matches) {
 				const absolute = path.resolve(root, match.file);
 				if (!ownsPath(absolute)) continue;
+				// denyRead: a matching line is file contents, so it is dropped.
+				if (isReadDenied(absolute)) continue;
 				const key = `${absolute}:${match.line}`;
 				if (seen.has(key)) continue;
 				seen.add(key);

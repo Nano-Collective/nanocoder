@@ -2,6 +2,7 @@ import type {WorkingDirectory} from '@/services/working-directories';
 import type {DevelopmentMode} from '@/types/core';
 import type {FirewallConfig} from '@/types/firewall';
 import type {NanocoderShape, ThemePreset, TitleShape} from '@/types/ui';
+import type {DenyReadRules} from '@/utils/fs/deny-read';
 import type {TrustLevel} from '@/verify/trust-level';
 
 // Supported AI SDK provider packages
@@ -478,6 +479,8 @@ export interface DiskNanocoderConfig {
 	promptLanes?: boolean;
 	/** Negative-space mutation firewall. Off by default. */
 	firewall?: Partial<FirewallConfig>;
+	/** Permission rules that hold in every mode. */
+	permissions?: DiskPermissionsConfig;
 	/**
 	 * Untrusted external content (web, browser, MCP). The frame those results
 	 * carry is always on; this block only controls what happens to approvals.
@@ -503,6 +506,21 @@ export interface DiskNanocoderConfig {
 }
 
 /**
+ * `nanocoder.permissions` in agents.config.json.
+ */
+export interface DiskPermissionsConfig {
+	/**
+	 * Gitignore-style globs for files the file tools must never read, added to
+	 * the built-in defaults (`.env*`, `*.pem`, `id_rsa*`, `.aws/credentials`,
+	 * `.npmrc`, `.netrc`, `~/.kube/config`). A `~/` pattern is anchored at the
+	 * home directory; others match relative to the project root and to `~`.
+	 * `!pattern` re-allows a path, but in a project config it only undoes the
+	 * project's own entries, never the defaults or the user's.
+	 */
+	denyRead?: string[];
+}
+
+/**
  * Map of profile name to profile configuration.
  */
 export interface DiskProfilesConfig {
@@ -514,7 +532,9 @@ export interface DiskProfilesConfig {
  * Can override provider, model, mode, and any nanocoder.* section.
  */
 export interface DiskProfileConfig
-	extends Partial<Omit<DiskNanocoderConfig, 'profiles' | 'defaultProfile'>> {
+	extends Partial<
+		Omit<DiskNanocoderConfig, 'profiles' | 'defaultProfile' | 'permissions'>
+	> {
 	/** Active provider to use for this profile. */
 	provider?: string;
 	/** Model name to use for this profile. */
@@ -677,6 +697,13 @@ export interface AppConfig {
 
 	// Negative-space mutation firewall
 	firewall?: Partial<FirewallConfig>;
+
+	// Read-deny rules, kept per layer so a project can only add to them
+	// (nanocoder.permissions.denyRead). The built-in defaults are applied by
+	// the matcher, not stored here.
+	permissions?: {
+		denyRead: DenyReadRules;
+	};
 
 	// Untrusted external content: the frame is always on, escalation is on by
 	// default and an explicit `false` opts out.

@@ -17,6 +17,11 @@ import {
 	mediaTypeForPath,
 	readImageFile,
 } from '@/input/clipboard-image';
+import {
+	assertReadAllowed,
+	isReadDenied,
+	readDenyError,
+} from '@/services/read-deny';
 import {getSafeSessionCwd} from '@/services/session-cwd';
 import {getWorkingRoots} from '@/services/working-directories';
 import {
@@ -77,6 +82,10 @@ const executeReadFile = async (
 	args: ReadFileArgs,
 ): Promise<string | VisualToolOutput> => {
 	const absPath = resolve(getSafeSessionCwd(), args.path);
+
+	// The validator already refuses a denied path. Checked again here, before
+	// any read, so no caller that skips validation can get the contents.
+	assertReadAllowed(absPath, args.path);
 
 	try {
 		// Handle explicit metadata_only request
@@ -471,6 +480,8 @@ const readFileFormatter = async (
 		const path = args.path || args.file_path;
 		if (!isImage && path && typeof path === 'string') {
 			const absPath = resolve(getSafeSessionCwd(), path);
+			// A denied file is not even read for the line counts shown here.
+			if (isReadDenied(absPath)) throw new Error('read denied');
 			const cached = await getCachedFileContent(absPath);
 			const totalLines = cached.totalLines;
 
@@ -529,6 +540,13 @@ const readFileValidator = async (
 	}
 
 	const absPath = resolve(getSafeSessionCwd(), args.path);
+
+	// denyRead (nanocoder.permissions.denyRead): refused before the existence
+	// check, so the error is the same whether or not the file exists.
+	const denied = readDenyError(absPath, args.path);
+	if (denied) {
+		return {valid: false, error: denied};
+	}
 
 	try {
 		await access(absPath, constants.F_OK);

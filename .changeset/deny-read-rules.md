@@ -1,0 +1,5 @@
+---
+"@nanocollective/nanocoder": minor
+---
+
+Add read-deny rules so the file tools cannot read secrets. `nanocoder.permissions.denyRead` takes `.gitignore`-style globs, resolved against the project root and `~`, and comes with defaults for `.env*`, `*.pem`, `id_rsa*`, `.aws/credentials`, `.npmrc`, `.netrc` and `~/.kube/config` (`*.example` files such as `.env.example` stay readable). `read_file` refuses a denied path with an error that names the rule, so the model can ask you instead of guessing. `search_file_contents` and `find_files` leave denied paths out of their results, `list_directory` marks them, the file explorer hides them, and an `@.env` mention is refused with a clear message instead of being attached. Your user-level config can negate a default with `!pattern`, but a project `agents.config.json` can only add entries: it cannot re-allow anything the defaults or your own config deny. `execute_bash` gets a best-effort check only, for `cat`, `head`, `tail`, `less`, `more` and `cp` with a literal denied path; the OS sandbox does not enforce read rules. Closes #2725.

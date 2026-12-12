@@ -12,6 +12,7 @@ import {
 import {useTerminalWidth} from '@/hooks/useTerminalWidth';
 import {useTheme} from '@/hooks/useTheme';
 import {useUIStateContext} from '@/hooks/useUIState';
+import {isReadDenied} from '@/services/read-deny';
 import {highlight} from '@/terminal/highlighter';
 import {compressIndentation} from '@/terminal/indentation-normalizer';
 import type {FileExplorerProps, ViewMode} from '@/types/file-explorer';
@@ -28,6 +29,7 @@ import {
 	formatTokens,
 	getAllFilesInDirectory,
 	getLanguageFromPath,
+	withoutDeniedNodes,
 } from './utils';
 
 /**
@@ -92,7 +94,8 @@ export function FileExplorer({onClose}: FileExplorerProps) {
 		async function loadTree() {
 			try {
 				const nodes = await buildFileTree(process.cwd(), {maxDepth: 5});
-				setTree(nodes);
+				// Files matching nanocoder.permissions.denyRead are not offered.
+				setTree(withoutDeniedNodes(nodes, isReadDenied));
 				setLoading(false);
 			} catch (err) {
 				setError(err instanceof Error ? err.message : 'Failed to load files');
@@ -178,6 +181,12 @@ export function FileExplorer({onClose}: FileExplorerProps) {
 		if (node.isDirectory) {
 			setPreviewSource(null);
 			setPreviewError('Cannot preview directory');
+			return;
+		}
+
+		if (isReadDenied(node.absolutePath)) {
+			setPreviewSource(null);
+			setPreviewError('Read denied by nanocoder.permissions.denyRead');
 			return;
 		}
 

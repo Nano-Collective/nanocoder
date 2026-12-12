@@ -13,6 +13,7 @@ import {
 import {useTerminalWidth} from '@/hooks/useTerminalWidth';
 import {useTheme} from '@/hooks/useTheme';
 import {type BashExecutionState, bashExecutor} from '@/services/bash-executor';
+import {getReadDenyMatch} from '@/services/read-deny';
 import {getSafeSessionCwd} from '@/services/session-cwd';
 import {splitCommandForDisplay} from '@/terminal/shell-command-display';
 import {
@@ -24,9 +25,11 @@ import {
 	isRunInBackground,
 	startBackgroundJob,
 } from '@/tools/bash-jobs';
+import {findDeniedBashRead} from '@/tools/bash-read-deny';
 import {truncateToolResult} from '@/tools/runtime/truncate-tool-result';
 import type {NanocoderToolExport, StructuredToolOutput} from '@/types/core';
 import {jsonSchema, tool} from '@/types/core';
+import {formatDenyReadError} from '@/utils/fs/deny-read';
 import {commandOutputTotalLabel} from '@/utils/stream-collector';
 
 /**
@@ -695,6 +698,22 @@ const executeBashValidator = (args: {
 		return Promise.resolve({
 			valid: false,
 			error: `Command contains potentially destructive operation: "${command}". This command is blocked for safety.`,
+		});
+	}
+
+	// nanocoder.permissions.denyRead, best effort: only `cat`/`head`/`tail`/
+	// `less`/`more`/`cp` and `<` with a literal path are recognised (see
+	// bash-read-deny.ts). It keeps a model from casually printing a secret
+	// that read_file refused; it is not a boundary.
+	const deniedRead = findDeniedBashRead(command, {
+		cwd: getSafeSessionCwd(),
+		homeDir: homedir(),
+		match: absolutePath => getReadDenyMatch(absolutePath),
+	});
+	if (deniedRead) {
+		return Promise.resolve({
+			valid: false,
+			error: `${formatDenyReadError(deniedRead.path, deniedRead.match)} (execute_bash best-effort denyRead check)`,
 		});
 	}
 

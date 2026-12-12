@@ -68,6 +68,7 @@ import type {
 	TuneConfig,
 	VerifyConfig,
 } from '@/types/index';
+import type {DenyReadRules} from '@/utils/fs/deny-read';
 import {notifyError, notifyWarning} from '@/utils/message-queue-core';
 import {isTrustLevel} from '@/verify/trust-level';
 
@@ -561,6 +562,53 @@ function loadAlwaysAllowConfig(cwd: string): string[] | undefined {
 			return null;
 		}) ?? undefined
 	);
+}
+
+/**
+ * `nanocoder.permissions.denyRead`, read from each layer separately rather
+ * than taken whole from the highest one: the matcher needs to know which
+ * entries the user wrote, because a project config may only add to them.
+ *
+ * Profiles cannot set it (`DiskProfileConfig` omits `permissions`): a project
+ * profile is project config, and keeping the rule in one place per file keeps
+ * the "project can only add" guarantee easy to reason about.
+ *
+ * When the project directory is the user config directory, its file is the
+ * user's own and is read once, as the user layer.
+ */
+export function loadDenyReadConfig(cwd: string): DenyReadRules {
+	const readLayer = (file: string, layer: string): string[] =>
+		tryLoadConfig(file, 'permissions.denyRead', config => {
+			const permissions = config.nanocoder?.permissions;
+			if (permissions === undefined) return null;
+			if (!permissions || typeof permissions !== 'object') {
+				notifyWarning(
+					`nanocoder.permissions in the ${layer} config must be an object; ignoring it.`,
+				);
+				return null;
+			}
+			const denyRead = (permissions as {denyRead?: unknown}).denyRead;
+			if (denyRead === undefined) return null;
+			if (!Array.isArray(denyRead)) {
+				notifyWarning(
+					`nanocoder.permissions.denyRead in the ${layer} config must be a list of glob patterns; ignoring it.`,
+				);
+				return null;
+			}
+			return denyRead.filter(
+				(item: unknown): item is string =>
+					typeof item === 'string' && item.trim() !== '',
+			);
+		}) ?? [];
+
+	const userFile = join(getConfigPath(), 'agents.config.json'); // nosemgrep
+	const projectFile = join(cwd, 'agents.config.json'); // nosemgrep
+	const user = readLayer(userFile, 'user');
+	const project =
+		resolve(projectFile) === resolve(userFile) // nosemgrep
+			? []
+			: readLayer(projectFile, 'project');
+	return {user, project};
 }
 
 /**
@@ -1152,6 +1200,8 @@ function loadAppConfig(cwd: string): AppConfig {
 
 	const untrustedContent = loadUntrustedContentConfig(cwd);
 
+	const denyRead = loadDenyReadConfig(cwd);
+
 	// Load user-defined LSP servers (auto-discovery still runs alongside)
 	const lspServers = loadLspServersConfig(cwd);
 	const lsp = loadLspConfig(cwd);
@@ -1185,6 +1235,7 @@ function loadAppConfig(cwd: string): AppConfig {
 		promptLanes,
 		firewall,
 		untrustedContent,
+		permissions: {denyRead},
 	};
 }
 
