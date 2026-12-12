@@ -394,6 +394,13 @@ export interface DiskNanocoderConfig {
 	providers?: ProviderConfig[];
 	/** Default conversation mode when none is specified. */
 	defaultMode?: DiskDefaultMode;
+	/**
+	 * Mirror the project and state into the terminal tab title while the
+	 * interactive TUI runs (`nanocoder: my-app (working)`). Default true;
+	 * `false` keeps the shell's title. `--no-title` and the
+	 * `NANOCODER_TERMINAL_TITLE` environment variable override it.
+	 */
+	terminalTitle?: boolean;
 	/** Automatic context compression when usage exceeds threshold. All fields have defaults. */
 	autoCompact?: Partial<AutoCompactConfig>;
 	/** Model mode defaults (tool profile, tool mode, model parameters). */
@@ -616,6 +623,9 @@ export interface AppConfig {
 
 	// Desktop notification configuration
 	notifications?: NotificationsConfig;
+
+	// Terminal window/tab title for the interactive TUI. Default true.
+	terminalTitle?: boolean;
 
 	// Background CI-watch configuration (daemon-side)
 	ciWatch?: CiWatchConfig;

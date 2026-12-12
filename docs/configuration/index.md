@@ -118,6 +118,7 @@ Names are matched case-insensitively. A key that is skipped is reported in a war
 | `NANOCODER_DEFAULT_SHUTDOWN_TIMEOUT` | Graceful shutdown timeout in milliseconds (default: 5000) |
 | `NO_COLOR` | Any non-empty value turns colour off in the TUI (see [no-color.org](https://no-color.org)), unless `FORCE_COLOR` is set. `--no-color` does the same and overrides `FORCE_COLOR` |
 | `NANOCODER_MAX_TURNS` | Maximum LLM turns for headless runs (`--plain`, ACP, and subagents unless `subagentMaxTurns` is set). Overrides `nanocoder.headless.maxTurns`; default 200. See [Headless](#headless) |
+| `NANOCODER_TERMINAL_TITLE` | Set to `0` to stop the TUI from changing the terminal window/tab title; set to `1` to force it on, including inside tmux or GNU screen, which are skipped by default. `--no-title` wins over both. See [Terminal Title](#terminal-title) |
 | `NANOCODER_TRUST_DIRECTORY` | Set to `1` to trust the working directory and save it to `trustedDirectories` for later runs. Honoured by the interactive TUI, `run` (Ink and `--plain`), headless `nanocoder review`, `nanocoder daemon start`, `nanocoder verify` and `--acp`. Must come from your shell: a project `.env` cannot set it. See [Directory trust](../getting-started/index.md#directory-trust) |
 | `NANOCODER_SKILLS_INDEX` | URL or local path of the skills index used by `nanocoder skills add` (same as `--index`). See [Skills](../features/skills.md) |
 | `NANOCODER_DOCTOR_PROBE` | Set to `0` to stop `/doctor` from probing local provider ports |
@@ -439,6 +440,24 @@ Set `nanocoder.gitContext` to `false` to turn it off (default `true`):
   }
 }
 ```
+
+### Terminal Title
+
+While the interactive TUI runs, nanocoder sets the terminal window or tab title to `nanocoder: <project> (<state>)`, where the state is `working`, `approval` or `question` (no marker when idle). The whole title is capped at 30 characters and the state stays at the end, so the project name is shortened (with `…`) rather than the state that a truncated tab bar would otherwise cut off. The previous title is saved on start (`CSI 22;2t`) and restored on exit (`CSI 23;2t`), including Ctrl+C and a fatal error. A process killed with `SIGKILL` cannot run that cleanup, so the title may stick until the terminal or shell resets it.
+
+It is on by default and only writes when stdout is a TTY. It is skipped for `TERM=dumb`, for `--plain` and `--acp`, and inside tmux or GNU screen, which only forward titles when configured to do so (`set-titles`, `allow-rename`, …) and cannot be queried. Set `NANOCODER_TERMINAL_TITLE=1` to force it on inside a multiplexer.
+
+Turn it off per project or globally in `agents.config.json`:
+
+```json
+{
+  "nanocoder": {
+    "terminalTitle": false
+  }
+}
+```
+
+For a single run, pass `--no-title`; the `NANOCODER_TERMINAL_TITLE` environment variable (`0`/`false`/`off`) does the same for a shell profile. Precedence is `--no-title`, then the environment variable, then `nanocoder.terminalTitle`, then on.
 
 ### Prompt Lanes
 

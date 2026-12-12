@@ -383,6 +383,9 @@ Options:
                       Shift+drag (Option+drag in iTerm2) to select text. Enabled by default.
   --no-mouse          Disable mouse reporting in fullscreen mode: native text selection
                       works directly, but the wheel no longer scrolls chat history.
+  --no-title          Leave the terminal window/tab title untouched. By default the
+                      interactive TUI shows "nanocoder: <project> (<state>)" and
+                      restores the previous title on exit.
   --json              Output execution results as a single well-formed JSON object to stdout.
                       Valid with "run" (always uses the plain runtime) and "review"
                       (runs headless).
@@ -1440,6 +1443,7 @@ async function main(): Promise<void> {
 				cliMode: cliMode ?? profileMode,
 				trustDirectory,
 				altScreenActive: useAltScreen,
+				terminalTitleDisabled: args.includes('--no-title'),
 				initialSession,
 				openSessionSelectorOnStart,
 			},
@@ -1498,10 +1502,25 @@ async function main(): Promise<void> {
 			},
 		});
 
+		// Restore the terminal window/tab title on graceful shutdown. The App's
+		// unmount cleanup pops it too; this covers paths where that cleanup does
+		// not flush before the process exits. A no-op when no title was written.
+		const {getTerminalTitleController} = await import(
+			'@/terminal/terminal-title'
+		);
+		getShutdownManager().register({
+			name: 'terminal-title-restore',
+			priority: 1,
+			handler: async () => {
+				getTerminalTitleController().restore();
+			},
+		});
+
 		// Fallback restore for exit paths that bypass the shutdown manager
 		// (idempotent — the shutdown handler above usually runs first).
 		result.waitUntilExit().then(() => {
 			restoreTerminal();
+			getTerminalTitleController().restore();
 		});
 	}
 }
