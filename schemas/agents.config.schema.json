@@ -1188,7 +1188,7 @@
 					"type": "boolean"
 				},
 				"maxTokens": {
-					"description": "Token budget for the map (default 1024). Clamped to 3% of the model's context window.",
+					"description": "Token budget for the map (default 1024). Clamped to 3% of the model's context window when the window is known.",
 					"type": "number"
 				}
 			},
