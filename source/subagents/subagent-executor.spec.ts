@@ -2804,6 +2804,42 @@ test.serial('a bridge sees every tool call, approved or not, settled with its re
 	]);
 });
 
+test.serial('a child cancelled as approval resolves settles the call without running it', async t => {
+	let calls = 0;
+	const toolManager = createMockToolManager({
+		git_status: {
+			handler: async () => {
+				calls++;
+				return 'clean';
+			},
+			readOnly: false,
+			needsApproval: true,
+		},
+	});
+	const {bridge, events} = createRecordingBridge();
+	const approve = bridge.approve;
+	bridge.approve = async (call, signal, runId) => {
+		const decision = await approve(call, signal, runId);
+		// The approval has been decided, but the executor has not resumed yet.
+		if (runId) cancelSubagentRun('session-1', runId);
+		return decision;
+	};
+
+	const result = await runExploreWithBridge(
+		toolManager,
+		[{id: 'tc1', name: 'git_status'}],
+		bridge,
+	);
+
+	t.is(result.error, 'Subagent was cancelled');
+	t.is(calls, 0);
+	t.deepEqual(events, [
+		'begin agent-1:tc1',
+		'approve agent-1:tc1',
+		'end agent-1:tc1 failed Error: Execution was cancelled',
+	]);
+});
+
 test.serial('a bridge is told when a tool fails after it was approved', async t => {
 	const toolManager = createMockToolManager({
 		git_status: {
