@@ -114,6 +114,9 @@ const prepared = defineSessionValue<{
 	byModel: Map<string, PreparedSection>;
 	current: PreparedSection;
 }>();
+// The model most recently asked for. A slower lookup for a model the session
+// has already switched away from is kept, but does not become current.
+const requestedModel = defineSessionValue<string>();
 
 // TUI only: bumped whenever the section in use changes, so the prompt the TUI
 // memoizes is rebuilt once to carry it. The plain and MCP paths wait for
@@ -138,7 +141,9 @@ function use(root: string, model: string, entry: PreparedSection): void {
 	// Two callers for the same model may race; the first one's section wins.
 	const kept = byModel.get(model) ?? entry;
 	byModel.set(model, kept);
-	if (current?.root === root && current.current === kept) return;
+	const sameRoot = current?.root === root;
+	if (sameRoot && current.current === kept) return;
+	if (sameRoot && requestedModel.get() !== model) return;
 	prepared.set({root, byModel, current: kept});
 	version++;
 	for (const listener of listeners) listener();
@@ -237,6 +242,7 @@ export async function prepareRepoMapSection(
 	if (!settings.enabled) return;
 	const root = getProjectRoot();
 	const model = scope.model ?? '';
+	requestedModel.set(model);
 	const known = prepared.get();
 	const formatted = known?.root === root ? known.byModel.get(model) : null;
 	if (formatted) {

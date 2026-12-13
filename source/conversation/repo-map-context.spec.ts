@@ -277,6 +277,22 @@ test('prepareRepoMapSection - a scan that runs out of time leaves the prompt unc
 	});
 });
 
+test('prepareRepoMapSection - a slower lookup for an earlier model does not replace the current one', async t => {
+	const root = makeProject(t, {enabled: true, maxTokens: 4096});
+	await inSession(root, async () => {
+		await prepareRepoMapSection({model: 'small', providerConfig: PROVIDER});
+		const small = getRepoMapSection();
+		// Switch to large, then back to small before large's section is ready.
+		const toLarge = prepareRepoMapSection({
+			model: 'large',
+			providerConfig: PROVIDER,
+		});
+		await prepareRepoMapSection({model: 'small', providerConfig: PROVIDER});
+		await toLarge;
+		t.is(getRepoMapSection(), small);
+	});
+});
+
 test.serial('prepareRepoMapSection - logs a failed scan once, whatever the model', async t => {
 	const root = makeProject(t, {enabled: true});
 	const logger = getLogger();
