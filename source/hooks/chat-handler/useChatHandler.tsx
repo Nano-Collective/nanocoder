@@ -19,6 +19,7 @@ import {
 } from '@/conversation/prompt-builder';
 import {
 	getRepoMapSectionVersion,
+	prepareRepoMapSection,
 	subscribeRepoMapSection,
 } from '@/conversation/repo-map-context';
 import {CommandIntegration} from '@/custom-commands/command-integration';
@@ -186,6 +187,17 @@ export function useChatHandler({
 		subscribeRepoMapSection,
 		getRepoMapSectionVersion,
 	);
+
+	// Format the map for the model in use: when a client first exists (startup
+	// or the config wizard) and after a model switch, so the context-window
+	// clamp follows the new model. Does nothing when the map is off.
+	React.useEffect(() => {
+		if (!client) return;
+		void prepareRepoMapSection({
+			model: currentModel,
+			providerConfig: client.getProviderConfig(),
+		});
+	}, [client, currentModel]);
 
 	// Cache the base system prompt — only rebuild when mode, tune, tools, toolsDisabled
 	// or a prompt-affecting preference change

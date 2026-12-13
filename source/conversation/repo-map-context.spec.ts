@@ -3,12 +3,14 @@ import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setSessionContextLimit} from '@/models/index';
+import type {ModelContextLimitOptions} from '@/models/models-dev-client';
 import type {RepoMap} from '@/repo-map/index';
 import {
 	createSessionContext,
 	runInSessionContext,
 } from '@/services/session-context';
 import {TUNE_DEFAULTS, type TuneConfig} from '@/types/config';
+import {getLogger} from '@/utils/logging';
 import {estimateTokens} from '@/utils/token-calculator';
 import {buildSystemPrompt} from './prompt-builder';
 import {
@@ -65,6 +67,12 @@ function makeProject(
 function inSession<T>(root: string, run: () => T): T {
 	return runInSessionContext(createSessionContext(root), run);
 }
+
+/** A provider whose config states each model's context window, so no lookup goes to the network. */
+const PROVIDER = {
+	name: 'test-provider',
+	contextWindows: {small: 10_000, large: 1_000_000},
+} as unknown as ModelContextLimitOptions['providerConfig'];
 
 const SAMPLE_MAP: RepoMap = {
 	files: [
@@ -195,9 +203,9 @@ test('buildSystemPrompt - omits the map under the nano profile', async t => {
 	t.false(prompt.includes('REPOSITORY MAP'));
 });
 
-test('buildSystemPrompt - leaves the map out until the scan is prepared', t => {
+test('buildSystemPrompt - leaves the map out until the scan is prepared', async t => {
 	const root = makeProject(t, {enabled: true});
-	inSession(root, () => {
+	await inSession(root, async () => {
 		startRepoMapScan();
 		t.false(
 			buildSystemPrompt('normal', TUNE_DEFAULTS, ['read_file']).includes(
@@ -205,6 +213,8 @@ test('buildSystemPrompt - leaves the map out until the scan is prepared', t => {
 			),
 		);
 		t.is(getRepoMapState().state, 'pending');
+		// Let the scan settle inside the test rather than after it.
+		await prepareRepoMapSection({});
 	});
 });
 
@@ -215,8 +225,7 @@ test('prepareRepoMapSection - clamps the map to 3% of the context window', async
 		return getRepoMapSection();
 	});
 	const clamped = await inSession(root, async () => {
-		setSessionContextLimit(10_000);
-		await prepareRepoMapSection({});
+		await prepareRepoMapSection({model: 'small', providerConfig: PROVIDER});
 		return getRepoMapSection();
 	});
 	t.true(estimateTokens(unclamped) > 300);
@@ -224,9 +233,36 @@ test('prepareRepoMapSection - clamps the map to 3% of the context window', async
 	t.true(estimateTokens(clamped) <= 300);
 });
 
+test('prepareRepoMapSection - honours a --context-max limit for the session', async t => {
+	const root = makeProject(t, {enabled: true, maxTokens: 4096});
+	const section = await inSession(root, async () => {
+		setSessionContextLimit(10_000);
+		await prepareRepoMapSection({model: 'large', providerConfig: PROVIDER});
+		return getRepoMapSection();
+	});
+	t.true(section.length > 0);
+	t.true(estimateTokens(section) <= 300);
+});
+
+test('prepareRepoMapSection - a model switch re-clamps the map once', async t => {
+	const root = makeProject(t, {enabled: true, maxTokens: 4096});
+	await inSession(root, async () => {
+		await prepareRepoMapSection({model: 'large', providerConfig: PROVIDER});
+		const large = getRepoMapSection();
+		await prepareRepoMapSection({model: 'small', providerConfig: PROVIDER});
+		const small = getRepoMapSection();
+		t.true(estimateTokens(large) > 300);
+		t.true(estimateTokens(small) <= 300);
+		// Back on the first model, the same bytes as before.
+		await prepareRepoMapSection({model: 'large', providerConfig: PROVIDER});
+		t.is(getRepoMapSection(), large);
+	});
+});
+
 test('prepareRepoMapSection - a scan that runs out of time leaves the prompt unchanged', async t => {
 	const root = makeProject(t, {enabled: true});
 	await inSession(root, async () => {
+		// Any scan takes longer than the first timer tick.
 		startRepoMapScan(0);
 		await prepareRepoMapSection({});
 		t.deepEqual(getRepoMapState(), {
@@ -241,7 +277,42 @@ test('prepareRepoMapSection - a scan that runs out of time leaves the prompt unc
 	});
 });
 
-test.serial('prepareRepoMapSection - tells subscribers once the section is frozen', async t => {
+test.serial('prepareRepoMapSection - logs a failed scan once, whatever the model', async t => {
+	const root = makeProject(t, {enabled: true});
+	const logger = getLogger();
+	const original = logger.warn;
+	const warnings: string[] = [];
+	logger.warn = ((message: string) => {
+		warnings.push(message);
+	}) as typeof logger.warn;
+	t.teardown(() => {
+		logger.warn = original;
+	});
+	await inSession(root, async () => {
+		startRepoMapScan(0);
+		await prepareRepoMapSection({model: 'small', providerConfig: PROVIDER});
+		await prepareRepoMapSection({model: 'large', providerConfig: PROVIDER});
+	});
+	t.deepEqual(warnings, [
+		'Repository map left out of the prompt: the scan did not finish in time',
+	]);
+});
+
+test('getRepoMapState - waiting when the scan is done but no model is known', async t => {
+	const root = makeProject(t, {enabled: true});
+	await inSession(root, async () => {
+		startRepoMapScan();
+		// The scan settles without anyone preparing a section, as when the
+		// client failed to start.
+		for (let i = 0; i < 300 && getRepoMapState().state === 'pending'; i++) {
+			await new Promise(resolve => setTimeout(resolve, 10));
+		}
+		t.is(getRepoMapState().state, 'waiting');
+		t.is(getRepoMapSection(), '');
+	});
+});
+
+test.serial('prepareRepoMapSection - tells subscribers once the section is in use', async t => {
 	const root = makeProject(t, {enabled: true});
 	let calls = 0;
 	const unsubscribe = subscribeRepoMapSection(() => {
@@ -276,6 +347,13 @@ test('formatRepoMapStatus - reports the map as not sent under nano', t => {
 	t.is(
 		formatRepoMapStatus({state: 'included', files: 12, tokens: 640}, true),
 		'Repository map: not sent (nano profile)',
+	);
+});
+
+test('formatRepoMapStatus - reports a scan waiting for a model', t => {
+	t.is(
+		formatRepoMapStatus({state: 'waiting'}, false),
+		'Repository map: not sent yet (no model)',
 	);
 });
 

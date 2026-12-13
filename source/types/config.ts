@@ -148,16 +148,19 @@ export interface PasteConfig {
 	singleLineThreshold: number;
 }
 
-// Agent-loop retry limits: caps on how many times the conversation loop
-// auto-retries a failing pattern without user intervention. Distinct from the
-// per-provider `maxRetries` setting, which governs network request retries.
+/** Default token budget of the repository map, for `/repomap` and `nanocoder.repoMap`. */
+export const DEFAULT_REPO_MAP_TOKENS = 1024;
+
 export interface RepoMapConfig {
 	/** Include the map in the system prompt. Off by default. */
 	enabled?: boolean;
-	/** Token budget for the map (default 1024). Clamped to 3% of the model's context window. */
+	/** Token budget for the map (default 1024). Clamped to 3% of the model's context window when the window is known. */
 	maxTokens?: number;
 }
 
+// Agent-loop retry limits: caps on how many times the conversation loop
+// auto-retries a failing pattern without user intervention. Distinct from the
+// per-provider `maxRetries` setting, which governs network request retries.
 export interface RetryLimitsConfig {
 	// Consecutive turns emitting the identical tool call(s) before the loop
 	// pauses and asks the user whether to continue (interactive) or stops

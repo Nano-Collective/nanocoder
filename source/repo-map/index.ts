@@ -1,5 +1,6 @@
 import {readFile, stat} from 'node:fs/promises';
 import {extname} from 'node:path';
+import {DEFAULT_REPO_MAP_TOKENS} from '@/types/config';
 import {walkProjectEntries} from '@/utils/fs/file-search';
 import {estimateTokens} from '@/utils/token-calculator';
 
@@ -21,9 +22,11 @@ export interface RepoMapOptions {
 	maxFiles?: number;
 	maxFileBytes?: number;
 	maxSymbolsPerFile?: number;
+	/** Stops the scan early; the returned promise then rejects. */
+	signal?: AbortSignal;
 }
 
-export const DEFAULT_REPO_MAP_TOKENS = 1024;
+export {DEFAULT_REPO_MAP_TOKENS};
 const DEFAULT_MAX_FILES = 2000;
 const DEFAULT_MAX_FILE_BYTES = 256 * 1024;
 const DEFAULT_MAX_SYMBOLS_PER_FILE = 12;
@@ -308,6 +311,7 @@ async function scanFiles(
 	cwd: string,
 	maxFiles: number,
 	maxFileBytes: number,
+	signal: AbortSignal | undefined,
 ): Promise<{files: ScannedFile[]; truncated: boolean}> {
 	const files: ScannedFile[] = [];
 	let truncated = false;
@@ -348,7 +352,7 @@ async function scanFiles(
 
 			return false;
 		},
-		{includeDirectories: false},
+		{includeDirectories: false, signal},
 	);
 	truncated = truncated || walkResult.truncated;
 
@@ -415,6 +419,7 @@ export async function buildRepoMap(
 		cwd,
 		options.maxFiles ?? DEFAULT_MAX_FILES,
 		options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES,
+		options.signal,
 	);
 
 	const definers = new Map<string, number[]>();

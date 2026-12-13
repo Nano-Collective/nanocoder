@@ -49,8 +49,10 @@ import {
 	loadDefaultProfileName,
 	resolveActiveProfile,
 } from '@/config/profile';
-import {DEFAULT_REPO_MAP_TOKENS} from '@/repo-map/index';
-import {DEFAULT_INSTRUCTION_FILES} from '@/types/config';
+import {
+	DEFAULT_INSTRUCTION_FILES,
+	DEFAULT_REPO_MAP_TOKENS,
+} from '@/types/config';
 import {FIREWALL_DEFAULTS, resolveFirewallConfig} from '@/types/firewall';
 import {stripUtf8Bom} from '@/utils/strip-utf8-bom';
 import {isObject} from '@/utils/type-helpers';

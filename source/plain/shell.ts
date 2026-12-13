@@ -24,7 +24,10 @@ import {
 	modeTurnContext,
 	setLastBuiltPrompt,
 } from '@/conversation/prompt-builder';
-import {prepareRepoMapSection} from '@/conversation/repo-map-context';
+import {
+	prepareRepoMapSection,
+	startRepoMapScan,
+} from '@/conversation/repo-map-context';
 import {settleUnansweredToolCalls} from '@/conversation/settle-tool-calls';
 import {buildProjectContextSection} from '@/memory/project-context';
 import {SemanticMemoryManager} from '@/memory/semantic-memory-manager';
@@ -232,6 +235,8 @@ export async function runPlainShell(
 				}),
 			);
 		}
+		// Opt-in repository map: scan while the client starts up.
+		startRepoMapScan();
 		init = await deps.initializePlain({cliProvider, cliModel, developmentMode});
 	} catch (error) {
 		const formattedErr = formatError(error);
@@ -311,7 +316,6 @@ export async function runPlainShell(
 	);
 	// Opt-in repository map (`nanocoder.repoMap`), scanned once for the run.
 	await prepareRepoMapSection({
-		provider,
 		model,
 		providerConfig: client.getProviderConfig(),
 	});

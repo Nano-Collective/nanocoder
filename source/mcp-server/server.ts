@@ -28,7 +28,10 @@ import {
 	modeTurnContext,
 	setLastBuiltPrompt,
 } from '@/conversation/prompt-builder';
-import {prepareRepoMapSection} from '@/conversation/repo-map-context';
+import {
+	prepareRepoMapSection,
+	startRepoMapScan,
+} from '@/conversation/repo-map-context';
 import {buildProjectContextSection} from '@/memory/project-context';
 import {SemanticMemoryManager} from '@/memory/semantic-memory-manager';
 import {runPlainConversation} from '@/plain/conversation';
@@ -394,6 +397,9 @@ async function runNanocoderTaskInContext(
 		// Project environment variables are executable configuration. Load them
 		// only after the caller has passed the request-time trust check.
 		bootstrapProjectDotenv(input.cwd);
+		// Opt-in repository map: scan while the client starts up. Each task
+		// has its own session, so each task scans its folder once.
+		startRepoMapScan();
 		const init = await initializePlain({
 			cliProvider: input.provider,
 			cliModel: input.model,
@@ -424,9 +430,8 @@ async function runNanocoderTaskInContext(
 			undefined,
 			init.model,
 		);
-		// Opt-in repository map (`nanocoder.repoMap`), scanned once per root.
+		// Opt-in repository map (`nanocoder.repoMap`), from the scan above.
 		await prepareRepoMapSection({
-			provider: init.provider,
 			model: init.model,
 			providerConfig: init.client.getProviderConfig(),
 		});

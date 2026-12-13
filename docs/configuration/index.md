@@ -458,9 +458,9 @@ The system prompt can also carry the ranked repository map that `/repomap` shows
 ```
 
 - `enabled` (default `false`) adds the map to the system prompt.
-- `maxTokens` (default `1024`) is the map's token budget. It is clamped to 3% of the model's context window, so a small window never spends more than that on it.
+- `maxTokens` (default `1024`) is the map's token budget. When the model's context window is known, the budget is clamped to 3% of it, so a small window never spends more than that on the map. When the window is unknown, `maxTokens` is used as it is.
 
-The scan runs in the background when the session starts, within the same limits as `/repomap` (2000 files, 256 KB per file). The map is then frozen for the session, so the prompt stays byte-identical across turns; it does not follow edits made during the session, and the block tells the model to read a file before editing it. A scan that fails or takes longer than 3 seconds leaves the map out and logs a warning once. It is never added under the `nano` tool profile, and ACP sessions do not include it yet. `/status` shows whether the map was sent.
+The scan runs in the background when the session starts, within the same limits as `/repomap` (2000 files, 256 KB per file). Startup waits at most 3 seconds for it and for the context-window lookup together. The map is then fixed for the session, so the prompt stays byte-identical across turns; it does not follow edits made during the session, and the block tells the model to read a file before editing it. Switching models re-applies the 3% clamp for the new model's window. A scan that fails or takes longer than 3 seconds is stopped, leaves the map out, and logs a warning once. It is never added under the `nano` tool profile, and ACP sessions do not include it yet. `/status` shows whether the map was sent.
 
 ### Prompt Lanes
 

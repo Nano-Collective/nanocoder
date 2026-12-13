@@ -493,7 +493,6 @@ export function useAppInitialization({
 				// the model (and so the 3% context clamp) is known, so the first
 				// prompt already carries the map. Bounded by the scan timeout.
 				await prepareRepoMapSection({
-					provider: client.getProviderConfig().name,
 					model: client.getCurrentModel(),
 					providerConfig: client.getProviderConfig(),
 				});
