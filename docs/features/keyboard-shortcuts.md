@@ -110,6 +110,15 @@ Note that Ctrl+V is bound to *image* paste, not text. Use your terminal's paste 
 | Remove the selected queued message | Backspace / Delete |
 | Scroll transcript half a page up / down (fullscreen) | PgUp / PgDn |
 | Scroll transcript 3 rows per tick (fullscreen) | Mouse wheel |
+| Toggle transcript mode (fullscreen) | Ctrl+/ |
+| Jump to top / bottom (transcript mode) | Home / End or g / G |
+| Jump to previous / next prompt (transcript mode) | { / } |
+| Scroll one line (transcript mode) | j / k or Down / Up |
+| Search the transcript, then cycle matches (transcript mode) | / then n / N |
+| Open the transcript in `$VISUAL` / `$EDITOR` (transcript mode) | v |
+| Dump the transcript into scrollback (transcript mode) | [ |
+
+**Transcript mode.** Fullscreen sessions have no native scrollback, so Ctrl+/ turns the chat viewport into a keyboard-driven transcript viewer. Home/End (or g/G) jump to the oldest and newest content, `{` and `}` move between your prompts, and j/k or the arrow keys scroll a line at a time. Press `/` to search incrementally: matches are highlighted in the search line and the view scrolls to each hit; Enter accepts the query, n/N cycle matches, and Esc leaves search without losing your scroll position. `v` writes the plain transcript to a temp file and opens it in `$VISUAL`/`$EDITOR`, while `[` dumps it into normal scrollback for tmux or terminal search. Esc (or Ctrl+/ again) leaves transcript mode. Inline mode (`--no-alt-screen`) is unaffected.
 
 Messages you send while the agent is busy are queued below the input. With the input empty, Down moves into the queue and Up moves back out.
 

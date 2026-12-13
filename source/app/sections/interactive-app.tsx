@@ -530,6 +530,19 @@ export function InteractiveApp({
 	// had the footer to itself, so the transcript stops paging and the rows
 	// around the composer hide while it is open.
 	const [shortcutsOverlayOpen, setShortcutsOverlayOpen] = React.useState(false);
+	const [transcriptMode, setTranscriptMode] = React.useState(false);
+	const handleDumpTranscript = React.useCallback((text: string) => {
+		setTranscriptMode(false);
+		if (!process.stdout.isTTY) {
+			process.stdout.write(`${text}\n`);
+			return;
+		}
+		// Leave the alternate screen so the dump lands in the real
+		// scrollback, then return to the fullscreen UI on the next render.
+		process.stdout.write('\u001B[?1049l');
+		process.stdout.write(`${text}\n`);
+		process.stdout.write('\u001B[?1049h');
+	}, []);
 	const artifactRefreshKey = `${appState.isConversationComplete}:${
 		appState.planReviewState?.show ?? false
 	}:${appState.liveTaskList?.map(task => `${task.id}:${task.status}`).join(',') ?? ''}`;
@@ -565,6 +578,9 @@ export function InteractiveApp({
 					clearKey={clearKey}
 					fullscreen={fullscreen}
 					scrollActive={transcriptScrollable && !shortcutsOverlayOpen}
+					transcriptMode={transcriptMode}
+					onTranscriptModeChange={setTranscriptMode}
+					onDumpTranscript={handleDumpTranscript}
 				/>
 
 				{/* Footer: modals, input. flexShrink=0 so the chat viewport above
@@ -719,7 +735,7 @@ export function InteractiveApp({
 							mcpInitialized={appState.mcpInitialized}
 							client={appState.client}
 							customCommands={Array.from(appState.customCommandCache.keys())}
-							inputDisabled={false}
+							inputDisabled={transcriptMode}
 							onSubmittedDraft={handleSubmittedDraft}
 							restoreSubmittedDraft={restoredDraft}
 							composerRef={composerRef}
