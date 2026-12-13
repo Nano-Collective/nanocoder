@@ -319,7 +319,10 @@ export async function runReviewAgent(
 		},
 		getSystemMessage: () => systemMessage,
 		prepareTurn: ({finalTurn}) => ({
-			tools: finalTurn || toolMode.disabled ? {} : sdkTools,
+			// Keep the schemas available while native calling is off: chat only
+			// uses them to build the structured-output envelope and never sends
+			// them as native tools. The final turn has no tools at all.
+			tools: finalTurn ? {} : sdkTools,
 			availableNames: finalTurn ? [] : availableNames,
 			...(toolMode.disabled
 				? {
@@ -327,6 +330,7 @@ export async function runReviewAgent(
 							nonInteractiveMode: true,
 							nonInteractiveAlwaysAllow: [],
 							nativeToolsDisabled: true,
+							fallbackToolFormat: toolMode.format,
 						},
 					}
 				: {}),

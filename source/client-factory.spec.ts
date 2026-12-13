@@ -1878,3 +1878,43 @@ test.serial(
 		}
 	},
 );
+
+test.serial(
+	'loadProviderConfigs threads structuredToolOutput to AIProviderConfig',
+	t => {
+		const originalProviders = process.env.NANOCODER_PROVIDERS;
+		try {
+			process.env.NANOCODER_PROVIDERS = JSON.stringify({
+				providers: [
+					{
+						name: 'LocalJsonSchema',
+						baseUrl: 'http://localhost:8080/v1',
+						models: ['local-model'],
+						structuredToolOutput: 'json_schema',
+					},
+					{
+						name: 'LocalDefault',
+						baseUrl: 'http://localhost:8080/v1',
+						models: ['local-model'],
+					},
+				],
+			});
+
+			const resolved = loadProviderConfigs();
+			t.is(
+				resolved.find(p => p.name === 'LocalJsonSchema')?.structuredToolOutput,
+				'json_schema',
+			);
+			t.is(
+				resolved.find(p => p.name === 'LocalDefault')?.structuredToolOutput,
+				undefined,
+			);
+		} finally {
+			if (originalProviders !== undefined) {
+				process.env.NANOCODER_PROVIDERS = originalProviders;
+			} else {
+				delete process.env.NANOCODER_PROVIDERS;
+			}
+		}
+	},
+);

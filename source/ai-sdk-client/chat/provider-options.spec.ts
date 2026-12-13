@@ -2,6 +2,7 @@ import test from 'ava';
 import type {AIProviderConfig, OpenRouterParameters} from '@/types/index';
 import {
 	buildProviderOptions,
+	forwardsRequestBodyExtras,
 	isPromptCachingEnabled,
 } from './provider-options.js';
 
@@ -535,4 +536,62 @@ test('openai-compatible sends reasoningEffort beside extraBody', t => {
 		{reasoningEffort: 'low'},
 	);
 	t.deepEqual(result, {vLLM: {top_k: 20, reasoningEffort: 'low'}});
+});
+
+test('sends structured output schema as response_format for openai-compatible providers', t => {
+	const schema = {type: 'object', oneOf: []};
+	const result = buildProviderOptions(
+		makeProvider({name: 'Ollama'}),
+		'',
+		undefined,
+		undefined,
+		schema,
+	);
+
+	t.deepEqual(result, {
+		Ollama: {
+			response_format: {
+				type: 'json_schema',
+				json_schema: {name: 'nanocoder_tool_call', schema},
+			},
+		},
+	});
+});
+
+test('structured output response_format overrides an extraBody copy', t => {
+	const schema = {type: 'object', oneOf: []};
+	const result = buildProviderOptions(
+		makeProvider({
+			name: 'llama-cpp',
+			extraBody: {response_format: {type: 'json_object'}},
+		}),
+		'',
+		undefined,
+		undefined,
+		schema,
+	);
+
+	t.deepEqual(result, {
+		'llama-cpp': {
+			response_format: {
+				type: 'json_schema',
+				json_schema: {name: 'nanocoder_tool_call', schema},
+			},
+		},
+	});
+});
+
+test('forwardsRequestBodyExtras is on only for openai-compatible SDKs', t => {
+	t.true(forwardsRequestBodyExtras(makeProvider()));
+	t.true(
+		forwardsRequestBodyExtras(makeProvider({sdkProvider: 'openai-compatible'})),
+	);
+	t.false(forwardsRequestBodyExtras(makeProvider({sdkProvider: 'anthropic'})));
+	t.false(forwardsRequestBodyExtras(makeProvider({sdkProvider: 'google'})));
+	t.false(
+		forwardsRequestBodyExtras(makeProvider({sdkProvider: 'chatgpt-codex'})),
+	);
+	t.false(
+		forwardsRequestBodyExtras(makeProvider({sdkProvider: 'github-copilot'})),
+	);
 });

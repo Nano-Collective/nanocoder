@@ -49,3 +49,18 @@ If your context limit is too low, you may notice:
 ## Fetching Available Models
 
 The `/settings providers` wizard can automatically fetch your installed Ollama models when configuring this provider.
+
+## Structured Tool Output
+
+Current Ollama versions accept `response_format` with `type: "json_schema"` on the OpenAI-compatible `/v1` endpoint. Enable it on the provider and select the JSON tool fallback in [`/tune`](../../features/tune.md#structured-tool-output):
+
+```json
+{
+	"name": "Ollama",
+	"baseUrl": "http://localhost:11434/v1",
+	"models": ["your-model-name"],
+	"structuredToolOutput": "json_schema"
+}
+```
+
+Older Ollama versions may ignore or reject the parameter; Nanocoder retries with prompt-only parsing and logs one warning in that case.

@@ -29,3 +29,18 @@ No API key is required for local use.
 ## Context Length
 
 Increase "Context Length" in Settings > Model Settings as high as your system's memory can handle. Larger context allows the model to track more conversation history, tool calls, and file contents.
+
+## Structured Tool Output
+
+LM Studio supports `response_format` with a JSON Schema on its OpenAI-compatible endpoint. Enable it on the provider and select the JSON tool fallback in [`/tune`](../../features/tune.md#structured-tool-output):
+
+```json
+{
+	"name": "LM Studio",
+	"baseUrl": "http://localhost:1234/v1",
+	"models": ["local-model"],
+	"structuredToolOutput": "json_schema"
+}
+```
+
+Nanocoder falls back to prompt-only parsing after one warning if the server version rejects the parameter.

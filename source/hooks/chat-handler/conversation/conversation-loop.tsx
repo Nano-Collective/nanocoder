@@ -528,13 +528,15 @@ export const processAssistantResponse = async (
 				const nonInteractiveAlwaysAllow = nonInteractiveMode
 					? (getAppConfig().alwaysAllow ?? [])
 					: [];
+				const tuneToolMode = getTuneToolMode(tune);
 				const modeOverrides: ModeOverrides = {
 					nonInteractiveMode,
 					nonInteractiveAlwaysAllow,
 					modelParameters,
 					privacySessionMapRef,
 					privacyEnabled,
-					nativeToolsDisabled: getTuneToolMode(tune) !== 'native',
+					nativeToolsDisabled: tuneToolMode !== 'native',
+					fallbackToolFormat: tuneToolMode === 'json' ? 'json' : 'xml',
 				};
 
 				// Get effective tools — ToolManager is the single authority for

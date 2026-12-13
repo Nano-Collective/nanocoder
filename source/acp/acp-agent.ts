@@ -2106,6 +2106,7 @@ export class AcpAgent implements Agent {
 		session.aggressiveCompact = Boolean(tune.enabled && tune.aggressiveCompact);
 		const tuneToolMode = getTuneToolMode(tune);
 		session.nativeToolsDisabled = tuneToolMode !== 'native';
+		session.fallbackToolFormat = tuneToolMode === 'json' ? 'json' : 'xml';
 		const toolsDisabled =
 			tuneToolMode !== 'native' || isToolCallingDisabled(provider, model);
 		const fallbackToolFormat: 'xml' | 'json' =

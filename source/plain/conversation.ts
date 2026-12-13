@@ -388,13 +388,15 @@ async function runPlainConversationBody(
 					undefined,
 					model,
 				);
+				const tuneToolMode = getTuneToolMode(tune);
 				return {
 					tools: toolManager.getFilteredTools(availableNames),
 					availableNames,
 					modeOverrides: {
 						nonInteractiveMode: true,
 						nonInteractiveAlwaysAllow,
-						nativeToolsDisabled: getTuneToolMode(tune) !== 'native',
+						nativeToolsDisabled: tuneToolMode !== 'native',
+						fallbackToolFormat: tuneToolMode === 'json' ? 'json' : 'xml',
 						modelParameters: tune?.enabled ? tune.modelParameters : undefined,
 					},
 				};

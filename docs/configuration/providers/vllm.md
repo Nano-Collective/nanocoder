@@ -34,3 +34,18 @@ Set the maximum model length as high as your system's memory can handle when lau
 ```bash
 vllm serve model-name --max-model-len 32768
 ```
+
+## Structured Tool Output
+
+vLLM accepts `response_format` with `type: "json_schema"` and applies guided decoding. Enable it on the provider and select the JSON tool fallback in [`/tune`](../../features/tune.md#structured-tool-output):
+
+```json
+{
+	"name": "vLLM",
+	"baseUrl": "http://localhost:8000/v1",
+	"models": ["local-model"],
+	"structuredToolOutput": "json_schema"
+}
+```
+
+Nanocoder falls back to prompt-only parsing after one warning if the server rejects the parameter.

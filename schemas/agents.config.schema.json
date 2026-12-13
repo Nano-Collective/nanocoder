@@ -1114,6 +1114,11 @@
 				"socketTimeout": {
 					"type": "number"
 				},
+				"structuredToolOutput": {
+					"description": "Build the JSON tool-call fallback's `{name, arguments}` envelope into a\nJSON Schema and send it as `response_format` to an OpenAI-compatible\nserver. Off by default.",
+					"enum": ["json_schema", "off"],
+					"type": "string"
+				},
 				"supportsReasoningEffort": {
 					"type": "boolean"
 				},

@@ -445,6 +445,13 @@ export interface ModeOverrides {
 	 * tool definitions as text, so native tools must not be sent as well.
 	 */
 	nativeToolsDisabled?: boolean;
+	/**
+	 * Which text format the caller embedded tool definitions in. Chat uses it
+	 * when it has to add definitions itself (after a native-tool rejection)
+	 * and to decide whether the JSON fallback can use structured output.
+	 * Defaults to XML when unset.
+	 */
+	fallbackToolFormat?: 'xml' | 'json';
 }
 
 export interface LLMClient {

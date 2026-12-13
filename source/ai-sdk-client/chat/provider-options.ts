@@ -1,5 +1,6 @@
 import type {AIProviderConfig, ModelParameters} from '@/types/index';
 import {isOpenRouterProvider} from '../providers/openrouter.js';
+import {toResponseFormat} from '../tools/structured-tool-output.js';
 
 /**
  * Provider-scoped extras forwarded to streamText/generateText via
@@ -45,6 +46,20 @@ export function isPromptCachingEnabled(
 }
 
 /**
+ * Whether the provider's SDK forwards unknown provider-option keys into the
+ * request body. This is how `response_format` reaches an OpenAI-compatible
+ * server; the other SDKs ignore it.
+ */
+export function forwardsRequestBodyExtras(
+	providerConfig: AIProviderConfig,
+): boolean {
+	return (
+		providerConfig.sdkProvider === undefined ||
+		providerConfig.sdkProvider === 'openai-compatible'
+	);
+}
+
+/**
  * Build the `providerOptions` value for a streamText/generateText call.
  *
  * Currently handles provider-specific options for:
@@ -65,12 +80,19 @@ export function isPromptCachingEnabled(
  *
  * Returns `undefined` when no provider-specific options apply, so the SDK
  * call site can spread it without producing an empty `providerOptions: {}`.
+ *
+ * `structuredOutputSchema` is set only for the JSON tool-call fallback when
+ * the provider opts in with `structuredToolOutput: 'json_schema'`. It is
+ * forwarded as `response_format` because @ai-sdk/openai-compatible only
+ * turns a schema into `response_format` when the provider was created with
+ * `supportsStructuredOutputs`, which local servers do not reliably advertise.
  */
 export function buildProviderOptions(
 	providerConfig: AIProviderConfig,
 	systemContent: string,
 	modelParameters: ModelParameters | undefined,
 	modelId?: string,
+	structuredOutputSchema?: Record<string, unknown>,
 ): ProviderOptions | undefined {
 	const effort = modelParameters?.reasoningEffort;
 	if (providerConfig.sdkProvider === 'chatgpt-codex') {
@@ -100,9 +122,7 @@ export function buildProviderOptions(
 		return {openai: {reasoningEffort: effort}};
 	}
 
-	const usesOpenAICompatible =
-		providerConfig.sdkProvider === undefined ||
-		providerConfig.sdkProvider === 'openai-compatible';
+	const usesOpenAICompatible = forwardsRequestBodyExtras(providerConfig);
 
 	if (isOpenRouterProvider(providerConfig.name)) {
 		const openrouter = providerConfig.openrouter;
@@ -113,6 +133,9 @@ export function buildProviderOptions(
 				usesOpenAICompatible ? providerConfig.extraBody : undefined,
 			),
 			...safeExtraBody(openrouter?.extraBody),
+			...(structuredOutputSchema
+				? {response_format: toResponseFormat(structuredOutputSchema)}
+				: {}),
 		};
 		if (openrouter?.provider !== undefined) {
 			payload['provider'] = openrouter.provider;
@@ -145,6 +168,9 @@ export function buildProviderOptions(
 	if (usesOpenAICompatible) {
 		const payload: Record<string, unknown> = {
 			...safeExtraBody(providerConfig.extraBody),
+			...(structuredOutputSchema
+				? {response_format: toResponseFormat(structuredOutputSchema)}
+				: {}),
 			...(effort ? {reasoningEffort: effort} : {}),
 		};
 		if (Object.keys(payload).length > 0) {
