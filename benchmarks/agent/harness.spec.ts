@@ -193,6 +193,18 @@ test('file-contains passes on a match and reports a miss', async t => {
 	);
 });
 
+test('file-content-equals allows surrounding whitespace and rejects extra content', async t => {
+	const filename = 'hello.txt';
+	const assertions: Assertion[] = [
+		{kind: 'file-content-equals', path: filename, text: 'Hello, world!'},
+	];
+	await fs.writeFile(path.join(tempRoot, filename), '\t Hello, world!\r\n');
+	t.is(await check(tempRoot, assertions), null);
+
+	await fs.writeFile(path.join(tempRoot, filename), 'Hello, world!\nextra');
+	t.is(await check(tempRoot, assertions), 'unexpected contents in hello.txt');
+});
+
 test('file-not-contains catches leftover content', async t => {
 	await fs.writeFile(path.join(tempRoot, 'config.js'), 'TIMEOUT = 3000');
 

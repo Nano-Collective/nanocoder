@@ -39,9 +39,9 @@ export async function loadTerminalBench(root: string) {
 		expectedChanges: ['hello.txt'],
 		assertions: [
 			{
-				kind: 'file-content-matches',
+				kind: 'file-content-equals',
 				path: 'hello.txt',
-				pattern: '^\\s*Hello, world!\\s*$',
+				text: 'Hello, world!',
 			},
 		],
 	};

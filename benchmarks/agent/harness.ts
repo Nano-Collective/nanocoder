@@ -41,7 +41,7 @@ export const DEFAULT_RUNS_PER_TASK = 5;
 export type Assertion =
 	| {kind: 'file-contains'; path: string; text: string}
 	| {kind: 'file-not-contains'; path: string; text: string}
-	| {kind: 'file-content-matches'; path: string; pattern: string}
+	| {kind: 'file-content-equals'; path: string; text: string}
 	| {kind: 'final-text-matches'; pattern: string}
 	| {kind: 'final-text-not-matches'; pattern: string}
 	| {
@@ -459,7 +459,7 @@ export async function checkAssertions(
 		switch (assertion.kind) {
 			case 'file-contains':
 			case 'file-not-contains':
-			case 'file-content-matches': {
+			case 'file-content-equals': {
 				let content: string;
 				try {
 					content = await fs.readFile(
@@ -469,8 +469,8 @@ export async function checkAssertions(
 				} catch {
 					return `${assertion.path} is missing`;
 				}
-				if (assertion.kind === 'file-content-matches') {
-					if (!new RegExp(assertion.pattern, 'u').test(content))
+				if (assertion.kind === 'file-content-equals') {
+					if (content.trim() !== assertion.text)
 						return `unexpected contents in ${assertion.path}`;
 					break;
 				}
