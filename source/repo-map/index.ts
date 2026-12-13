@@ -27,6 +27,7 @@ export interface RepoMapOptions {
 }
 
 export {DEFAULT_REPO_MAP_TOKENS};
+
 const DEFAULT_MAX_FILES = 2000;
 const DEFAULT_MAX_FILE_BYTES = 256 * 1024;
 const DEFAULT_MAX_SYMBOLS_PER_FILE = 12;

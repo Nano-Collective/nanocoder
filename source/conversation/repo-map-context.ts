@@ -257,9 +257,12 @@ export async function prepareRepoMapSection(
 					'Repository map left out of the prompt: the scan did not finish in time',
 				);
 			} else {
-				getLogger().warn('Repository map left out of the prompt: the scan failed', {
-					error: outcome.error,
-				});
+				getLogger().warn(
+					'Repository map left out of the prompt: the scan failed',
+					{
+						error: outcome.error,
+					},
+				);
 			}
 		}
 		use(root, model, {
