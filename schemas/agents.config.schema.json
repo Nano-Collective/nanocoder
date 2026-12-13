@@ -282,6 +282,10 @@
 					},
 					"type": "array"
 				},
+				"repoMap": {
+					"$ref": "#/definitions/RepoMapConfig",
+					"description": "Add the ranked repository map (the one `/repomap` shows) to the system prompt, built once at session start. Off by default; never added under the nano tool profile."
+				},
 				"retries": {
 					"$ref": "#/definitions/RetryLimitsConfig",
 					"description": "Agent-loop retry limits. Each field has its own sensible default — you\ncan set any combination (e.g. just `maxRepeatedToolCalls`)."
@@ -492,6 +496,10 @@
 						"$ref": "#/definitions/ProviderConfig"
 					},
 					"type": "array"
+				},
+				"repoMap": {
+					"$ref": "#/definitions/RepoMapConfig",
+					"description": "Add the ranked repository map (the one `/repomap` shows) to the system prompt, built once at session start. Off by default; never added under the nano tool profile."
 				},
 				"retries": {
 					"$ref": "#/definitions/RetryLimitsConfig",
@@ -1172,6 +1180,20 @@
 		"RecordStringUnknown": {
 			"type": "object",
 			"additionalProperties": true
+		},
+		"RepoMapConfig": {
+			"properties": {
+				"enabled": {
+					"description": "Include the map in the system prompt. Off by default.",
+					"type": "boolean"
+				},
+				"maxTokens": {
+					"description": "Token budget for the map (default 1024). Clamped to 3% of the model's context window.",
+					"type": "number"
+				}
+			},
+			"type": "object",
+			"additionalProperties": false
 		},
 		"SystemPromptConfig": {
 			"properties": {

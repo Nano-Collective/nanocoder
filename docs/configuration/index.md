@@ -442,6 +442,26 @@ Set `nanocoder.gitContext` to `false` to turn it off (default `true`):
 }
 ```
 
+### Repository Map
+
+The system prompt can also carry the ranked repository map that `/repomap` shows: the most-referenced files and the main symbols each one defines. With it the model starts a session already knowing the layout of the codebase, instead of spending its first steps on `find_files` and `search_file_contents`. It is off by default.
+
+```json
+{
+  "nanocoder": {
+    "repoMap": {
+      "enabled": true,
+      "maxTokens": 1024
+    }
+  }
+}
+```
+
+- `enabled` (default `false`) adds the map to the system prompt.
+- `maxTokens` (default `1024`) is the map's token budget. It is clamped to 3% of the model's context window, so a small window never spends more than that on it.
+
+The scan runs in the background when the session starts, within the same limits as `/repomap` (2000 files, 256 KB per file). The map is then frozen for the session, so the prompt stays byte-identical across turns; it does not follow edits made during the session, and the block tells the model to read a file before editing it. A scan that fails or takes longer than 3 seconds leaves the map out and logs a warning once. It is never added under the `nano` tool profile, and ACP sessions do not include it yet. `/status` shows whether the map was sent.
+
 ### Prompt Lanes
 
 Local inference is bottlenecked by prefill. A backend such as llama.cpp, vLLM or Ollama reuses its KV cache only for the longest byte-identical *prefix* of a request, and a request is laid out `[system prompt][tool schemas][history]` — so changing one byte near the top of the system prompt costs a full re-prefill of the whole context, not just the part that changed.

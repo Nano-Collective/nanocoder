@@ -17,6 +17,10 @@ import {
 	modeTurnContext,
 	setLastBuiltPrompt,
 } from '@/conversation/prompt-builder';
+import {
+	getRepoMapSectionVersion,
+	subscribeRepoMapSection,
+} from '@/conversation/repo-map-context';
 import {CommandIntegration} from '@/custom-commands/command-integration';
 import {buildProjectContextSection} from '@/memory/project-context';
 import {SemanticMemoryManager} from '@/memory/semantic-memory-manager';
@@ -176,12 +180,19 @@ export function useChatHandler({
 		getPreferencesVersion,
 	);
 
+	// The repository map (`nanocoder.repoMap`) is frozen once its startup scan
+	// settles; a prompt memoized before that has to be rebuilt once to carry it.
+	const repoMapVersion = React.useSyncExternalStore(
+		subscribeRepoMapSection,
+		getRepoMapSectionVersion,
+	);
+
 	// Cache the base system prompt — only rebuild when mode, tune, tools, toolsDisabled
 	// or a prompt-affecting preference change
 	// This preserves KV cache by keeping the system message stable across turns
 	// When native tools are disabled, XML tool definitions are included in the prompt
 	// so token counting reflects the full system message the model actually sees.
-	// biome-ignore lint/correctness/useExhaustiveDependencies: subagentsReady and preferencesVersion aren't read in the callback, but flipping either must invalidate the memo — subagentsReady so buildSystemPrompt re-reads the module-level subagent cache populated by setAvailableSubagents, preferencesVersion so it re-reads getProfessionalTone().
+	// biome-ignore lint/correctness/useExhaustiveDependencies: subagentsReady, preferencesVersion and repoMapVersion aren't read in the callback, but flipping any of them must invalidate the memo — subagentsReady so buildSystemPrompt re-reads the module-level subagent cache populated by setAvailableSubagents, preferencesVersion so it re-reads getProfessionalTone(), repoMapVersion so it picks up the frozen repository map.
 	const cachedBasePrompt = React.useMemo(() => {
 		if (!toolManager) return null;
 		const availableNames = promptToolNames(
@@ -224,6 +235,7 @@ export function useChatHandler({
 		subagentsReady,
 		currentModel,
 		preferencesVersion,
+		repoMapVersion,
 	]);
 
 	// Track when the current conversation started for elapsed time display

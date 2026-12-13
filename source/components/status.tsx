@@ -12,11 +12,16 @@ import {
 	findProjectInstructionFile,
 	shouldIncludeProjectInstructions,
 } from '@/conversation/instruction-files';
+import {
+	formatRepoMapStatus,
+	getRepoMapState,
+} from '@/conversation/repo-map-context';
 import {useResponsiveTerminal} from '@/hooks/useTerminalWidth';
 import {getProjectRoot} from '@/services/session-cwd';
 import {getWorkingDirectories} from '@/services/working-directories';
 import {formatGitStatusSummary, type GitStatusSummary} from '@/tools/git/utils';
 import {formatToolAccessSummary, getRunToolAccess} from '@/tools/tool-access';
+import {isNanoProfile} from '@/tools/tool-profiles';
 import type {TuneConfig} from '@/types/config';
 import type {LSPConnectionStatus, MCPConnectionStatus} from '@/types/core';
 import type {ThemePreset} from '@/types/ui';
@@ -98,6 +103,10 @@ export default memo(function Status({
 	const instructionsEnabled = shouldIncludeProjectInstructions(tune, model);
 	const instructionsSent = instructionsEnabled && fileFound;
 	const foundButNotSent = !instructionsEnabled && fileFound;
+	const repoMapLine = formatRepoMapStatus(
+		getRepoMapState(),
+		Boolean(tune?.enabled && isNanoProfile(tune.toolProfile, model)),
+	);
 
 	// Connection status calculations
 	const mcpStatus = mcpServersStatus || [];
@@ -185,6 +194,11 @@ export default memo(function Status({
 					) : (
 						<Text color={colors.secondary} italic>
 							✗ No AGENTS.md
+						</Text>
+					)}
+					{repoMapLine && (
+						<Text color={colors.secondary} italic>
+							{repoMapLine}
 						</Text>
 					)}
 					{preferencesLoaded && (
@@ -306,6 +320,11 @@ export default memo(function Status({
 						<Text color={colors.secondary} italic>
 							↳ No AGENTS.md file found, run `/init` to initialize this
 							directory
+						</Text>
+					)}
+					{repoMapLine && (
+						<Text color={colors.secondary} italic>
+							↳ {repoMapLine}
 						</Text>
 					)}
 					{preferencesLoaded && (

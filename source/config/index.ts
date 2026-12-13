@@ -44,7 +44,7 @@ import {
 	getActiveSessionContext,
 	getConfigRoot,
 } from '@/services/session-context';
-import type {DiskProfileConfig} from '@/types/config';
+import type {DiskProfileConfig, RepoMapConfig} from '@/types/config';
 import {HOOK_EVENTS} from '@/types/config';
 import type {FirewallConfig} from '@/types/firewall';
 import type {
@@ -492,6 +492,41 @@ function loadGitContextConfig(cwd: string): boolean {
 			}
 			return null;
 		}) ?? true
+	);
+}
+
+function loadRepoMapConfig(cwd: string): RepoMapConfig | undefined {
+	return (
+		loadHierarchicalConfig(cwd, 'agents.config.json', 'repoMap', config => {
+			const value = config.nanocoder?.repoMap;
+			if (value === undefined) return null;
+			if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+				notifyWarning(
+					`nanocoder.repoMap must be an object like {"enabled": true} (got ${JSON.stringify(value)}); treating as off`,
+				);
+				return {enabled: false};
+			}
+			const repoMap: RepoMapConfig = {};
+			if (value.enabled === true || value.enabled === false) {
+				repoMap.enabled = value.enabled;
+			} else if (value.enabled !== undefined) {
+				notifyWarning(
+					`nanocoder.repoMap.enabled must be true or false (got ${JSON.stringify(value.enabled)}); treating as off`,
+				);
+			}
+			if (
+				typeof value.maxTokens === 'number' &&
+				Number.isInteger(value.maxTokens) &&
+				value.maxTokens > 0
+			) {
+				repoMap.maxTokens = value.maxTokens;
+			} else if (value.maxTokens !== undefined) {
+				notifyWarning(
+					`nanocoder.repoMap.maxTokens must be a positive whole number (got ${JSON.stringify(value.maxTokens)}); using the default`,
+				);
+			}
+			return repoMap;
+		}) ?? undefined
 	);
 }
 
@@ -1146,6 +1181,8 @@ function loadAppConfig(cwd: string): AppConfig {
 
 	const gitContext = loadGitContextConfig(cwd);
 
+	const repoMap = loadRepoMapConfig(cwd);
+
 	const promptLanes = loadPromptLanesConfig(cwd);
 
 	const firewall = loadFirewallConfig(cwd);
@@ -1182,6 +1219,7 @@ function loadAppConfig(cwd: string): AppConfig {
 		sandbox,
 		autoCommit,
 		gitContext,
+		repoMap,
 		promptLanes,
 		firewall,
 		untrustedContent,

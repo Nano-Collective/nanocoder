@@ -49,6 +49,7 @@ import {
 	loadDefaultProfileName,
 	resolveActiveProfile,
 } from '@/config/profile';
+import {DEFAULT_REPO_MAP_TOKENS} from '@/repo-map/index';
 import {DEFAULT_INSTRUCTION_FILES} from '@/types/config';
 import {FIREWALL_DEFAULTS, resolveFirewallConfig} from '@/types/firewall';
 import {stripUtf8Bom} from '@/utils/strip-utf8-bom';
@@ -595,6 +596,12 @@ function blockSpecs(cwd?: string): BlockSpec[] {
 			file: agents,
 			effective: config.gitContext,
 			leaf: true,
+		},
+		{
+			path: ['nanocoder', 'repoMap'],
+			file: agents,
+			effective: config.repoMap,
+			defaults: {enabled: false, maxTokens: DEFAULT_REPO_MAP_TOKENS},
 		},
 		{
 			path: ['nanocoder', 'promptLanes'],

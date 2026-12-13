@@ -16,6 +16,7 @@ import {getLogger} from '@/utils/logging';
 import {getStableAgentsMdSection} from './agents-md';
 import {getGitContextSection} from './git-context';
 import {shouldIncludeProjectInstructions} from './instruction-files.js';
+import {getRepoMapSection} from './repo-map-context';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -576,6 +577,12 @@ ${getSubagentDescriptions()}`;
 	// keep its prompt small, and when `nanocoder.gitContext` is false
 	if (!nano && getAppConfig().gitContext !== false) {
 		sections.push(getGitContextSection());
+	}
+
+	// Ranked repository map (opt in with `nanocoder.repoMap`), scanned at
+	// session start and frozen for it — skipped under nano like the snapshot
+	if (!nano) {
+		sections.push(getRepoMapSection());
 	}
 
 	// Compose and (optionally) append the stable project instruction layers: the
