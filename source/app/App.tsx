@@ -600,6 +600,7 @@ export default function App({
 		currentModel: appState.currentModel,
 		currentSessionId: appState.currentSessionId,
 		setCurrentSessionId: appState.setCurrentSessionId,
+		isTrusted: isEffectivelyTrusted,
 	});
 
 	const {setSessionName} = appState;
