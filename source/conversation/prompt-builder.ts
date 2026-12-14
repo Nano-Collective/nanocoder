@@ -1,4 +1,4 @@
-import {existsSync, readFileSync} from 'fs';
+import {readFileSync} from 'fs';
 import {homedir, platform, release} from 'os';
 import {basename, dirname, isAbsolute, join, normalize, resolve} from 'path';
 import {fileURLToPath} from 'url';
@@ -7,15 +7,16 @@ import {getProfessionalTone} from '@/config/preferences';
 import {getSubagentDescriptions} from '@/input/prompt-processor';
 import {defineSessionValue} from '@/services/session-context';
 import {getProjectRoot} from '@/services/session-cwd';
+import {toLocalDateKey} from '@/stats/date-utils';
 import type {ToolManager} from '@/tools/tool-manager';
 import {isNanoProfile, isSingleToolProfile} from '@/tools/tool-profiles';
 import type {SystemPromptConfig, TuneConfig} from '@/types/config';
 import {TUNE_DEFAULTS} from '@/types/config';
 import type {DevelopmentMode} from '@/types/core';
 import {getLogger} from '@/utils/logging';
-import {notifyWarning} from '@/utils/message-queue-core';
-import {expandAgentsMdImports} from './agents-md-imports.js';
+import {getStableAgentsMdSection} from './agents-md';
 import {getGitContextSection} from './git-context';
+import {shouldIncludeProjectInstructions} from './instruction-files.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -78,12 +79,13 @@ export function setLastBuiltPrompt(prompt: string): void {
 }
 
 /**
+/**
  * Whether this session holds its prompt lanes still (`nanocoder.promptLanes`).
  *
  * Read per call rather than captured once: config is resolved per project
  * root, and an ACP session's folder is not the launch folder's.
  */
-function promptLanesEnabled(): boolean {
+export function promptLanesEnabled(): boolean {
 	return getAppConfig().promptLanes === true;
 }
 
@@ -126,12 +128,12 @@ export function resetFrozenPromptInputs(): void {
 /**
  * The date the prompt reports, frozen for the session under `promptLanes`.
  *
- * It is a UTC date, so a session still running after UTC midnight would
+ * It is the user's local date. A session still running after midnight would
  * otherwise rewrite the system block on its next rebuild — a prefix break for
  * a fact the model has no use for mid-conversation.
  */
 function promptDateString(): string {
-	const today = () => new Date().toISOString().split('T')[0];
+	const today = () => toLocalDateKey();
 	if (!promptLanesEnabled()) return today();
 
 	const root = getProjectRoot();
@@ -141,6 +143,39 @@ function promptDateString(): string {
 	const dateStr = today();
 	cachedPromptDate.set({root, dateStr});
 	return dateStr;
+}
+
+/**
+ * Whether AGENTS.md rules belong in the prompt at all for this tune/model.
+ *
+ * The conversation loops call this before injecting the nested layer so all
+ * layers switch off together: the nano profile, `tune.includeAgentsMd: false`,
+ * and a custom prompt that replaces (rather than appends to) the built-in one.
+ * The override is resolved first. A `file` that could not be read, or an empty
+ * `content`, leaves the built-in prompt (and therefore AGENTS.md) in place.
+ */
+export function shouldIncludeAgentsMd(
+	tuneConfig: TuneConfig | undefined,
+	model?: string,
+	systemPromptOverride?: SystemPromptConfig,
+): boolean {
+	const override = systemPromptOverride
+		? {
+				content: resolveSystemPromptOverride(systemPromptOverride),
+				mode: systemPromptOverride.mode ?? 'replace',
+			}
+		: undefined;
+	if (
+		override &&
+		override.mode === 'replace' &&
+		override.content !== null &&
+		override.content.trim() !== ''
+	) {
+		return false;
+	}
+
+	const tune = tuneConfig ?? TUNE_DEFAULTS;
+	return shouldIncludeProjectInstructions(tune, model);
 }
 
 function generateSystemInfo(slim = false): string {
@@ -184,26 +219,26 @@ Current Working Directory: ${getProjectRoot()}
 Current Date: ${dateStr}`;
 }
 
-// Import warnings already shown, so a broken `@path` is reported once instead
-// of on every prompt rebuild.
-const reportedImportWarnings = new Set<string>();
-
 // The project root is the launch directory everywhere except inside an ACP
 // session's scope, where it is the `cwd` the client named for the session.
-function appendAgentsMd(prompt: string): string {
-	const section = agentsMdSection();
+function appendProjectInstructions(prompt: string): string {
+	const section = projectInstructionsSection();
 	return section ? `${prompt}${section}` : prompt;
 }
 
 /**
- * The AGENTS.md block, read from disk once per session under `promptLanes`.
+ * The stable project instruction section: the config-directory AGENTS.md
+ * followed by the project-root file (AGENTS.md, or the first configured
+ * fallback), read from disk once per session under `promptLanes`.
  *
- * Without the flag this is re-read on every build, so editing AGENTS.md while
- * a session runs takes effect at whatever moment the caller's prompt cache
- * next happens to rebuild. With it, the session keeps the file it started
- * with; a restart picks up the edit.
+ * Without the flag this is re-read on every build, so editing the files while a
+ * session runs takes effect at whatever moment the prompt is next rebuilt. With
+ * it, the session keeps the files it started with; a restart picks up the edit.
+ *
+ * Nested AGENTS.md files are excluded here; they travel in the turn context so
+ * discovery does not invalidate the system-prompt cache prefix.
  */
-function agentsMdSection(): string {
+function projectInstructionsSection(): string {
 	const projectRoot = getProjectRoot();
 	const freeze = promptLanesEnabled();
 	if (freeze) {
@@ -211,45 +246,11 @@ function agentsMdSection(): string {
 		if (cached && cached.root === projectRoot) return cached.section;
 	}
 
-	const section = readAgentsMdSection(projectRoot);
+	const section = getStableAgentsMdSection();
 	if (freeze) cachedAgentsMd.set({root: projectRoot, section});
 	return section;
 }
 
-function readAgentsMdSection(projectRoot: string): string {
-	// nosemgrep: projectRoot is getProjectRoot(), not user input, and the
-	// filename is a constant. The rule only fires because the root arrives as
-	// a parameter here rather than being read inside this function.
-	const agentsPath = join(projectRoot, 'AGENTS.md'); // nosemgrep
-	if (!existsSync(agentsPath)) return '';
-	try {
-		const raw = readFileSync(agentsPath, 'utf-8');
-		// `@path` lines are inlined here, so the model never receives a
-		// reference it cannot open by itself.
-		const {content, warnings} = expandAgentsMdImports(raw, {
-			filePath: agentsPath,
-			projectRoot,
-		});
-		reportImportWarnings(warnings, projectRoot);
-		return `\n\nAdditional Context...\n\n${content}`;
-	} catch {
-		// Silently skip if unreadable
-		return '';
-	}
-}
-
-function reportImportWarnings(warnings: string[], projectRoot: string): void {
-	for (const warning of warnings) {
-		// Keyed by project too: another folder with a broken import of its own
-		// deserves its own warning.
-		const key = `${projectRoot}\0${warning}`;
-		if (reportedImportWarnings.has(key)) continue;
-		reportedImportWarnings.add(key);
-		notifyWarning(warning, true, {source: 'agents-md-imports'});
-	}
-}
-
-// Search/discovery tools that justify a "prefer native over bash" instruction
 // read_file alone doesn't count — the model needs search tools for the advice to be meaningful
 const NATIVE_SEARCH_TOOLS = new Set([
 	'find_files',
@@ -413,6 +414,27 @@ export function buildSystemPrompt(
 
 	// Always included
 	sections.push(loadSection('identity'));
+	// External content — whenever a tool can put text from outside this machine
+	// in front of the model: the built-in web tools, any MCP tool, or the
+	// discovery catalog that offers MCP tools not yet hydrated. The section
+	// explains the `<external_content>` frame those results carry (see
+	// @/tools/runtime/external-content).
+	const managerReportsMcpTool = (name: string): boolean => {
+		// Callers and tests pass managers that answer only some of the interface;
+		// a missing method must not take the whole prompt build down.
+		if (!toolManager) return false;
+		if (typeof toolManager.getMCPToolInfo !== 'function') return false;
+		return toolManager.getMCPToolInfo(name)?.isMCPTool === true;
+	};
+	const hasExternalSourceTools =
+		toolSet.has('fetch_url') ||
+		toolSet.has('web_search') ||
+		toolSet.has('browser') ||
+		toolSet.has('load_tool_schema') ||
+		availableToolNames.some(managerReportsMcpTool);
+	if (hasExternalSourceTools) {
+		sections.push(loadSection('external-content'));
+	}
 
 	// Core principles — dropped under nano (identity + tool rules cover the essentials)
 	if (!nano) {
@@ -557,12 +579,13 @@ ${getSubagentDescriptions()}`;
 		sections.push(getGitContextSection());
 	}
 
-	// Compose and (optionally) append AGENTS.md.
-	// Nano omits AGENTS.md by default; users can override via tune.includeAgentsMd.
+	// Compose and (optionally) append the stable project instruction layers: the
+	// config-directory file followed by the project-root file. Nested files are
+	// added at request time through the user message so this prompt stays
+	// cacheable.
 	let prompt = sections.filter(Boolean).join('\n\n');
-	const includeAgentsMd = tune.includeAgentsMd ?? (nano ? false : true);
-	if (includeAgentsMd) {
-		prompt = appendAgentsMd(prompt);
+	if (shouldIncludeAgentsMd(tune, model, systemPromptOverride)) {
+		prompt = appendProjectInstructions(prompt);
 	}
 
 	// Append-mode user override (replace mode is handled at the top of the function).

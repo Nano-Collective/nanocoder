@@ -594,12 +594,13 @@ export default function App({
 	}, [effectiveVscodeEnabled, appState.addToChatQueue, logger]);
 
 	// Setup session autosave
-	const {isSaving, renameSession, cancelPending} = useSessionAutosave({
+	const {isSaving, renameSession, cancelPending, flush} = useSessionAutosave({
 		messages: appState.messages,
 		currentProvider: appState.currentProvider,
 		currentModel: appState.currentModel,
 		currentSessionId: appState.currentSessionId,
 		setCurrentSessionId: appState.setCurrentSessionId,
+		isTrusted: isEffectivelyTrusted,
 	});
 
 	const {setSessionName} = appState;
@@ -635,6 +636,7 @@ export default function App({
 		currentSessionId: appState.currentSessionId,
 		ensureCurrentSessionId: appState.ensureCurrentSessionId,
 		cancelSessionAutosave: cancelPending,
+		flushSessionAutosave: flush,
 		onClearCounterIncrement: () => {
 			// Inline mode: /clear must wipe the real terminal (screen +
 			// native scrollback + home) like Claude Code's classic renderer,

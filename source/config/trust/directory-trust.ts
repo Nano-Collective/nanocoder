@@ -1,5 +1,10 @@
 import path from 'node:path';
-import {loadPreferences, savePreferences} from '@/config/preferences';
+import {
+	loadGlobalOnlyPreferences,
+	loadPreferences,
+	saveGlobalOnlyPreferences,
+	savePreferences,
+} from '@/config/preferences';
 import type {TrustedDirectoryRecord} from '@/types/config';
 import type {UserPreferences} from '@/types/index';
 import {normalizeForCompare} from '@/utils/fs/path-validation';
@@ -110,7 +115,7 @@ export function trustedDirectoryPaths(preferences: UserPreferences): string[] {
 }
 
 /** Drop this folder's trust entry, so it is asked about again. */
-export function revokeDirectoryTrust(
+function revokeDirectoryTrust(
 	preferences: UserPreferences,
 	directory: string,
 ): UserPreferences {
@@ -145,6 +150,77 @@ export function grantDirectoryTrust(
 		},
 	];
 	return {...preferences, trustedDirectories};
+}
+
+export type TrustStatus =
+	| 'trusted'
+	| 'not-trusted'
+	| 'changed'
+	| 'needs-re-approval';
+
+/**
+ * What a client is shown before it asks: the folder's status, what it will
+ * run, and the fingerprint to pass back to `grantTrustIfUnchanged`. Reads the
+ * global trust list only and runs nothing the folder defines. Shared by
+ * `nanocoder trust --status` and the ACP trust methods.
+ */
+export function directoryTrustReport(directory: string): {
+	path: string;
+	status: TrustStatus;
+	summary: string | null;
+	fingerprint: string;
+} {
+	const preferences = loadGlobalOnlyPreferences();
+	const {fingerprint, summary} = describeProjectTrust(directory);
+	const recheck = trustRecheck(directory, preferences);
+	const status: TrustStatus = isDirectoryTrusted(directory, preferences)
+		? 'trusted'
+		: recheck === 'changed'
+			? 'changed'
+			: recheck === 'upgrade'
+				? 'needs-re-approval'
+				: 'not-trusted';
+	return {path: directory, status, summary, fingerprint};
+}
+
+/**
+ * Save trust for `directory` only if it still has the fingerprint the user was
+ * shown. `changed` means it differs now, so the user is asked about the new
+ * contents; `not-saved` means the preferences file could not be written.
+ */
+export function grantTrustIfUnchanged(
+	directory: string,
+	fingerprint: string,
+): 'granted' | 'changed' | 'not-saved' {
+	const current = describeProjectTrust(directory).fingerprint;
+	if (current !== fingerprint) return 'changed';
+	const {trustedDirectories} = grantDirectoryTrust(
+		loadGlobalOnlyPreferences(),
+		directory,
+		current,
+	);
+	return saveGlobalOnlyPreferences({trustedDirectories})
+		? 'granted'
+		: 'not-saved';
+}
+
+/** Remove the saved trust for `directory`. `absent` when it had none. */
+export function revokeSavedTrust(
+	directory: string,
+): 'revoked' | 'absent' | 'not-saved' {
+	const preferences = loadGlobalOnlyPreferences();
+	const normalized = normalizeForCompare(directory); // nosemgrep
+	if (
+		!trustedDirectoryPaths(preferences).some(
+			folder => normalizeForCompare(folder) === normalized, // nosemgrep
+		)
+	) {
+		return 'absent';
+	}
+	const {trustedDirectories} = revokeDirectoryTrust(preferences, directory);
+	return saveGlobalOnlyPreferences({trustedDirectories})
+		? 'revoked'
+		: 'not-saved';
 }
 
 export interface DirectoryTrustResult {

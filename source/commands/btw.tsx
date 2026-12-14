@@ -10,6 +10,7 @@ import React from 'react';
 import {isInternalWalkthroughMessage} from '@/artifacts/walkthrough-lifecycle';
 import {BtwDisplay, type BtwRunResult} from '@/components/btw/btw-display';
 import {errorMsg} from '@/components/message-factory';
+import {stripThinkTags} from '@/tool-calling/index';
 import type {
 	ApiCallRecord,
 	LLMChatResponse,
@@ -130,7 +131,9 @@ export async function runBtwRequest(
 			});
 		}
 
-		const answer = response.choices?.[0]?.message?.content?.trim() ?? '';
+		const answer = stripThinkTags(
+			response.choices?.[0]?.message?.content ?? '',
+		).trim();
 		return {answer};
 	} catch (err) {
 		if (signal.aborted) {

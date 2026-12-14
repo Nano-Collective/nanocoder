@@ -636,7 +636,7 @@ test.serial(
 			const service = new FileSnapshotService(
 				path.join(tempDir, 'packages/app'),
 			);
-			t.is(service.getHeadContent('index.ts'), 'nested content');
+			t.is(service.getHeadContent('index.ts')?.toString('utf8'), 'nested content');
 			t.is(service.getHeadContent('missing.ts'), null);
 		} finally {
 			await cleanupTempDir(tempDir);
@@ -852,6 +852,47 @@ test.serial(
 			t.true(result.available);
 			t.deepEqual(result.files, ['tracked.txt']);
 			t.true(result.truncated);
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
+	'FileSnapshotService does not fall back to staged files when the HEAD diff fails',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			initGitRepo(tempDir);
+			const names = Array.from(
+				{length: 30},
+				(_, i) => `tracked-${String(i).padStart(2, '0')}.txt`,
+			);
+			for (const name of names) await createTestFile(tempDir, name, 'v1');
+			await createTestFile(tempDir, 'staged.txt', 'v1');
+			execFileSync('git', ['add', '.'], {cwd: tempDir, stdio: 'pipe'});
+			execFileSync(
+				'git',
+				[
+					'-c',
+					'user.email=test@test.com',
+					'-c',
+					'user.name=test',
+					'commit',
+					'-qm',
+					'init',
+				],
+				{cwd: tempDir, stdio: 'pipe'},
+			);
+			for (const name of names) await createTestFile(tempDir, name, 'v2');
+			await createTestFile(tempDir, 'staged.txt', 'v2');
+			execFileSync('git', ['add', 'staged.txt'], {cwd: tempDir, stdio: 'pipe'});
+
+			const service = new FileSnapshotService(tempDir);
+			const result = service.getModifiedFilesResult({maxBuffer: 200});
+
+			t.false(result.available);
+			t.deepEqual(result.files, []);
 		} finally {
 			await cleanupTempDir(tempDir);
 		}

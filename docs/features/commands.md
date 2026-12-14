@@ -38,7 +38,7 @@ Type `/` in the chat input to see available commands. All commands start with `/
 | `/expand [n]` | Print tool result `n` in full. Long tool output is cut to 20 lines with a `/expand n` hint; run `/expand` without a number to list recent results |
 | `/commit` | Generate a Conventional Commit message from staged Git changes. Add `--copy` (or `-c`) to also copy the message to the system clipboard (with the same OSC 52 fallback as `/copy`). A spinner shows while the model is working |
 | `/review` | Grounded review of the current branch or one target: a read-only agent investigates the pinned revision, every issue must cite `file:line` on or near a changed line (within three lines, or at a deletion boundary), and an independent verifier re-checks it. Targets: a branch, PR number or GitHub PR URL, `last N commits`, or `working tree` (e.g. `/review`, `/review main`, `/review 42`, `/review last 3 commits`). Bare PR numbers are resolved across configured GitHub remotes and their fork parents; ambiguous numbers require a full PR URL. `/review deep [target]` adds specialist finders; `/review quick [<target>]` runs the one-shot diff review; `/review activity` shows the latest review's activity trace. Press `d` for details and `Esc` to cancel while it runs. See [code review](review.md) |
-| `/doctor` | Show environment health report for bug reports |
+| `/doctor` | Show environment health report for bug reports; add `--probe` to check provider APIs, configured models, bundled `rg`, `git`, and Node support |
 | `/whoami` | Show the active provider, model, base URL, and API key. The key keeps its first 3 and last 4 characters and hides the rest (keys under 20 characters are fully hidden), so the output is safe to screenshot |
 | `/update` | Update Nanocoder to the latest version |
 | `/usage` | Get current model context usage visually. Accepts `?context-max=<n>` to preview usage against a different limit (see [Inline Overrides](#inline-overrides)) |
@@ -50,6 +50,7 @@ Type `/` in the chat input to see available commands. All commands start with `/
 | `/resume` | Resume a previous chat session (aliases: `/sessions`, `/history`). Also available at launch via the `--resume`/`--continue` CLI flags. See [Session Management](session-management.md) |
 | `/retry` | Re-run your last prompt and replace its previous attempt in conversation history. Use `/retry --model <id>` or `/retry --provider <name> --model <id>` to switch models first. Both flags also accept `=` (`--model=<id>` and `--provider=<name>`). Invalid arguments stop the retry. |
 | `/rename` | Rename the current session. Name must be non-empty and 100 characters or less. See [Session Management](session-management.md) |
+| `/fork` | Copy the current conversation into a new session and continue there. `/fork <title>` sets the fork's title; the original stays available in `/resume`. See [Session Management](session-management.md#forking-a-session) |
 | `/explorer` | Interactive file browser to navigate, preview, and select files for context |
 | `/tune` | Configure runtime model behaviour — tool profiles, compaction, native tools, model parameters (see [Tune](tune.md)) |
 | `/ide` | Connect to an IDE for live integration (e.g., VS Code diff previews) |
@@ -131,19 +132,22 @@ These shortcuts work directly in the chat input — no `/` prefix needed.
 | Syntax | Description |
 |--------|-------------|
 | `!command` | Execute bash commands directly without leaving Nanocoder (output becomes context for the LLM) |
-| `@file` | Include file contents in messages via fuzzy search — press Tab to select from suggestions |
+| `@file` / `@dir/` | Include file contents or directory structure in messages via fuzzy search — press Tab to select from suggestions |
 | `@file:10-20` | Include specific line range from a file (line 10 to 20) |
 | `@file:10` | Include a single line from a file |
 
-### File Mentions
+### File and Directory Mentions
 
-The `@` syntax triggers real-time fuzzy matching as you type. Nanocoder searches your project files (respecting `.gitignore`) and shows autocomplete suggestions. Press **Tab** to accept a suggestion.
+The `@` syntax triggers real-time fuzzy matching as you type. Nanocoder searches your project files and directories (respecting `.gitignore` and `.nanocoderignore`) and shows autocomplete suggestions, marking directory entries with a trailing `/`. Press **Tab** to accept a suggestion.
 
-You can narrow the context by specifying line ranges:
+Mentioning a directory attaches a compact tree listing of its contents up to 4 levels deep, bounded by a 200-entry limit. If a directory listing hits the cap, Nanocoder suggests using the `list_directory` tool for the full listing.
+
+You can narrow the context for files by specifying line ranges:
 
 ```
 What does this function do? @src/utils.ts:45-80
 Explain the error on @src/app.tsx:23
+What does the layout of @src/ look like?
 ```
 
 ### Shell Commands
@@ -224,7 +228,7 @@ If a tool requires approval that the active mode won't grant, nanocoder prints `
 
 Because there is nobody to answer a prompt in a `run`, the agent-loop [retry limits](../configuration/index.md#retry-limits) hard-stop instead of pausing: a model that repeats the same tool call, returns empty responses, or keeps emitting malformed tool calls past its configured cap ends the run with an error. The run exits with status code `1` in this case, and also when it fails on a provider or connection error or times out, so CI can tell a failed run from a finished one. Under the `--plain` runtime (used automatically in CI and non-TTY environments) the error also names the limit that fired.
 
-> **Warning - CI polling patterns:** the repeated-call hard stop triggers on *legitimate* repetition too. If your workflow's model is expected to run the identical command repeatedly - polling a deploy, waiting on a slow job by re-running the same check - the run aborts once `maxRepeatedToolCalls` consecutive identical calls are emitted (default 3). Raise `nanocoder.retries.maxRepeatedToolCalls` in that project's `agents.config.json` before relying on such a pattern in CI.
+> **Warning - CI polling patterns:** the repeated-call hard stop triggers on *legitimate* repetition too. If your workflow's model is expected to run the identical command repeatedly - polling a deploy, waiting on a slow job by re-running the same check - the run aborts once `maxRepeatedToolCalls` consecutive identical calls are emitted (default 3). Raise `nanocoder.retries.maxRepeatedToolCalls` in that project's `agents.config.json` before relying on such a pattern in CI. The cycle guard (`maxCycleTurns`, default 6) covers the rotating version of the same pattern - three jobs checked in a loop - but only when the same calls come back with the same *results*, so a poll whose output keeps changing is left alone; raise `maxCycleTurns` or set it to `0` if your loop is legitimately that regular.
 
 ### JSON Output
 

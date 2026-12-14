@@ -1,11 +1,5 @@
-import {
-	existsSync,
-	mkdirSync,
-	readFileSync,
-	unlinkSync,
-	writeFileSync,
-} from 'node:fs';
-import {dirname, join} from 'node:path';
+import {existsSync, readFileSync, unlinkSync} from 'node:fs';
+import {join} from 'node:path';
 import {Box, Text, useFocus, useInput} from 'ink';
 import Spinner from 'ink-spinner';
 import React, {useCallback, useEffect, useState} from 'react';
@@ -16,6 +10,7 @@ import {getConfigPath} from '@/config/paths';
 import {useResponsiveTerminal} from '@/hooks/useTerminalWidth';
 import {EditorExitError, openInEditor as launchEditor} from '@/utils/editor';
 import {formatError} from '@/utils/error-formatter';
+import {atomicWritePrivateJson} from '@/utils/fs/atomic-write';
 import {notifyError, notifyInfo} from '@/utils/message-queue-core';
 import {stripUtf8Bom} from '@/utils/strip-utf8-bom';
 import {type ConfigLocation, LocationStep} from './steps/location-step';
@@ -85,6 +80,7 @@ export function BaseConfigWizard<T>({
 	const colors = getColors();
 	const [step, setStep] = useState<BaseWizardStep>('location');
 	const [configPath, setConfigPath] = useState('');
+	const [isProjectConfig, setIsProjectConfig] = useState(false);
 	const [items, setItems] = useState<T>(initialItems);
 	const [error, setError] = useState<string | null>(null);
 	const [configCorrupted, setConfigCorrupted] = useState(false);
@@ -143,17 +139,17 @@ export function BaseConfigWizard<T>({
 			);
 		}
 		const config = buildConfig(data);
-		const configDir = dirname(configPath);
-		if (!existsSync(configDir)) {
-			mkdirSync(configDir, {recursive: true});
-		}
-		writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf-8');
+		// Config files can contain plaintext API keys and bearer tokens, so new
+		// files are created owner-only (0600) and existing modes are preserved.
+		// Atomic so an interrupted save cannot truncate the file.
+		atomicWritePrivateJson(configPath, config);
 	};
 
 	const handleLocationComplete = (location: ConfigLocation) => {
 		const baseDir = location === 'project' ? projectDir : getConfigPath();
 		const nextPath = join(baseDir, configFileName);
 		setConfigPath(nextPath);
+		setIsProjectConfig(location === 'project');
 		// Synchronous load before the configure step mounts — see
 		// loadExistingConfig for why deferring this loses existing entries.
 		loadExistingConfig(nextPath);
@@ -292,6 +288,14 @@ export function BaseConfigWizard<T>({
 							<Text color={colors.secondary}>Config file:</Text>
 							<Text color={colors.success}>{configPath}</Text>
 						</Box>
+						{isProjectConfig && (
+							<Box marginBottom={1}>
+								<Text color={colors.warning}>
+									This file lives inside your project. Add it to .gitignore and
+									avoid committing API keys. Prefer $VAR references.
+								</Text>
+							</Box>
+						)}
 						{renderSummaryItems(items)}
 						<Box marginTop={1} flexDirection="column">
 							<Text color={colors.secondary}>• Enter: Save configuration</Text>

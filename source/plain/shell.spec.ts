@@ -21,6 +21,7 @@ import type { ToolManager } from "@/tools/tool-manager";
 import type { DevelopmentMode, LLMClient, Message } from "@/types/core";
 import { notifyError, notifyWarning } from "@/components/message-queue";
 import { ShutdownManager } from "@/utils/shutdown";
+import { stripTurnContext } from "@/utils/turn-context";
 import type { PlainConversationOutcome } from "./conversation.js";
 import { type Session, SessionManager } from "@/session/session-manager";
 import { runPlainShell } from "./shell.js";
@@ -34,6 +35,7 @@ const FAKE_CLIENT = {
 } as unknown as LLMClient;
 const FAKE_TOOL_MANAGER = {
 	getAvailableToolNames: () => [],
+	getOfferedToolNames: () => [],
 	getFilteredTools: () => ({}),
 	hasTool: () => false,
 	getToolEntry: () => undefined,
@@ -344,7 +346,7 @@ test.serial("resumed plain run sends prior history and updates the same session"
 				initializePlain: makeFakeInitializePlain(),
 				resolveSession: async () => ({ok: true, session: original}),
 				runPlainConversation: async options => {
-					received = options.initialMessages.map(message => message.content);
+					received = options.initialMessages.map(message => stripTurnContext(message.content));
 					return {kind: "success", finalText: "done", reasoning: null, steps: 1,
 						toolCalls: [], messages: [...options.initialMessages, {role: "assistant", content: "done"}]};
 				},
@@ -432,7 +434,7 @@ test.serial("saved run resumes through the real session store", async t => {
 					initializePlain: makeFakeInitializePlain(),
 					sessionManager: manager,
 					runPlainConversation: async options => {
-						seen.push(options.initialMessages.map(message => message.content));
+						seen.push(options.initialMessages.map(message => stripTurnContext(message.content)));
 						return {kind: "success", finalText: "done", reasoning: null, steps: 1,
 							toolCalls: [], messages: [...options.initialMessages, {role: "assistant", content: "done"}]};
 					},
@@ -654,7 +656,7 @@ test.serial("a run stopped for approval resumes with its held tool call answered
 		t.deepEqual(resumed.map(message => message.role), ["user", "assistant", "tool", "user"]);
 		t.is(resumed[2].tool_call_id, "call-held");
 		t.regex(String(resumed[2].content), /^Error:/);
-		t.is(resumed[3].content, "ok, go ahead");
+		t.is(stripTurnContext(resumed[3].content), "ok, go ahead");
 	} finally {
 		rmSync(root, {recursive: true, force: true});
 	}
@@ -1817,7 +1819,7 @@ test.serial(
 			),
 			`expected the hook context in front of the prompt, got: ${firstUserMessage}`,
 		);
-		t.true(firstUserMessage.endsWith("what changed?"));
+		t.true(stripTurnContext(firstUserMessage).endsWith("what changed?"));
 	},
 );
 
@@ -2008,6 +2010,7 @@ async function runShellWithFailingProvider(outputFormat: "json" | "text") {
 	const toolManager = {
 		...FAKE_TOOL_MANAGER,
 		getAvailableToolNames: () => ["safe_tool"],
+		getOfferedToolNames: () => ["safe_tool"],
 		getFilteredTools: () => ({ safe_tool: {} }),
 		hasTool: (name: string) => name === "safe_tool",
 		getToolEntry: (name: string) =>

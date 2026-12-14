@@ -49,6 +49,7 @@ import {
 	loadDefaultProfileName,
 	resolveActiveProfile,
 } from '@/config/profile';
+import {DEFAULT_INSTRUCTION_FILES} from '@/types/config';
 import {FIREWALL_DEFAULTS, resolveFirewallConfig} from '@/types/firewall';
 import {stripUtf8Bom} from '@/utils/strip-utf8-bom';
 import {isObject} from '@/utils/type-helpers';
@@ -286,6 +287,7 @@ interface RawLayer {
 	layer: ConfigLayerId;
 	file: ConfigFileName;
 	path: string;
+	profileModeOrigin?: string;
 	exists: boolean;
 	data: Record<string, unknown> | null;
 	error?: string;
@@ -355,6 +357,10 @@ function readRawLayers(cwd: string, configDir: string): RawLayer[] {
 	try {
 		const active = resolveActiveProfile(cwd);
 		if (active) {
+			const modeKey =
+				active.profile.mode !== undefined && active.profile.mode !== null
+					? 'mode'
+					: 'defaultMode';
 			const profileOrigin = active.originFile
 				? `${active.originFile} (profile ${active.name})`
 				: `profile: ${active.name}`;
@@ -362,14 +368,11 @@ function readRawLayers(cwd: string, configDir: string): RawLayer[] {
 				layer: 'profile',
 				file: 'agents.config.json',
 				path: profileOrigin,
+				profileModeOrigin: active.originFile
+					? `${active.originFile} (nanocoder.profiles.${active.name}.${modeKey})`
+					: `profile: ${active.name} (nanocoder.profiles.${active.name}.${modeKey})`,
 				exists: true,
-				data: {
-					nanocoder: {
-						...active.profile,
-						// Match the synthetic layer used by loadHierarchicalConfig.
-						defaultMode: active.profile.mode ?? active.profile.defaultMode,
-					},
-				},
+				data: {nanocoder: active.profile},
 			});
 		}
 	} catch {
@@ -397,21 +400,6 @@ function getAt(
 				? current[segment]
 				: undefined,
 		data,
-	);
-}
-
-/** Whether `path` is an own property all the way down. See `getAt`. */
-function hasAt(
-	data: Record<string, unknown> | null,
-	path: readonly string[],
-): boolean {
-	if (path.length === 0) return data !== null;
-	const parent = getAt(data, path.slice(0, -1));
-	const last = path[path.length - 1] as string;
-	return (
-		isObject(parent) &&
-		Object.hasOwn(parent, last) &&
-		parent[last] !== undefined
 	);
 }
 
@@ -453,6 +441,11 @@ interface BlockSpec {
 	env?: {variable: string; leaf: string};
 	/** How deep to flatten. Defaults to 2 (block field, plus one nesting). */
 	depth?: number;
+	/**
+	 * Layers allowed to supply the effective value. Omitted layers still show
+	 * up under `shadowed` so diagnostics do not hide a file the loader ignores.
+	 */
+	layers?: readonly ConfigLayerId[];
 }
 
 function blockSpecs(cwd?: string): BlockSpec[] {
@@ -501,6 +494,11 @@ function blockSpecs(cwd?: string): BlockSpec[] {
 			effective: config.verify,
 		},
 		{
+			path: ['nanocoder', 'untrustedContent'],
+			file: agents,
+			effective: config.untrustedContent,
+		},
+		{
 			path: ['nanocoder', 'paste'],
 			file: preferences,
 			effective: config.paste,
@@ -535,6 +533,16 @@ function blockSpecs(cwd?: string): BlockSpec[] {
 			path: ['nanocoder', 'systemPrompt'],
 			file: agents,
 			effective: config.systemPrompt,
+		},
+		{
+			path: ['nanocoder', 'instructionFiles'],
+			file: agents,
+			// An unset value resolves to the same fallback list the prompt
+			// builder uses, so `config show` never reports a phantom empty list.
+			effective: config.instructionFiles ?? DEFAULT_INSTRUCTION_FILES,
+			leaf: true,
+			// Security: only the user-level file may choose prompt instructions.
+			layers: ['global'],
 		},
 		{
 			path: ['nanocoder', 'modeProviders'],
@@ -609,22 +617,52 @@ function blockSpecs(cwd?: string): BlockSpec[] {
 	];
 }
 
+/** Raw layers that can actually supply this block's value. */
+function candidateLayers(spec: BlockSpec, layers: RawLayer[]): RawLayer[] {
+	return layers.filter(
+		layer =>
+			layer.file === spec.file &&
+			(spec.layers === undefined || spec.layers.includes(layer.layer)),
+	);
+}
+
 /** Highest-precedence raw layer that contains the block, if any. */
 function winningLayer(
 	spec: BlockSpec,
 	layers: RawLayer[],
 ): RawLayer | undefined {
-	const candidates = layers.filter(l => l.file === spec.file);
+	const candidates = candidateLayers(spec, layers);
 	for (let i = candidates.length - 1; i >= 0; i--) {
 		const layer = candidates[i] as RawLayer;
-		if (
-			hasAt(layer.data, spec.path) &&
-			(!spec.accept || spec.accept(getAt(layer.data, spec.path)))
-		) {
+		const raw = rawBlockValue(layer, spec.path);
+		if (raw !== undefined && (!spec.accept || spec.accept(raw))) {
 			return layer;
 		}
 	}
 	return undefined;
+}
+
+/** Resolve a profile's mode alias without fabricating it in raw config. */
+function rawBlockValue(layer: RawLayer, path: string[]): unknown {
+	if (
+		layer.layer === 'profile' &&
+		path.length === 2 &&
+		path[0] === 'nanocoder' &&
+		path[1] === 'defaultMode'
+	) {
+		const profile = getAt(layer.data, ['nanocoder']);
+		if (isObject(profile)) return profile.mode ?? profile.defaultMode;
+	}
+	return getAt(layer.data, path);
+}
+
+function rawBlockOrigin(layer: RawLayer, path: string[]): string {
+	return layer.layer === 'profile' &&
+		path.length === 2 &&
+		path[0] === 'nanocoder' &&
+		path[1] === 'defaultMode'
+		? (layer.profileModeOrigin ?? layer.path)
+		: layer.path;
 }
 
 function resolveBlockEntries(
@@ -633,10 +671,19 @@ function resolveBlockEntries(
 ): EffectiveConfigEntry[] {
 	const blockKey = spec.path.join('.');
 	const winner = winningLayer(spec, layers);
-	const candidates = layers.filter(l => l.file === spec.file);
+	const candidates = candidateLayers(spec, layers);
 	const losers = candidates
-		.filter(l => hasAt(l.data, spec.path) && l !== winner)
+		.filter(l => rawBlockValue(l, spec.path) !== undefined && l !== winner)
 		.reverse();
+	const ignored =
+		spec.layers === undefined
+			? []
+			: layers.filter(
+					layer =>
+						layer.file === spec.file &&
+						!spec.layers?.includes(layer.layer) &&
+						getAt(layer.data, spec.path) !== undefined,
+				);
 
 	const envRaw = spec.env ? process.env[spec.env.variable] : undefined;
 	const envActive =
@@ -656,7 +703,8 @@ function resolveBlockEntries(
 	};
 	collect(spec.effective);
 	for (const layer of candidates) {
-		if (hasAt(layer.data, spec.path)) collect(getAt(layer.data, spec.path));
+		const raw = rawBlockValue(layer, spec.path);
+		if (raw !== undefined) collect(raw);
 	}
 
 	const leaves = spec.leaf
@@ -682,12 +730,15 @@ function resolveBlockEntries(
 
 		const shadowed: ConfigValueAt[] = [];
 		const pushRaw = (layer: RawLayer) => {
-			const raw = getAt(layer.data, [...spec.path, ...leaf.path]);
+			const raw =
+				leaf.path.length === 0
+					? rawBlockValue(layer, spec.path)
+					: getAt(layer.data, [...spec.path, ...leaf.path]);
 			if (raw === undefined) return;
 			const {value, redacted} = redactValue(raw, keyHint);
 			shadowed.push({
 				layer: layer.layer,
-				origin: layer.path,
+				origin: rawBlockOrigin(layer, spec.path),
 				value,
 				redacted,
 			});
@@ -696,7 +747,10 @@ function resolveBlockEntries(
 		// Env wins outright; the winning file (if any) becomes shadowed too.
 		const winnerSuppliesLeaf =
 			winner !== undefined &&
-			getAt(winner.data, [...spec.path, ...leaf.path]) !== undefined;
+			(leaf.path.length === 0
+				? rawBlockValue(winner, spec.path)
+				: getAt(winner.data, [...spec.path, ...leaf.path])) !== undefined &&
+			(!spec.accept || spec.accept(rawBlockValue(winner, spec.path)));
 
 		if (envActive && spec.env?.leaf === leaf.path[0]) {
 			if (winner) pushRaw(winner);
@@ -722,6 +776,7 @@ function resolveBlockEntries(
 		// built-in default is what runs, and every losing file's copy of the
 		// field is ignored — captured as shadowed either way.
 		for (const loser of losers) pushRaw(loser);
+		for (const ignoredLayer of ignored) pushRaw(ignoredLayer);
 
 		const {value, redacted} = redactValue(leaf.value, keyHint);
 
@@ -730,7 +785,9 @@ function resolveBlockEntries(
 			value,
 			redacted,
 			layer: winnerSuppliesLeaf ? winner.layer : ('default' as const),
-			origin: winnerSuppliesLeaf ? winner.path : 'built-in',
+			origin: winnerSuppliesLeaf
+				? rawBlockOrigin(winner, spec.path)
+				: 'built-in',
 			hasDefault,
 			defaultValue,
 			shadowed,

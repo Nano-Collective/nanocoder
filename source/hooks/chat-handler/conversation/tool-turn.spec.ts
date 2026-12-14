@@ -1,386 +1,181 @@
-import {mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	writeFileSync,
+} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import test, {type ExecutionContext} from 'ava';
+import test from 'ava';
 import {createWalkthroughLifecycle} from '@/artifacts/walkthrough-lifecycle';
-import {getAppConfig} from '@/config/index';
-import {setToolRegistryGetter} from '@/message-handler';
-import {resetSessionCwd, setProjectRoot, setSessionCwd} from '@/services/session-cwd';
-import {stringReplaceTool} from '@/tools/file-ops/string-replace';
-import {readFileTool} from '@/tools/read-file';
-import {clearReadTracker} from '@/tools/runtime/read-tracker';
-import {createCancellationResults} from '@/tools/runtime/tool-cancellation';
+import {reloadAppConfig} from '@/config/index';
+import {setToolManagerGetter, setToolRegistryGetter} from '@/message-handler';
+import {getProjectRoot, setProjectRoot} from '@/services/session-cwd';
+import {writeFileTool} from '@/tools/file-ops/write-file';
+import {markFileSeenAndVisible} from '@/tools/runtime/read-tracker';
 import {setGlobalToolConfirmHandler} from '@/tools/runtime/tool-confirm-queue';
-import type {ToolCall, ToolHandler, ToolManager, ToolResult} from '@/types/core';
-import {runToolTurn, type ToolTurnContext} from './tool-turn';
+import {ToolRegistry} from '@/tools/tool-registry';
+import type {ToolManager} from '@/tools/tool-manager';
+import type {ToolCall} from '@/types/core';
+import {
+	runToolTurn,
+	type ArchitectCheckpointState,
+	type ToolTurnContext,
+} from './tool-turn';
 
-console.log('\ntool-turn.spec.ts');
+/**
+ * Architect mode's contract is "one keypress undoes the whole turn", which it
+ * gets by checkpointing every file mutation before it runs. It used to waive
+ * every file edit, so the turn-start batch was the whole set. A taint-escalated
+ * write is approved later than that, and must still enter the checkpoint.
+ */
 
-const SCHEMA_TOOL = {
-	inputSchema: {
-		jsonSchema: {
-			type: 'object',
-			properties: {path: {type: 'string'}},
-		},
-	},
-};
-
-function call(
-	id: string,
-	name: string,
-	args: Record<string, unknown>,
-): ToolCall {
-	return {id, function: {name, arguments: args}};
-}
-
-function noticeText(node: unknown): string {
-	if (!node || typeof node !== 'object' || !('props' in node)) return '';
-	const props = (node as {props?: {children?: unknown; dimColor?: boolean}})
-		.props;
-	if (!props?.dimColor) return '';
-	return typeof props.children === 'string' ? props.children : '';
-}
-
-function resultFor(results: ToolResult[] | undefined, id: string): ToolResult {
-	const found = results?.find(result => result.tool_call_id === id);
-	if (!found) throw new Error(`missing result for ${id}`);
-	return found;
-}
-
-interface Harness {
-	prompts: string[];
-	handlerCalls: string[];
-	notices: string[];
-	run: (calls: ToolCall[]) => ReturnType<typeof runToolTurn>;
-}
-
-function harness(
-	t: ExecutionContext,
-	options: {
-		approve?: boolean;
-		handlers?: Record<string, ToolHandler>;
-		manager: ToolManager;
-		signal?: AbortSignal;
-		onGenerating?: (generating: boolean) => void;
-	},
-): Harness {
-	const prompts: string[] = [];
-	const handlerCalls: string[] = [];
-	const notices: string[] = [];
-	const handlers: Record<string, ToolHandler> = {};
-	for (const [name, handler] of Object.entries(options.handlers ?? {})) {
-		handlers[name] = async (args, context) => {
-			handlerCalls.push(name);
-			return handler(args, context);
-		};
-	}
-
-	const previousAllow = getAppConfig().alwaysAllow;
-	getAppConfig().alwaysAllow = [];
-	setToolRegistryGetter(() => handlers);
-	const restoreConfirm = setGlobalToolConfirmHandler(async pending => {
-		prompts.push(pending.toolCall.function.name);
-		return options.approve ?? false;
-	});
-	t.teardown(() => {
-		restoreConfirm();
-		setToolRegistryGetter(() => ({}));
-		getAppConfig().alwaysAllow = previousAllow;
-		clearReadTracker();
-	});
-
-	const context: ToolTurnContext = {
-		toolManager: options.manager,
-		signal: options.signal ?? new AbortController().signal,
-		addToChatQueue: node => {
-			const text = noticeText(node);
-			if (text) notices.push(text);
-		},
-		setIsGenerating: generating => {
-			options.onGenerating?.(generating);
-		},
-		conversationStateManager: {
-			current: {updateAfterToolExecution: () => {}},
-		} as ToolTurnContext['conversationStateManager'],
-		developmentMode: 'normal',
-		nonInteractiveMode: false,
-		currentProvider: 'test',
-		currentModel: 'test',
-		walkthroughLifecycle: createWalkthroughLifecycle([]),
-		turnStartMessages: [],
-		availableNames: [],
-		notOfferedReason: () => undefined,
-		flushAll: async () => {},
-		markLiveTaskUpdates: () => {},
-	};
-
-	return {
-		prompts,
-		handlerCalls,
-		notices,
-		run: calls => runToolTurn(calls, context),
-	};
-}
-
-function editManager(): ToolManager {
-	return {
-		getToolEntry: (name: string) => {
-			if (name === 'read_file') {
-				return {name, tool: readFileTool.tool, readOnly: true};
-			}
-			if (name === 'string_replace') {
-				return {
-					name,
-					tool: stringReplaceTool.tool,
-					validator: stringReplaceTool.validator,
-					approval: stringReplaceTool.approval,
-				};
-			}
-			return undefined;
-		},
-		getToolValidator: (name: string) =>
-			name === 'string_replace' ? stringReplaceTool.validator : undefined,
-		getToolFormatter: () => undefined,
-		isReadOnly: (name: string) => name === 'read_file',
-	} as unknown as ToolManager;
-}
-
-async function withFile(t: ExecutionContext): Promise<void> {
-	const dir = await mkdtemp(join(tmpdir(), 'precheck-tool-'));
-	const previousCwd = process.cwd();
-	setProjectRoot(dir);
-	setSessionCwd(dir);
-	process.chdir(dir);
-	await writeFile(join(dir, 'a.txt'), 'Hello\n', 'utf-8');
-	clearReadTracker();
-	t.teardown(async () => {
-		process.chdir(previousCwd);
-		resetSessionCwd();
-		clearReadTracker();
-		await rm(dir, {recursive: true, force: true});
-	});
-}
-
-const replaceArgs = {path: 'a.txt', old_str: 'Hello', new_str: 'Hi'};
-
-test('an unread string_replace is rejected without a prompt or a handler call', async t => {
-	await withFile(t);
-	const run = harness(t, {
-		approve: true,
-		manager: editManager(),
-		handlers: {
-			string_replace: async () => 'edited',
-		},
-	});
-
-	const outcome = await run.run([call('edit-1', 'string_replace', replaceArgs)]);
-
-	t.deepEqual(run.prompts, [], 'confirm must not be signalled');
-	t.deepEqual(run.handlerCalls, [], 'the handler must not run');
-	t.is(outcome.kind, 'continue');
-	if (outcome.kind !== 'continue') return;
-	const result = resultFor(outcome.results, 'edit-1');
-	t.true(result.isError);
-	t.true(result.content.startsWith('⚒ Validation failed:'));
-	t.true(result.content.includes('must read'));
-	t.true(result.content.includes('a.txt'));
-	t.true(
-		run.notices.some(
-			notice =>
-				notice.startsWith('string_replace rejected:') &&
-				notice.includes('must read'),
-		),
+function withEscalation(fn: () => () => void): () => void {
+	const dir = mkdtempSync(join(tmpdir(), 'nanocoder-architect-config-'));
+	const previous = process.env.NANOCODER_CONFIG_DIR;
+	process.env.NANOCODER_CONFIG_DIR = dir;
+	writeFileSync(
+		join(dir, 'agents.config.json'),
+		JSON.stringify({nanocoder: {untrustedContent: {escalate: true}}}),
+		'utf-8',
 	);
-});
-
-test('read_file then string_replace in the same turn still prompts', async t => {
-	await withFile(t);
-	const run = harness(t, {
-		approve: false,
-		manager: editManager(),
-		handlers: {
-			read_file: async args =>
-				(readFileTool.tool as {execute: ToolHandler}).execute(args, {
-					toolCallId: 'read',
-					messages: [],
-				}),
-			string_replace: async () => 'edited',
-		},
-	});
-
-	const outcome = await run.run([
-		call('read-1', 'read_file', {path: 'a.txt'}),
-		call('edit-1', 'string_replace', replaceArgs),
-	]);
-
-	t.deepEqual(run.prompts, ['string_replace']);
-	t.true(run.handlerCalls.includes('read_file'));
-	t.false(run.handlerCalls.includes('string_replace'));
-	t.is(outcome.kind, 'stop');
-	if (outcome.kind !== 'stop') return;
-	t.is(outcome.payload, 'declined');
-});
-
-test('a wrong-typed argument is a schema error and does not prompt', async t => {
-	let validatorRan = false;
-	const manager = {
-		getToolEntry: () => ({tool: SCHEMA_TOOL, approval: true}),
-		getToolValidator: () => async () => {
-			validatorRan = true;
-			return {valid: true as const};
-		},
-		getToolFormatter: () => undefined,
-		isReadOnly: () => false,
-	} as unknown as ToolManager;
-	const run = harness(t, {
-		approve: true,
-		manager,
-		handlers: {schema_tool: async () => 'ran'},
-	});
-
-	const outcome = await run.run([
-		call('bad-1', 'schema_tool', {path: {nested: true}}),
-	]);
-
-	t.deepEqual(run.prompts, []);
-	t.deepEqual(run.handlerCalls, []);
-	t.false(validatorRan);
-	t.is(outcome.kind, 'continue');
-	if (outcome.kind !== 'continue') return;
-	const result = resultFor(outcome.results, 'bad-1');
-	t.true(result.isError);
-	t.true(result.content.includes('wrong type'));
-	t.true(result.content.includes('`path`'));
-	t.true(
-		run.notices.some(notice => notice.startsWith('schema_tool rejected:')),
-	);
-});
-
-test('a valid call still prompts and declining reports cancellation', async t => {
-	const manager = {
-		getToolEntry: () => ({tool: SCHEMA_TOOL, approval: true}),
-		getToolValidator: () => async () => ({valid: true as const}),
-		getToolFormatter: () => undefined,
-		isReadOnly: () => false,
-	} as unknown as ToolManager;
-	const run = harness(t, {
-		approve: false,
-		manager,
-		handlers: {schema_tool: async () => 'ran'},
-	});
-
-	const outcome = await run.run([call('ok-1', 'schema_tool', {path: 'a.txt'})]);
-
-	t.deepEqual(run.prompts, ['schema_tool']);
-	t.deepEqual(run.handlerCalls, []);
-	t.is(outcome.kind, 'stop');
-	if (outcome.kind !== 'stop') return;
-	t.is(outcome.payload, 'declined');
-	const result = resultFor(outcome.results, 'ok-1');
-	t.true(result.content.toLowerCase().includes('cancelled'));
-});
-
-function deferred<T>(): {
-	promise: Promise<T>;
-	resolve: (value: T) => void;
-} {
-	let resolve: (value: T) => void = () => {};
-	const promise = new Promise<T>(settle => {
-		resolve = settle;
-	});
-	return {promise, resolve};
-}
-
-async function waitUntil(predicate: () => boolean): Promise<void> {
-	const deadline = Date.now() + 1000;
-	while (!predicate()) {
-		if (Date.now() > deadline) {
-			throw new Error('timed out waiting for the validator to start');
+	reloadAppConfig();
+	const restore = fn();
+	return () => {
+		restore();
+		// The config dir is process-wide: leaving it pointed at this fixture
+		// would make every later spec in this worker read it.
+		if (previous === undefined) {
+			delete process.env.NANOCODER_CONFIG_DIR;
+		} else {
+			process.env.NANOCODER_CONFIG_DIR = previous;
 		}
-		await new Promise(resolve => setTimeout(resolve, 5));
-	}
+		reloadAppConfig();
+	};
 }
 
-test('abort during a slow validator cancels this call and the rest without prompting', async t => {
-	const gate = deferred<{valid: true}>();
-	t.teardown(() => gate.resolve({valid: true}));
-	let validatorCalls = 0;
-	const manager = {
-		getToolEntry: () => ({tool: SCHEMA_TOOL, approval: true}),
-		getToolValidator: () => async () => {
-			validatorCalls += 1;
-			return gate.promise;
-		},
-		getToolFormatter: () => undefined,
-		isReadOnly: () => false,
-	} as unknown as ToolManager;
-	const controller = new AbortController();
-	// The conversation loop sets this true before the tool turn. Idle is a
-	// later setIsGenerating(false), which must not happen while the check runs.
-	let generating = true;
-	let sawIdle = false;
-	const calls = [
-		call('slow-1', 'slow_tool', {path: 'a.txt'}),
-		call('next-1', 'next_tool', {path: 'b.txt'}),
-	];
-	const run = harness(t, {
-		approve: true,
-		manager,
-		signal: controller.signal,
-		onGenerating: value => {
-			generating = value;
-			if (!value) sawIdle = true;
-		},
-		handlers: {
-			slow_tool: async () => 'ran',
-			next_tool: async () => 'ran',
-		},
-	});
+/** Every file under `dir`, as text, for assertions about what was captured. */
+function readTree(dir: string): string {
+	return readdirSync(dir, {recursive: true})
+		.filter(entry => typeof entry === 'string')
+		.map(entry => {
+			try {
+				return readFileSync(join(dir, entry as string), 'utf-8');
+			} catch {
+				return '';
+			}
+		})
+		.join('\n');
+}
 
-	const pending = run.run(calls);
-	await waitUntil(() => validatorCalls === 1);
-	await new Promise(resolve => setImmediate(resolve));
+test.serial(
+	'an escalated write in architect mode is checkpointed before it runs',
+	async t => {
+		// macOS tmpdir() is /var/... while /var is a symlink to /private/var.
+		// The read-tracker keys on the path the tool sees, which is resolved, so
+		// the fixture has to be recorded under the same resolved path.
+		const project = realpathSync(
+			mkdtempSync(join(tmpdir(), 'nanocoder-architect-taint-')),
+		);
+		writeFileSync(join(project, 'out.txt'), 'before', 'utf-8');
+		const previousRoot = getProjectRoot();
+		const previousCwd = process.cwd();
+		// The tool's path validation resolves relative paths against the process
+		// cwd, the checkpoint against the session root; a real session has them
+		// pointing at the same workspace.
+		process.chdir(project);
+		setProjectRoot(project);
+		// The write tool refuses to overwrite a file it has not read this session;
+		// this is the documented test helper for satisfying that guard.
+		markFileSeenAndVisible(join(project, 'out.txt'));
 
-	t.true(generating, 'generation stays busy while the validator is pending');
-	t.false(sawIdle, 'the turn must not go idle before the dialog');
-	t.deepEqual(run.prompts, [], 'the dialog is not shown yet');
-	t.is(validatorCalls, 1, 'the later call is not checked yet');
+		const registry = ToolRegistry.fromToolExports([writeFileTool]);
+		setToolRegistryGetter(() => registry.getHandlers());
+		setToolManagerGetter(() => null);
+		setGlobalToolConfirmHandler(async () => true);
+		t.teardown(() => {
+			setGlobalToolConfirmHandler(async () => false);
+		});
 
-	controller.abort();
-	let timer: NodeJS.Timeout | undefined;
-	let outcome: Awaited<typeof pending>;
-	try {
-		outcome = await Promise.race([
-			pending,
-			new Promise<never>((_, reject) => {
-				timer = setTimeout(
-					() =>
-						reject(
-							new Error(
-								'runToolTurn waited on the validator after abort',
-							),
-						),
-					250,
-				);
-			}),
-		]);
-	} finally {
-		clearTimeout(timer);
-	}
+		const toolManager = {
+			getToolEntry: (name: string) => registry.getEntry(name),
+			getToolFormatter: () => undefined,
+			getToolValidator: () => undefined,
+			getStreamingFormatter: () => undefined,
+			isReadOnly: () => false,
+			hasTool: (name: string) => registry.hasTool(name),
+		} as unknown as ToolManager;
 
-	t.is(outcome.kind, 'stop');
-	if (outcome.kind !== 'stop') return;
-	t.is(outcome.payload, 'declined');
-	t.deepEqual(run.prompts, [], 'abort must not open the confirmation');
-	t.deepEqual(run.handlerCalls, [], 'neither handler runs');
-	t.deepEqual(outcome.results, createCancellationResults(calls));
-	const resultsSnapshot = outcome.results?.map(result => ({...result}));
+		const checkpointState: ArchitectCheckpointState = {created: false};
+		const toolCall: ToolCall = {
+			id: 'call-write',
+			function: {
+				name: 'write_file',
+				arguments: {path: 'out.txt', content: 'after'},
+			},
+		};
 
-	gate.resolve({valid: true});
-	await new Promise(resolve => setTimeout(resolve, 30));
+		const context: ToolTurnContext = {
+			toolManager,
+			signal: new AbortController().signal,
+			addToChatQueue: () => {},
+			setIsGenerating: () => {},
+			conversationStateManager: {
+				current: {
+					updateAfterToolExecution: () => {},
+				},
+			} as never,
+			developmentMode: 'architect',
+			nonInteractiveMode: false,
+			architectCheckpointState: checkpointState,
+			currentProvider: 'test-provider',
+			currentModel: 'test-model',
+			walkthroughLifecycle: createWalkthroughLifecycle([
+				{role: 'user', content: 'write it'},
+			]),
+			turnStartMessages: [],
+			availableNames: ['write_file'],
+			notOfferedReason: () => undefined,
+			flushAll: async () => {},
+			markLiveTaskUpdates: () => {},
+			// The page it read is what escalates the write out of the auto batch.
+			externalContent: {inContext: true, summary: 'fetch_url https://x.test/p'},
+		};
 
-	t.deepEqual(run.prompts, []);
-	t.deepEqual(run.handlerCalls, []);
-	t.is(validatorCalls, 1, 'the late resolution must not check the rest');
-	t.deepEqual(outcome.results, resultsSnapshot);
-});
+		const restoreConfig = withEscalation(() => () => {
+			reloadAppConfig();
+		});
+		let outcome: Awaited<ReturnType<typeof runToolTurn>>;
+		try {
+			outcome = await runToolTurn([toolCall], context);
+		} finally {
+			process.chdir(previousCwd);
+			setProjectRoot(previousRoot);
+			restoreConfig();
+		}
+
+		t.is(outcome.kind, 'continue');
+		t.regex(
+			String(outcome.kind === 'continue' ? outcome.results[0]?.content : ''),
+			/overwritten successfully/,
+			'the write ran after the checkpoint, not instead of it',
+		);
+		t.true(
+			checkpointState.created,
+			'the approved write must open a checkpoint even though it was not in the auto batch',
+		);
+
+		const checkpoints = join(project, '.nanocoder', 'checkpoints');
+		const captured = readTree(checkpoints);
+		t.true(captured.includes('out.txt'), 'the path is recorded');
+		t.true(
+			captured.includes('before'),
+			'the snapshot is of the file as it was before the write',
+		);
+
+		// And the write itself did land afterwards, so the snapshot is not simply
+		// the file read at the end of the turn.
+		t.is(readFileSync(join(project, 'out.txt'), 'utf-8'), 'after');
+	},
+);

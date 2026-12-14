@@ -21,6 +21,8 @@ const runtimeModules = {
 	// "<name> is not a function" at run time rather than an import error.
 	'@/config/preferences': `export function loadPreferences() { return {}; }
 		export function savePreferences() { return true; }
+		export function loadGlobalOnlyPreferences() { return {}; }
+		export function saveGlobalOnlyPreferences() { return true; }
 		export function getAlternateScreen() { return false; }
 		export function getMouseReporting() { return false; }
 		export function getKittyKeyboardMode() { return 'auto'; }

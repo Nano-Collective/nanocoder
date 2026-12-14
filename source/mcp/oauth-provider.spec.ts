@@ -53,7 +53,7 @@ function get(url: URL): Promise<{status: number; body: string}> {
 	});
 }
 
-test.serial('persists tokens and client information per server URL', t => {
+test.serial('persists tokens and client information per server URL', async t => {
 	const provider = new MCPOAuthProvider({
 		serverName: 'remote',
 		serverUrl: 'https://one.example.com/mcp',
@@ -61,8 +61,8 @@ test.serial('persists tokens and client information per server URL', t => {
 	t.is(provider.tokens(), undefined);
 	t.is(provider.clientInformation(), undefined);
 
-	provider.saveClientInformation({client_id: 'cid'});
-	provider.saveTokens({access_token: 'at', token_type: 'Bearer'});
+	await provider.saveClientInformation({client_id: 'cid'});
+	await provider.saveTokens({access_token: 'at', token_type: 'Bearer'});
 
 	t.is(provider.clientInformation()?.client_id, 'cid');
 	t.is(provider.tokens()?.access_token, 'at');
@@ -74,10 +74,10 @@ test.serial('persists tokens and client information per server URL', t => {
 	});
 	t.is(other.tokens(), undefined);
 
-	provider.invalidateCredentials('tokens');
+	await provider.invalidateCredentials('tokens');
 	t.is(provider.tokens(), undefined);
 	t.is(provider.clientInformation()?.client_id, 'cid');
-	provider.invalidateCredentials('all');
+	await provider.invalidateCredentials('all');
 	t.is(provider.clientInformation(), undefined);
 });
 
@@ -105,7 +105,7 @@ test.serial('non-interactive provider refuses to start a browser login', t => {
 	t.regex(error.message, /\/mcp login remote/);
 });
 
-test.serial('codeVerifier throws until saved', t => {
+test.serial('codeVerifier throws until saved', async t => {
 	const provider = new MCPOAuthProvider({
 		serverName: 'remote',
 		serverUrl: 'https://one.example.com/mcp',
@@ -113,7 +113,7 @@ test.serial('codeVerifier throws until saved', t => {
 	t.throws(() => provider.codeVerifier());
 	provider.saveCodeVerifier('verifier');
 	t.is(provider.codeVerifier(), 'verifier');
-	provider.invalidateCredentials('verifier');
+	await provider.invalidateCredentials('verifier');
 	t.throws(() => provider.codeVerifier());
 });
 
@@ -249,7 +249,7 @@ test('browserOpenCommand refuses non-http(s) URLs', t => {
 
 test.serial('cancelling a callback wait closes the listener and preserves credentials', async t => {
  const provider = new MCPOAuthProvider({serverName: 'cancel', serverUrl: 'https://cancel.example/mcp', interactive: true, openBrowser: false, forceAuthorization: true});
- provider.saveTokens({access_token: 'working', token_type: 'Bearer'});
+ await provider.saveTokens({access_token: 'working', token_type: 'Bearer'});
  const controller = new AbortController();
  const redirect = await provider.startCallbackListener();
  const wait = provider.waitForAuthorizationCode(controller.signal);
@@ -259,13 +259,13 @@ test.serial('cancelling a callback wait closes the listener and preserves creden
  await t.throwsAsync(() => get(redirect));
 });
 
-test.serial('forced login ignores saved tokens without deleting them', t => {
+test.serial('forced login ignores saved tokens without deleting them', async t => {
  const saved = new MCPOAuthProvider({serverName: 'saved', serverUrl: 'https://saved.example/mcp'});
- saved.saveTokens({access_token: 'working', token_type: 'Bearer'});
+ await saved.saveTokens({access_token: 'working', token_type: 'Bearer'});
  const login = new MCPOAuthProvider({serverName: 'saved', serverUrl: 'https://saved.example/mcp', forceAuthorization: true});
  t.is(login.tokens(), undefined);
- login.invalidateCredentials('tokens');
- login.invalidateCredentials('all');
+ await login.invalidateCredentials('tokens');
+ await login.invalidateCredentials('all');
  t.is(saved.tokens()?.access_token, 'working');
  t.is(loadMCPOAuthCredential('https://saved.example/mcp')?.tokens?.access_token, 'working');
 });

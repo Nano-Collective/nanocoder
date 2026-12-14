@@ -46,7 +46,7 @@ import {
 	writeStatus,
 	writeWarning,
 } from '@/plain/writer';
-import {appendActivePlanContext} from '@/plans/context';
+import {appendActivePlanContext, planTurnContext} from '@/plans/context';
 import {loadPlugins} from '@/plugins/host';
 import {
 	beginSessionStartHooks,
@@ -95,6 +95,8 @@ export interface RunPlainShellOptions {
 	 * `--output-format json` mode.
 	 */
 	jsonSchema?: JsonSchemaDocument;
+	/** Report model turns and tool calls as JSON lines on stderr. */
+	telemetry?: boolean;
 	/**
 	 * Injectable seams for testing. Each defaults to the real implementation,
 	 * so production call sites never need to pass this. Mirrors the pattern
@@ -114,6 +116,7 @@ export interface RunPlainShellDeps {
 	savePreferences: typeof savePreferences;
 	buildProjectContextSection: typeof buildProjectContextSection;
 	appendActivePlanContext: typeof appendActivePlanContext;
+	planTurnContext: typeof planTurnContext;
 	sessionManager: SessionManager;
 	resolveSession: typeof resolveSession;
 	artifacts: Pick<
@@ -132,6 +135,7 @@ const defaultDeps: RunPlainShellDeps = {
 	savePreferences,
 	buildProjectContextSection,
 	appendActivePlanContext,
+	planTurnContext,
 	sessionManager,
 	resolveSession,
 	artifacts: artifactManager,
@@ -159,6 +163,7 @@ export async function runPlainShell(
 		trustDirectory,
 		outputFormat,
 		jsonSchema,
+		telemetry,
 		continueRequested,
 		resumeArg,
 		saveSession,
@@ -438,6 +443,10 @@ export async function runPlainShell(
 					// changes mode, so this costs it nothing either way — it is
 					// here so the flag means one thing on every surface (#1574).
 					modeTurnContext(developmentMode, tune, availableNames, model),
+					// The plan block travels with the message too under the flag, so an
+					// `update_plan_node` no longer rewrites the system prompt and every
+					// schema after it (#1574). Empty without the flag.
+					await deps.planTurnContext(),
 					projectContext.content,
 					formatWorkingDirectoriesContext(),
 				],
@@ -521,6 +530,9 @@ export async function runPlainShell(
 			sessionId,
 			workingDirectory: process.cwd(),
 			jsonSchema,
+			onProgress: telemetry
+				? event => process.stderr.write(`${JSON.stringify(event)}\n`)
+				: undefined,
 		});
 		outcome = await conversationPromise;
 	} catch (error) {
