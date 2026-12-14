@@ -159,15 +159,17 @@ test('parseMarkdownTable returns original text when all headers and cells are em
 	t.is(parseMarkdownTable(table, mockColors, 80), table);
 });
 
-test('parseMarkdownTable normalizes column count', t => {
+test('parseMarkdownTable pads short rows and drops extra cells to the header count', t => {
 	const table = `| A | B | C |
 |---|---|---|
 | 1 | 2 |
 | 3 | 4 | 5 | 6 |`;
-	const result = parseMarkdownTable(table, mockColors);
-	// Should handle mismatched columns gracefully
-	t.true(typeof result === 'string');
-	t.true(result.length > 0);
+	const result = parseMarkdownTable(table, mockColors, 80);
+	t.deepEqual(getRenderedCells(result), [
+		['A', 'B', 'C'],
+		['1', '2', ''],
+		['3', '4', '5'],
+	]);
 });
 
 test('parseMarkdownTable strips markdown from cells', t => {
@@ -259,4 +261,99 @@ test('parseMarkdownTable preserves generic types and angle-bracket comparisons i
 		['single', 'Foo<A>'],
 		['cmp(a, b)', 'a < b > c'],
 	]);
+});
+
+test('parseMarkdownTable right-aligns columns marked with ---:', t => {
+	const table = `| Name | Size |
+| --- | ---: |
+| a.ts | 12 |
+| b.ts | 3400 |`;
+	const result = stripVTControlCharacters(parseMarkdownTable(table, mockColors, 80));
+	const dataRow = result.split('\n').find(line => line.includes('a.ts'));
+	t.truthy(dataRow);
+	// The Size cell keeps its left pad and pushes the value against the right pad
+	t.regex(dataRow!.split('│')[2]!, /^ +12 $/);
+});
+
+test('parseMarkdownTable centres columns marked with :---:', t => {
+	const table = `| Name | Size |
+| --- | :---: |
+| a | 12 |`;
+	const result = stripVTControlCharacters(parseMarkdownTable(table, mockColors, 80));
+	const dataRow = result.split('\n').find(line => line.includes('12'));
+	t.truthy(dataRow);
+	const cell = dataRow!.split('│')[2]!;
+	const leading = (cell.match(/^ +/) ?? [''])[0].length;
+	const trailing = (cell.match(/ +$/) ?? [''])[0].length;
+	t.true(Math.abs(leading - trailing) <= 1);
+});
+
+test('parseMarkdownTable draws a small table at its natural width', t => {
+	const table = `| Name | Size |
+| --- | ---: |
+| a.ts | 12 |
+| b.ts | 3400 |`;
+	const at80 = stripVTControlCharacters(parseMarkdownTable(table, mockColors, 80));
+	const at120 = stripVTControlCharacters(parseMarkdownTable(table, mockColors, 120));
+	// No proportional upscale to the terminal: both render identically
+	t.is(at80, at120);
+	// content widths 4 and 4 => borders (3) + (4 + 2 padding) * 2 = 15 columns
+	t.is(at80.split('\n')[0]!.length, 15);
+	t.true(at80.trimEnd().endsWith('┘'));
+	t.is(at80.split('\n').filter(line => line.startsWith('│')).length, 3);
+});
+
+test('parseMarkdownTable sizes columns by terminal width, not code units', t => {
+	const table = `| W | N |
+|---|---|
+| 界界界 | 😀 |`;
+	const result = stripVTControlCharacters(parseMarkdownTable(table, mockColors, 80));
+	t.true(result.includes('界界界'));
+	t.true(result.includes('😀'));
+	// 界界界 is 6 terminal columns wide, so the top border is 8 + 4 + 3 = 15
+	t.is(result.split('\n')[0]!.length, 15);
+});
+
+test('parseMarkdownTable fits a minimal two-column table exactly at width 9', t => {
+	const table = `| A | B |
+|---|---|
+| a | b |`;
+	const result = stripVTControlCharacters(parseMarkdownTable(table, mockColors, 9));
+	t.true(result.split('\n').every(line => line.length <= 9));
+	t.true(result.includes('┌'));
+});
+
+test('parseMarkdownTable keeps wider content wider when shrinking', t => {
+	const table = `| AAAA | BB |  |  |  |  |
+|---|---|---|---|---|---|
+| ab |  |  |  |  |  |`;
+	const result = stripVTControlCharacters(parseMarkdownTable(table, mockColors, 28));
+	const dataRow = result.split('\n').find(line => line.includes('ab'));
+	t.truthy(dataRow);
+	const cells = dataRow!.split('│');
+	t.true(cells[1]!.length >= cells[2]!.length);
+});
+
+test('parseMarkdownTable does not truncate cells the renderer measures wider', t => {
+	const table = '| X |\n|---|\n| a\u200Bb |';
+	const result = stripVTControlCharacters(parseMarkdownTable(table, mockColors, 80));
+	t.true(result.includes('a\u200Bb'));
+});
+
+test('parseMarkdownTable does not truncate mixed-width cells the renderer measures wider', t => {
+	const table = '| X |\n|---|\n| 界\u200Ba |';
+	const result = stripVTControlCharacters(parseMarkdownTable(table, mockColors, 80));
+	t.true(result.includes('界\u200Ba'));
+});
+
+test('parseMarkdownTable wraps overflowing words within the terminal width', t => {
+	const table = `| alpha | beta |
+|---|---|
+| one two three four | five six seven eight |`;
+	const result = stripVTControlCharacters(parseMarkdownTable(table, mockColors, 40));
+	t.true(result.split('\n').every(line => line.length <= 40));
+	for (const word of ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight']) {
+		t.true(result.includes(word), word);
+	}
+	t.true(result.includes('┌'));
 });

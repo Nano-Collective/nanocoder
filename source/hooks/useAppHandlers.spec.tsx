@@ -41,6 +41,18 @@ import {clearReadTracker} from '@/tools/runtime/read-tracker';
 import {writeFileSync} from 'fs';
 import {commandRegistry} from '@/commands';
 import {lazyCommands} from '@/commands/lazy-registry';
+import {
+	AGGRESSIVE_COMPACT_THRESHOLD,
+	applyTuneCompaction,
+	resetAutoCompactSession,
+	resolveAutoCompactSettings,
+} from '@/conversation/compaction/auto-compact';
+import {
+	autoCompactSessionOverrides,
+	setAutoCompactEnabled,
+	setAutoCompactThreshold,
+} from '@/conversation/compaction/auto-compact-session';
+import {compressionBackup} from '@/conversation/compaction/compression-backup';
 
 // The app registers built-in commands at init; slash commands that reach the
 // registry (such as /resume) need them here too.
@@ -1247,4 +1259,164 @@ test('the handlers keep their identity when only the props object is rebuilt', t
 		first.handlePlanModify,
 		'handlers that do not read it are untouched',
 	);
+});
+
+// ---------------------------------------------------------------------------
+// Per-conversation /compact state (#2654).
+//
+// The TUI has no per-session context, so the /compact backup and the
+// /compact session overrides are process-wide. Replacing the conversation
+// must drop them, or `/compact --restore` in the next conversation brings
+// back the previous one's history and autosave writes it under the new id.
+// ---------------------------------------------------------------------------
+
+const previousConversation: Message[] = [
+	{role: 'user', content: 'A: secret project question'},
+	{role: 'assistant', content: 'A: answer'},
+];
+
+const nextSession = {
+	id: '44444444-4444-4444-8444-444444444444',
+	title: 'Session B',
+	messages: [{role: 'user', content: 'B: current question'}],
+	provider: 'openai-compatible',
+	model: 'mock-model',
+} as unknown as Session;
+
+function compactInPreviousConversation() {
+	compressionBackup.storeBackup(previousConversation);
+	setAutoCompactEnabled(false);
+	setAutoCompactThreshold(80);
+}
+
+function resetCompactState() {
+	compressionBackup.clearBackup();
+	// The auto-compact.ts variant also clears tune's preset.
+	resetAutoCompactSession();
+}
+
+function queuedMessages(spies: ReturnType<typeof setup>['spies']): string[] {
+	return spies.addToChatQueue.calls
+		.map(([node]) => (node as React.ReactElement<{message?: unknown}>)?.props)
+		.map(props => props?.message)
+		.filter((message): message is string => typeof message === 'string');
+}
+
+async function restoreFromBackup(spies: ReturnType<typeof setup>['spies']) {
+	const updatesBefore = spies.updateMessages.calls.length;
+	await (captured as AppHandlers).handleMessageSubmit('/compact --restore');
+	return {
+		messages: queuedMessages(spies),
+		restoredUpdates: spies.updateMessages.calls.slice(updatesBefore),
+	};
+}
+
+test.serial(
+	'/clear drops the compact backup and overrides of the cleared conversation',
+	async t => {
+		try {
+			compactInPreviousConversation();
+			const {handlers, spies} = setup({messages: previousConversation});
+
+			await handlers.clearMessages();
+
+
+			const {messages, restoredUpdates} = await restoreFromBackup(spies);
+			t.deepEqual(
+				messages.filter(message => message.includes('backup')),
+				['No backup available to restore.'],
+			);
+			t.deepEqual(restoredUpdates, []);
+			t.is(autoCompactSessionOverrides.enabled, null);
+			t.is(autoCompactSessionOverrides.threshold, null);
+		} finally {
+			resetCompactState();
+		}
+	},
+);
+
+test.serial(
+	'/resume of another session drops the previous conversation compact state',
+	async t => {
+		try {
+			compactInPreviousConversation();
+			const {handlers, spies} = setup({messages: previousConversation});
+
+			handlers.applySession(nextSession);
+
+
+			// The regression: B's live messages became A's pre-compaction history.
+			const {messages, restoredUpdates} = await restoreFromBackup(spies);
+			t.deepEqual(
+				messages.filter(message => message.includes('backup')),
+				['No backup available to restore.'],
+			);
+			t.deepEqual(restoredUpdates, []);
+			t.is(autoCompactSessionOverrides.enabled, null);
+			t.is(autoCompactSessionOverrides.threshold, null);
+		} finally {
+			resetCompactState();
+		}
+	},
+);
+
+test.serial(
+	'/fork keeps the compact state of the conversation it continues, and --restore brings back that conversation',
+	async t => {
+		try {
+			compactInPreviousConversation();
+			// What /compact left on screen: the compacted form of the same
+			// conversation. /fork copies exactly this into the new session
+			// (fork.ts forks the session on screen, never another one).
+			const compacted: Message[] = [
+				{role: 'user', content: 'A: summary of the earlier conversation'},
+			];
+			const {handlers, spies} = setup({messages: compacted});
+
+			handlers.applySession(
+				{...nextSession, messages: compacted} as Session,
+				'fork',
+			);
+
+			t.true(compressionBackup.hasBackup());
+			t.is(autoCompactSessionOverrides.enabled, false);
+			t.is(autoCompactSessionOverrides.threshold, 80);
+
+			// The backup is the pre-compaction history of the conversation the
+			// fork continues, so restoring it in the fork is that conversation's
+			// own history, the same answer --restore gives in the original.
+			const {messages, restoredUpdates} = await restoreFromBackup(spies);
+			t.deepEqual(
+				messages.filter(message => message.includes('backup')),
+				[`Restored ${previousConversation.length} messages from backup.`],
+			);
+			t.deepEqual(restoredUpdates.at(-1), [previousConversation]);
+		} finally {
+			resetCompactState();
+		}
+	},
+);
+
+test.serial('/clear and /resume keep the tune aggressive-compact preset', async t => {
+	try {
+		applyTuneCompaction({
+			enabled: true,
+			toolProfile: 'auto',
+			aggressiveCompact: true,
+		} as never);
+		const config = {enabled: true, threshold: 70, mode: 'default' as const};
+		const {handlers} = setup({messages: previousConversation});
+
+		await handlers.clearMessages();
+		handlers.applySession(nextSession);
+
+		// Tune is a user preference, not per-conversation state; it is only
+		// changed through the tune selector.
+		t.is(
+			resolveAutoCompactSettings(config).threshold,
+			AGGRESSIVE_COMPACT_THRESHOLD,
+		);
+	} finally {
+		resetCompactState();
+	}
 });

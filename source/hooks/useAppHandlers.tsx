@@ -19,6 +19,7 @@ import {getAppConfig} from '@/config/index';
 import {loadPreferences} from '@/config/preferences';
 import {ARCHITECT_REVERT_NOTICE_PREFIX} from '@/constants';
 import {resolveAutoCompactSettings} from '@/conversation/compaction/auto-compact';
+import {resetConversationCompactState} from '@/conversation/compaction/auto-compact-session';
 import {getLastBuiltPrompt} from '@/conversation/prompt-builder';
 import {CustomCommandExecutor} from '@/custom-commands/executor';
 import {CustomCommandLoader} from '@/custom-commands/loader';
@@ -659,6 +660,13 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			updateMessages(messages);
 			// The resumed history has not seen this process's reads.
 			bumpReadContentGeneration();
+			// The /compact backup and overrides belong to the conversation being
+			// replaced; restoring that backup here would put its history under
+			// this session id (#2654). A fork continues the conversation on
+			// screen, so its backup is still its own history and stays.
+			if (action === 'resume') {
+				resetConversationCompactState();
+			}
 			setCurrentSessionId(session.id);
 			setKeyGeneratorSessionId(session.id);
 			void loadTasks(session.id).then(tasks => {

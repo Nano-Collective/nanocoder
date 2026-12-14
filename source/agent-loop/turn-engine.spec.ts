@@ -6,8 +6,19 @@ import {setAutoCompactEnabled, setAutoCompactThreshold} from '@/conversation/com
 import {resetSessionContextLimit, setSessionContextLimit} from '@/models/index';
 import test from 'ava';
 import {getRetryLimits} from '@/config/index';
+import {
+	resetAutoCompactSession,
+	setAutoCompactStrategy,
+	setAutoCompactThreshold,
+} from '@/conversation/compaction/auto-compact';
 import {partitionUnknownToolCalls} from '@/hooks/chat-handler/utils/tool-filters';
+import {
+	resetSessionContextLimit,
+	setSessionContextLimit,
+} from '@/models/index';
+import {createTokenizer} from '@/tokenization/index';
 import type {ToolManager} from '@/tools/tool-manager';
+import {calculateToolDefinitionsTokensFromDefs} from '@/usage/calculator';
 import type {
 	LLMChatResponse,
 	LLMClient,
@@ -194,7 +205,8 @@ test('onFinalAnswer can append messages and keep going', async t => {
 });
 
 test('a repeated-call stop names the valid calls it did not run', async t => {
-	const {run} = setup([call('a'), call('a'), call('a')]);
+	// One nudge first (the model is told what it keeps doing), then the stop.
+	const {run} = setup([call('a'), call('a'), call('a'), call('a')]);
 	const result = await run();
 	t.is(result.kind, 'guard-stop');
 	if (result.kind === 'guard-stop') {
@@ -456,7 +468,7 @@ test('repeatSignature emitted ignores calls that never reach history', async t =
 			},
 		],
 	};
-	const replies = () => [call('a'), withStray, call('a'), text('done')];
+	const replies = () => [call('a'), withStray, call('a'), call('a'), text('done')];
 
 	const all = await setup(replies()).run();
 	t.is(all.kind, 'completed');
@@ -532,12 +544,13 @@ test('onEmptyTurnsExhausted returning nothing stops at the cap', async t => {
 });
 
 test('onRepeatedToolCalls continue grants a fresh window and counts the total', async t => {
-	const asked: Array<{total: number; unrun: string[]}> = [];
+	const asked: Array<{guard: string; total: number; unrun: string[]}> = [];
 	const {run, history} = setup(
 		[call('a'), call('a'), call('a'), call('a'), call('a'), call('a')],
 		{
 			onRepeatedToolCalls: async info => {
 				asked.push({
+					guard: info.guard,
 					total: info.total,
 					unrun: info.unrunToolCalls.map(c => c.id),
 				});
@@ -547,10 +560,11 @@ test('onRepeatedToolCalls continue grants a fresh window and counts the total', 
 	);
 	const result = await run();
 	t.is(result.kind, 'guard-stop');
-	// Asked at the 3rd identical turn, then again 3 turns later (the 6th).
+	// Asked at the 3rd identical turn, then again 3 turns later (the 6th). The
+	// repeat cap is not nudged: the call that trips it is never run.
 	t.deepEqual(asked, [
-		{total: 3, unrun: ['a']},
-		{total: 6, unrun: ['a']},
+		{guard: 'repeated-tool-calls', total: 3, unrun: ['a']},
+		{guard: 'repeated-tool-calls', total: 6, unrun: ['a']},
 	]);
 	// The granted 3rd call ran, and so did the 4th and 5th.
 	t.is(executedIds(history()).length, 5);
@@ -561,6 +575,7 @@ test('a final-answer continue can reset the retry guards', async t => {
 		call('a'),
 		call('a'),
 		text('summary'),
+		call('a'),
 		call('a'),
 		text('done'),
 	];
@@ -695,6 +710,112 @@ test('onEmptyRetry is awaited before the nudge is recorded', async t => {
 	t.is(history()[1].role, 'user');
 });
 
+test('turn context sections travel in a user message, not the system prompt', async t => {
+	const {run, requests, history} = setup([text('done')], {
+		getTurnContextSections: () => ['NESTED AGENTS RULES'],
+	});
+	await run();
+
+	t.is(requests[0][0].content, 'sys');
+	t.deepEqual(requests[0].at(-1), {
+		role: 'user',
+		content: '<turn-context>\nNESTED AGENTS RULES\n</turn-context>',
+	});
+	// Ephemeral request context must not be persisted in the conversation.
+	t.deepEqual(
+		history().map(m => ({role: m.role, content: m.content})),
+		[
+			{role: 'user', content: 'go'},
+			{role: 'assistant', content: 'done'},
+		],
+	);
+});
+
+test('turn context is read per request so newly discovered rules reach the next call', async t => {
+	let discovered = false;
+	const {run, requests} = setup([call('a'), text('done')], {
+		getTurnContextSections: () => (discovered ? ['API RULES'] : []),
+		executeTools: async calls => {
+			discovered = true;
+			return {kind: 'continue', results: calls.map(resultFor)};
+		},
+	});
+	await run();
+
+	t.is(requests[0].length, 2);
+	t.true(requests[1].at(-1)?.content.includes('API RULES'));
+});
+
+test.serial('the per-request turn context counts toward auto-compaction', async t => {
+	const systemMessage: Message = {
+		role: 'system',
+		content: 'You are a helpful assistant.',
+	};
+	const originalHistory: Message[] = [{role: 'user', content: 'a'.repeat(400)}];
+	const turnContext = 'b'.repeat(1600);
+	const assistantMessage: Message = {role: 'assistant', content: 'ack'};
+	const tokenizer = createTokenizer('openai', 'gpt-4');
+	const baselineTokens = [systemMessage, ...originalHistory, assistantMessage].reduce(
+		(sum, message) => sum + tokenizer.countTokens(message),
+		0,
+	);
+	const contextTokens = tokenizer.countTokens({role: 'user', content: turnContext});
+	const toolTokens = calculateToolDefinitionsTokensFromDefs(
+		{probe: {} as never},
+		tokenizer,
+	);
+	t.true(contextTokens >= baselineTokens, 'the context must be the deciding factor');
+
+	setAutoCompactStrategy('mechanical');
+	setAutoCompactThreshold(50);
+	// Baseline plus tool schemas sits below the threshold, so only the turn
+	// context can trip it.
+	setSessionContextLimit(Math.ceil((baselineTokens + toolTokens + 1) / 0.45));
+
+	const makeTestClient = () =>
+		({
+			...makeClient([call('a'), text('done')]),
+			getCurrentModel: () => 'gpt-4',
+			getProviderConfig: () => ({name: 'openai'}),
+		}) as unknown as LLMClient;
+	const runScenario = async (sections: string[]) => {
+		let history = [...originalHistory];
+		const recorded: boolean[] = [];
+		const {run} = setup<never>(
+			[call('a'), text('done')],
+			{
+				getSystemMessage: () => systemMessage,
+				history: {
+					get: () => history,
+					set: next => {
+						history = next;
+					},
+				},
+				getTurnContextSections: () => sections,
+				onTurnRecorded: ({compacted}) => {
+					recorded.push(compacted);
+				},
+			},
+			{client: makeTestClient()},
+		);
+		await run();
+		// Only the first turn is calibrated: tool results from turn one grow the
+		// history and can legitimately trip compaction on turn two.
+		return recorded[0];
+	};
+
+	try {
+		t.false(await runScenario([]), 'history alone stays put');
+		t.true(
+			await runScenario([turnContext]),
+			'the turn-context message pushes the gate over',
+		);
+	} finally {
+		resetAutoCompactSession();
+		resetSessionContextLimit();
+	}
+});
+
 // ============================================================================
 // External content mark
 //
@@ -810,6 +931,7 @@ test('the mark survives the framed message leaving the view mid-run', async t =>
 
 	t.deepEqual(seen, [true, true], 'the run stays marked once it was marked');
 });
+
 test('onlyOfferedTextToolCalls keeps quoted non-offered markup untouched while parsing offered calls', async t => {
 	const quoted = 'EVIDENCE: <Box>\n<Text>row</Text>\n</Box>';
 	const ignored = setup(
@@ -916,8 +1038,6 @@ test('autoCompact false skips auto-compaction and finalTurnInstruction overrides
 		'Stop calling tools and write the summary now.',
 	);
 });
-
-
 test('postCompactionContext is restated into history when a compaction ran (#1574)', async t => {
 	// Under `nanocoder.promptLanes` the mode and its guidance travel in the
 	// turn-context lane, and compaction strips that lane. Without this hook the
@@ -972,7 +1092,7 @@ test('postCompactionContext is restated into history when a compaction ran (#157
 			compactOptions: () => ({provider: 'openai', model: 'fake-model'}),
 			postCompactionContext: () => {
 				hookCalls++;
-				return MODE_BLOCK;
+				return [MODE_BLOCK];
 			},
 		},
 		{maxTurns: 3, policy: {capHistory: false}},
@@ -992,5 +1112,136 @@ test('postCompactionContext is restated into history when a compaction ran (#157
 			request.some(m => (m.content ?? '').includes('CURRENT MODE: plan')),
 		),
 		'the restated mode was sent on a later request',
+	);
+});
+
+// A turn whose single call names a path, so the failure cluster has a target
+// to key on while the arguments (a search string) change every turn.
+const editCall = (id: string, path: string, search: string): Reply => ({
+	choices: [
+		{
+			message: {
+				role: 'assistant',
+				content: '',
+				tool_calls: [
+					{id, function: {name: 'probe', arguments: {path, search}}},
+				],
+			},
+		},
+	],
+});
+
+test('a two-call cycle stops the run with tool-cycle', async t => {
+	// Six turns fill the cycle window; the model is nudged once there, and the
+	// seventh turn, still cycling, stops the run.
+	const {run} = setup([
+		call('a'),
+		call('b'),
+		call('a'),
+		call('b'),
+		call('a'),
+		call('b'),
+		call('a'),
+	]);
+	const result = await run();
+	t.is(result.kind, 'guard-stop');
+	if (result.kind === 'guard-stop') {
+		t.is(result.guard, 'tool-cycle');
+		t.regex(result.message, /cycling through 2 different tool calls/);
+	}
+});
+
+test('a cycle whose results change every round keeps running', async t => {
+	// Polling: the same two calls, but what they return moves along. Headless
+	// runs have nobody to ask, so stopping them would throw the job away.
+	let poll = 0;
+	const {run} = setup(
+		[call('a'), call('b'), call('a'), call('b'), call('a'), call('b'), text('done')],
+		{
+			executeTools: async calls => ({
+				kind: 'continue',
+				results: calls.map(toolCall => ({
+					...resultFor(toolCall),
+					content: `status ${poll}`,
+				})),
+			}),
+		},
+	);
+	poll = 1;
+	const result = await run();
+	t.is(result.kind, 'completed');
+});
+
+test('the same edit failing on the same file stops the run with tool-failure-cluster', async t => {
+	const {run} = setup(
+		[
+			editCall('e1', '/a.ts', 'first guess'),
+			editCall('e2', '/a.ts', 'second guess'),
+			editCall('e3', '/a.ts', 'third guess'),
+			editCall('e4', '/a.ts', 'fourth guess'),
+		],
+		{
+			executeTools: async calls => ({
+				kind: 'continue',
+				results: calls.map(toolCall => ({
+					...resultFor(toolCall),
+					content: 'Search block 1 was not found in file',
+					isError: true,
+				})),
+			}),
+		},
+	);
+	const result = await run();
+	t.is(result.kind, 'guard-stop');
+	if (result.kind === 'guard-stop') {
+		t.is(result.guard, 'tool-failure-cluster');
+		// Nudged at the 3rd failing turn, stopped at the 4th.
+		t.regex(result.message, /failed probe on \/a\.ts 4 times in a row/);
+	}
+});
+
+test('the failure cluster follows repeatedToolCallGuard off', async t => {
+	const {run} = setup(
+		[
+			editCall('e1', '/a.ts', 'first guess'),
+			editCall('e2', '/a.ts', 'second guess'),
+			editCall('e3', '/a.ts', 'third guess'),
+			text('done'),
+		],
+		{
+			executeTools: async calls => ({
+				kind: 'continue',
+				results: calls.map(toolCall => ({
+					...resultFor(toolCall),
+					content: 'Search block 1 was not found in file',
+					isError: true,
+				})),
+			}),
+		},
+		{policy: {repeatedToolCallGuard: false}},
+	);
+	t.deepEqual(await run(), {kind: 'completed', modelCalls: 4});
+});
+
+test('a loop nudge is sent once, then the run stops on the next trip', async t => {
+	// A cycle, not a repeat: the repeat cap stops the repeated call without
+	// running it, as it always has, and never nudges.
+	const nudges: string[] = [];
+	const {run, requests} = setup(
+		[call('a'), call('b'), call('a'), call('b'), call('a'), call('b'), call('a')],
+		{onLoopNudge: guard => nudges.push(guard)},
+	);
+	const result = await run();
+	t.deepEqual(nudges, ['tool-cycle']);
+	t.is(result.kind, 'guard-stop');
+	// The nudge is in the history the model sees on its next turn.
+	t.true(
+		requests.some(request =>
+			request.some(
+				message =>
+					message.role === 'user' &&
+					(message.content ?? '').includes('Do not repeat the same call again'),
+			),
+		),
 	);
 });

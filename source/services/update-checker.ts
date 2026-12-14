@@ -10,7 +10,12 @@ import {detectInstallationMethod} from './installation-detector';
 const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 const UPDATE_COMMANDS = {
-	NPM: 'npm update -g @nanocollective/nanocoder',
+	// `npm i -g ...@latest` (not `npm update -g`): `npm update` only moves
+	// within the already-installed semver range and can exit 0 without
+	// touching anything, so /update used to report success on a stale copy.
+	NPM: 'npm i -g @nanocollective/nanocoder@latest',
+	PNPM: 'pnpm add -g @nanocollective/nanocoder@latest',
+	BUN: 'bun add -g @nanocollective/nanocoder@latest',
 	// Check if package exists before upgrading to provide better error messages
 	HOMEBREW:
 		'brew list nanocoder >/dev/null 2>&1 && brew upgrade nanocoder || (echo "Error: nanocoder not found in Homebrew. Please install it first with: brew install nanocoder" && exit 1)',
@@ -99,6 +104,10 @@ function getUpdateDetails(): {command?: string; message?: string} {
 	switch (detectInstallationMethod()) {
 		case 'npm':
 			return {command: UPDATE_COMMANDS.NPM};
+		case 'pnpm':
+			return {command: UPDATE_COMMANDS.PNPM};
+		case 'bun':
+			return {command: UPDATE_COMMANDS.BUN};
 		case 'homebrew':
 			return {command: UPDATE_COMMANDS.HOMEBREW};
 		case 'nix':

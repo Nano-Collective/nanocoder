@@ -151,6 +151,26 @@ cmdExecutionTest('buildHandler preserves quoted cmd.exe arguments', async t => {
 	t.is(result, `EXIT_CODE: 0\n${JSON.stringify([value])}`);
 });
 
+cmdExecutionTest('buildHandler keeps backslashes before a cmd.exe quote (#2689)', async t => {
+	const probe = join(testDir, 'print-argv.mjs');
+	writeFileSync(
+		probe,
+		'console.log(JSON.stringify(process.argv.slice(2)));\n',
+	);
+	const handler = buildHandler(
+		meta({
+			shell: undefined,
+			parameters: stringParams('node', 'probe', 'value', 'next'),
+		}),
+		'{{ node }} {{ probe }} {{ value }} {{ next }}',
+		testDir,
+	);
+	for (const value of ['C:\\dir\\', 'C:\\dir\\\\', 'a\\"b', '\\\\server\\share']) {
+		const result = await handler({node: 'node', probe, value, next: 'after'});
+		t.is(result, `EXIT_CODE: 0\n${JSON.stringify([value, 'after'])}`);
+	}
+});
+
 cmdExecutionTest('runScript keeps non-ASCII cmd.exe output', async t => {
 	const result = await runScript('echo héllo wörld 你好', {
 		cwd: testDir,

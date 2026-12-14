@@ -48,8 +48,8 @@ export interface TimelineCaptureInput {
 	promptText?: string;
 	/** Stable id of the prompt's first message, so a later rewind can find it after compaction. */
 	messageId?: string;
-	/** Relative paths → UTF-8 before-image, or `null` if the file did not exist (revert deletes it). */
-	files: Map<string, string | null>;
+	/** Relative paths → before-image bytes, or `null` if the file did not exist (revert deletes it). */
+	files: Map<string, Buffer | null>;
 }
 
 /** Result of scanning the workspace for dirty files ahead of an opaque capture. */

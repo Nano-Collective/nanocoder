@@ -37,7 +37,7 @@ import {PlanStore} from '@/plans/storage';
 import {readFileTool} from '@/tools/read-file';
 import {ToolManager} from '@/tools/tool-manager';
 import type {Message} from '@/types/core';
-import {appendTurnContext} from '@/utils/turn-context';
+import {appendTurnContext, stripTurnContext} from '@/utils/turn-context';
 import {
 	clearReadTracker,
 	matchReadContent,
@@ -87,6 +87,7 @@ const createMockInitContext = (): AcpInitContext => ({
 	} as any,
 	toolManager: {
 		getAvailableToolNames: () => [],
+		getOfferedToolNames: () => [],
 		getFilteredTools: () => ({}),
 		hasTool: () => false,
 		getToolEntry: () => undefined,
@@ -413,6 +414,7 @@ test('AcpAgent.loadSession - hides internal walkthrough fallback messages', asyn
 	const initContext = createMockInitContext();
 	initContext.toolManager = {
 		getAvailableToolNames: () => ['write_walkthrough'],
+		getOfferedToolNames: () => ['write_walkthrough'],
 		getFilteredTools: () => ({}),
 		hasTool: () => false,
 		getToolEntry: () => undefined,
@@ -1178,6 +1180,7 @@ test('AcpAgent.prompt - resolves cleanly on user cancellation instead of throwin
 	});
 	agent['initContext'].toolManager.hasTool = () => true;
 	agent['initContext'].toolManager.getAvailableToolNames = () => ['lookup'];
+	agent['initContext'].toolManager.getOfferedToolNames = () => ['lookup'];
 	conn.sessionUpdate = async (u: any) => {
 		if (u.update?.sessionUpdate === 'tool_call') {
 			await agent.cancel({sessionId: session.sessionId});
@@ -1334,7 +1337,7 @@ test('AcpAgent.prompt - routes text and images through to the conversation', asy
 	const internalSession = (agent as any)['sessions'].get(session.sessionId);
 	const userMessage = internalSession.messages.find((m: any) => m.role === 'user');
 	t.truthy(userMessage);
-	t.is(userMessage?.content, 'Analyze this image');
+	t.is(stripTurnContext(userMessage?.content), 'Analyze this image');
 	t.deepEqual(userMessage?.images, [
 		{data: 'base64data', mediaType: 'image/png', source: 'acp'},
 	]);
@@ -1798,7 +1801,11 @@ test.serial('AcpAgent.resumeSession - a resume during a turn leaves one live ses
 		resumed.messages.map((m: Message) => m.content),
 		live.messages.map((m: Message) => m.content),
 	);
-	t.true(resumed.messages.some((m: Message) => m.content === 'second'));
+	t.true(
+		resumed.messages.some(
+			(m: Message) => stripTurnContext(m.content) === 'second',
+		),
+	);
 	await agent.deleteSession({sessionId});
 });
 
@@ -1880,6 +1887,87 @@ test.serial(
 		const loaded = await sessionManager.readSession(session.id);
 		t.is(loaded!.title, 'Renamed');
 		t.is(loaded!.titleManuallySet, true);
+	},
+);
+
+test.serial(
+	'AcpAgent.extMethod - models/list answers without opening a session',
+	async t => {
+		await withProviders(async () => {
+			const {agent} = createAgent();
+			const before = (await sessionManager.listSessions()).length;
+			const result = (await agent.extMethod('_nanocoder/models/list', {
+				cwd: testConfigDir,
+			})) as any;
+			t.is(result.provider, 'test-provider');
+			t.is(result.model, 'test-model');
+			t.deepEqual(result.providers, ['test-provider', 'second-provider']);
+			t.deepEqual(result.models, ['test-model', 'other-model']);
+			t.is((await sessionManager.listSessions()).length, before);
+			t.is(mockCurrentModel, 'test-model');
+		});
+	},
+);
+
+test.serial(
+	'AcpAgent.extMethod - models/list for another provider leaves the current one alone',
+	async t => {
+		await withProviders(async () => {
+			const {agent} = createAgent();
+			const error = await t.throwsAsync(
+				agent.extMethod('_nanocoder/models/list', {
+					cwd: testConfigDir,
+					provider: 'no-such-provider',
+				}),
+			);
+			t.regex(error?.message ?? '', /Unknown provider/);
+			const next = await agent.newSession({cwd: testConfigDir});
+			t.is(optionValue(next.configOptions, 'provider'), 'test-provider');
+		});
+	},
+);
+
+test('AcpAgent.extMethod - models/list needs an absolute cwd', async t => {
+	const {agent} = createAgent();
+	for (const params of [{}, {cwd: 'relative/dir'}, {cwd: 3}]) {
+		await t.throwsAsync(agent.extMethod('_nanocoder/models/list', params));
+	}
+});
+
+test.serial(
+	'AcpAgent.newSession - starts on the provider and model the client asked for',
+	async t => {
+		await withProviders(async () => {
+			const {agent} = createAgent();
+			const created = await agent.newSession({
+				cwd: testConfigDir,
+				_meta: {
+					'nanocoder/startWith': {
+						provider: 'second-provider',
+						model: 'other-model',
+					},
+				},
+			});
+			t.is(optionValue(created.configOptions, 'provider'), 'second-provider');
+			t.is(optionValue(created.configOptions, 'model'), 'other-model');
+		});
+	},
+);
+
+test.serial(
+	'AcpAgent.newSession - a starting choice it cannot use is skipped, not an error',
+	async t => {
+		await withProviders(async () => {
+			const {agent} = createAgent();
+			const created = await agent.newSession({
+				cwd: testConfigDir,
+				_meta: {
+					'nanocoder/startWith': {provider: 'nope', model: 'also-nope'},
+				},
+			});
+			t.is(optionValue(created.configOptions, 'provider'), 'test-provider');
+			t.is(optionValue(created.configOptions, 'model'), 'test-model');
+		});
 	},
 );
 
@@ -2676,6 +2764,11 @@ test('AcpAgent.prompt - recalls relevant project memories scoped to the session 
 
 test('AcpAgent.prompt - injects the active plan graph from the session cwd', async t => {
 	const projectRoot = mkdtempSync(join(tmpdir(), 'nanocoder-acp-plan-'));
+	// Under promptLanes the plan rides in the user message instead.
+	writeFileSync(
+		join(projectRoot, 'agents.config.json'),
+		JSON.stringify({nanocoder: {promptLanes: false}}),
+	);
 	try {
 		const store = new PlanStore(projectRoot);
 		await store.createPlan({
@@ -2896,6 +2989,7 @@ function createReadAgent(file: string): AcpAgent {
 	context.toolManager = {
 		...context.toolManager,
 		getAvailableToolNames: () => ['read_file'],
+		getOfferedToolNames: () => ['read_file'],
 		hasTool: () => true,
 		getMCPToolInfo: () => ({isMCPTool: false}),
 		getToolEntry: () => ({approval: false}),
@@ -3032,6 +3126,7 @@ test.serial('AcpAgent - new, load and resume report the same approval policy', a
 	context.toolManager = {
 		...context.toolManager,
 		getAvailableToolNames: () => ['read_file', 'write_file'],
+		getOfferedToolNames: () => ['read_file', 'write_file'],
 		getMCPToolInfo: () => ({isMCPTool: false}),
 	} as any;
 	const agent = new AcpAgent(context, createMockConn());
@@ -3754,10 +3849,10 @@ test.serial('AcpAgent - session-start hook output reaches the first prompt only'
 			await agent.prompt({sessionId, prompt: [{type: 'text', text: 'two'}]});
 
 			t.is(
-				lastUserText(sent[0]),
+				stripTurnContext(lastUserText(sent[0])),
 				'<hook-context>\nbranch: main\n</hook-context>\n\none',
 			);
-			t.is(lastUserText(sent[1]), 'two');
+			t.is(stripTurnContext(lastUserText(sent[1])), 'two');
 			await agent.deleteSession({sessionId});
 		},
 	);
@@ -4118,6 +4213,7 @@ test.serial('AcpAgent - a session in another folder reads that project\'s config
 	context.toolManager = {
 		...context.toolManager,
 		getAvailableToolNames: () => ['read_file', 'write_file'],
+		getOfferedToolNames: () => ['read_file', 'write_file'],
 		getMCPToolInfo: () => ({isMCPTool: false}),
 	} as any;
 	const agent = new AcpAgent(context, createMockConn());
