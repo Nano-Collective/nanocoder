@@ -8,7 +8,6 @@ import {matchGlob, toPosixPath} from '@/events/event-router';
 import {runPluginHooks} from '@/plugins/host';
 import {getActiveSessionContext} from '@/services/session-context';
 import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
-import {fileMutationPaths} from '@/tools/file-ops/file-mutating-tools';
 import {truncateToolResult} from '@/tools/runtime/truncate-tool-result';
 import type {HookDefinition, HookEvent} from '@/types/config';
 import type {ToolCall} from '@/types/core';
@@ -302,7 +301,25 @@ function hookLabel(hook: HookDefinition): string {
  * `execute_bash` — which has no file — would be the wrong answer, not a
  * permissive one.
  */
-function appliesTo(hook: HookDefinition, context: HookContext): boolean {
+function copyMoveDestination(context: HookContext): string | undefined {
+	const args = context.toolArgs;
+	if (
+		context.toolName !== 'file_op' ||
+		(args?.operation !== 'copy' && args?.operation !== 'move')
+	) {
+		return undefined;
+	}
+	const {destination} = args;
+	return typeof destination === 'string' && destination !== ''
+		? destination
+		: undefined;
+}
+
+function appliesTo(
+	hook: HookDefinition,
+	context: HookContext,
+	event: HookEvent,
+): boolean {
 	const {toolName} = context;
 	if (hook.matchTools && toolName && !hook.matchTools.includes(toolName)) {
 		return false;
@@ -314,15 +331,12 @@ function appliesTo(hook: HookDefinition, context: HookContext): boolean {
 
 	const filePath = getToolFileArg(context.toolArgs);
 	const paths = filePath ? [filePath] : [];
-	// Keep source matching for existing copy hooks; the mutation helper also
-	// supplies the destination that a path-scoped veto must see.
-	if (
-		toolName === 'file_op' &&
-		(context.toolArgs?.operation === 'copy' ||
-			context.toolArgs?.operation === 'move')
-	) {
-		paths.push(...fileMutationPaths(toolName, context.toolArgs));
-	}
+	// Only a veto needs the destination. A post-tool-use hook still gets the
+	// source in NANOCODER_FILE, so matching it on the destination would run a
+	// formatter scoped to src/** on a file outside src/.
+	const destination =
+		event === 'pre-tool-use' ? copyMoveDestination(context) : undefined;
+	if (destination) paths.push(destination);
 
 	return paths.some(path => matchesAnyPath(matchPaths, path));
 }
@@ -510,14 +524,8 @@ function buildEnv(
 				contextTruncated || filePath.length > MAX_HOOK_ENV_VALUE_CHARS;
 			env.NANOCODER_FILE = truncateHookEnvValue(filePath);
 		}
-		const destination = context.toolArgs.destination;
-		if (
-			context.toolName === 'file_op' &&
-			(context.toolArgs.operation === 'copy' ||
-				context.toolArgs.operation === 'move') &&
-			typeof destination === 'string' &&
-			destination !== ''
-		) {
+		const destination = copyMoveDestination(context);
+		if (destination) {
 			contextTruncated =
 				contextTruncated || destination.length > MAX_HOOK_ENV_VALUE_CHARS;
 			env.NANOCODER_DESTINATION = truncateHookEnvValue(destination);
@@ -941,7 +949,7 @@ async function runShellHooks(
 	signal?: AbortSignal,
 ): Promise<HookOutcome> {
 	const hooks = getConfiguredHooks(event).filter(hook =>
-		appliesTo(hook, context),
+		appliesTo(hook, context, event),
 	);
 	if (hooks.length === 0) return {blocked: false, output: '', failures: []};
 

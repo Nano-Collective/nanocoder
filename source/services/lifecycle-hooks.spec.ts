@@ -847,6 +847,21 @@ test.serial('hook context reaches the command as NANOCODER_* env vars', async t 
 	);
 });
 
+test.serial('a post-tool-use hook does not match a copy by its destination', async t => {
+	withHooks({
+		'post-tool-use': [
+			{matchPaths: ['src/**'], command: node("process.stdout.write('ran')")},
+		],
+	});
+
+	const outcome = await runLifecycleHooks('post-tool-use', {
+		toolName: 'file_op',
+		toolArgs: {operation: 'copy', path: 'templates/a.ts', destination: 'src/a.ts'},
+	});
+
+	t.is(outcome.output, '');
+});
+
 test.serial('copy and move hooks receive the destination separately', async t => {
 	withHooks({
 		'post-tool-use': [
