@@ -379,3 +379,36 @@ test.serial('a save falls back to the full read when the index has no entry', as
 	t.is((await sessionManager.readSession(created!.id))?.messageCount, 2);
 	view.unmount();
 });
+
+test.serial(
+	'session storage is not initialized until the directory is trusted',
+	async t => {
+		const original = sessionManager.initialize;
+		let calls = 0;
+		sessionManager.initialize = async () => {
+			calls++;
+		};
+		function TrustHarness({isTrusted}: {isTrusted: boolean}) {
+			useSessionAutosave({
+				messages: [],
+				currentProvider: 'p',
+				currentModel: 'm',
+				currentSessionId: null,
+				setCurrentSessionId: () => {},
+				isTrusted,
+			});
+			return null;
+		}
+		const rendered = render(<TrustHarness isTrusted={false} />);
+		try {
+			await new Promise(resolve => setTimeout(resolve, 20));
+			t.is(calls, 0);
+			rendered.rerender(<TrustHarness isTrusted={true} />);
+			await new Promise(resolve => setTimeout(resolve, 20));
+			t.is(calls, 1);
+		} finally {
+			rendered.unmount();
+			sessionManager.initialize = original;
+		}
+	},
+);
