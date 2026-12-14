@@ -299,3 +299,31 @@ test('isToolSupportError reads the server message from stream errors', t => {
 		]),
 	);
 });
+
+test('isToolSupportError detects a tools rejection behind a prefix or inside a JSON body', t => {
+	t.true(isToolSupportError(new Error('Error: Invalid parameter: tools')));
+	t.true(
+		isToolSupportError(
+			new Error(
+				'{"error":{"message":"Invalid parameter: tools","type":"invalid_request_error"}}',
+			),
+		),
+	);
+	t.true(isToolSupportError(new Error('API error: unknown parameter "tools".')));
+});
+
+test('isToolSupportError keeps a prefixed rejection of one tool entry as a schema error', t => {
+	t.false(
+		isToolSupportError(
+			new Error('Error: Invalid parameter: tools[0].function.parameters'),
+		),
+	);
+	t.false(
+		isToolSupportError(
+			new Error('{"error":{"message":"Invalid parameter: tools.0.function"}}'),
+		),
+	);
+	t.false(
+		isToolSupportError(new Error('Invalid parameter: tools must be an array')),
+	);
+});

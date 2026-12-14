@@ -59,14 +59,20 @@ function messageIndicatesToolSupport(message: string): boolean {
 	// without treating every HTTP 400, invalid function, or invalid parameter
 	// message as evidence that the model lacks tool support.
 	const toolParameterRejectionPatterns = [
-		/^(?:400\s+bad request\s*:?\s*)?invalid parameter\s*:?\s*["'`]?tools["'`]?\s*\.?$/i,
-		/^invalid parameter:\s*(?:tool definitions?|functions?|native tools)\s*$/i,
-		/^(?:400\s+bad request\s*:?\s*)?unknown parameter\s*:?\s*["'`]?tools["'`]?\s*\.?$/i,
-		/^(?:400\s+bad request\s*:?\s*)?unexpected field\s*:?\s*["'`]?tools["'`]?\s*\.?$/i,
-		/^(?:400\s+bad request\s*:?\s*)?unrecognized request argument supplied\s*:?\s*["'`]?tools["'`]?\s*\.?$/i,
-		/^(?:400\s+bad request\s*:?\s*)?invalid request\s*:?\s*unknown (?:field|property)\s*["'`]?tools["'`]?\s*\.?$/i,
-		/^(?:400\s+bad request\s*:?\s*)?invalid tool definition\s*\.?$/i,
-	];
+		/invalid parameter\s*:?\s*["'`]?tools["'`]?/,
+		/invalid parameter:\s*(?:tool definitions?|functions?|native tools)/,
+		/unknown parameter\s*:?\s*["'`]?tools["'`]?/,
+		/unexpected field\s*:?\s*["'`]?tools["'`]?/,
+		/unrecognized request argument supplied\s*:?\s*["'`]?tools["'`]?/,
+		/invalid request\s*:?\s*unknown (?:field|property)\s*["'`]?tools["'`]?/,
+		/invalid tool definition/,
+	].map(
+		// The rejected parameter must be the whole of `tools`, so a message about
+		// one entry such as `tools[0].function.parameters` stays a schema error.
+		// Prefixes ("Error:", "400 Bad Request:") and a JSON wrapper are allowed.
+		pattern =>
+			new RegExp(`(?<!\\w)${pattern.source}\\s*\\.?\\s*(?=$|["',}\\]])`, 'i'),
+	);
 
 	if (toolParameterRejectionPatterns.some(pattern => pattern.test(message))) {
 		return true;
