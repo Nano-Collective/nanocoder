@@ -146,6 +146,43 @@ test('masks DB_PASS and other env names the longer words miss', t => {
 	);
 });
 
+test('redacts a URL password with an empty user', t => {
+	t.is(
+		redactSecrets('redis://:S3cretPassw0rd@cache:6379/0', EMPTY_ENV),
+		'redis://:[REDACTED]@cache:6379/0',
+	);
+});
+
+test('keeps the working directory and author names visible', t => {
+	const env = {
+		PWD: '/home/runner/work/nanocoder/nanocoder',
+		OLDPWD: '/home/runner/work/nanocoder',
+		GIT_AUTHOR_NAME: 'Someone Longname',
+		GIT_AUTHOR_EMAIL: 'someone@example.com',
+		BYPASS_CACHE: 'enabled-always',
+		AUTH_URL: 'https://auth.example.com',
+	};
+	const text =
+		'error in /home/runner/work/nanocoder/nanocoder/source/x.ts by Someone Longname <someone@example.com>, cache enabled-always, via https://auth.example.com';
+	t.is(redactSecrets(text, env), text);
+});
+
+test('still masks PASS, PASSWD and CREDENTIALS env names', t => {
+	const env = {
+		PGPASSWORD: 'pg-secret-value',
+		SMTP_PASSWD: 'smtp-secret-value',
+		GCP_CREDENTIALS: 'gcp-secret-value',
+		PASS: 'bare-pass-value',
+	};
+	t.is(
+		redactSecrets(
+			'pg-secret-value smtp-secret-value gcp-secret-value bare-pass-value',
+			env,
+		),
+		'[REDACTED] [REDACTED] [REDACTED] [REDACTED]',
+	);
+});
+
 test('the new credential shapes leave ordinary text alone', t => {
 	const text = [
 		// The scheme word without a credential.
