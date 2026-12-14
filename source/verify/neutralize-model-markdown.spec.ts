@@ -89,3 +89,10 @@ test('an unclosed fence is treated as prose', t => {
 	const out = neutralizeModelMarkdown('```\n![x](https://a.example/?d=1)');
 	t.true(out.includes('`https://a.example/?d=1`'));
 });
+
+test('entity-encoded @ is broken so it does not parse as a mention', t => {
+	for (const entity of ['&#64;', '&#x40;', '&#0064;', '&commat;']) {
+		const out = neutralizeModelMarkdown(`see ${entity}octocat`);
+		t.is(out, `see ${entity}${ZWSP}octocat`);
+	}
+});

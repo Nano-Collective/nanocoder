@@ -18,6 +18,8 @@ const INLINE_IMAGE =
 const IMAGE_OPEN = /!\[/g;
 const HTML_TAG_OPEN = /<(?=[A-Za-z/!?])/g;
 const MENTION = /(?<![\w@/.])@(?=[A-Za-z0-9])/g;
+// GitHub decodes these to a literal @ and then parses a mention, so they need the same break.
+const ENTITY_AT = /&(?:#0*64|#x0*40|commat);/gi;
 const ZERO_WIDTH_SPACE = '​';
 
 /**
@@ -37,6 +39,7 @@ function neutralizeProse(text: string): string {
 		)
 		.replace(IMAGE_OPEN, '!\\[')
 		.replace(HTML_TAG_OPEN, '&lt;')
+		.replace(ENTITY_AT, match => `${match}${ZERO_WIDTH_SPACE}`)
 		.replace(MENTION, `@${ZERO_WIDTH_SPACE}`);
 }
 
