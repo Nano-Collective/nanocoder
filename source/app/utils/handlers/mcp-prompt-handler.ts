@@ -100,7 +100,8 @@ export async function handleMCPPromptCommand(
 		// Every text turn the prompt contributes reaches the model, so the hook
 		// inspects all of them together: a server could otherwise hide text a
 		// policy blocks in an assistant turn. Hook context is injected into the
-		// first user turn only.
+		// first user turn when a later turn closes the prompt, and onto the final
+		// user turn otherwise, which is the common single-turn shape.
 		let injected = '';
 		if (options.gateExpandedPrompt) {
 			const joined = textEntries.map(m => m.text).join('\n\n');

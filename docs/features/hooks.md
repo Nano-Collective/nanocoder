@@ -115,7 +115,7 @@ Two behaviours are worth knowing:
 | `turn-end` | After the final assistant message of a prompt | no — a failure reopens the turn |
 | `subagent-end` | When a delegated subagent run finishes | no |
 
-`user-prompt-submit` fires for chat prompts only. A slash command (`/compact`) and a `!` bash passthrough (`!ls`) are local actions that never reach the model, and prefixing either one would break the routing that recognises it. Neither fires the hook, and neither consumes buffered context — it stays queued for the next prompt that actually goes to the model. Leading whitespace makes no difference: `  /compact` is still a slash command.
+`user-prompt-submit` fires whenever text is about to reach the model as a user turn. A custom command fires it on its expanded prompt, an MCP prompt (`/mcp:<server>:<prompt>`) on the text the server returns, and `/retry` on the past prompt it sends again — each of those reaches the model, so each one is gated and each one consumes buffered context. A built-in command that never reaches the model (`/compact`, `/help`) and a `!` bash passthrough (`!ls`) are local actions: they do not fire the hook, and prefixing either one would break the routing that recognises it. Their buffered context stays queued for the next prompt that actually goes to the model. Leading whitespace makes no difference: `  /compact` is still a slash command.
 
 "Chat prompt" means anything dispatched to the model as a user turn, including the prompt Nanocoder sends on your behalf when you approve a plan in plan mode. A `user-prompt-submit` veto stops that turn the same way it stops one you typed. An MCP prompt (`/mcp:<server>:<prompt>`) is checked as a whole: `NANOCODER_PROMPT` holds the text of every turn the server returns, assistant turns included, since all of it reaches the model.
 
@@ -296,6 +296,6 @@ Hooks are project-local shell commands, so `agents.config.json` in a repository 
 - **The agent stalls on a hook.** Lower its `timeout`. The default is 30 seconds, which is a long time to wait on every tool call.
 - **A `session-end` hook never finishes.** It is bounded by the shutdown budget, not by its own `timeout` — see [`session-end` runs on a shutdown budget](#session-end-runs-on-a-shutdown-budget).
 - **A global hook stopped working in one project.** That project defines its own `hooks` block, and hooks are not merged — the nearest one wins outright.
-- **`session-start` context never appeared.** It is prepended to your next *chat* prompt. A slash command or a `!` command leaves it queued.
+- **`session-start` context never appeared.** It is prepended to your next *chat* prompt. A built-in command that never reaches the model, such as `/help` or a `!` command, leaves it queued; a custom command, an MCP prompt or `/retry` consumes it.
 - **The first prompt of a session hangs.** A slow `session-start` hook is still running — the first submission waits for it so the context isn't lost. Give it a shorter `timeout`.
 - **An editor shows me a permission prompt for a tool the hook blocks.** ACP only: the editor asks before Nanocoder runs the tool. The veto still lands, and the tool still doesn't run.
