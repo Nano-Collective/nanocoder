@@ -10,8 +10,10 @@
  * which needs no shell parsing and cannot cover anything the user did not see.
  * For a file tool it is the tool inside one folder (the parent of the file the
  * call touched, and everything below it). For any other tool it is the tool
- * name. Calls a tool flags irreversible (deletes, overwrites) keep asking. `resolveToolApproval`
- * decides where a rule sits relative to the other approval rules.
+ * name, so it covers every later call to that tool, whatever its arguments.
+ * Calls a tool flags irreversible (deletes, overwrites) keep asking.
+ * `resolveToolApproval` decides where a rule sits relative to the other
+ * approval rules.
  */
 
 import {dirname, relative, resolve} from 'node:path';
@@ -64,7 +66,10 @@ export function clearSessionApprovalRules(): void {
 	sessionApprovalRules.reset();
 }
 
-/** How a rule reads to the user: the command for bash, the tool (and folder) otherwise. */
+/**
+ * How a rule reads to the user: the command for bash, the tool (and its folder)
+ * otherwise.
+ */
 export function formatSessionApprovalRule(rule: SessionApprovalRule): string {
 	if (rule.kind === 'bash-command') return rule.command;
 	if (rule.kind === 'tool') return rule.toolName;
