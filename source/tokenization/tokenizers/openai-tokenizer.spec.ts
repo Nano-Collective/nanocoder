@@ -219,3 +219,23 @@ test('OpenAITokenizer countTokens handles missing role', t => {
 	// Should handle gracefully by using empty string for role
 	t.true(count >= 4); // At least overhead + content
 });
+
+test('OpenAITokenizer counts tool call arguments (#2512)', t => {
+	const tokenizer = new OpenAITokenizer('gpt-4');
+	const message: Message = {
+		role: 'assistant',
+		content: '',
+		tool_calls: [
+			{
+				id: 'c1',
+				function: {
+					name: 'write_file',
+					arguments: {path: 'a.ts', content: 'x'.repeat(20000)},
+				},
+			},
+		],
+	} as Message;
+
+	// 20,000 characters of arguments should not count as a handful of tokens.
+	t.true(tokenizer.countTokens(message) > 1000);
+});

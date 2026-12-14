@@ -247,8 +247,10 @@ export class MCPOAuthProvider implements OAuthClientProvider {
 		return loadMCPOAuthCredential(this.serverUrl)?.clientInformation;
 	}
 
-	saveClientInformation(clientInformation: OAuthClientInformationMixed): void {
-		saveMCPOAuthCredential(this.serverUrl, {clientInformation});
+	async saveClientInformation(
+		clientInformation: OAuthClientInformationMixed,
+	): Promise<void> {
+		await saveMCPOAuthCredential(this.serverUrl, {clientInformation});
 	}
 
 	tokens(): OAuthTokens | undefined {
@@ -258,8 +260,8 @@ export class MCPOAuthProvider implements OAuthClientProvider {
 		return this.cachedTokens;
 	}
 
-	saveTokens(tokens: OAuthTokens): void {
-		saveMCPOAuthCredential(this.serverUrl, {
+	async saveTokens(tokens: OAuthTokens): Promise<void> {
+		await saveMCPOAuthCredential(this.serverUrl, {
 			tokens,
 			tokensSavedAt: Date.now(),
 		});
@@ -279,7 +281,9 @@ export class MCPOAuthProvider implements OAuthClientProvider {
 		return this.currentCodeVerifier;
 	}
 
-	invalidateCredentials(scope: 'all' | 'client' | 'tokens' | 'verifier'): void {
+	async invalidateCredentials(
+		scope: 'all' | 'client' | 'tokens' | 'verifier',
+	): Promise<void> {
 		if (scope === 'verifier') {
 			this.currentCodeVerifier = undefined;
 			return;
@@ -288,10 +292,12 @@ export class MCPOAuthProvider implements OAuthClientProvider {
 			this.cachedTokens = undefined;
 		}
 		if (this.forceAuthorization && scope !== 'client') {
-			if (scope === 'all') removeMCPOAuthCredential(this.serverUrl, 'client');
+			if (scope === 'all') {
+				await removeMCPOAuthCredential(this.serverUrl, 'client');
+			}
 			return;
 		}
-		removeMCPOAuthCredential(this.serverUrl, scope);
+		await removeMCPOAuthCredential(this.serverUrl, scope);
 	}
 
 	redirectToAuthorization(authorizationUrl: URL): void {

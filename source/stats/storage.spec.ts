@@ -14,6 +14,8 @@ import {
 	recordUserPrompt,
 	resetStatsLedger,
 	STATS_SHUTDOWN_HANDLER_NAME,
+	flushStatsLedgerAsync,
+	getStatsLedgerCached,
 } from './record';
 import {
 	LEGACY_STATS_FILE_NAME,
@@ -25,6 +27,8 @@ import {
 	createEmptyLedger,
 	getStatsFilePath,
 	readStatsLedger,
+	readStatsLedgerAsyncResult,
+	readStatsLedgerResult,
 	writeStatsLedger,
 } from './storage';
 import {STATS_LEDGER_VERSION, makePairKey} from './types';
@@ -55,8 +59,10 @@ test.beforeEach(() => {
 });
 
 test.afterEach(() => {
-	_resetStatsRecorderForTests();
 	flushStatsLedgerSync();
+	// Reset after flushing so the once-per-process "blocked ledger" report
+	// does not leak into later tests.
+	_resetStatsRecorderForTests();
 	clearStatsLedger();
 	try {
 		if (process.env.XDG_DATA_HOME) {
@@ -370,7 +376,7 @@ test('recordApiCallForStats prices cached input at cache rates', async t => {
 	t.is(loaded.totalCost, 2.91);
 });
 
-test('finalizeStatsForExit persists dirty ledger when debounce is cancelled', t => {
+test('finalizeStatsForExit persists dirty ledger when debounce is cancelled', async t => {
 	const filePath = getStatsFilePath();
 	recordTokenUsage({
 		provider: 'OpenRouter',
@@ -382,7 +388,7 @@ test('finalizeStatsForExit persists dirty ledger when debounce is cancelled', t 
 	_cancelPendingFlushForTests();
 	t.false(fs.existsSync(filePath));
 
-	finalizeStatsForExit();
+	await finalizeStatsForExit();
 
 	t.true(fs.existsSync(filePath));
 	_resetStatsRecorderForTests();
@@ -403,7 +409,7 @@ test('ensureStatsFlushOnShutdown is idempotent and flush handler persists dirty 
 	_cancelPendingFlushForTests();
 
 	// Invoke the same work the ShutdownManager handler performs.
-	finalizeStatsForExit();
+	await finalizeStatsForExit();
 
 	_resetStatsRecorderForTests();
 	const loaded = readStatsLedger();
@@ -579,4 +585,262 @@ test('readStatsLedger reads without probing existsSync on the stats files', t =>
 	}
 
 	t.is(probes, 0);
+});
+
+test('async flush persists to disk without blocking, merging with the file', async t => {
+	recordUserPrompt('OpenRouter', 'gpt-5', '2026-08-25');
+	await flushStatsLedgerAsync();
+
+	t.is(readStatsLedger().daily[0]?.byPair[makePairKey('OpenRouter', 'gpt-5')]?.prompts, 1);
+});
+
+test('a reset during an async flush is not undone by it', async t => {
+	recordTokenUsage({
+		provider: 'OpenRouter',
+		model: 'gpt-5',
+		tokens: 500,
+		dateKey: '2026-08-25',
+	});
+	const flush = flushStatsLedgerAsync();
+	resetStatsLedger();
+	await flush;
+
+	t.false(fs.existsSync(getStatsFilePath()));
+	t.is(readStatsLedger().totalTokens, 0);
+});
+
+test('finalizeStatsForExit waits for an async flush and saves what was recorded during it', async t => {
+	recordUserPrompt('OpenRouter', 'gpt-5', '2026-08-25');
+	void flushStatsLedgerAsync();
+	recordUserPrompt('OpenRouter', 'gpt-5', '2026-08-25');
+	await finalizeStatsForExit();
+
+	_resetStatsRecorderForTests();
+	t.is(readStatsLedger().daily[0]?.byPair[makePairKey('OpenRouter', 'gpt-5')]?.prompts, 2);
+});
+
+test('a second async flush joins the one already running', t => {
+	recordUserPrompt('OpenRouter', 'gpt-5', '2026-08-25');
+	const first = flushStatsLedgerAsync();
+	const second = flushStatsLedgerAsync();
+	t.is(first, second);
+	return first;
+});
+
+test('a failed async write keeps the batch so a later flush persists it', async t => {
+	const blocker = `${getStatsFilePath()}.${process.pid}.async.tmp`;
+	fs.mkdirSync(blocker, {recursive: true});
+	recordUserPrompt('OpenRouter', 'gpt-5', '2026-08-25');
+	await flushStatsLedgerAsync();
+	t.false(fs.existsSync(getStatsFilePath()));
+
+	fs.rmdirSync(blocker);
+	await flushStatsLedgerAsync();
+	t.is(readStatsLedger().daily[0]?.byPair[makePairKey('OpenRouter', 'gpt-5')]?.prompts, 1);
+});
+
+async function withHookDuringAsyncWrite(
+	hook: () => void,
+	run: () => Promise<void>,
+): Promise<void> {
+	const promises = fs.promises;
+	const originalWriteFile = promises.writeFile;
+	promises.writeFile = (async (
+		...args: Parameters<typeof originalWriteFile>
+	) => {
+		hook();
+		return originalWriteFile(...args);
+	}) as typeof originalWriteFile;
+	try {
+		await run();
+	} finally {
+		promises.writeFile = originalWriteFile;
+	}
+}
+
+test('async flush keeps a prompt recorded while the write is in flight', async t => {
+	const pair = makePairKey('OpenRouter', 'gpt-5');
+	recordUserPrompt('OpenRouter', 'gpt-5', '2026-08-25');
+	await withHookDuringAsyncWrite(
+		() => recordUserPrompt('OpenRouter', 'gpt-5', '2026-08-25'),
+		() => flushStatsLedgerAsync(),
+	);
+
+	t.is(getStatsLedgerCached().daily[0]?.byPair[pair]?.prompts, 2);
+	await finalizeStatsForExit();
+	t.is(readStatsLedger().daily[0]?.byPair[pair]?.prompts, 2);
+});
+
+test('flushStatsLedgerSync mid-write (e.g. /stats) neither loses nor double-counts data', async t => {
+	recordTokenUsage({
+		provider: 'OpenRouter',
+		model: 'gpt-5',
+		tokens: 100,
+		dateKey: '2026-08-25',
+	});
+	await withHookDuringAsyncWrite(
+		() => {
+			
+			recordTokenUsage({
+				provider: 'OpenRouter',
+				model: 'gpt-5',
+				tokens: 50,
+				dateKey: '2026-08-25',
+			});
+			flushStatsLedgerSync();
+			
+			t.is(getStatsLedgerCached().totalTokens, 150);
+		},
+		() => flushStatsLedgerAsync(),
+	);
+
+	await finalizeStatsForExit();
+	t.is(readStatsLedger().totalTokens, 150);
+});
+
+test('a reset while the file is being moved into place is not undone', async t => {
+	recordTokenUsage({
+		provider: 'OpenRouter',
+		model: 'gpt-5',
+		tokens: 500,
+		dateKey: '2026-08-25',
+	});
+	const promises = fs.promises;
+	const originalRename = promises.rename;
+	promises.rename = (async (...args: Parameters<typeof originalRename>) => {
+		resetStatsLedger();
+		return originalRename(...args);
+	}) as typeof originalRename;
+	try {
+		await flushStatsLedgerAsync();
+	} finally {
+		promises.rename = originalRename;
+	}
+
+	t.false(fs.existsSync(getStatsFilePath()));
+	t.is(readStatsLedger().totalTokens, 0);
+});
+
+function writeBlockedStatsFile(content: string): {
+	statsPath: string;
+	backupPath: string;
+} {
+	const statsPath = getStatsFilePath();
+	fs.mkdirSync(path.dirname(statsPath), {recursive: true});
+	fs.writeFileSync(statsPath, content, 'utf8');
+	return {statsPath, backupPath: `${statsPath}.bak`};
+}
+
+test('readStatsLedgerResult reports a corrupt ledger as blocked, not empty', t => {
+	const corrupt = '{"version":2,"totalSessions":';
+	const {statsPath} = writeBlockedStatsFile(corrupt);
+
+	const result = readStatsLedgerResult();
+
+	t.false(result.writable);
+	t.is(result.blockedBy, 'unreadable');
+	t.is(result.sourcePath, statsPath);
+	t.is(result.ledger.totalSessions, 0);
+	// The file itself is untouched.
+	t.is(fs.readFileSync(statsPath, 'utf8'), corrupt);
+});
+
+test('readStatsLedgerResult reports a newer ledger version as blocked', async t => {
+	const newer = createEmptyLedger(1_700_000_000_000);
+	newer.version = STATS_LEDGER_VERSION + 1;
+	newer.totalSessions = 500;
+	const content = JSON.stringify(newer);
+	const {statsPath} = writeBlockedStatsFile(content);
+
+	const result = readStatsLedgerResult();
+	t.false(result.writable);
+	t.is(result.blockedBy, 'unsupported-version');
+	t.is(result.sourcePath, statsPath);
+	t.is(result.ledger.totalSessions, 0);
+
+	const asyncResult = await readStatsLedgerAsyncResult();
+	t.false(asyncResult.writable);
+	t.is(asyncResult.blockedBy, 'unsupported-version');
+	t.is(fs.readFileSync(statsPath, 'utf8'), content);
+});
+
+test('a sync flush keeps a corrupt ledger file intact and backs it up', t => {
+	const corrupt = 'not json at all';
+	const {statsPath, backupPath} = writeBlockedStatsFile(corrupt);
+
+	recordUserPrompt('OpenRouter', 'gpt-5', '2026-08-25');
+	flushStatsLedgerSync();
+
+	t.is(fs.readFileSync(statsPath, 'utf8'), corrupt);
+	t.true(fs.existsSync(backupPath));
+	t.is(fs.readFileSync(backupPath, 'utf8'), corrupt);
+});
+
+test('a sync flush keeps a newer ledger file intact and backs it up', t => {
+	const newer = createEmptyLedger(1_700_000_000_000);
+	newer.version = STATS_LEDGER_VERSION + 1;
+	newer.totalSessions = 500;
+	const original = JSON.stringify(newer);
+	const {statsPath, backupPath} = writeBlockedStatsFile(original);
+
+	recordUserPrompt('OpenRouter', 'gpt-5', '2026-08-25');
+	flushStatsLedgerSync();
+
+	t.is(fs.readFileSync(statsPath, 'utf8'), original);
+	t.true(fs.existsSync(backupPath));
+	t.is(fs.readFileSync(backupPath, 'utf8'), original);
+});
+
+test('an async flush keeps a corrupt ledger file intact and backs it up', async t => {
+	const corrupt = '{"totalTokens":1';
+	const {statsPath, backupPath} = writeBlockedStatsFile(corrupt);
+
+	recordUserPrompt('OpenRouter', 'gpt-5', '2026-08-25');
+	await flushStatsLedgerAsync();
+
+	t.is(fs.readFileSync(statsPath, 'utf8'), corrupt);
+	t.true(fs.existsSync(backupPath));
+	t.is(fs.readFileSync(backupPath, 'utf8'), corrupt);
+});
+
+test('an async flush keeps a newer ledger file intact and backs it up', async t => {
+	const newer = createEmptyLedger(1_700_000_000_000);
+	newer.version = STATS_LEDGER_VERSION + 1;
+	newer.totalSessions = 500;
+	const original = JSON.stringify(newer);
+	const {statsPath, backupPath} = writeBlockedStatsFile(original);
+
+	recordUserPrompt('OpenRouter', 'gpt-5', '2026-08-25');
+	await flushStatsLedgerAsync();
+
+	t.is(fs.readFileSync(statsPath, 'utf8'), original);
+	t.true(fs.existsSync(backupPath));
+	t.is(fs.readFileSync(backupPath, 'utf8'), original);
+});
+
+test('a blocked ledger is reported once, not on every flush', async t => {
+	const warnings: string[] = [];
+	const {setMessageQueueSink} = await import('@/utils/message-queue-core.js');
+	setMessageQueueSink((type, message) => {
+		if (type === 'warning') warnings.push(message);
+	});
+
+	try {
+		const corrupt = 'not json at all';
+		const {statsPath, backupPath} = writeBlockedStatsFile(corrupt);
+		recordUserPrompt('OpenRouter', 'gpt-5', '2026-08-25');
+		flushStatsLedgerSync();
+		recordUserPrompt('OpenRouter', 'gpt-5', '2026-08-25');
+		flushStatsLedgerSync();
+		recordUserPrompt('OpenRouter', 'gpt-5', '2026-08-25');
+		await flushStatsLedgerAsync();
+
+		t.is(fs.readFileSync(statsPath, 'utf8'), corrupt);
+		t.is(fs.readFileSync(backupPath, 'utf8'), corrupt);
+		const reports = warnings.filter(w => w.startsWith('Stats ledger'));
+		t.is(reports.length, 1);
+		t.true(reports[0]!.includes('move or delete stats.json'));
+	} finally {
+		setMessageQueueSink(null);
+	}
 });

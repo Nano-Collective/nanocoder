@@ -21,6 +21,7 @@ import {getCommits, getCurrentBranch} from './utils';
 interface GitLogInput {
 	count?: number;
 	file?: string;
+	follow?: boolean;
 	author?: string;
 	since?: string;
 	grep?: string;
@@ -42,6 +43,10 @@ const executeGitLog = async (args: GitLogInput): Promise<string> => {
 			return `Error: Invalid branch name: ${args.branch}`;
 		}
 
+		if (args.follow && !args.file?.trim()) {
+			return 'Error: The "follow" option requires a "file" parameter.';
+		}
+
 		// A negative count reaches git as `-n -1`, which means "no limit".
 		const count = normalizeMaxResults(
 			args.count,
@@ -54,6 +59,7 @@ const executeGitLog = async (args: GitLogInput): Promise<string> => {
 			count,
 			branch: args.branch,
 			file: args.file,
+			follow: args.follow,
 			author: args.author,
 			since: args.since,
 			grep: args.grep,
@@ -66,6 +72,7 @@ const executeGitLog = async (args: GitLogInput): Promise<string> => {
 			if (args.since) filters.push(`since: ${args.since}`);
 			if (args.grep) filters.push(`grep: ${args.grep}`);
 			if (args.file) filters.push(`file: ${args.file}`);
+			if (args.follow) filters.push('follow: true');
 
 			if (filters.length > 0) {
 				return `No commits found matching filters: ${filters.join(', ')}`;
@@ -96,7 +103,7 @@ const executeGitLog = async (args: GitLogInput): Promise<string> => {
 
 const gitLogCoreTool = tool({
 	description:
-		'View git commit history. Supports filtering by count, file, author, date, and commit message search.',
+		'View git commit history. Supports filtering by count, file (with optional rename following), author, date, and commit message search.',
 	inputSchema: jsonSchema<GitLogInput>({
 		type: 'object',
 		properties: {
@@ -108,6 +115,11 @@ const gitLogCoreTool = tool({
 			file: {
 				type: 'string',
 				description: 'Show history for a specific file',
+			},
+			follow: {
+				type: 'boolean',
+				description:
+					'Continue listing file history beyond renames (requires file, default: false)',
 			},
 			author: {
 				type: 'string',
@@ -179,6 +191,7 @@ function GitLogFormatter({
 	if (args.since) filters.push(`since: ${args.since}`);
 	if (args.grep) filters.push(`grep: "${args.grep}"`);
 	if (args.file) filters.push(`file: ${args.file}`);
+	if (args.follow) filters.push('follow: true');
 
 	return (
 		<Box flexDirection="column" marginBottom={1} width={boxWidth}>

@@ -319,3 +319,42 @@ test('commit rejects an unknown option instead of ignoring it', async t => {
 	t.true(output.includes('Unknown option "--clipboard"'));
 	t.true(output.includes('/commit [--copy]'));
 });
+
+test('commit strips <think> blocks from the generated commit message', async t => {
+	const command = createCommitCommand({
+		hasStagedChanges: async () => true,
+		execGit: async () => 'diff --git a/file.ts b/file.ts\n+const value = 1;',
+		writeClipboard: async () => {},
+	});
+
+	const result = await command.handler([], baseMessages, {
+		...testMetadata,
+		client: createClient(
+			'<think>\nAnalyzing the staged diff.\n</think>\n\nfeat: add value constant',
+		),
+	});
+
+	const {lastFrame} = renderWithTheme(result as React.ReactElement);
+	const output = lastFrame() || '';
+
+	t.true(output.includes('feat: add value constant'));
+	t.false(output.includes('<think>'));
+});
+
+test('commit warns when the model returns only <think> blocks', async t => {
+	const command = createCommitCommand({
+		hasStagedChanges: async () => true,
+		execGit: async () => 'diff --git a/file.ts b/file.ts\n+const value = 1;',
+		writeClipboard: async () => {},
+	});
+
+	const result = await command.handler([], baseMessages, {
+		...testMetadata,
+		client: createClient('<think>\nonly thinking\n</think>'),
+	});
+
+	const {lastFrame} = renderWithTheme(result as React.ReactElement);
+	const output = lastFrame() || '';
+
+	t.true(output.includes('Model returned an empty commit message.'));
+});

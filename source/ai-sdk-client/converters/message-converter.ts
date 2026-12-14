@@ -196,14 +196,15 @@ function placeToolImages(
 	let pending: ImageAttachment[] = [];
 	messages.forEach((msg, index) => {
 		if (msg.role === 'tool' && msg.images && msg.images.length > 0) {
-			const {images, ...text} = msg;
+			const {images, externalFrameClose, ...text} = msg;
+			const close = externalFrameClose ? `\n${externalFrameClose}` : '';
 			if (delivery === 'omit') {
 				placed.push({
 					...text,
-					content: `${text.content}\n[Image not sent: this model does not accept image input.]`,
+					content: `${text.content}\n[Image not sent: this model does not accept image input.]${close}`,
 				});
 			} else {
-				placed.push(text);
+				placed.push({...text, content: `${text.content}${close}`});
 				pending.push(...images);
 			}
 		} else {
@@ -281,6 +282,9 @@ export function convertToModelMessages(
 										data: image.data,
 										mediaType: image.mediaType,
 									})),
+									...(msg.externalFrameClose
+										? [{type: 'text' as const, text: msg.externalFrameClose}]
+										: []),
 								],
 							},
 						},

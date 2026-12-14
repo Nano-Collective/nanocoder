@@ -28,13 +28,14 @@ The token count is whatever the provider reported for that response, and the cos
 
 ### Giving the AI Context
 
-Use **`@`** followed by a filename to include file contents in your message. Nanocoder fuzzy-matches as you type and shows autocomplete suggestions — press **Tab** to select.
+Use **`@`** followed by a filename or directory to include file contents or directory structure in your message. Mentioning a directory attaches a compact tree listing (up to 4 levels deep and capped at 200 entries, respecting `.gitignore` and `.nanocoderignore`). Nanocoder fuzzy-matches as you type and shows autocomplete suggestions with directories marked by a trailing `/` — press **Tab** to select.
 
 ```
 Can you review @src/app.tsx for any issues?
+What does the structure of @src/ look like?
 ```
 
-You can also include specific line ranges:
+You can also include specific line ranges for files:
 
 ```
 What does this function do? @src/utils.ts:45-80
@@ -142,6 +143,16 @@ Before trying a risky approach, save a [checkpoint](checkpointing.md):
 
 Checkpoints save your conversation history, modified files, and model configuration.
 
+### Rewinding a Prompt
+
+When a turn goes the wrong way, `/rewind` takes you back to just before the prompt that started it. It lists this session's prompts, newest first, with how many files each one changed, and asks what to restore. Only files the agent actually edited are restored — your own uncommitted edits are left alone — and a confirmation step lists every file that will be overwritten or deleted before anything is written:
+
+- **Code and conversation**: put the files back and drop the prompt from the context.
+- **Conversation only**: forget the prompt and everything after it, leaving the files as they are.
+- **Code only**: put the files back and keep the conversation.
+
+After a restore the chosen prompt is loaded into the input, so you can edit it and send it again. Prompts and the files their tools touch are recorded as they happen, so nothing needs to be set up beforehand. Bash, agent and MCP calls cannot be attributed file by file, so a file one of them creates is left in place: rewind restores files those calls changed but does not delete files they created. Undoing a turn cannot undo what its bash commands did outside the workspace either, so the picker reminds you of that.
+
 ### Session Management
 
 Nanocoder [automatically saves your sessions](session-management.md) so you can pick up where you left off:
@@ -180,11 +191,11 @@ persist its output as a dependency graph instead. The graph is written to
 
 Run `/init` or `nanocoder init` to analyze your project and generate an `AGENTS.md` file — a project-specific prompt that gives the AI context about your codebase, conventions, and tooling. Use `--preset react`, `--preset nextjs`, or `--preset rust` to add bundled stack guidance, a `.nanocoderignore`, and a `/check` command skill. Use `/init --force` to regenerate `AGENTS.md`; existing preset files are preserved.
 
-The `AGENTS.md` file is automatically loaded every session, so the AI always knows how your project works.
+`AGENTS.md` is loaded in layers. `<config dir>/AGENTS.md` applies machine-wide rules to every project (it follows `NANOCODER_CONFIG_DIR`), the project-root file describes the repository, and nested `AGENTS.md` files are picked up from directories the AI actually reads or edits during the session. Files are ordered from broadest to closest, so a nested file wins when rules conflict. Each file is capped at 32,000 characters after imports are expanded, so the project-root file and everything it imports share that total. Truncation adds a note for the model and a warning in the chat. All layers are controlled together by the [Tune](tune.md#include-agents-md) **Include AGENTS.md** setting.
 
 A long `AGENTS.md` can be split into focused files and pulled back in with `@path` imports. A line that is only a reference, such as `@docs/testing.md` or `@.nanocoder/rules/style.md`, is replaced by that file's contents when the prompt is built, recursively, so the model receives the guidance itself rather than a path it has to go read.
 
-Imports resolve relative to the importing file and must stay inside the project root, checked again after resolving symlinks, so an `AGENTS.md` from a repository you cloned cannot pull in files from elsewhere on your machine, including your Nanocoder config directory (which holds `agents.config.json` and any provider credentials in it). A `@~/...` reference is home-relative but still subject to that check, so in practice it resolves only if the target is inside the project. Paths inside `.git` and files covered by the project's `.gitignore` or `.nanocoderignore` are refused as well, so a cloned repository cannot get a token from the origin URL or a local `.env` sent to the provider. The line must start at the beginning of the line and nothing else may be on it; indented lines, inline mentions and lines inside fenced code blocks are left untouched, so the syntax can be documented in place. Nesting stops after five levels and each import and the expansion as a whole are size-capped; a file imported from two unrelated places is expanded both times, while a repeat along the same chain is reported as a cycle. Anything that cannot be loaded is reported as a warning instead of failing silently.
+Imports resolve relative to the importing file and must stay inside the project root, checked again after resolving symlinks, so an `AGENTS.md` from a repository you cloned cannot pull in files from elsewhere on your machine, including your Nanocoder config directory (which holds `agents.config.json` and any provider credentials in it). A `@~/...` reference is home-relative but still subject to that check, so in practice it resolves only if the target is inside the project. Paths inside `.git` and files covered by the project's `.gitignore` or `.nanocoderignore` are refused as well, so a cloned repository cannot get a token from the origin URL or a local `.env` sent to the provider. The line must start at the beginning of the line and nothing else may be on it; indented lines, inline mentions and lines inside fenced code blocks are left untouched, so the syntax can be documented in place. Nesting stops after five levels and each import and the expansion as a whole are size-capped; a file imported from two unrelated places is expanded both times, while a repeat along the same chain is reported as a cycle. Anything that cannot be loaded is reported as a warning instead of failing silently. This also applies to the user-level `<config dir>/AGENTS.md`: its imports are bounded to the current project, so `@style.md` beside it in the config directory is refused.
 
 ### Skills: the unified extension model
 
@@ -207,9 +218,13 @@ These are the kinds of members a skill can contain. Each page covers its primiti
 - **[Custom Tools](custom-tools.md)** — model-callable shell scripts with declared input schemas and approval policy.
 - **Event subscriptions** - cron, `file.changed` and `ci.job.failed` triggers that fire skill members through the per-project daemon. See [Skills → Event subscriptions](skills.md#event-subscriptions).
 
+### Examples
+
+The **[examples/](https://github.com/Nano-Collective/nanocoder/tree/main/examples)** folder in the repository has small recipes you can copy: skill bundles with cron and `file.changed` triggers, a custom tool, a hook, a plugin, a CI workflow, an `AGENTS.md` for small models, and local provider configs. CI loads every one of them with the same code Nanocoder uses, so they stay current. From a checkout, install a bundle with `nanocoder skills add ./examples/pr-reviewer`.
+
 ### Lifecycle Hooks
 
-Where skills bring an AI to something that changed, **[lifecycle hooks](hooks.md)** run your own shell command at a fixed point in the agent loop — before or after a tool, on session start/end, on prompt submit, before compaction. No model, no tokens, and they fire every time:
+Where skills bring an AI to something that changed, **[lifecycle hooks](hooks.md)** run your own shell command at a fixed point in the agent loop — before or after a tool, on session start/end, on prompt submit, before compaction, when a turn ends, or when a subagent finishes. No model, no tokens, and they fire every time:
 
 ```json
 {"nanocoder": {"hooks": {
@@ -219,7 +234,7 @@ Where skills bring an AI to something that changed, **[lifecycle hooks](hooks.md
 }}}
 ```
 
-A `pre-tool-use` hook that exits non-zero denies the tool call and tells the model why, which makes rules like "never touch `.env`" enforceable rather than merely requested.
+A `pre-tool-use` hook that exits non-zero denies the tool call and tells the model why, which makes rules like "never touch `.env`" enforceable rather than merely requested. A `turn-end` hook runs once the model has finished, sees the files the prompt changed in `NANOCODER_FILES_CHANGED`, and can hand a failed check back to the model for one more pass.
 
 ### Plugins
 
@@ -256,7 +271,7 @@ Features include live diff previews of proposed changes, right-click "Ask Nanoco
 
 ### ACP (Zed and other editors)
 
-Run Nanocoder as an [Agent Client Protocol server](acp.md) so ACP-compatible editors like Zed can drive it as a native agent — with diffs, tool cards, permission prompts, and model switching rendered in the editor:
+Run Nanocoder as an [Agent Client Protocol server](acp.md) so ACP-compatible editors like Zed, JetBrains IDEs, Neovim (CodeCompanion) and Emacs (agent-shell) can drive it as a native agent — with diffs, tool cards, permission prompts, and model switching rendered in the editor:
 
 ```bash
 nanocoder --acp
@@ -270,6 +285,8 @@ When a language server is connected (`/lsp` lists them), the AI can read diagnos
 
 The built-in [`browser` tool](browser.md) drives a headless Chromium page: the model can open a URL (including a local dev server), click, type, and take screenshots that vision models can see. Chromium is installed separately with the command the tool prints the first time it is missing. It asks for approval in every mode except yolo.
 
+Text that `fetch_url`, `web_search`, the `browser` tool or an MCP server brings back is text you did not write, so it reaches the model inside an external-content frame and is marked in the chat — see [External Content](external-content.md).
+
 ### Voice Mode
 
 Run `/voice` to talk to Nanocoder instead of typing. [Voice mode](voice-mode.md) supports push-to-talk on **Ctrl+G** or hands-free speech detection, uses local Whisper and Piper by default, and installs its audio tools on first use.
@@ -277,6 +294,8 @@ Run `/voice` to talk to Nanocoder instead of typing. [Voice mode](voice-mode.md)
 ### MCP Servers
 
 Extend Nanocoder's capabilities by connecting [MCP (Model Context Protocol) servers](../configuration/mcp-configuration.md). MCP servers add new tools the AI can use — from database queries to API calls to custom integrations.
+
+You can also run Nanocoder itself as an MCP server with [`nanocoder mcp serve`](mcp-server.md), so Codex and other stdio-capable MCP clients can call its task and review tools.
 
 ```bash
 /settings mcp   # interactive setup wizard
@@ -305,9 +324,11 @@ Extend Nanocoder's capabilities by connecting [MCP (Model Context Protocol) serv
 | [Image Attachments](image-attachments.md) | Send screenshots and images to vision-capable models |
 | [VS Code Extension](vscode-extension.md) | Editor integration with live diff previews |
 | [ACP](acp.md) | Run as an Agent Client Protocol server for editors like Zed |
+| [MCP Server](mcp-server.md) | Expose Nanocoder's task and review tools over MCP stdio |
 | [Tune](tune.md) | Runtime model tuning for tool profiles, parameters, and compaction |
 | [Desktop Notifications](notifications.md) | Get notified when Nanocoder needs your attention |
 | [Keyboard Shortcuts](keyboard-shortcuts.md) | Complete keyboard shortcut reference |
+| [Swarm](swarm.md) | Parallel agents in separate Git worktrees, combined into verified patches (`nanocoder swarm`) |
 | [Verify](verify.md) | Headless, read-only PR review from the command line (`nanocoder verify --pr <n>`) |
 | [Shell Completions](shell-completions.md) | Tab completion for the `nanocoder` CLI in bash, zsh and fish |
 | [Tool Output Conventions](tool-output-conventions.md) | What the file tools return to the model after reads and edits |

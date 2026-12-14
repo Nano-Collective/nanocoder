@@ -1,3 +1,5 @@
+import {homedir} from 'node:os';
+import {dirname} from 'node:path';
 import {Box, Text} from 'ink';
 import React from 'react';
 
@@ -25,6 +27,7 @@ import {
 import {truncateToolResult} from '@/tools/runtime/truncate-tool-result';
 import type {NanocoderToolExport, StructuredToolOutput} from '@/types/core';
 import {jsonSchema, tool} from '@/types/core';
+import {commandOutputTotalLabel} from '@/utils/stream-collector';
 
 /**
  * Bounds on the per-call timeout. The default is what the executor already
@@ -102,13 +105,29 @@ function composeBashResult(result: BashExecutionState): string {
 }
 
 /**
+ * The stream collector's own notice sits between the head and tail, where the
+ * later 2000-character cut removes it. Carry its true totals into that cut's
+ * marker so the model still learns how much output the command really produced.
+ */
+function bashTotalLabel(result: BashExecutionState): string | undefined {
+	if (result.totalBytes === undefined) return undefined;
+	return commandOutputTotalLabel(result.totalBytes, result.omittedBytes ?? 0);
+}
+
+/**
  * Format bash execution result for LLM context
  */
 export function formatBashResultForLLM(result: BashExecutionState): string {
 	// Limit the context for LLM to prevent overwhelming the model. Keeps both
 	// head and tail, since build/test tooling puts the actionable part (error
 	// list, failure summary, exit status) at the end.
-	return truncateToolResult(composeBashResult(result), TRUNCATION_OUTPUT_LIMIT);
+	return truncateToolResult(
+		composeBashResult(result),
+		TRUNCATION_OUTPUT_LIMIT,
+		{
+			totalLabel: bashTotalLabel(result),
+		},
+	);
 }
 
 /**
@@ -137,7 +156,9 @@ export async function distillBashResultForLLM(
 		});
 		if (capsule) return capsule;
 	}
-	return truncateToolResult(composed, TRUNCATION_OUTPUT_LIMIT);
+	return truncateToolResult(composed, TRUNCATION_OUTPUT_LIMIT, {
+		totalLabel: bashTotalLabel(result),
+	});
 }
 
 /**
@@ -315,12 +336,64 @@ const executeBashStreamingFormatter = (
 	return <BashProgress executionId={executionId} command={args.command} />;
 };
 
+/** The user's home directory in the POSIX-style form used by shell commands. */
+const HOME_DIR = homedir().replace(/\\/g, '/');
+const HOME_PARENT = dirname(HOME_DIR);
+// On Windows the home directory's parent is a user directory, but one more
+// `..` lands on the drive root (`C:/`), which is as destructive as `/`.
+const HOME_DRIVE_ROOT = /^[A-Za-z]:/.test(HOME_DIR)
+	? `${HOME_DIR.slice(0, 2)}/`
+	: null;
+
 /**
- * Paths where a recursive force delete means wiping the machine or the user's
- * home rather than cleaning up a project. Anything deeper (`/tmp/build`,
- * `~/project/node_modules`) is ordinary cleanup and stays allowed.
+ * Resolve an `rm` target to the absolute path it names. Home references are
+ * expanded before `..` is applied: otherwise `~/..` pops the literal `~` and
+ * looks like a harmless empty relative path. Glob suffixes, empty segments and
+ * `.`/`..` segments are folded for the same reason.
  */
-const DESTRUCTIVE_RM_TARGETS = new Set(['/', '~', '$HOME', '${HOME}']);
+function resolveRmTarget(target: string): string {
+	const expanded = target
+		// `~` is the current user's home and `~user` is that account's home. An
+		// arbitrary user's home cannot be looked up portably, so assume they
+		// live beside the current user (the standard `/home` or `/Users`
+		// layout). `~user/..` then resolves to the shared parent and is caught
+		// like `~/..`.
+		.replace(/^~([^/]*)(?=\/|$)/, (_, user: string) =>
+			user ? `${HOME_PARENT}/${user}` : HOME_DIR,
+		)
+		// Use replacer functions rather than replacement strings so a home
+		// directory containing `$` is not interpreted as `$&`/`$1`.
+		.replace(/\$\{HOME\}|\$HOME(?![A-Za-z0-9_])/g, () => HOME_DIR);
+	const withoutGlob = expanded.replace(/\/\*+$/, '/');
+	const absolute =
+		withoutGlob.startsWith('/') || /^[A-Za-z]:\//.test(withoutGlob);
+	const resolved: string[] = [];
+	for (const segment of withoutGlob.split('/')) {
+		if (segment === '' || segment === '.') continue;
+		if (segment === '..') {
+			resolved.pop();
+			continue;
+		}
+		resolved.push(segment);
+	}
+	return `${absolute ? '/' : ''}${resolved.join('/')}`;
+}
+
+/**
+ * Paths where a recursive force delete means wiping the machine, every user's
+ * home, or the current user's home and its parent rather than cleaning up a
+ * project. Anything deeper (`/tmp/build`, `~/project/node_modules`) is
+ * ordinary cleanup and stays allowed.
+ *
+ * The home directory and its parent come from `os.homedir()` so non-standard
+ * locations are covered; `/home` and `/Users` cover the standard layouts even
+ * when the command names a user that does not exist on this machine.
+ */
+const DESTRUCTIVE_RM_TARGETS = new Set(
+	['/', '/home', '/Users', HOME_DIR, HOME_PARENT]
+		.concat(HOME_DRIVE_ROOT ? [HOME_DRIVE_ROOT] : [])
+		.map(resolveRmTarget),
+);
 
 /**
  * Flags and targets of every `rm` in a command. Argument words stop at the
@@ -355,9 +428,72 @@ function rmArgumentLists(command: string, searchIn = command): string[][] {
 }
 
 /**
- * Whether an `rm` target names the filesystem root or the user's home. `/*`,
- * `/.`, `/..`, `//` and `~/*` all name the same directory as `/` and `~`, so
- * globs, empty segments, and `.`/`..` segments are resolved before comparing.
+ * `rm` argument lists with relative targets resolved against the directory an
+ * earlier `cd` or `pushd` in the same command moved to. `cd ~ && rm -rf ..`
+ * deletes the home directory's parent, but on its own `..` is relative to an
+ * unknown working directory and looks harmless (#2323).
+ *
+ * Only a directory the command itself names is tracked. A relative `cd` from
+ * an unknown directory, and `cd -`, leave it unknown, and those targets are
+ * left to `rmArgumentLists` as before.
+ *
+ * Like `rmArgumentLists`, commands and separators are looked for in
+ * `searchIn`, the command with its quoted text masked out (see
+ * `maskQuotedText`), so `echo "cd ~ && rm -rf .."` is not read as a `cd`
+ * followed by an `rm`. Words are still read from `command`, at the same
+ * offsets.
+ */
+function rmArgumentListsAfterCd(
+	command: string,
+	searchIn = command,
+): string[][] {
+	const lists: string[][] = [];
+	const separator = /&&|\|\||[;&|\n]/g;
+	let cwd: string | null = null;
+	let start = 0;
+	for (;;) {
+		const match = separator.exec(searchIn);
+		const end = match ? match.index : searchIn.length;
+		const segment = command.slice(start, end);
+		const searchSegment = searchIn.slice(start, end);
+		if (match) start = match.index + match[0].length;
+		const words = segment
+			.trim()
+			.split(/\s+/)
+			.filter(Boolean)
+			.map(word => word.replace(/['"]/g, ''));
+		const commandWord = searchSegment.trim().split(/\s+/)[0];
+		if (commandWord === 'cd' || commandWord === 'pushd') {
+			// `cd -P dir`, `cd -- dir`: options come before the directory.
+			const dir = words
+				.slice(1)
+				.find(word => word === '-' || !word.startsWith('-'));
+			if (dir === undefined) cwd = HOME_DIR;
+			else if (dir === '-') cwd = null;
+			else if (/^(?:[/~$]|[A-Za-z]:\/)/.test(dir)) cwd = resolveRmTarget(dir);
+			else cwd = cwd === null ? null : resolveRmTarget(`${cwd}/${dir}`);
+		} else if (cwd !== null) {
+			const base = cwd;
+			for (const rmWords of rmArgumentLists(segment, searchSegment)) {
+				lists.push(
+					rmWords.map(word =>
+						word.startsWith('-') || /^(?:[/~$]|[A-Za-z]:\/)/.test(word)
+							? word
+							: resolveRmTarget(`${base}/${word}`),
+					),
+				);
+			}
+		}
+		if (!match) return lists;
+	}
+}
+
+/**
+ * Whether an `rm` target names the filesystem root, the user's home, another
+ * account's home, or the directory that holds every user's home. `/*`, `/.`,
+ * `/..`, `//`, `~/..`, `~user/..` and `$HOME/..` all name one of those after
+ * resolution, so globs, home references, empty segments, and `.`/`..` segments
+ * are resolved before comparing.
  */
 function isDestructiveRmTarget(target: string): boolean {
 	// Anything that is not a plain name directly under `/` - `/*`, `/*/`,
@@ -366,18 +502,17 @@ function isDestructiveRmTarget(target: string): boolean {
 	// an ordinary target and is left to the checks below.
 	if (/^\/(?!\w)/.test(target)) return true;
 
-	const withoutGlob = target.replace(/\/\*+$/, '/');
-	const resolved: string[] = [];
-	for (const segment of withoutGlob.split('/')) {
-		if (segment === '' || segment === '.') continue;
-		if (segment === '..') {
-			resolved.pop();
-			continue;
-		}
-		resolved.push(segment);
-	}
-	const base = `${withoutGlob.startsWith('/') ? '/' : ''}${resolved.join('/')}`;
-	return DESTRUCTIVE_RM_TARGETS.has(base);
+	const resolved = resolveRmTarget(target);
+	if (DESTRUCTIVE_RM_TARGETS.has(resolved)) return true;
+
+	// A bare `~user` and `~user/project/..` name that account's home, which is
+	// the directory `resolveRmTarget` assumed above. The shell only expands
+	// `~user` when the account exists; refusing the literal name otherwise is
+	// the safe reading for a delete guard.
+	const namedUser = /^~([^/]+)/.exec(target)?.[1];
+	return namedUser
+		? resolved === resolveRmTarget(`${HOME_PARENT}/${namedUser}`)
+		: false;
 }
 
 /**
@@ -550,10 +685,11 @@ const executeBashValidator = (args: {
 	// text (`git commit -m "..."`, `echo '...'`) is not looked at.
 	const parseable = command.replace(/\\\r?\n/g, ' ');
 	const unquoted = withoutQuotedArguments(command);
+	const masked = maskQuotedText(parseable);
 	const isDestructive =
-		rmArgumentLists(parseable, maskQuotedText(parseable)).some(
-			isDestructiveRm,
-		) || dangerousPatterns.some(pattern => pattern.test(unquoted));
+		rmArgumentLists(parseable, masked).some(isDestructiveRm) ||
+		rmArgumentListsAfterCd(parseable, masked).some(isDestructiveRm) ||
+		dangerousPatterns.some(pattern => pattern.test(unquoted));
 
 	if (isDestructive) {
 		return Promise.resolve({

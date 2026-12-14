@@ -561,6 +561,36 @@ test.serial(
 	},
 );
 
+test.serial(
+	"find_files applies the project root's ignore files after a cd into a subdir",
+	async t => {
+		const root = mkdtempSync(join(tmpdir(), 'nc-proj-'));
+		try {
+			mkdirSync(join(root, 'pkg', 'generated'), {recursive: true});
+			mkdirSync(join(root, 'pkg', 'fixtures'), {recursive: true});
+			writeFileSync(join(root, '.gitignore'), 'generated/\n/pkg/anchored.ts\n');
+			writeFileSync(join(root, '.nanocoderignore'), 'fixtures/\n');
+			writeFileSync(join(root, 'pkg', 'index.ts'), '');
+			writeFileSync(join(root, 'pkg', 'anchored.ts'), '');
+			writeFileSync(join(root, 'pkg', 'generated', 'big.ts'), '');
+			writeFileSync(join(root, 'pkg', 'fixtures', 'huge.ts'), '');
+			setProjectRoot(root);
+			setSessionCwd(join(root, 'pkg')); // like a bash `cd pkg`
+			const result = await findFilesTool.tool.execute!(
+				{pattern: '*.ts', maxResults: 50},
+				{toolCallId: 'test', messages: []},
+			);
+			t.true(result.includes('index.ts'));
+			t.false(result.includes('big.ts'), 'root .gitignore applies');
+			t.false(result.includes('anchored.ts'), 'anchored root rule applies');
+			t.false(result.includes('huge.ts'), 'root .nanocoderignore applies');
+		} finally {
+			resetSessionCwd();
+			rmSync(root, {recursive: true, force: true});
+		}
+	},
+);
+
 test('find_files tool has handler function', t => {
 	t.is(typeof findFilesTool.tool.execute, 'function');
 });

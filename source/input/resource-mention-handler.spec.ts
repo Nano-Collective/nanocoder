@@ -153,6 +153,27 @@ test('handleResourceMention: preserves existing placeholders', async t => {
 	t.truthy(result!.placeholderContent.paste_1);
 });
 
+test('handleResourceMention: replaces the mention at mentionStart, not an earlier placeholder sharing its prefix', async t => {
+	const mockClient = clientReturning([
+		{uri: 'file:///api.md', mimeType: 'text/plain', text: 'api'},
+	]);
+	const display = '[@api-guide] and @api';
+
+	const result = await handleResourceMention(
+		mockClient,
+		'test-server',
+		'file:///api.md',
+		'api',
+		display,
+		{},
+		'@api',
+		display.lastIndexOf('@api'),
+	);
+
+	t.truthy(result);
+	t.is(result!.displayValue, '[@api-guide] and [@api]');
+});
+
 test('handleResourceMention: a binary block becomes a placeholder note, not raw base64', async t => {
 	const mockClient = clientReturning([
 		{uri: 'file:///image.png', mimeType: 'image/png', blob: 'aGVsbG8='},

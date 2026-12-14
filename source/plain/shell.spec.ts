@@ -16,10 +16,12 @@ import { setToolRegistryGetter } from "@/message-handler";
 import { setProjectRoot } from "@/services/session-cwd";
 import type { HooksConfig } from "@/types/config";
 import { TOOL_APPROVAL_REQUIRED_KIND } from "@/constants";
+import { resetRunToolAccess, setRunToolAccess } from "@/tools/tool-access";
 import type { ToolManager } from "@/tools/tool-manager";
 import type { DevelopmentMode, LLMClient, Message } from "@/types/core";
 import { notifyError, notifyWarning } from "@/components/message-queue";
 import { ShutdownManager } from "@/utils/shutdown";
+import { stripTurnContext } from "@/utils/turn-context";
 import type { PlainConversationOutcome } from "./conversation.js";
 import { type Session, SessionManager } from "@/session/session-manager";
 import { runPlainShell } from "./shell.js";
@@ -33,10 +35,16 @@ const FAKE_CLIENT = {
 } as unknown as LLMClient;
 const FAKE_TOOL_MANAGER = {
 	getAvailableToolNames: () => [],
+	getOfferedToolNames: () => [],
 	getFilteredTools: () => ({}),
 	hasTool: () => false,
 	getToolEntry: () => undefined,
 	getToolValidator: () => undefined,
+	getKnownToolNames: () => [
+		"read_file",
+		"execute_bash",
+		"search_file_contents",
+	],
 } as unknown as ToolManager;
 
 interface CapturedShutdown {
@@ -338,7 +346,7 @@ test.serial("resumed plain run sends prior history and updates the same session"
 				initializePlain: makeFakeInitializePlain(),
 				resolveSession: async () => ({ok: true, session: original}),
 				runPlainConversation: async options => {
-					received = options.initialMessages.map(message => message.content);
+					received = options.initialMessages.map(message => stripTurnContext(message.content));
 					return {kind: "success", finalText: "done", reasoning: null, steps: 1,
 						toolCalls: [], messages: [...options.initialMessages, {role: "assistant", content: "done"}]};
 				},
@@ -426,7 +434,7 @@ test.serial("saved run resumes through the real session store", async t => {
 					initializePlain: makeFakeInitializePlain(),
 					sessionManager: manager,
 					runPlainConversation: async options => {
-						seen.push(options.initialMessages.map(message => message.content));
+						seen.push(options.initialMessages.map(message => stripTurnContext(message.content)));
 						return {kind: "success", finalText: "done", reasoning: null, steps: 1,
 							toolCalls: [], messages: [...options.initialMessages, {role: "assistant", content: "done"}]};
 					},
@@ -648,7 +656,7 @@ test.serial("a run stopped for approval resumes with its held tool call answered
 		t.deepEqual(resumed.map(message => message.role), ["user", "assistant", "tool", "user"]);
 		t.is(resumed[2].tool_call_id, "call-held");
 		t.regex(String(resumed[2].content), /^Error:/);
-		t.is(resumed[3].content, "ok, go ahead");
+		t.is(stripTurnContext(resumed[3].content), "ok, go ahead");
 	} finally {
 		rmSync(root, {recursive: true, force: true});
 	}
@@ -768,6 +776,116 @@ test.serial(
 		t.is(shutdown.code, 0);
 	},
 );
+
+test.serial(
+	"--allowed-tools with an unknown name fails the run before the conversation",
+	async (t) => {
+		const shutdown: CapturedShutdown = { code: null };
+		const stdout = capturingStdout();
+		let conversationRan = false;
+		try {
+			setRunToolAccess({allowed: ["reed_file"], disallowed: []});
+			await runPlainShell({
+				prompt: "do the thing",
+				developmentMode: "auto-accept",
+				trustDirectory: true,
+				outputFormat: "json",
+				deps: baseDeps({
+					initializePlain: makeFakeInitializePlain(),
+					runPlainConversation: async () => {
+						conversationRan = true;
+						return {
+							kind: "success",
+							finalText: "should not run",
+							reasoning: null,
+							toolCalls: [],
+							steps: 0,
+						};
+					},
+					getShutdownManager: makeFakeShutdownManager(shutdown),
+				}),
+			});
+		} finally {
+			stdout.restore();
+			resetRunToolAccess();
+		}
+
+		const report = JSON.parse(stdout.get());
+		t.is(report.kind, "error");
+		t.is(report.exitCode, 1);
+		t.true(report.message.includes("reed_file"));
+		t.true(report.message.includes("read_file"), "lists the valid tools");
+		t.false(conversationRan, "no model call with an unknown filter");
+		t.is(shutdown.code, 1);
+	},
+);
+
+test.serial("the plain boot line names the run tool filter", async (t) => {
+	const shutdown: CapturedShutdown = { code: null };
+	const stderr = capturingStderr();
+	try {
+		setRunToolAccess({
+			allowed: ["read_file", "search_*"],
+			disallowed: ["execute_bash"],
+		});
+		await runPlainShell({
+			prompt: "do the thing",
+			developmentMode: "auto-accept",
+			trustDirectory: true,
+			outputFormat: "text",
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				runPlainConversation: makeFakeRunPlainConversation({
+					kind: "success",
+					finalText: "done",
+					reasoning: null,
+					toolCalls: [],
+					steps: 1,
+				}),
+				getShutdownManager: makeFakeShutdownManager(shutdown),
+			}),
+		});
+	} finally {
+		stderr.restore();
+		resetRunToolAccess();
+	}
+
+	t.true(
+		stderr.get().includes("Tools: only read_file, search_* (blocked: execute_bash)"),
+	);
+	t.is(shutdown.code, 0);
+});
+
+test.serial("the JSON report carries the run tool filter", async (t) => {
+	const shutdown: CapturedShutdown = { code: null };
+	const stdout = capturingStdout();
+	try {
+		setRunToolAccess({allowed: ["read_file"], disallowed: []});
+		await runPlainShell({
+			prompt: "do the thing",
+			developmentMode: "auto-accept",
+			trustDirectory: true,
+			outputFormat: "json",
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				runPlainConversation: makeFakeRunPlainConversation({
+					kind: "success",
+					finalText: "done",
+					reasoning: null,
+					toolCalls: [],
+					steps: 1,
+				}),
+				getShutdownManager: makeFakeShutdownManager(shutdown),
+			}),
+		});
+	} finally {
+		stdout.restore();
+		resetRunToolAccess();
+	}
+
+	const report = JSON.parse(stdout.get());
+	t.deepEqual(report.toolAccess, {allowed: ["read_file"], disallowed: []});
+});
 
 test.serial(
 	"--json success outcome includes usage block when present in conversation outcome",
@@ -1701,7 +1819,7 @@ test.serial(
 			),
 			`expected the hook context in front of the prompt, got: ${firstUserMessage}`,
 		);
-		t.true(firstUserMessage.endsWith("what changed?"));
+		t.true(stripTurnContext(firstUserMessage).endsWith("what changed?"));
 	},
 );
 
@@ -1892,6 +2010,7 @@ async function runShellWithFailingProvider(outputFormat: "json" | "text") {
 	const toolManager = {
 		...FAKE_TOOL_MANAGER,
 		getAvailableToolNames: () => ["safe_tool"],
+		getOfferedToolNames: () => ["safe_tool"],
 		getFilteredTools: () => ({ safe_tool: {} }),
 		hasTool: (name: string) => name === "safe_tool",
 		getToolEntry: (name: string) =>

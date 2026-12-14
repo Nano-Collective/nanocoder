@@ -171,6 +171,39 @@ export function compressMessages(
 	};
 }
 
+/**
+ * How much each mode reduces, so a later pass can tell whether it would do
+ * anything a previous one has not already done.
+ */
+const MODE_STRENGTH: Record<CompressionMode, number> = {
+	conservative: 1,
+	default: 2,
+	aggressive: 3,
+};
+
+/**
+ * Whether this pass would reduce `msg` beyond the pass that already compressed
+ * it.
+ *
+ * Compression is not idempotent. A tool result it has already summarised is a
+ * short body whose first line is the header the first pass wrote, so
+ * `compressToolResultDefault`'s last branch — truncate to the first
+ * meaningful line — replaces the summary with an echo of that header and the
+ * summarised content is gone. Skipping a message already compressed at this
+ * strength keeps it, and keeps it byte-identical, which is also what lets a
+ * local backend reuse the prefix across compactions (#1574).
+ *
+ * A strictly stronger mode is still allowed through: `/compact --mode
+ * aggressive` after an automatic default-mode compaction reduces a summarised
+ * tool result to its outcome line, which is a real further reduction and not
+ * the header echo above.
+ */
+function needsCompression(msg: Message, mode: CompressionMode): boolean {
+	const already = msg.compacted;
+	if (!already) return true;
+	return MODE_STRENGTH[mode] > MODE_STRENGTH[already];
+}
+
 // Compress a segment of messages excluding system and recent
 function compressMessageSegment(
 	messages: Message[],
@@ -193,10 +226,30 @@ function compressMessageSegment(
 			continue;
 		}
 
+		// A compaction's own summary. Truncating it to a couple of hundred
+		// characters would throw away the one message carrying everything the
+		// conversation it replaced contained, to save far less than that message
+		// already saved. The mechanical path runs as the fallback when the LLM
+		// summariser fails, so without this a failed call would destroy the
+		// summaries an earlier successful one wrote.
+		if (msg.compactionSummary) {
+			compressed.push(msg);
+			i++;
+			continue;
+		}
+
+		// Already reduced to at least this strength by an earlier compaction:
+		// re-running the pass would destroy the summary rather than shrink it.
+		if (!needsCompression(msg, mode)) {
+			compressed.push(msg);
+			i++;
+			continue;
+		}
+
 		// Handle tool messages
 		if (msg.role === 'tool') {
 			const compressedTool = compressToolResult(msg, mode);
-			compressed.push(compressedTool);
+			compressed.push(mark(msg, compressedTool, mode));
 			i++;
 			continue;
 		}
@@ -209,7 +262,7 @@ function compressMessageSegment(
 		) {
 			// Keep assistant message with tool calls, but compress content if verbose
 			const compressedMsg = compressAssistantMessage(msg, mode);
-			compressed.push(compressedMsg);
+			compressed.push(mark(msg, compressedMsg, mode));
 			i++;
 			continue;
 		}
@@ -217,7 +270,7 @@ function compressMessageSegment(
 		// Handle user messages, summarize if verbose
 		if (msg.role === 'user') {
 			const compressedUser = compressUserMessage(msg, mode);
-			compressed.push(compressedUser);
+			compressed.push(mark(msg, compressedUser, mode));
 			i++;
 			continue;
 		}
@@ -225,7 +278,7 @@ function compressMessageSegment(
 		// Handle assistant messages, summarize if verbose
 		if (msg.role === 'assistant') {
 			const compressedAssistant = compressAssistantMessage(msg, mode);
-			compressed.push(compressedAssistant);
+			compressed.push(mark(msg, compressedAssistant, mode));
 			i++;
 			continue;
 		}
@@ -238,6 +291,25 @@ function compressMessageSegment(
 	return compressed;
 }
 
+/**
+ * Record the strength a message was reduced to, so a later pass leaves it
+ * alone.
+ *
+ * Only when the content actually changed. A message the pass had nothing to
+ * take from is returned as the very same object — callers rely on that
+ * identity, and there is nothing to protect it from either: re-examining a
+ * short message finds nothing again, whereas re-examining a *summary* is what
+ * destroys it.
+ */
+function mark(
+	original: Message,
+	compressed: Message,
+	mode: CompressionMode,
+): Message {
+	if (compressed.content === original.content) return original;
+	return {...compressed, compacted: mode};
+}
+
 // Compress a tool result message, Keep things like facts,terminal logs, verbose JSON, etc.
 function compressToolResult(msg: Message, mode: CompressionMode): Message {
 	if (msg.role !== 'tool' || !msg.name) {
@@ -246,6 +318,20 @@ function compressToolResult(msg: Message, mode: CompressionMode): Message {
 
 	const toolName = msg.name;
 	const content = msg.content || '';
+
+	// A framed tool result is the one thing a later approval decision reads.
+	// Compressing its body to a generic tool summary would delete the frame and
+	// silently clear the mark, so keep the frame and drop the body instead.
+	const framed = content.match(
+		/^(<external_content\b[^>]*>)\n?([\s\S]*?)\n?<\/external_content>$/,
+	);
+	if (framed) {
+		const bodyLength = framed[2]?.length ?? 0;
+		return {
+			...msg,
+			content: `${framed[1]}\n[external content omitted during compaction: ${bodyLength} characters]\n</external_content>`,
+		};
+	}
 
 	// Extract error status
 	const hasError = checkForError(content);

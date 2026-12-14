@@ -101,7 +101,8 @@ Add auto-compact settings to your `agents.config.json`:
       "threshold": 60,
       "strategy": "llm",
       "mode": "conservative",
-      "notifyUser": true
+      "notifyUser": true,
+      "clearToolResults": true
     }
   }
 }
@@ -114,6 +115,7 @@ Add auto-compact settings to your `agents.config.json`:
 | `strategy` | string | `"llm"` | Compaction strategy: `"llm"` or `"mechanical"` |
 | `mode` | string | `"conservative"` | Mechanical compression mode: `"default"`, `"conservative"`, `"aggressive"` (ignored when strategy is `"llm"`) |
 | `notifyUser` | boolean | `true` | Show notification when auto-compact runs |
+| `clearToolResults` | boolean | `true` | Before summarising, replace old tool-result bodies with one-line stubs and skip the summary when that frees enough context (see [Clearing Old Tool Results](#clearing-old-tool-results)) |
 
 ### Session Overrides
 
@@ -128,6 +130,14 @@ Override auto-compact settings for the current session without modifying config 
 ```
 
 These flags only change settings - they don't compact anything by themselves. Run `/compact` separately to compress now. Session overrides are temporary and reset when you restart Nanocoder. They take priority over both config and tune's [Aggressive Compact](tune.md#aggressive-compact) setting.
+
+### Clearing Old Tool Results
+
+Most of a long session's context is stale tool output: file reads, search results and command logs the model rarely needs verbatim. Before auto-compact asks the model for a summary, it replaces the bodies of tool results older than the last 6 model turns with a one-line stub such as `[result cleared: read_file src/a.ts, 4210 chars; re-run to see it again]`. Tool calls, their ids and all conversation text stay as they were.
+
+Errors, `ask_user` answers, plan and task artifacts and short results are never cleared. A cleared `read_file` is forgotten by the read tracker, so reading the file again returns its contents rather than an "already in context" stub.
+
+If clearing brings usage below 80% of the threshold, no summary is made. Otherwise auto-compact falls through to the configured strategy as before. `/compact --preview` shows what clearing alone would save next to the summary. Set `autoCompact.clearToolResults` to `false` to always summarise.
 
 ## How Compression Works
 

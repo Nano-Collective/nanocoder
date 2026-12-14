@@ -194,7 +194,7 @@ test.serial('subcommand flags are offered after their subcommand only', t => {
 	t.false(globalFlags.includes('--grant'));
 	t.true(globalFlags.includes('--json'));
 
-	t.regex(scriptFor('bash'), /trust\)\s+flags="--status --grant --json"/);
+	t.regex(scriptFor('bash'), /trust\)\s+flags="--status --grant --revoke --list --json"/);
 	t.regex(scriptFor('zsh'), /trust\)\s+_arguments [^\n]*--status[^\n]*--grant/);
 	t.regex(
 		scriptFor('fish'),

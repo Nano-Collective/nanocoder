@@ -172,4 +172,5 @@ export const askQuestionTool: NanocoderToolExport = {
 	formatter: askQuestionFormatter,
 	// Asking the user a question is itself the interaction - never gated.
 	approval: false,
+	escalateWithExternalContent: false,
 };

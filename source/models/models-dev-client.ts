@@ -6,7 +6,11 @@
 import {request} from 'undici';
 import {TIMEOUT_HTTP_BODY_MS, TIMEOUT_HTTP_HEADERS_MS} from '@/constants';
 import {defineSessionValue} from '@/services/session-context';
-import type {AIProviderConfig, ProviderConfig} from '@/types/config';
+import type {
+	AIProviderConfig,
+	ModelPricingConfig,
+	ProviderConfig,
+} from '@/types/config';
 import {formatError} from '@/utils/error-formatter';
 import {getLogger} from '@/utils/logging';
 import {parseContextLimit} from '@/utils/parse-context-limit';
@@ -172,10 +176,16 @@ async function fetchModelsData(): Promise<ModelsDevDatabase | null> {
 		const logger = getLogger();
 		logger.warn({error: formatError(error)}, 'Failed to fetch from models.dev');
 
-		// Try to use cached data as fallback
-		const cached = await readCache();
+		// Try to use cached data as fallback, even if it has expired
+		const cached = await readCache({allowExpired: true});
 		if (cached) {
-			logger.info('Using cached models data');
+			logger.info(
+				{
+					stale: Date.now() > cached.expiresAt,
+					fetchedAt: cached.fetchedAt,
+				},
+				'Using cached models data',
+			);
 			return cached.data;
 		}
 
@@ -629,12 +639,48 @@ export async function getModelAcceptsImages(
 	return listed ? false : null;
 }
 
+export async function getModelSupportsReasoning(
+	modelId: string,
+): Promise<boolean | null> {
+	let listed = false;
+	try {
+		const data = await getModelsData();
+		for (const provider of Object.values(data ?? {})) {
+			const reasoning = provider?.models?.[modelId]?.reasoning;
+			if (reasoning === true) {
+				return true;
+			}
+			listed ||= reasoning === false;
+		}
+	} catch {
+		// Lookup failure is the same as an unlisted model.
+	}
+	return listed ? false : null;
+}
+
 /**
  * Per-model pricing memo. The lookup below scans the whole database, so the
  * result (including the negative one for local models that will never be on
  * models.dev) is cached for the process.
  */
 const pricingMemo = new Map<string, ModelInfo['cost'] | null>();
+
+export function isValidModelPricingOverride(
+	pricing: ModelPricingConfig | undefined,
+): pricing is ModelPricingConfig {
+	return Boolean(
+		pricing &&
+			(pricing.currency === undefined || pricing.currency === 'USD') &&
+			Number.isFinite(pricing.input) &&
+			pricing.input >= 0 &&
+			Number.isFinite(pricing.output) &&
+			pricing.output >= 0 &&
+			(pricing.cacheRead === undefined ||
+				(Number.isFinite(pricing.cacheRead) && pricing.cacheRead >= 0)) &&
+			(pricing.cacheWrite === undefined ||
+				(Number.isFinite(pricing.cacheWrite) && pricing.cacheWrite >= 0)),
+	);
+}
 
 /**
  * Get pricing for a model in USD per 1M tokens.
@@ -643,7 +689,20 @@ const pricingMemo = new Map<string, ModelInfo['cost'] | null>();
  */
 export async function getModelPricing(
 	modelId: string,
+	configuredPricing?: ModelPricingConfig,
 ): Promise<ModelInfo['cost'] | null> {
+	if (isValidModelPricingOverride(configuredPricing)) {
+		return {
+			input: configuredPricing.input,
+			output: configuredPricing.output,
+			...(configuredPricing.cacheRead !== undefined
+				? {cache_read: configuredPricing.cacheRead}
+				: {}),
+			...(configuredPricing.cacheWrite !== undefined
+				? {cache_write: configuredPricing.cacheWrite}
+				: {}),
+		};
+	}
 	const memoized = pricingMemo.get(modelId);
 	if (memoized !== undefined) {
 		return memoized;

@@ -3,14 +3,19 @@ import Spinner from 'ink-spinner';
 import React, {useMemo} from 'react';
 import {createStaticComponents} from '@/app/components/app-container';
 import {NonInteractiveShell} from '@/app/components/non-interactive-shell';
+import {shouldDetachSubagentForPrompt} from '@/app/helpers';
 import {useAppLogging} from '@/app/hooks/useAppLogging';
 import {useGlobalHandlerQueues} from '@/app/hooks/useGlobalHandlerQueues';
 import {
 	useUserSubmit,
 	useVSCodePromptDispatcher,
 } from '@/app/hooks/useVSCodePromptHandling';
-import {InteractiveApp} from '@/app/sections/interactive-app';
+import {
+	InteractiveApp,
+	type InteractiveAppHandle,
+} from '@/app/sections/interactive-app';
 import type {AppProps} from '@/app/types';
+import {isExitKeyPress} from '@/app/utils/exit-keys';
 import AssistantReasoning from '@/components/assistant-reasoning';
 import {SuccessMessage, WarningMessage} from '@/components/message-box';
 import {setGlobalMessageQueue} from '@/components/message-queue';
@@ -161,24 +166,42 @@ export default function App({
 	// through <Static> (append-only, permanent scrollback), so switching
 	// views needs the same treatment as /clear: wipe the real terminal, then
 	// let the remounted <Static> (keyed by agentId / conversationId) reprint.
-	const changeAttachedAgent = (nextAgentId: string | null) => {
-		if (attachedAgentIdRef.current === nextAgentId) {
-			return;
-		}
-		attachedAgentIdRef.current = nextAgentId;
-		if (!altScreenActive && process.stdout.isTTY) {
-			process.stdout.write('\x1B[2J\x1B[3J\x1B[H');
-		}
-		appState.setAttachedAgentId(nextAgentId);
-	};
+	const changeAttachedAgent = React.useCallback(
+		(nextAgentId: string | null) => {
+			if (attachedAgentIdRef.current === nextAgentId) {
+				return;
+			}
+			attachedAgentIdRef.current = nextAgentId;
+			if (!altScreenActive && process.stdout.isTTY) {
+				process.stdout.write('\x1B[2J\x1B[3J\x1B[H');
+			}
+			appState.setAttachedAgentId(nextAgentId);
+		},
+		[altScreenActive, appState.setAttachedAgentId],
+	);
+
+	const hasPendingPromptRef = React.useRef(false);
 
 	// Ink's built-in exitOnCtrlC is disabled (cli.tsx) so Ctrl+C can run
 	// the same graceful path as /exit instead of abandoning the last frame.
+	// isExitKeyPress decides when Ctrl+C / Ctrl+D exit.
+	const interactiveAppRef = React.useRef<InteractiveAppHandle>(null);
 	useInput((input, key) => {
-		if (key.ctrl && input === 'c') {
+		if (
+			isExitKeyPress(input, key, {
+				exiting: isExitingRef.current,
+				// The rendered value, not attachedAgentIdRef: SubagentView may
+				// detach (and clear the ref) earlier in this same keypress.
+				subagentAttached: appState.attachedAgentId !== null,
+				chat: interactiveAppRef.current,
+			})
+		) {
 			handleExit();
 		}
 		if (key.ctrl && input === 's') {
+			if (hasPendingPromptRef.current) {
+				return;
+			}
 			const progresses = Array.from(getAllSubagentProgress().entries());
 			const runningAgents = progresses
 				.filter(([_, p]) => p.status !== 'complete' && p.status !== 'error')
@@ -269,6 +292,22 @@ export default function App({
 		setIsQuestionMode: appState.setIsQuestionMode,
 	});
 
+	// Detach from SubagentView whenever an approval, confirmation, or question
+	// prompt becomes pending: those prompts render inside InteractiveApp, which
+	// is unmounted while attached.
+	const hasPendingPrompt = shouldDetachSubagentForPrompt({
+		pendingSubagentApproval,
+		pendingToolConfirmation,
+		isQuestionMode: appState.isQuestionMode,
+		pendingVoiceInstall,
+	});
+	hasPendingPromptRef.current = hasPendingPrompt;
+	React.useEffect(() => {
+		if (appState.attachedAgentId !== null && hasPendingPrompt) {
+			changeAttachedAgent(null);
+		}
+	}, [appState.attachedAgentId, hasPendingPrompt, changeAttachedAgent]);
+
 	// Auto-commit writes its commit messages with the session's current client.
 	// Synced here rather than at each setClient call so /model, /provider and
 	// mode-provider switches are all picked up.
@@ -283,6 +322,19 @@ export default function App({
 			setNotificationsConfig(config.notifications);
 		}
 	}, []);
+
+	const handleApiCallComplete = React.useCallback(
+		(record: import('@/types').ApiCallRecord) => {
+			appState.setApiCallHistory(prev => [...prev, record]);
+			// Lifetime /stats: tokens + estimated cost (never blocks UI).
+			void import('@/stats/record')
+				.then(({recordApiCallForStats}) => recordApiCallForStats(record))
+				.catch(() => {
+					/* ignore */
+				});
+		},
+		[appState.setApiCallHistory],
+	);
 
 	// Setup chat handler
 	const chatHandler = useChatHandler({
@@ -355,15 +407,7 @@ export default function App({
 		onSetLiveTaskList: appState.setLiveTaskList,
 		setLiveComponent: appState.setLiveComponent,
 		setLastApiUsage: appState.setLastApiUsage,
-		onApiCallComplete: record => {
-			appState.setApiCallHistory(prev => [...prev, record]);
-			// Lifetime /stats: tokens + estimated cost (never blocks UI).
-			void import('@/stats/record')
-				.then(({recordApiCallForStats}) => recordApiCallForStats(record))
-				.catch(() => {
-					/* ignore */
-				});
-		},
+		onApiCallComplete: handleApiCallComplete,
 		tune: appState.tune,
 		subagentsReady: appState.subagentsReady,
 		privacySessionMapRef: appState.privacySessionMapRef,
@@ -550,12 +594,13 @@ export default function App({
 	}, [effectiveVscodeEnabled, appState.addToChatQueue, logger]);
 
 	// Setup session autosave
-	const {isSaving, renameSession} = useSessionAutosave({
+	const {isSaving, renameSession, cancelPending, flush} = useSessionAutosave({
 		messages: appState.messages,
 		currentProvider: appState.currentProvider,
 		currentModel: appState.currentModel,
 		currentSessionId: appState.currentSessionId,
 		setCurrentSessionId: appState.setCurrentSessionId,
+		isTrusted: isEffectivelyTrusted,
 	});
 
 	const {setSessionName} = appState;
@@ -578,6 +623,7 @@ export default function App({
 		tune: appState.tune,
 		lastApiUsage: appState.lastApiUsage,
 		apiCallHistory: appState.apiCallHistory,
+		onApiCallComplete: handleApiCallComplete,
 		abortController: appState.abortController,
 		updateInfo: appState.updateInfo,
 		mcpServersStatus: appState.mcpServersStatus,
@@ -589,6 +635,8 @@ export default function App({
 		customCommandExecutor: appState.customCommandExecutor,
 		currentSessionId: appState.currentSessionId,
 		ensureCurrentSessionId: appState.ensureCurrentSessionId,
+		cancelSessionAutosave: cancelPending,
+		flushSessionAutosave: flush,
 		onClearCounterIncrement: () => {
 			// Inline mode: /clear must wipe the real terminal (screen +
 			// native scrollback + home) like Claude Code's classic renderer,
@@ -620,6 +668,7 @@ export default function App({
 		addToChatQueue: appState.addToChatQueue,
 		setChatComponents: appState.setChatComponents,
 		setLiveComponent: appState.setLiveComponent,
+		setBtwPanel: appState.setBtwPanel,
 		client: appState.client,
 		getMessageTokens: appState.getMessageTokens,
 		enterModelSelectionMode: modeHandlers.enterModelSelectionMode,
@@ -855,9 +904,8 @@ export default function App({
 		);
 	}
 
-	const liveComponent =
-		appState.liveComponent ??
-		(chatHandler.isGenerating &&
+	const streamingComponent =
+		chatHandler.isGenerating &&
 		(chatHandler.streamingContent || chatHandler.streamingReasoning) ? (
 			<>
 				{chatHandler.streamingReasoning && !chatHandler.streamingContent && (
@@ -880,7 +928,15 @@ export default function App({
 					/>
 				)}
 			</>
-		) : null);
+		) : null;
+	const liveComponent =
+		appState.liveComponent || appState.btwPanel || streamingComponent ? (
+			<>
+				{appState.btwPanel}
+				{appState.liveComponent}
+				{streamingComponent}
+			</>
+		) : null;
 
 	// Non-interactive render tree — minimal transcript + one status line,
 	// no interactive affordances.
@@ -916,11 +972,13 @@ export default function App({
 						<SubagentView
 							agentId={appState.attachedAgentId}
 							onDetach={() => changeAttachedAgent(null)}
+							onCancel={appHandlers.handleCancel}
 							reasoningExpanded={appState.reasoningExpanded}
 							altScreenActive={altScreenActive}
 						/>
 					) : (
 						<InteractiveApp
+							ref={interactiveAppRef}
 							altScreenActive={altScreenActive}
 							appState={appState}
 							chatHandler={chatHandler}

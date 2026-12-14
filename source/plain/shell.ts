@@ -1,6 +1,5 @@
 import {randomUUID} from 'node:crypto';
 import path from 'node:path';
-import {appendToolDefinitionsToPrompt} from '@/ai-sdk-client/tools/system-prompt-assembler';
 import {
 	type ArtifactManager,
 	artifactManager,
@@ -22,7 +21,7 @@ import {
 } from '@/constants';
 import {applyTuneCompaction} from '@/conversation/compaction/auto-compact';
 import {
-	buildSystemPrompt,
+	modeTurnContext,
 	setLastBuiltPrompt,
 } from '@/conversation/prompt-builder';
 import {settleUnansweredToolCalls} from '@/conversation/settle-tool-calls';
@@ -33,6 +32,11 @@ import {
 	runPlainConversation,
 } from '@/plain/conversation';
 import {initializePlain} from '@/plain/initialize';
+import {
+	composePlainSystemPrompt,
+	isToolCallingDisabled,
+	summarizeFileMutations,
+} from '@/plain/runtime-helpers';
 import {schemaInstruction} from '@/plain/structured-output';
 import {
 	color,
@@ -42,7 +46,7 @@ import {
 	writeStatus,
 	writeWarning,
 } from '@/plain/writer';
-import {appendActivePlanContext} from '@/plans/context';
+import {appendActivePlanContext, planTurnContext} from '@/plans/context';
 import {loadPlugins} from '@/plugins/host';
 import {
 	beginSessionStartHooks,
@@ -62,8 +66,12 @@ import {
 	sessionManager,
 } from '@/session/session-manager';
 import {deriveTitleFromFirstMessage} from '@/session/title-generator';
-import {fileMutationPaths} from '@/tools/file-ops/file-mutating-tools';
 import type {JsonSchemaDocument} from '@/tools/runtime/schema-validate';
+import {
+	formatToolAccessSummary,
+	getRunToolAccess,
+	validateRunToolAccess,
+} from '@/tools/tool-access';
 import {getTuneToolMode} from '@/types/config';
 import type {DevelopmentMode, Message} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
@@ -87,6 +95,8 @@ export interface RunPlainShellOptions {
 	 * `--output-format json` mode.
 	 */
 	jsonSchema?: JsonSchemaDocument;
+	/** Report model turns and tool calls as JSON lines on stderr. */
+	telemetry?: boolean;
 	/**
 	 * Injectable seams for testing. Each defaults to the real implementation,
 	 * so production call sites never need to pass this. Mirrors the pattern
@@ -106,6 +116,7 @@ export interface RunPlainShellDeps {
 	savePreferences: typeof savePreferences;
 	buildProjectContextSection: typeof buildProjectContextSection;
 	appendActivePlanContext: typeof appendActivePlanContext;
+	planTurnContext: typeof planTurnContext;
 	sessionManager: SessionManager;
 	resolveSession: typeof resolveSession;
 	artifacts: Pick<
@@ -124,6 +135,7 @@ const defaultDeps: RunPlainShellDeps = {
 	savePreferences,
 	buildProjectContextSection,
 	appendActivePlanContext,
+	planTurnContext,
 	sessionManager,
 	resolveSession,
 	artifacts: artifactManager,
@@ -151,6 +163,7 @@ export async function runPlainShell(
 		trustDirectory,
 		outputFormat,
 		jsonSchema,
+		telemetry,
 		continueRequested,
 		resumeArg,
 		saveSession,
@@ -243,8 +256,40 @@ export async function runPlainShell(
 
 	const {client, toolManager, provider, model} = init;
 
+	// The run filter is installed by cli.tsx before this shell starts. Every
+	// tool is registered by now (built-in, custom, skill and MCP), so a name
+	// that matches nothing is a typo — fail instead of silently widening
+	// access, especially for a --disallowed-tools typo.
+	const toolAccessError = validateRunToolAccess(
+		toolManager.getKnownToolNames(),
+	);
+	if (toolAccessError) {
+		if (isJson) {
+			emitJsonReport({
+				kind: 'error',
+				exitCode: 1,
+				finalText: '',
+				reasoning: null,
+				toolCalls: [],
+				steps: 0,
+				filesChanged: [],
+				message: toolAccessError,
+				warnings: collectedWarnings,
+			});
+		} else {
+			writeError(toolAccessError);
+		}
+		setMessageQueueSink(null);
+		await deps.getShutdownManager().gracefulShutdown(1);
+		return;
+	}
+
 	// Traditional status writes go to stderr via plain/writer, leaving stdout clean
 	writeBoot(provider, model, developmentMode);
+	const runToolAccess = getRunToolAccess();
+	if (runToolAccess) {
+		writeStatus(`Tools: ${formatToolAccessSummary(runToolAccess)}`);
+	}
 
 	const tune = resolveTune(
 		getAppConfig(),
@@ -263,25 +308,16 @@ export async function runPlainShell(
 		undefined,
 		model,
 	);
-	const basePrompt = buildSystemPrompt(
+	const toolPrompt = composePlainSystemPrompt({
 		developmentMode,
 		tune,
-		availableNames,
-		toolsDisabled,
-		getAppConfig().systemPrompt,
-		model,
-		undefined,
-		toolManager,
-	);
-	const toolsForPrompt = toolsDisabled
-		? toolManager.getFilteredTools(availableNames)
-		: {};
-	const toolPrompt = appendToolDefinitionsToPrompt(
-		basePrompt,
+		availableToolNames: availableNames,
 		toolsDisabled,
 		fallbackToolFormat,
-		toolsForPrompt,
-	);
+		systemPromptOverride: getAppConfig().systemPrompt,
+		model,
+		toolManager,
+	});
 
 	// Recalled memories ride in the user message, not the system prompt, so
 	// the system block stays byte-stable for local KV-cache reuse (#1574).
@@ -401,7 +437,19 @@ export async function runPlainShell(
 				hookContext
 					? `<hook-context>\n${hookContext}\n</hook-context>\n\n${prompt}`
 					: prompt,
-				[projectContext.content, formatWorkingDirectoriesContext()],
+				[
+					// Under `promptLanes` the system prompt carries no mode, so the
+					// guidance has to arrive here instead. A plain run never
+					// changes mode, so this costs it nothing either way — it is
+					// here so the flag means one thing on every surface (#1574).
+					modeTurnContext(developmentMode, tune, availableNames, model),
+					// The plan block travels with the message too under the flag, so an
+					// `update_plan_node` no longer rewrites the system prompt and every
+					// schema after it (#1574). Empty without the flag.
+					await deps.planTurnContext(),
+					projectContext.content,
+					formatWorkingDirectoriesContext(),
+				],
 			),
 		},
 	];
@@ -482,6 +530,9 @@ export async function runPlainShell(
 			sessionId,
 			workingDirectory: process.cwd(),
 			jsonSchema,
+			onProgress: telemetry
+				? event => process.stderr.write(`${JSON.stringify(event)}\n`)
+				: undefined,
 		});
 		outcome = await conversationPromise;
 	} catch (error) {
@@ -555,17 +606,9 @@ export async function runPlainShell(
 		const exitCode =
 			outcome.kind === 'success' ? 0 : outcome.kind === 'error' ? 1 : 2;
 
-		const filesChangedSet = new Set<string>();
+		const filesChanged = summarizeFileMutations(outcome.toolCalls || []);
 
 		const formattedToolCalls = (outcome.toolCalls || []).map(tc => {
-			// A failed or refused call changed nothing. The paths are reported as
-			// the model gave them and the tool accepted them, `../x` included:
-			// the tool's own path checks already decided they were allowed.
-			if (tc.error === null) {
-				for (const filePath of fileMutationPaths(tc.name, tc.arguments)) {
-					filesChangedSet.add(filePath);
-				}
-			}
 			return {
 				name: tc.name,
 				arguments: tc.arguments || {},
@@ -583,8 +626,14 @@ export async function runPlainShell(
 			reasoning: outcome.reasoning || null,
 			toolCalls: formattedToolCalls,
 			steps: outcome.steps,
-			filesChanged: Array.from(filesChangedSet),
+			filesChanged,
 			warnings: collectedWarnings,
+			...(runToolAccess && {
+				toolAccess: {
+					allowed: [...runToolAccess.allowed],
+					disallowed: [...runToolAccess.disallowed],
+				},
+			}),
 			...(outcome.kind === 'success' &&
 				outcome.structured !== undefined && {
 					structured: outcome.structured,
@@ -656,13 +705,6 @@ function formatToolApprovalRequired(
 		`Re-run with ${modes}, or allow ${uniqueNames.length === 1 ? 'it' : 'them'} ` +
 		`in agents.config.json: {"nanocoder": {"alwaysAllow": [${quotedNames}]}}`
 	);
-}
-
-function isToolCallingDisabled(provider: string, model: string): boolean {
-	const config = getAppConfig();
-	const providerConfig = config.providers?.find(p => p.name === provider);
-	if (!providerConfig) return false;
-	return providerConfig.disableToolModels?.includes(model) ?? false;
 }
 
 function emitJsonReport(report: unknown): void {

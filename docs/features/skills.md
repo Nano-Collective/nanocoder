@@ -173,8 +173,11 @@ Event kinds:
 - `file.changed` - filters: `paths` (glob list; omit it to match every
   file) and `eventKinds` (any of `add`, `change`, `unlink`; omit it to
   match all three). Globs support `*`, `**`, `?` and `{a,b}`; negation
-  (`!`) is not supported. Changes under `.git/`, `node_modules/` and
-  `.nanocoder/` are never reported.
+  (`!`) is not supported. Changes under `.git/`, `node_modules/`,
+  `.nanocoder/`, default build output directories, and patterns from the
+  root `.gitignore` / `.nanocoderignore` (loaded once at daemon startup via
+  standalone pattern matching, without querying Git's tracked-file index)
+  are not reported.
 - `schedule.cron` - filter: `cron`, a standard 5-field expression (or
   6-field with seconds). An invalid expression is rejected when the
   file loads instead of reaching the daemon.
@@ -323,6 +326,11 @@ Flags:
 --yes             skip the trust prompt (for scripts and CI)
 --index <url>     use a different skills.json for name resolution
 ```
+
+To try one, the repository's
+[examples/](https://github.com/Nano-Collective/nanocoder/tree/main/examples)
+folder has tested bundles: from a checkout, run
+`nanocoder skills add ./examples/pr-reviewer`.
 
 Without `--subdir`, the manifest is looked for at the repo root, then at
 `skills/<name>/`, then across a one-directory-per-bundle layout. A repo with

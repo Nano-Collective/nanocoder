@@ -234,3 +234,23 @@ test('FallbackTokenizer handles messages with missing role', t => {
 	// Should handle gracefully, role treated as empty string
 	t.true(count > 0);
 });
+
+test('FallbackTokenizer counts tool call arguments (#2512)', t => {
+	const tokenizer = new FallbackTokenizer();
+	const message: Message = {
+		role: 'assistant',
+		content: '',
+		tool_calls: [
+			{
+				id: 'c1',
+				function: {
+					name: 'write_file',
+					arguments: {path: 'a.ts', content: 'x'.repeat(20000)},
+				},
+			},
+		],
+	} as Message;
+
+	// 20,000 characters of arguments should not count as a handful of tokens.
+	t.true(tokenizer.countTokens(message) > 1000);
+});

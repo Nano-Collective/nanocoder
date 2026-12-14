@@ -30,13 +30,29 @@ import {
 	drainPendingHookContext,
 } from '@/services/lifecycle-hooks';
 import {resetPreferencesCache} from '@/config/preferences';
-import type {Session} from '@/session/session-manager';
-import {sessionManager} from '@/session/session-manager';
+import {
+	formatCorruptSessionMessage,
+	type Session,
+	sessionManager,
+} from '@/session/session-manager';
+import {bashExecutor} from '@/services/bash-executor';
 import {readFileTool} from '@/tools/read-file';
 import {clearReadTracker} from '@/tools/runtime/read-tracker';
 import {writeFileSync} from 'fs';
 import {commandRegistry} from '@/commands';
 import {lazyCommands} from '@/commands/lazy-registry';
+import {
+	AGGRESSIVE_COMPACT_THRESHOLD,
+	applyTuneCompaction,
+	resetAutoCompactSession,
+	resolveAutoCompactSettings,
+} from '@/conversation/compaction/auto-compact';
+import {
+	autoCompactSessionOverrides,
+	setAutoCompactEnabled,
+	setAutoCompactThreshold,
+} from '@/conversation/compaction/auto-compact-session';
+import {compressionBackup} from '@/conversation/compaction/compression-backup';
 
 // The app registers built-in commands at init; slash commands that reach the
 // registry (such as /resume) need them here too.
@@ -69,6 +85,8 @@ interface ProbeOverrides {
 		filesMissing: string[];
 	} | null;
 	handleModelSelect?: () => Promise<boolean>;
+	cancelSessionAutosave?: () => Promise<void>;
+	flushSessionAutosave?: () => Promise<void>;
 }
 
 let captured: AppHandlers | null = null;
@@ -98,6 +116,7 @@ function makeProps(overrides: ProbeOverrides) {
 	const setPlanReviewState = spy<
 	    [{show: boolean; originalMessage: string} | null]
 	>();
+	const setPendingPlanProceed = spy<[string | null]>();
 	const setArchitectReviewState = spy<
 		[
 			{
@@ -122,6 +141,7 @@ function makeProps(overrides: ProbeOverrides) {
 	const handleChatMessage = spy<[string, (string | undefined)?]>();
 	const dismissActiveEditor = spy<[]>();
 	const handleModelSelect = spy<[string, string, boolean?, Message[]?]>();
+	const cancelSessionAutosave = spy<[]>();
 
 	const baseProps = {
 		messages: overrides.messages ?? [],
@@ -141,6 +161,12 @@ function makeProps(overrides: ProbeOverrides) {
 		currentSessionId: '11111111-1111-4111-8111-111111111111',
 		ensureCurrentSessionId: () =>
 			'11111111-1111-4111-8111-111111111111',
+		cancelSessionAutosave:
+			overrides.cancelSessionAutosave ??
+			(async () => {
+				cancelSessionAutosave();
+			}),
+		flushSessionAutosave: overrides.flushSessionAutosave,
 		updateMessages,
 		setIsCancelling,
 		setDevelopmentMode,
@@ -153,6 +179,7 @@ function makeProps(overrides: ProbeOverrides) {
 		setSessionName,
 		setLiveTaskList,
 		setPlanReviewState,
+		setPendingPlanProceed,
 		setArchitectReviewState,
 		addToChatQueue,
 		setChatComponents,
@@ -201,10 +228,12 @@ function makeProps(overrides: ProbeOverrides) {
 			setChatComponents,
 			addToChatQueue,
 			setPlanReviewState,
+			setPendingPlanProceed,
 			dismissActiveEditor,
 			handleModelSelect,
 			handleChatMessage,
 			setArchitectReviewState,
+			cancelSessionAutosave,
 		},
 	};
 }
@@ -590,6 +619,77 @@ test.serial('handleToggleDevelopmentMode suppresses identical repeated model toa
 	});
 });
 
+test.serial('handlePlanProceed calls handleModelSelect using modeProviders.normal', async t => {
+	const config = {
+		nanocoder: {
+			providers: [{name: 'test-provider', models: ['model-1']}],
+			modeProviders: {
+				normal: {provider: 'test-provider', model: 'model-1'}
+			}
+		}
+	};
+
+	await withMockConfig(config, {}, async () => {
+		// Approving a plan lands on normal mode, so the modeProviders entry for
+		// normal has to apply — the same as pressing Shift+Tab to get there.
+		let spiesRef: ReturnType<typeof setup>['spies'] | null = null;
+		// The mode flip is what releases the implement turn (the effect in
+		// InteractiveApp dispatches once developmentMode is 'normal'), so the
+		// switch has to have run first or the turn would start on the
+		// plan-mode client.
+		let modeFlippedBeforeSwitch = false;
+		const {handlers, spies} = setup({
+			developmentMode: 'plan',
+			handleModelSelect: async () => {
+				modeFlippedBeforeSwitch =
+					(spiesRef?.setDevelopmentMode.calls.length ?? 0) > 0;
+				return true;
+			},
+		});
+		spiesRef = spies;
+		await handlers.handlePlanProceed();
+
+		t.is(spies.handleModelSelect.calls.length, 1);
+		t.is(spies.handleModelSelect.calls[0]![0], 'test-provider');
+		t.is(spies.handleModelSelect.calls[0]![1], 'model-1');
+		t.is(spies.handleModelSelect.calls[0]![2], true);
+		t.false(
+			modeFlippedBeforeSwitch,
+			'the model switch must settle before the mode flips',
+		);
+		t.deepEqual(spies.setDevelopmentMode.calls, [['normal']]);
+		t.is(spies.setPendingPlanProceed.calls.length, 1);
+	});
+});
+
+test.serial('handlePlanProceed uses the fallback if modeProviders.normal is not configured', async t => {
+	const config = {
+		nanocoder: {
+			providers: [{name: 'fallback-provider', models: ['fallback-model']}]
+		}
+	};
+
+	const prefs = {
+		lastProvider: 'fallback-provider',
+		lastModel: 'fallback-model',
+	};
+
+	await withMockConfig(config, prefs, async () => {
+		// No override for normal: the user's own default model is the correct
+		// one to implement with, and landing back on it is not news, so no toast.
+		const {handlers, spies} = setup({developmentMode: 'plan'});
+		await handlers.handlePlanProceed();
+
+		t.is(spies.handleModelSelect.calls.length, 1);
+		t.is(spies.handleModelSelect.calls[0]![0], 'fallback-provider');
+		t.is(spies.handleModelSelect.calls[0]![1], 'fallback-model');
+		t.is(spies.handleModelSelect.calls[0]![2], true);
+		t.is(spies.addToChatQueue.calls.length, 0);
+		t.deepEqual(spies.setDevelopmentMode.calls, [['normal']]);
+		t.is(spies.setPendingPlanProceed.calls.length, 1);
+	});
+});
+
 test('handleToggleDevelopmentMode preserves headless mode', t => {
 	// Headless is entered by the daemon for triggered runs, not by the user.
 	// Shift+Tab cycles only through user-facing modes; if `developmentMode`
@@ -615,6 +715,61 @@ test('handleSessionCancel clears active mode', t => {
 	handlers.handleSessionCancel();
 
 	t.deepEqual(spies.setActiveMode.calls, [[null]]);
+});
+
+test.serial('deleteSession on the current session cancels autosave before deleting', async t => {
+	const {initialize, deleteSession} = sessionManager;
+	const {stopSessionJobs} = bashExecutor;
+	const events: string[] = [];
+	sessionManager.initialize = async () => {};
+	sessionManager.deleteSession = async id => {
+		events.push(`delete:${id}`);
+	};
+	bashExecutor.stopSessionJobs = async () => {
+		events.push('stop-jobs');
+	};
+	try {
+		const {handlers, spies} = setup({
+			cancelSessionAutosave: async () => {
+				events.push('cancel-autosave');
+			},
+		});
+		const id = '11111111-1111-4111-8111-111111111111';
+
+		await handlers.deleteSession(id);
+
+		// Autosave is drained before the unlink, and jobs are stopped only
+		// once, by clearMessages (not again by deleteSession).
+		t.deepEqual(events, ['cancel-autosave', `delete:${id}`, 'stop-jobs']);
+		t.deepEqual(spies.setCurrentSessionId.calls, [[null]]);
+		t.deepEqual(spies.setActiveMode.calls, [[null]]);
+	} finally {
+		Object.assign(sessionManager, {initialize, deleteSession});
+		Object.assign(bashExecutor, {stopSessionJobs});
+	}
+});
+
+test.serial('setSessionPinned delegates to the session manager', async t => {
+	const {initialize, setPinned} = sessionManager;
+	const calls: Array<[string, boolean]> = [];
+	sessionManager.initialize = async () => {};
+	sessionManager.setPinned = async (id, pinned) => {
+		calls.push([id, pinned]);
+		return null;
+	};
+	try {
+		const {handlers} = setup();
+
+		await handlers.setSessionPinned('session-a', true);
+		await handlers.setSessionPinned('session-a', false);
+
+		t.deepEqual(calls, [
+			['session-a', true],
+			['session-a', false],
+		]);
+	} finally {
+		Object.assign(sessionManager, {initialize, setPinned});
+	}
 });
 
 test('enterCheckpointLoadMode sets data then activates the mode', t => {
@@ -964,14 +1119,24 @@ const otherProviderSession = {
 } as unknown as Session;
 
 async function withStoredSession(session: Session, run: () => Promise<void>) {
-	const {initialize, listSessions, loadSession} = sessionManager;
+	const {initialize, listSessions, loadSession, readSessionResult} =
+		sessionManager;
 	sessionManager.initialize = async () => {};
 	sessionManager.listSessions = async () => [];
 	sessionManager.loadSession = async id => (id === session.id ? session : null);
+	sessionManager.readSessionResult = async id =>
+		id === session.id
+			? {ok: true, session}
+			: {ok: false, reason: 'missing'};
 	try {
 		await run();
 	} finally {
-		Object.assign(sessionManager, {initialize, listSessions, loadSession});
+		Object.assign(sessionManager, {
+			initialize,
+			listSessions,
+			loadSession,
+			readSessionResult,
+		});
 	}
 }
 
@@ -993,6 +1158,73 @@ test.serial('the session picker switches the client to the resumed session', asy
 		]);
 		t.true(appliedBeforeSwitch, 'the conversation is applied before the switch');
 	});
+});
+
+test.serial('the session picker saves the conversation on screen before replacing it', async t => {
+	await withStoredSession(otherProviderSession, async () => {
+		let updatesAtFlush = -1;
+		const {handlers, spies} = setup({
+			flushSessionAutosave: async () => {
+				updatesAtFlush = spies.updateMessages.calls.length;
+			},
+		});
+
+		await handlers.handleSessionSelect(otherProviderSession.id);
+
+		t.is(updatesAtFlush, 0);
+		t.is(spies.updateMessages.calls.length, 1);
+	});
+});
+
+test('clearMessages saves the conversation before emptying it', async t => {
+	let updatesAtFlush = -1;
+	const {handlers, spies} = setup({
+		messages: [{role: 'user', content: 'test'}],
+		flushSessionAutosave: async () => {
+			updatesAtFlush = spies.updateMessages.calls.length;
+		},
+	});
+
+	await handlers.clearMessages();
+
+	t.is(updatesAtFlush, 0);
+	t.deepEqual(spies.updateMessages.calls, [[[]]]);
+});
+
+test.serial('the session picker names a corrupt file instead of saying not found', async t => {
+	const filePath = join(
+		process.cwd(),
+		'sessions',
+		`${otherProviderSession.id}.json`,
+	);
+	const {initialize, listSessions, loadSession, readSessionResult} =
+		sessionManager;
+	sessionManager.initialize = async () => {};
+	sessionManager.listSessions = async () => [];
+	sessionManager.loadSession = async () => null;
+	sessionManager.readSessionResult = async () => ({
+		ok: false,
+		reason: 'corrupt',
+		filePath,
+		error: new Error('bad json'),
+	});
+	try {
+		const {handlers, spies} = setup({});
+
+		await handlers.handleSessionSelect(otherProviderSession.id);
+
+		const message = spies.addToChatQueue
+			.calls[0]?.[0] as React.ReactElement<{message: string}>;
+		t.is(message.props.message, formatCorruptSessionMessage(filePath));
+		t.deepEqual(spies.setActiveMode.calls, [[null]]);
+	} finally {
+		Object.assign(sessionManager, {
+			initialize,
+			listSessions,
+			loadSession,
+			readSessionResult,
+		});
+	}
 });
 
 test.serial('/resume <id> switches the client before the command completes', async t => {
@@ -1060,4 +1292,164 @@ test('the handlers keep their identity when only the props object is rebuilt', t
 		first.handlePlanModify,
 		'handlers that do not read it are untouched',
 	);
+});
+
+// ---------------------------------------------------------------------------
+// Per-conversation /compact state (#2654).
+//
+// The TUI has no per-session context, so the /compact backup and the
+// /compact session overrides are process-wide. Replacing the conversation
+// must drop them, or `/compact --restore` in the next conversation brings
+// back the previous one's history and autosave writes it under the new id.
+// ---------------------------------------------------------------------------
+
+const previousConversation: Message[] = [
+	{role: 'user', content: 'A: secret project question'},
+	{role: 'assistant', content: 'A: answer'},
+];
+
+const nextSession = {
+	id: '44444444-4444-4444-8444-444444444444',
+	title: 'Session B',
+	messages: [{role: 'user', content: 'B: current question'}],
+	provider: 'openai-compatible',
+	model: 'mock-model',
+} as unknown as Session;
+
+function compactInPreviousConversation() {
+	compressionBackup.storeBackup(previousConversation);
+	setAutoCompactEnabled(false);
+	setAutoCompactThreshold(80);
+}
+
+function resetCompactState() {
+	compressionBackup.clearBackup();
+	// The auto-compact.ts variant also clears tune's preset.
+	resetAutoCompactSession();
+}
+
+function queuedMessages(spies: ReturnType<typeof setup>['spies']): string[] {
+	return spies.addToChatQueue.calls
+		.map(([node]) => (node as React.ReactElement<{message?: unknown}>)?.props)
+		.map(props => props?.message)
+		.filter((message): message is string => typeof message === 'string');
+}
+
+async function restoreFromBackup(spies: ReturnType<typeof setup>['spies']) {
+	const updatesBefore = spies.updateMessages.calls.length;
+	await (captured as AppHandlers).handleMessageSubmit('/compact --restore');
+	return {
+		messages: queuedMessages(spies),
+		restoredUpdates: spies.updateMessages.calls.slice(updatesBefore),
+	};
+}
+
+test.serial(
+	'/clear drops the compact backup and overrides of the cleared conversation',
+	async t => {
+		try {
+			compactInPreviousConversation();
+			const {handlers, spies} = setup({messages: previousConversation});
+
+			await handlers.clearMessages();
+
+
+			const {messages, restoredUpdates} = await restoreFromBackup(spies);
+			t.deepEqual(
+				messages.filter(message => message.includes('backup')),
+				['No backup available to restore.'],
+			);
+			t.deepEqual(restoredUpdates, []);
+			t.is(autoCompactSessionOverrides.enabled, null);
+			t.is(autoCompactSessionOverrides.threshold, null);
+		} finally {
+			resetCompactState();
+		}
+	},
+);
+
+test.serial(
+	'/resume of another session drops the previous conversation compact state',
+	async t => {
+		try {
+			compactInPreviousConversation();
+			const {handlers, spies} = setup({messages: previousConversation});
+
+			handlers.applySession(nextSession);
+
+
+			// The regression: B's live messages became A's pre-compaction history.
+			const {messages, restoredUpdates} = await restoreFromBackup(spies);
+			t.deepEqual(
+				messages.filter(message => message.includes('backup')),
+				['No backup available to restore.'],
+			);
+			t.deepEqual(restoredUpdates, []);
+			t.is(autoCompactSessionOverrides.enabled, null);
+			t.is(autoCompactSessionOverrides.threshold, null);
+		} finally {
+			resetCompactState();
+		}
+	},
+);
+
+test.serial(
+	'/fork keeps the compact state of the conversation it continues, and --restore brings back that conversation',
+	async t => {
+		try {
+			compactInPreviousConversation();
+			// What /compact left on screen: the compacted form of the same
+			// conversation. /fork copies exactly this into the new session
+			// (fork.ts forks the session on screen, never another one).
+			const compacted: Message[] = [
+				{role: 'user', content: 'A: summary of the earlier conversation'},
+			];
+			const {handlers, spies} = setup({messages: compacted});
+
+			handlers.applySession(
+				{...nextSession, messages: compacted} as Session,
+				'fork',
+			);
+
+			t.true(compressionBackup.hasBackup());
+			t.is(autoCompactSessionOverrides.enabled, false);
+			t.is(autoCompactSessionOverrides.threshold, 80);
+
+			// The backup is the pre-compaction history of the conversation the
+			// fork continues, so restoring it in the fork is that conversation's
+			// own history, the same answer --restore gives in the original.
+			const {messages, restoredUpdates} = await restoreFromBackup(spies);
+			t.deepEqual(
+				messages.filter(message => message.includes('backup')),
+				[`Restored ${previousConversation.length} messages from backup.`],
+			);
+			t.deepEqual(restoredUpdates.at(-1), [previousConversation]);
+		} finally {
+			resetCompactState();
+		}
+	},
+);
+
+test.serial('/clear and /resume keep the tune aggressive-compact preset', async t => {
+	try {
+		applyTuneCompaction({
+			enabled: true,
+			toolProfile: 'auto',
+			aggressiveCompact: true,
+		} as never);
+		const config = {enabled: true, threshold: 70, mode: 'default' as const};
+		const {handlers} = setup({messages: previousConversation});
+
+		await handlers.clearMessages();
+		handlers.applySession(nextSession);
+
+		// Tune is a user preference, not per-conversation state; it is only
+		// changed through the tune selector.
+		t.is(
+			resolveAutoCompactSettings(config).threshold,
+			AGGRESSIVE_COMPACT_THRESHOLD,
+		);
+	} finally {
+		resetCompactState();
+	}
 });

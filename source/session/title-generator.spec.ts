@@ -396,3 +396,10 @@ test('an image-only first message does not title the session after its context b
 	const content = '<turn-context>\n## Project Context\n- a\n</turn-context>';
 	t.is(deriveTitleFromFirstMessage(content), null);
 });
+
+test('sanitizeTitle strips <think> blocks before taking the first line', t => {
+	const raw =
+		'<think>\nThe user wants to fix session titles.\n</think>\n\nFix session title generation';
+	t.is(sanitizeTitle(raw), 'Fix session title generation');
+	t.is(sanitizeTitle('<think>\nonly thinking\n</think>'), null);
+});
