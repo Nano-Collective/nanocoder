@@ -1,0 +1,16 @@
+{
+	"$schema": "https://raw.githubusercontent.com/Nano-Collective/nanocoder/main/schemas/agents.config.schema.json",
+	"nanocoder": {
+		"hooks": {
+			"post-tool-use": [
+				{
+					"name": "eslint",
+					"matchTools": ["write_file", "string_replace"],
+					"matchPaths": ["**/*.{js,jsx,ts,tsx}"],
+					"command": "npx eslint --fix \"$NANOCODER_FILE\"",
+					"timeout": 20000
+				}
+			]
+		}
+	}
+}

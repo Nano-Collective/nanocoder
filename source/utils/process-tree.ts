@@ -45,6 +45,7 @@ export function signalProcessTree(
 export function killWindowsTree(
 	pid: number,
 	fallback: () => void = () => process.kill(pid, 'SIGKILL'),
+	spawnTaskkill: typeof spawn = spawn,
 ): void {
 	const runFallback = () => {
 		try {
@@ -58,10 +59,15 @@ export function killWindowsTree(
 	// and the only interpolated value is a pid we minted or listed ourselves.
 	try {
 		// nosemgrep: javascript.lang.security.detect-child-process.detect-child-process
-		const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
-			stdio: 'ignore',
-			detached: true,
-		});
+		const killer = spawnTaskkill(
+			'taskkill',
+			['/pid', String(pid), '/T', '/F'],
+			{
+				stdio: 'ignore',
+				detached: true,
+				windowsHide: true,
+			},
+		);
 		killer.on('error', runFallback);
 		killer.unref();
 	} catch {

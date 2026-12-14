@@ -558,7 +558,9 @@ test('RetryLimitsConfig requires no fields and exposes every retry cap', t => {
 	t.deepEqual(def.required, undefined);
 	t.false(Object.values(def.properties).some((p: {required?: string[]}) => p.required));
 	t.deepEqual(Object.keys(def.properties).sort(), [
+		'maxCycleTurns',
 		'maxEmptyTurns',
+		'maxFailuresPerTarget',
 		'maxMalformedRetries',
 		'maxRepeatedToolCalls',
 		'maxTruncatedTurns',

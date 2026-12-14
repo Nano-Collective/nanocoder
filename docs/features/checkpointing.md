@@ -79,3 +79,7 @@ Snapshots skip anything matched by `.gitignore`, but deliberately ignore [`.nano
 ## Architect Mode Checkpoints
 
 [Architect mode](development-modes.md#architect-mode) uses the same mechanism automatically. The first file-changing tool call in a turn creates an `architect-<timestamp>` checkpoint. Files that later calls in the same turn touch are added to that checkpoint before they change, so one checkpoint covers the whole turn. It is deleted once you resolve the review bar.
+
+## Daemon Checkpoints
+
+The [daemon](skills.md#the-daemon) saves a `trigger-<timestamp>` checkpoint before each triggered run, under the provider name `trigger`. It keeps the newest 20: after each save it deletes older checkpoints that have both that name prefix and that provider. Checkpoints you save yourself are never deleted, even if your provider is called `trigger`.
