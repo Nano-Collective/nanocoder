@@ -205,6 +205,22 @@ test('PWD does not mask file paths, and AUTH does not mask non-secret values', t
 	);
 });
 
+test('redacts a URL password with an empty user', t => {
+	t.is(
+		redactSecrets('redis://:secretpw@cache:6379/0', {}),
+		'redis://:[REDACTED]@cache:6379/0',
+	);
+});
+
+test('does not mistake a port followed by an @ path for a password', t => {
+	for (const url of [
+		'https://registry.npmjs.org:443/@scope/pkg/-/pkg-1.tgz',
+		'http://localhost:3000/@me/profile',
+	]) {
+		t.is(redactSecrets(url, {}), url);
+	}
+});
+
 test('new patterns leave ordinary text, identifiers and URLs alone', t => {
 	const text = [
 		'AUTHOR=Jane Doe, PASSAGE=well-known text, CREDENTIALS_REPORT=draft',

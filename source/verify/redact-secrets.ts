@@ -49,8 +49,11 @@ const SECRET_PATTERNS: readonly RegExp[] = [
 	// Keeps the scheme, user and host; masks only the password. The password may
 	// itself contain @ or /, so consume greedily up to the last @ that is
 	// followed by a host and end-of-authority (port, path, query, fragment or
-	// whitespace). Non-whitespace only, so one log line cannot mask the next.
-	/(?<=:\/\/[^:@\s\/]+:)[^\s]*(?=@[^\s@\/]+(?::\d+)?(?:[\/?#]|\s|$))/g,
+	// whitespace). Non-whitespace only, so one log line cannot mask the next,
+	// and bounded so a long line without spaces cannot make the scan quadratic.
+	// The user may be empty (redis://:pw@host). A port followed by a path
+	// (host:443/@scope/pkg) is not a password.
+	/(?<=:\/\/[^:@\s\/]*:)(?!\d+(?:[\/?#]|$))[^\s]{1,256}(?=@[^\s@\/]+(?::\d+)?(?:[\/?#]|\s|$))/g,
 	// Twilio API key (SK + 32 hex) and SendGrid API key (SG.<id>.<secret>).
 	/\bSK[0-9a-f]{32}\b/g,
 	/\bSG\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
