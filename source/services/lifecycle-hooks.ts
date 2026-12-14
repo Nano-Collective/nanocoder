@@ -291,9 +291,9 @@ function hookLabel(hook: HookDefinition): string {
  * Whether a hook is in scope for the moment that fired.
  *
  * A tool-scoped hook with no `matchTools` applies to every tool; otherwise the
- * tool name must be listed. `matchPaths` then narrows by the file the tool
- * acted on. Non-tool events have neither a tool nor a file, so both filters are
- * ignored there — matching how `matchTools` has always behaved.
+ * tool name must be listed. `matchPaths` then narrows by the tool's relevant
+ * file paths. Non-tool events have neither a tool nor a file, so both filters
+ * are ignored there — matching how `matchTools` has always behaved.
  *
  * The asymmetry between the two is deliberate: a missing `matchTools` widens
  * to every tool, but a `matchPaths` that cannot be evaluated *excludes*. A hook
@@ -301,19 +301,44 @@ function hookLabel(hook: HookDefinition): string {
  * `execute_bash` — which has no file — would be the wrong answer, not a
  * permissive one.
  */
-function appliesTo(hook: HookDefinition, context: HookContext): boolean {
+function copyMoveDestination(context: HookContext): string | undefined {
+	const args = context.toolArgs;
+	if (
+		context.toolName !== 'file_op' ||
+		(args?.operation !== 'copy' && args?.operation !== 'move')
+	) {
+		return undefined;
+	}
+	const {destination} = args;
+	return typeof destination === 'string' && destination !== ''
+		? destination
+		: undefined;
+}
+
+function appliesTo(
+	hook: HookDefinition,
+	context: HookContext,
+	event: HookEvent,
+): boolean {
 	const {toolName} = context;
 	if (hook.matchTools && toolName && !hook.matchTools.includes(toolName)) {
 		return false;
 	}
 
 	// Non-tool event: no file exists to match, so path scoping does not apply.
-	if (!hook.matchPaths || !toolName) return true;
+	const {matchPaths} = hook;
+	if (!matchPaths || !toolName) return true;
 
 	const filePath = getToolFileArg(context.toolArgs);
-	if (!filePath) return false;
+	const paths = filePath ? [filePath] : [];
+	// Only a veto needs the destination. A post-tool-use hook still gets the
+	// source in NANOCODER_FILE, so matching it on the destination would run a
+	// formatter scoped to src/** on a file outside src/.
+	const destination =
+		event === 'pre-tool-use' ? copyMoveDestination(context) : undefined;
+	if (destination) paths.push(destination);
 
-	return matchesAnyPath(hook.matchPaths, filePath);
+	return paths.some(path => matchesAnyPath(matchPaths, path));
 }
 
 /**
@@ -469,6 +494,7 @@ function buildEnv(
 		'NANOCODER_TOOL_NAME',
 		'NANOCODER_TOOL_ARGS',
 		'NANOCODER_FILE',
+		'NANOCODER_DESTINATION',
 		'NANOCODER_COMMAND',
 		'NANOCODER_TOOL_RESULT',
 		'NANOCODER_PROMPT',
@@ -497,6 +523,12 @@ function buildEnv(
 			contextTruncated =
 				contextTruncated || filePath.length > MAX_HOOK_ENV_VALUE_CHARS;
 			env.NANOCODER_FILE = truncateHookEnvValue(filePath);
+		}
+		const destination = copyMoveDestination(context);
+		if (destination) {
+			contextTruncated =
+				contextTruncated || destination.length > MAX_HOOK_ENV_VALUE_CHARS;
+			env.NANOCODER_DESTINATION = truncateHookEnvValue(destination);
 		}
 		const command = context.toolArgs.command;
 		if (typeof command === 'string') {
@@ -662,6 +694,7 @@ function makeHookCapture(): {
 const CMD_PATH_VARIABLES: ReadonlySet<string> = new Set([
 	'FILE',
 	'NANOCODER_FILE',
+	'NANOCODER_DESTINATION',
 	'NANOCODER_CWD',
 	'NANOCODER_SESSION_CWD',
 ]);
@@ -916,7 +949,7 @@ async function runShellHooks(
 	signal?: AbortSignal,
 ): Promise<HookOutcome> {
 	const hooks = getConfiguredHooks(event).filter(hook =>
-		appliesTo(hook, context),
+		appliesTo(hook, context, event),
 	);
 	if (hooks.length === 0) return {blocked: false, output: '', failures: []};
 
