@@ -79,6 +79,9 @@ export const COMPACTION_RETRY_NOTICE =
 
 // === LIMITS ===
 export const MAX_CHECKPOINT_FILES = 50;
+// The daemon saves a checkpoint before every triggered run; only the newest
+// ones are kept.
+export const MAX_TRIGGER_CHECKPOINTS = 20;
 export const MAX_TIMELINE_ENTRIES = 50;
 export const MAX_TIMELINE_SESSIONS = 20;
 export const MAX_TIMELINE_SESSION_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -165,6 +168,13 @@ export const TRUNCATION_OUTPUT_LIMIT = 2000;
 // The cap is intentionally higher than the Bash preview limit so normal file
 // reads and search results remain useful while unbounded tools stay bounded.
 export const MAX_TOOL_RESULT_CHARS = 20_000;
+// Per-file cap for AGENTS.md rules loaded into a prompt. A large nested file
+// can otherwise consume a small model's context the moment its folder is read.
+export const MAX_AGENTS_MD_FILE_CHARS = 32_000;
+// Whole nested layer cap. Discovery can span a monorepo, and that section is
+// re-sent on every request, so a dozen packages must not add up to an unbounded
+// prompt. The closest files are kept when the budget is exceeded.
+export const MAX_AGENTS_MD_NESTED_TOTAL_CHARS = 64_000;
 export const TRUNCATION_DESCRIPTION_LENGTH = 100;
 // Rows of tool output shown in the transcript; `/expand <n>` prints the rest.
 export const TOOL_OUTPUT_DISPLAY_LINES = 20;
@@ -254,6 +264,17 @@ export const MAX_MALFORMED_RETRIES = 2;
 // or allow another window; non-interactive and headless runs, which have nobody
 // to ask, stop with an actionable error.
 export const MAX_REPEATED_TOOL_CALLS = 3;
+// Default for `nanocoder.retries.maxCycleTurns` (see source/config/index.ts):
+// how many turns of a repeating 2- or 3-call pattern are tolerated. A model
+// that alternates two edits, or rotates three reads, never repeats the same
+// signature twice in a row, so `maxRepeatedToolCalls` cannot see it. Six turns
+// is three rounds of an A,B cycle or two of an A,B,C one.
+export const MAX_CYCLE_TURNS = 6;
+// Default for `nanocoder.retries.maxFailuresPerTarget`: how many times in a row
+// the same tool may fail on the same path before the loop intervenes. Small
+// models rewrite the arguments each time instead of re-reading the file, so the
+// call signature differs and the repeat guard stays quiet.
+export const MAX_FAILURES_PER_TARGET = 3;
 // Default for `nanocoder.retries.maxTruncatedTurns` (see
 // source/config/index.ts): how many consecutive content-only turns cut off at
 // the provider's output-token limit we'll ask the model to continue through
