@@ -256,7 +256,7 @@ test.serial('file_op delete allows write_file to recreate the removed path immed
 	t.true(overwrite.valid);
 });
 
-test.serial('file_op delete allows overwriting a recreated path without a read', async t => {
+test.serial('file_op delete requires a read before overwriting a recreated path', async t => {
 	const absPath = join(workspace, 'greet.py');
 	const replacementPath = join(workspace, 'replacement.py');
 	setProjectRoot(workspace);
@@ -266,38 +266,35 @@ test.serial('file_op delete allows overwriting a recreated path without a read',
 
 	await runFileOp({operation: 'delete', path: 'greet.py'});
 	await rename(replacementPath, absPath);
-	t.is(await readFile(absPath, 'utf-8'), originalContent);
 
 	const validation = await writeFileTool.validator!({
 		path: 'greet.py',
 		content: 'new\n',
 	});
-	t.true(validation.valid, validation.valid ? undefined : validation.error);
+	t.false(validation.valid);
+	if (!validation.valid) t.regex(validation.error, /have not read it/);
+
+	await runReadFile('greet.py');
 	await runValidatedWrite({path: 'greet.py', content: 'new\n'});
 	t.is(await readFile(absPath, 'utf-8'), 'new\n');
 	t.false(hasStaleFilePath(absPath));
 });
 
-test.serial('file_op move allows overwriting a recreated source without a read', async t => {
+test.serial('file_op move requires a read before overwriting a recreated source', async t => {
 	const sourcePath = join(workspace, 'greet.py');
-	const replacementPath = join(workspace, 'replacement.py');
 	setProjectRoot(workspace);
-	const originalContent = await readFile(sourcePath, 'utf-8');
-	await writeFile(replacementPath, originalContent);
 	await runReadFile('greet.py');
 
 	await runFileOp({operation: 'move', path: 'greet.py', destination: 'moved.py'});
-	await rename(replacementPath, sourcePath);
-	t.is(await readFile(sourcePath, 'utf-8'), originalContent);
+	await writeFile(sourcePath, 'someone else\n');
 
 	const validation = await writeFileTool.validator!({
 		path: 'greet.py',
 		content: 'new\n',
 	});
-	t.true(validation.valid, validation.valid ? undefined : validation.error);
-	await runValidatedWrite({path: 'greet.py', content: 'new\n'});
-	t.is(await readFile(sourcePath, 'utf-8'), 'new\n');
-	t.false(hasStaleFilePath(sourcePath));
+	t.false(validation.valid);
+	if (!validation.valid) t.regex(validation.error, /have not read it/);
+	t.is(await readFile(sourcePath, 'utf-8'), 'someone else\n');
 });
 
 test.serial('file_op recreated path is rechecked after write approval', async t => {
@@ -306,6 +303,7 @@ test.serial('file_op recreated path is rechecked after write approval', async t 
 	await runReadFile('greet.py');
 	await runFileOp({operation: 'delete', path: 'greet.py'});
 	await writeFile(absPath, 'replacement\n');
+	await runReadFile('greet.py');
 
 	const validation = await writeFileTool.validator!({
 		path: 'greet.py',
@@ -320,7 +318,7 @@ test.serial('file_op recreated path is rechecked after write approval', async t 
 	});
 	t.false(revalidation.valid);
 	if (!revalidation.valid) {
-		t.regex(revalidation.error, /changed since it was read/i);
+		t.regex(revalidation.error, /changed since it was read|modified externally/i);
 	}
 	t.is(await readFile(absPath, 'utf-8'), 'changed after approval\n');
 });
@@ -336,59 +334,30 @@ test.serial('write_file allows recreating a path after an external delete', asyn
 });
 
 test.serial(
-	'write_file allows overwriting a path recreated after an external delete without a read',
+	'write_file refuses to overwrite a path recreated after an external delete',
 	async t => {
 		const absPath = join(workspace, 'greet.py');
 		const replacementPath = join(workspace, 'replacement.py');
 		setProjectRoot(workspace);
 		await runReadFile('greet.py');
-		const originalStats = await stat(absPath);
 
-		// Keep the replacement alive while removing the original so the filesystem
-		// cannot reuse the original inode for the new path.
 		await writeFile(replacementPath, 'external replacement\n');
 		await rm(absPath);
 		await rename(replacementPath, absPath);
-		const replacementStats = await stat(absPath);
-		t.not(replacementStats.ino, originalStats.ino);
 
 		const validation = await writeFileTool.validator!({
 			path: 'greet.py',
 			content: 'new\n',
 		});
-		t.true(validation.valid, validation.valid ? undefined : validation.error);
+		t.false(validation.valid);
+		await t.throwsAsync(() =>
+			runWriteWithoutValidation({path: 'greet.py', content: 'new\n'}),
+		);
+		t.is(await readFile(absPath, 'utf-8'), 'external replacement\n');
+
+		await runReadFile('greet.py');
 		await runValidatedWrite({path: 'greet.py', content: 'new\n'});
 		t.is(await readFile(absPath, 'utf-8'), 'new\n');
-	},
-);
-
-test.serial(
-	'write_file rejects changes to an externally recreated path after approval',
-	async t => {
-		const absPath = join(workspace, 'greet.py');
-		const replacementPath = join(workspace, 'replacement.py');
-		setProjectRoot(workspace);
-		await runReadFile('greet.py');
-		await writeFile(replacementPath, 'external replacement\n');
-		await rm(absPath);
-		await rename(replacementPath, absPath);
-
-		const validation = await writeFileTool.validator!({
-			path: 'greet.py',
-			content: 'new\n',
-		});
-		t.true(validation.valid, validation.valid ? undefined : validation.error);
-
-		await writeFile(absPath, 'changed after approval\n');
-		const revalidation = await writeFileTool.validator!({
-			path: 'greet.py',
-			content: 'new\n',
-		});
-		t.false(revalidation.valid);
-		if (!revalidation.valid) {
-			t.regex(revalidation.error, /changed since it was read/i);
-		}
-		t.is(await readFile(absPath, 'utf-8'), 'changed after approval\n');
 	},
 );
 

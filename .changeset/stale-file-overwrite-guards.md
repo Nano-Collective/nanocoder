@@ -2,4 +2,4 @@
 "@nanocollective/nanocoder": patch
 ---
 
-`write_file` now refuses a whole-file overwrite when the file changed after the agent read it, including while approval was pending. A recreated path can be overwritten without another read after its replacement contents are previewed; changes made after that preview still block the write.
+`write_file` now refuses a whole-file overwrite when the file changed after the agent read it, including while approval was pending. A file that reappears at a deleted or moved path must be read before it can be overwritten; creating a file at a path that is still absent needs no read.

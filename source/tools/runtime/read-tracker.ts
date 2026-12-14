@@ -251,18 +251,6 @@ export function rememberFileSnapshot(
 	});
 }
 
-/** Whether the current path now refers to a different file than its snapshot. */
-export function hasFilePathBeenReplaced(absPath: string): boolean {
-	const snapshot = getReadContentScope().fileSnapshots.get(resolve(absPath));
-	if (snapshot?.dev === undefined || snapshot.ino === undefined) return false;
-	try {
-		const stats = statSync(resolve(absPath));
-		return stats.dev !== snapshot.dev || stats.ino !== snapshot.ino;
-	} catch {
-		return false;
-	}
-}
-
 /** Whether a full-file snapshot exists in the current agent scope. */
 export function hasFileSnapshot(absPath: string): boolean {
 	return getReadContentScope().fileSnapshots.has(resolve(absPath));
