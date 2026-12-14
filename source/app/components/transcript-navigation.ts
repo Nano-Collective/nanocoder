@@ -68,14 +68,15 @@ export function offsetToRevealRow(
 	return clampOffset(rowsBelow + target.height - viewportHeight, maxOffset);
 }
 
-/**
- * Scroll offset for the previous/next user prompt relative to the current
- * viewport, or `undefined` when there is no prompt in that direction.
- *
- * `prev` walks towards older content (larger offsets), `next` towards newer
- * content. A prompt counts as reached when its top is within the viewport, so
- * repeated presses cycle prompt by prompt instead of sticking on one.
- */
+	/**
+	 * Scroll offset for the previous/next user prompt relative to the current
+	 * viewport, or `undefined` when there is no prompt in that direction.
+	 *
+	 * `prev` walks towards older content (larger offsets), `next` towards newer
+	 * content. A prompt counts as reached when its top is at or above the
+	 * viewport top, so repeated presses cycle prompt by prompt instead of
+	 * sticking on one.
+	 */
 export function promptJumpOffset(
 	rows: readonly TranscriptRow[],
 	currentOffset: number,
@@ -110,7 +111,7 @@ export function promptJumpOffset(
 	}
 
 	for (const promptTop of promptTops) {
-		if (promptTop > viewportTop + 1) {
+		if (promptTop > viewportTop) {
 			return offsetToRevealRow(
 				rows,
 				indexOfTop(rows, promptTop),
