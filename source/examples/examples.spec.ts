@@ -25,6 +25,9 @@ import {
 } from '@/services/session-cwd';
 import {checkSkillBundle} from '@/skills/check';
 import {lintToolBody} from '@/skills/lint-body';
+import {parseSubagentMarkdown} from '@/subagents/markdown-parser';
+import type {SubagentFrontmatter} from '@/subagents/types';
+import {parseYamlObject, splitFrontmatter} from '@/utils/frontmatter';
 import {runVerifyCli} from '@/verify/cli';
 
 /*
@@ -142,6 +145,55 @@ for (const file of filesNamed(/(^|\/)tools\/[^/]+\.md$/)) {
 	});
 }
 
+/*
+ * The subagent parser ignores a key it does not know, so a typo such as
+ * `toolz:` loads cleanly and the agent silently gets every tool. Typed as a
+ * Record so a new frontmatter field fails type checking until it is added.
+ */
+const agentFrontmatterKeys: Record<keyof SubagentFrontmatter | 'subscribe', true> =
+	{
+		name: true,
+		description: true,
+		provider: true,
+		model: true,
+		contextWindow: true,
+		tools: true,
+		disallowedTools: true,
+		subscribe: true,
+	};
+
+/** Frontmatter keys of an agent file that the subagent parser does not read. */
+function unknownAgentKeys(content: string): string[] {
+	const frontmatter =
+		parseYamlObject(splitFrontmatter(content).frontmatter) ?? {};
+	return Object.keys(frontmatter).filter(key => !(key in agentFrontmatterKeys));
+}
+
+test('the agent key check catches a typo', t => {
+	t.deepEqual(
+		unknownAgentKeys('---\nname: a\ndescription: b\ntoolz:\n  - read_file\n---\nBody'),
+		['toolz'],
+	);
+});
+
+const agents = filesNamed(/(^|\/)agents\/[^/]+\.md$/);
+
+test('there are agent recipes to check', t => {
+	t.true(agents.length >= 2);
+});
+
+for (const file of agents) {
+	test(`agent ${rel(file)} parses and uses only known frontmatter keys`, async t => {
+		const parsed = await parseSubagentMarkdown(file);
+
+		t.deepEqual(unknownAgentKeys(readFileSync(file, 'utf-8')), []);
+		t.true(
+			(parsed.config.tools?.length ?? 0) > 0,
+			'an example agent names its tools instead of getting all of them',
+		);
+	});
+}
+
 for (const file of filesNamed(/(^|\/)agents\.config\.json$/)) {
 	const dir = join(file, '..');
 
@@ -196,8 +248,19 @@ test.serial('the no-rm-rf plugin loads and blocks only rm -rf', async t => {
 	t.true(await verdict('rm -rf build'));
 	t.true(await verdict('rm -fr /tmp/x'));
 	t.true(await verdict('rm -r -f dist'));
+	t.true(await verdict('rm -Rf dist'));
+	t.true(await verdict('rm -r --force dist'));
+	t.true(await verdict('rm --recursive -f dist'));
+	t.true(await verdict('rm --recursive --force dist'));
+	t.true(await verdict('rm dist -rf'));
+	t.true(await verdict('sudo /bin/rm -rf /opt/x'));
+	t.true(await verdict('npm test && rm -rf dist'));
 	t.false(await verdict('rm build/out.txt'));
+	t.false(await verdict('rm -r dist'));
+	t.false(await verdict('rm -f out.txt'));
+	t.false(await verdict('rm -- -rf'));
 	t.false(await verdict('git rm -r --cached dist'));
+	t.false(await verdict('git rm -rf --cached dist'));
 });
 
 test('the CI workflow runs verify with flags the CLI accepts', async t => {

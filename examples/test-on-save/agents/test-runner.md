@@ -1,7 +1,7 @@
 ---
 name: test-runner
 description: Runs the tests for a changed source file and explains any failure.
-toolz:
+tools:
   - execute_bash
   - read_file
   - find_files

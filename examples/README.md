@@ -19,6 +19,7 @@ Small recipes you can copy into a project. Each one is loaded in CI by the same 
 - **Skill bundles** install with `nanocoder skills add <path>`. You see a trust prompt listing every tool and trigger first. See [Skills](../docs/features/skills.md).
 - **Triggers** (`schedule.cron`, `file.changed`) only fire while the per-project daemon runs. Triggered runs are headless: no prompts.
 - **gh recipes** (`pr-reviewer`, `gh-issue-tool`, `ci-verify`) need the [GitHub CLI](https://cli.github.com/) installed and logged in.
+- **no-rm-rf** is a convenience guard, not a security control. It reads the command text, so a variable, an alias, `find -delete` or a script gets past it. For a real boundary use the [OS sandbox](../docs/configuration/index.md#os-sandbox).
 - **Hooks and plugins** run with your user's permissions, behind the directory-trust prompt. Read them before you copy them. See [Lifecycle Hooks](../docs/features/hooks.md).
 - **Provider configs** use a placeholder or example model name. Replace it with a model you have pulled or loaded. See [Providers](../docs/configuration/providers/index.md).
 - **ci-verify** needs an `OPENROUTER_API_KEY` secret and a committed `agents.config.json` with an `OpenRouter` provider. Read the fork-PR warning at the top of the workflow before enabling it. See [Verify](../docs/features/verify.md).
