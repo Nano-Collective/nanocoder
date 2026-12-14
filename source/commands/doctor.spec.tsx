@@ -1,6 +1,10 @@
 import test from 'ava';
+import {mkdtempSync, rmSync} from 'node:fs';
 import {createServer} from 'node:http';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import React from 'react';
+import {reloadAppConfig} from '@/config/index';
 import {fetchModels} from '@/wizards/utils/fetch-models';
 import {renderWithTheme} from '../test-utils/render-with-theme.js';
 import {
@@ -135,10 +139,24 @@ test('Doctor lists configured lifecycle hooks', async t => {
 });
 
 test('Doctor reports when no lifecycle hooks are configured', async t => {
+	// Hooks come from the global config, so point it at an empty directory
+	// rather than whatever the machine running the suite has configured.
+	const emptyConfigDir = mkdtempSync(join(tmpdir(), 'nanocoder-doctor-'));
+	const originalConfigDir = process.env.NANOCODER_CONFIG_DIR;
+	process.env.NANOCODER_CONFIG_DIR = emptyConfigDir;
+	reloadAppConfig();
+	t.teardown(() => {
+		if (originalConfigDir === undefined) {
+			delete process.env.NANOCODER_CONFIG_DIR;
+		} else {
+			process.env.NANOCODER_CONFIG_DIR = originalConfigDir;
+		}
+		reloadAppConfig();
+		rmSync(emptyConfigDir, {recursive: true, force: true});
+	});
+
 	const report = await collectDoctorReport(createDependencies());
 
-	// The test config directory has no hooks, so this is the real collector's
-	// empty result, not a stub.
 	t.is(report.hooks.status, 'ok');
 
 	const {lastFrame} = renderWithTheme(<Doctor report={report} />);

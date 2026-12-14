@@ -314,6 +314,48 @@ test.serial('/profile slash command lists profiles and switches active profile',
 	t.deepEqual(switchedTo, {provider: 'ollama', model: 'qwen2.5:7b'});
 });
 
+test.serial('/profile --clear switches back to the model in use before the profile', async t => {
+	process.env.NANOCODER_CONFIG_DIR = globalDir;
+	writeFileSync(
+		join(globalDir, 'agents.config.json'),
+		JSON.stringify({
+			nanocoder: {profiles: {fast: {provider: 'ollama', model: 'qwen2.5:7b'}}},
+		}),
+	);
+
+	const switches: Array<{provider: string; model: string}> = [];
+	const context: Partial<CommandContext> = {
+		args: ['--clear'],
+		argText: '--clear',
+		provider: 'base-provider',
+		model: 'base-model',
+		addToChatQueue: () => {},
+		switchModel: async (provider, model) => {
+			switches.push({provider, model});
+			context.provider = provider;
+			context.model = model;
+			return true;
+		},
+	};
+	await profileCommand.run(context as CommandContext);
+	switches.length = 0;
+	context.provider = 'base-provider';
+	context.model = 'base-model';
+
+	context.args = ['fast'];
+	context.argText = 'fast';
+	await profileCommand.run(context as CommandContext);
+	context.args = ['--clear'];
+	context.argText = '--clear';
+	await profileCommand.run(context as CommandContext);
+
+	t.deepEqual(switches, [
+		{provider: 'ollama', model: 'qwen2.5:7b'},
+		{provider: 'base-provider', model: 'base-model'},
+	]);
+	t.is(getActiveProfileName(), undefined);
+});
+
 test.serial(
 	'unknown profile fails fast on prototype property like constructor',
 	t => {

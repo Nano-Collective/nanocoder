@@ -139,6 +139,7 @@ export async function handleChat(
 	const errorContext = {
 		providerName: providerConfig.name,
 		baseUrl: providerConfig.config.baseURL,
+		sdkProvider: providerConfig.sdkProvider,
 	};
 	// Check if already aborted before starting
 	if (signal?.aborted) {

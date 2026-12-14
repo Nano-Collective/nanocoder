@@ -1,5 +1,5 @@
 import test from 'ava';
-import {writeFileSync, mkdirSync, rmSync} from 'fs';
+import {writeFileSync, mkdirSync, mkdtempSync, rmSync} from 'fs';
 import {tmpdir} from 'os';
 import {join} from 'path';
 import {loadAllMCPConfigs, loadGlobalMCPConfig, loadProjectMCPConfig, loadAllProviderConfigs, mergeMCPConfigs} from '@/config/mcp-config-loader';
@@ -9,12 +9,10 @@ import {isProtectedEnvKey} from '@/config/project-dotenv';
 
 test.beforeEach(t => {
     // Create a temporary directory for testing
-    const testDir = join(tmpdir(), `nanocoder-test-${Date.now()}`);
+    // Unique per test: invalid-provider warnings are reported once per path.
+    const testDir = mkdtempSync(join(tmpdir(), 'nanocoder-test-'));
     t.context.testDir = testDir;
     t.context.originalCwd = process.cwd();
-
-    // Create the test directory
-    mkdirSync(testDir, {recursive: true});
 
     // Change to the test directory
     process.chdir(testDir);
@@ -1190,4 +1188,35 @@ test('NODE_ENV=test does not hide the global providers and MCP servers (#2499)',
 
 test('a project .env cannot turn off the global config layer', t => {
     t.true(isProtectedEnvKey('NANOCODER_SKIP_GLOBAL_CONFIG'));
+});
+
+test('loadAllProviderConfigs reports an invalid entry once across repeated loads', t => {
+	const testDir = t.context.testDir as string;
+	const messages: string[] = [];
+	const originalProviders = process.env.NANOCODER_PROVIDERS;
+	delete process.env.NANOCODER_PROVIDERS;
+
+	try {
+		setMessageQueueSink((_type, message) => {
+			messages.push(message);
+		});
+		writeFileSync(
+			join(testDir, 'agents.config.json'),
+			JSON.stringify({nanocoder: {providers: [{models: ['m']}]}}),
+		);
+
+		loadAllProviderConfigs();
+		loadAllProviderConfigs();
+		loadAllProviderConfigs();
+		t.is(
+			messages.filter(message => message.includes('has no "name"')).length,
+			1,
+			JSON.stringify(messages),
+		);
+	} finally {
+		setMessageQueueSink(null);
+		if (originalProviders !== undefined) {
+			process.env.NANOCODER_PROVIDERS = originalProviders;
+		}
+	}
 });
