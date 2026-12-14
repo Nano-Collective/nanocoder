@@ -1102,3 +1102,23 @@ test('config show does not let a project instructionFiles list become effective'
 		},
 	);
 });
+
+test('config list reports an invalid provider entry instead of dropping it silently', t => {
+	withFixture(
+		{
+			projectAgents: {
+				nanocoder: {providers: [{models: ['m']}, {name: 'ok', models: ['m']}]},
+			},
+		},
+		() => {
+			const list = runConfigCli('list');
+			t.is(list.exitCode, 0);
+			t.true(
+				list.warnings?.some(warning =>
+					/providers\[0\] in .*agents\.config\.json has no "name"/.test(warning),
+				),
+				JSON.stringify(list.warnings),
+			);
+		},
+	);
+});

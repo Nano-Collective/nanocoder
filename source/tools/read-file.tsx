@@ -57,6 +57,25 @@ interface ReadFileArgs extends NotebookRange {
 	metadata_only?: boolean;
 }
 
+/**
+ * Strict tool schemas make some models fill every optional argument, so a
+ * text read arrives with `start_cell: 0` and a notebook read with
+ * `start_line`. Arguments that do not apply to the file are dropped.
+ */
+function dropUnusedRangeArgs(args: ReadFileArgs): void {
+	if (!isNotebookPath(args.path)) {
+		delete args.start_cell;
+		delete args.end_cell;
+		delete args.source_offset;
+		return;
+	}
+	if (args.start_cell !== undefined || args.end_cell !== undefined) {
+		delete args.start_line;
+		delete args.end_line;
+	}
+	if (args.source_offset === 0) delete args.source_offset;
+}
+
 function validateNotebookReadArgs(args: ReadFileArgs): boolean {
 	const notebook = isNotebookPath(args.path);
 	if (notebook) {
@@ -366,6 +385,7 @@ const readFileCoreTool = tool({
 		args: ReadFileArgs,
 		_options: {toolCallId: string; messages: unknown[]},
 	) => {
+		dropUnusedRangeArgs(args);
 		return await executeReadFile(args);
 	},
 });
@@ -552,6 +572,7 @@ const readFileFormatter = async (
 const readFileValidator = async (
 	args: ReadFileArgs,
 ): Promise<{valid: true} | {valid: false; error: string}> => {
+	dropUnusedRangeArgs(args);
 	// Validate path boundary first to prevent directory traversal
 	const cwd = getSafeSessionCwd();
 	const root = getWorkingRoots();

@@ -306,6 +306,15 @@ function getInvalidProviderReason(entry: unknown): string | null {
 	return null;
 }
 
+// Provider configs are loaded several times per start, so each rejected entry
+// is reported once per process, not on every load.
+const invalidProviderWarnings = new Set<string>();
+
+/** Every invalid provider entry reported so far, for output without a chat queue. */
+export function getInvalidProviderWarnings(): string[] {
+	return [...invalidProviderWarnings];
+}
+
 /**
  * Drop invalid provider entries, reporting each rejected entry once so a
  * single bad entry cannot crash startup (see #2249). Valid entries load
@@ -320,7 +329,11 @@ function filterValidProviders(
 	providers.forEach((entry, index) => {
 		const reason = getInvalidProviderReason(entry);
 		if (reason) {
-			notifyError(`providers[${index}] in ${source} ${reason}`);
+			const message = `providers[${index}] in ${source} ${reason}`;
+			if (!invalidProviderWarnings.has(message)) {
+				invalidProviderWarnings.add(message);
+				notifyError(message);
+			}
 			return;
 		}
 		valid.push(entry as ProviderConfig);

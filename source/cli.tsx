@@ -162,6 +162,9 @@ if (args[0] === 'config') {
 	await loadProjectEnv();
 	const {runConfigCli} = await import('@/config/config-cli');
 	const result = runConfigCli(args[1], args.slice(2));
+	for (const warning of result.warnings ?? []) {
+		console.error(`Warning: ${warning}`);
+	}
 	if (result.exitCode === 0) {
 		console.log(result.output);
 	} else {
@@ -883,7 +886,13 @@ async function main(): Promise<void> {
 	if (isRunCommand && !process.stdin.isTTY) {
 		const {MAX_STDIN_PROMPT_CHARS} = await import('./constants.js');
 		try {
-			const piped = await readStdinText(process.stdin, MAX_STDIN_PROMPT_CHARS);
+			const piped = await readStdinText(process.stdin, MAX_STDIN_PROMPT_CHARS, {
+				afterMs: 3000,
+				onIdle: () =>
+					console.error(
+						'Waiting for input on stdin. If nothing is piped in, run with stdin from /dev/null (`< /dev/null`).',
+					),
+			});
 			stdinPiped = piped.trim().length > 0;
 			nonInteractivePrompt = composePromptWithStdin(
 				promptFromStdin ? undefined : nonInteractivePrompt,

@@ -2362,6 +2362,48 @@ test.serial(
 );
 
 test.serial(
+	"malformed tool-call text from a tool-capable model is retried",
+	async (t) => {
+		const client = makeFakeClient({
+			responses: [
+				{
+					choices: [
+						{
+							message: {
+								role: "assistant",
+								content: "Calling [tool_use: safe_tool] now",
+							},
+						},
+					],
+				},
+				{
+					choices: [{ message: { role: "assistant", content: "recovered" } }],
+				},
+			],
+		});
+		const toolManager = makeFakeToolManager({
+			knownTools: new Set(["safe_tool"]),
+		});
+
+		const outcome = await runPlainConversation({
+			client,
+			toolManager,
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "auto-accept",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+		});
+
+		t.is(outcome.kind, "success");
+		t.is(outcome.steps, 2, "the malformed reply is retried, not returned");
+		if (outcome.kind === "success") {
+			t.false(outcome.finalText.includes("[tool_use:"));
+		}
+	},
+);
+
+test.serial(
 	"malformed tool call recovers when the model self-corrects",
 	async (t) => {
 		const client = makeFakeClient({

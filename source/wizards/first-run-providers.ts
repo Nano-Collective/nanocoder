@@ -60,6 +60,10 @@ function configFileState(path: string): 'missing' | 'empty' | 'existing' {
 	}
 }
 
+export function hasSavedConfig(path: string): boolean {
+	return configFileState(path) === 'existing';
+}
+
 function setupPaths(
 	projectDir: string,
 ): Partial<Record<ConfigLocation, string>> {

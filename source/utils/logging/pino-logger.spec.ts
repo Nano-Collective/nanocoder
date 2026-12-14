@@ -1,3 +1,4 @@
+import {Writable} from 'node:stream';
 import {existsSync, mkdirSync, rmSync} from 'fs';
 import {tmpdir} from 'os';
 import {join} from 'path';
@@ -1175,4 +1176,24 @@ test('a process exiting right after creating the logger exits cleanly', async t 
 	);
 	t.is(result.stderr.includes('FAILED'), false, result.stderr);
 	t.is(result.status, 0, result.stderr);
+});
+
+test('message-first calls write their fields into the log entry', t => {
+	const lines: string[] = [];
+	const destination = new Writable({
+		write(chunk, _encoding, callback) {
+			lines.push(chunk.toString());
+			callback();
+		},
+	});
+	const logger = createLoggerWithTransport({level: 'debug'}, destination);
+	logger.info('Tool ran', {tool: 'read_file', durationMs: 12});
+	logger.child({module: 'probe'}).debug('Child call', {step: 2});
+	logger.info({count: 3}, 'Object first');
+
+	const entries = lines.map(line => JSON.parse(line));
+	t.like(entries[0], {msg: 'Tool ran', tool: 'read_file', durationMs: 12});
+	t.like(entries[1], {msg: 'Child call', step: 2, module: 'probe'});
+	t.like(entries[2], {msg: 'Object first', count: 3});
+	t.not(entries[0].version, 'unknown');
 });

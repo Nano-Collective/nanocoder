@@ -116,6 +116,7 @@ interface ChatProps {
 	centered?: boolean;
 	onSubmittedDraft?: (draft: SubmittedInputDraft) => void;
 	restoreSubmittedDraft?: RestoredInputDraft | null;
+	onRestoreSubmittedDraftApplied?: () => void;
 	isSaving?: boolean;
 	voice?: VoiceIndicatorInfo | null; // Voice mode state for the mode line
 	suggestedCommand?: string | null; // Follow-up command shown in the empty prompt; Tab inserts it, Esc dismisses it
@@ -162,6 +163,7 @@ export default function UserInput({
 	centered = true,
 	onSubmittedDraft,
 	restoreSubmittedDraft = null,
+	onRestoreSubmittedDraftApplied,
 	isSaving,
 	voice,
 	suggestedCommand = null,
@@ -303,8 +305,10 @@ export default function UserInput({
 		promptHistory.resetIndex();
 		setTextInputKey(prev => prev + 1);
 		focus('user-input');
+		onRestoreSubmittedDraftApplied?.();
 	}, [
 		restoreSubmittedDraft,
+		onRestoreSubmittedDraftApplied,
 		setInputState,
 		resetUIState,
 		focus,

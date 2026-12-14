@@ -21,6 +21,7 @@ import {
 } from '@/conversation/prompt-builder';
 import {partitionUnknownToolCalls} from '@/hooks/chat-handler/utils/tool-filters';
 import {processToolUse} from '@/message-handler';
+import {createPlainStreamFilter} from '@/plain/stream-filter';
 import {
 	describeStructuredOutputFailure,
 	schemaCorrectionMessage,
@@ -362,6 +363,7 @@ async function runPlainConversationBody(
 	// `onFinalAnswer` cannot return an error outcome, so a hook that exhausts
 	// the cap records its message here for the result switch below.
 	let turnEndGiveUpMessage: string | undefined;
+	let offeredToolNames: string[] = [];
 
 	const result = await runTurnEngine<ApprovalRequired>({
 		client,
@@ -369,8 +371,13 @@ async function runPlainConversationBody(
 		maxTurns,
 		retryLimits,
 		sessionId,
-		// Reasoning streamed as plain text is not part of the answer.
-		policy: {stripThinkTags: true},
+		policy: {
+			// As in the TUI: a tool-capable model that falls back to tool calls
+			// written as text gets them run, or retried when malformed.
+			textToolCalls: 'whenever-no-native',
+			// Reasoning streamed as plain text is not part of the answer.
+			stripThinkTags: true,
+		},
 		adapter: {
 			history: {
 				get: () => messages,
@@ -391,6 +398,7 @@ async function runPlainConversationBody(
 					undefined,
 					model,
 				);
+				offeredToolNames = availableNames;
 				return {
 					tools: toolManager.getFilteredTools(availableNames),
 					availableNames,
@@ -408,6 +416,15 @@ async function runPlainConversationBody(
 				let streamedReasoning = '';
 				let reasoningPrinted = false;
 				let contentStarted = false;
+				const visible = createPlainStreamFilter(offeredToolNames);
+				const printContent = (text: string) => {
+					if (!streamToStdout || text === '') return;
+					if (reasoningPrinted && !contentStarted) {
+						writeLine();
+					}
+					contentStarted = true;
+					write(text);
+				};
 				finalTextBeforeTurn = accumulatedFinalText;
 				reasoningBeforeTurn = accumulatedReasoning;
 				return {
@@ -425,19 +442,12 @@ async function runPlainConversationBody(
 						},
 						onToken: (token: string) => {
 							accumulatedFinalText += token;
-							if (streamToStdout) {
-								if (reasoningPrinted && !contentStarted) {
-									writeLine();
-								}
-								if (!contentStarted) {
-									contentStarted = true;
-								}
-								write(token);
-							}
+							printContent(visible.push(token));
 						},
 					},
 					reasoning: () => streamedReasoning || undefined,
 					end: () => {
+						printContent(visible.flush());
 						// Per turn, so an unclosed tag cannot swallow a later answer.
 						accumulatedFinalText =
 							finalTextBeforeTurn +
