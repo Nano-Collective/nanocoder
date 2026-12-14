@@ -48,6 +48,9 @@ export function isPromptCachingEnabled(
  * Build the `providerOptions` value for a streamText/generateText call.
  *
  * Currently handles provider-specific options for:
+ *   - anthropic, google, github-copilot and plain openai-compatible
+ *     providers: the top-level `reasoningEffort` is mapped to each SDK's own
+ *     field, and nothing is sent when it is unset.
  *   - chatgpt-codex: requires `instructions`, `store: false`, and reasoning
  *     controls under the `openai` provider key (Responses API).
  *   - openrouter: forwards `provider`, `reasoning`, `plugins`, `models`,
@@ -67,7 +70,9 @@ export function buildProviderOptions(
 	providerConfig: AIProviderConfig,
 	systemContent: string,
 	modelParameters: ModelParameters | undefined,
+	modelId?: string,
 ): ProviderOptions | undefined {
+	const effort = modelParameters?.reasoningEffort;
 	if (providerConfig.sdkProvider === 'chatgpt-codex') {
 		return {
 			openai: {
@@ -77,6 +82,22 @@ export function buildProviderOptions(
 				reasoningSummary: modelParameters?.reasoningSummary ?? 'auto',
 			},
 		};
+	}
+
+	if (providerConfig.sdkProvider === 'anthropic') {
+		if (!effort) return undefined;
+		// Anthropic's effort scale starts at low.
+		return {anthropic: {effort: effort === 'minimal' ? 'low' : effort}};
+	}
+
+	if (providerConfig.sdkProvider === 'google') {
+		if (!effort) return undefined;
+		return {google: {thinkingConfig: googleThinking(effort, modelId)}};
+	}
+
+	if (providerConfig.sdkProvider === 'github-copilot') {
+		if (!effort) return undefined;
+		return {openai: {reasoningEffort: effort}};
 	}
 
 	const usesOpenAICompatible =
@@ -122,13 +143,35 @@ export function buildProviderOptions(
 	}
 
 	if (usesOpenAICompatible) {
-		const payload = safeExtraBody(providerConfig.extraBody);
+		const payload: Record<string, unknown> = {
+			...safeExtraBody(providerConfig.extraBody),
+			...(effort ? {reasoningEffort: effort} : {}),
+		};
 		if (Object.keys(payload).length > 0) {
 			return {[openAICompatibleOptionsKey(providerConfig.name)]: payload};
 		}
 	}
 
 	return undefined;
+}
+
+const GEMINI_THINKING_BUDGET: Record<
+	NonNullable<ModelParameters['reasoningEffort']>,
+	number
+> = {
+	minimal: 512,
+	low: 1024,
+	medium: 8192,
+	high: 24576,
+};
+
+// Gemini 3 takes a thinking level; earlier Gemini models take a token budget.
+function googleThinking(
+	effort: NonNullable<ModelParameters['reasoningEffort']>,
+	modelId: string | undefined,
+): Record<string, unknown> {
+	if (modelId?.startsWith('gemini-3')) return {thinkingLevel: effort};
+	return {thinkingBudget: GEMINI_THINKING_BUDGET[effort]};
 }
 
 /**

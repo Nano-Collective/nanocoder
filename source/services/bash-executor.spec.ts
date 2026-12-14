@@ -1,5 +1,5 @@
 import test, {type ExecutionContext} from 'ava';
-import {execFileSync, spawn} from 'node:child_process';
+import {type ChildProcess, execFileSync, spawn} from 'node:child_process';
 import {mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -8,7 +8,11 @@ import {
 	BASH_BACKGROUND_MAX_RETAINED_JOBS,
 	BASH_JOB_PEEK_OUTPUT_LIMIT,
 } from '@/constants';
-import { BashExecutor } from './bash-executor';
+import {
+	BashExecutor,
+	setOrphanOpsForTests,
+	setWindowsOrphansForTests,
+} from './bash-executor';
 import {resetSessionCwd, setSessionCwd} from './session-cwd';
 
 console.log(`\nbash-executor.spec.ts`);
@@ -450,17 +454,18 @@ test('signal abort resolves with the cancel error', async t => {
 	t.true(result.isComplete, 'Command should be marked complete');
 });
 
-test('output cap trips and appends the truncation marker exactly once', async t => {
+test('a flood past the cap and the tail window appends the notice exactly once', async t => {
 	// Dynamically import the limit so we test against the actual cap
-	const { BASH_MAX_OUTPUT_BYTES } = await import('../constants.js');
+	const { BASH_MAX_OUTPUT_BYTES, BASH_MAX_OUTPUT_TAIL_BYTES } = await import('../constants.js');
 	const executor = createExecutor();
 
-	// We'll write more than BASH_MAX_OUTPUT_BYTES using python to avoid
-	// large bash allocations. This will emit slightly over the limit.
-	const { promise } = executor.execute(`python3 -c "print('A' * (${BASH_MAX_OUTPUT_BYTES} + 1000))"`);
+	// Past the head cap and the tail window, so the middle really is dropped.
+	// `python` keeps the write off the shell's own command line.
+	const total = BASH_MAX_OUTPUT_BYTES + BASH_MAX_OUTPUT_TAIL_BYTES + 1000;
+	const { promise } = executor.execute(`python3 -c "print('A' * ${total})"`);
 	const result = await promise;
 
-	const truncationMarker = '... [Output truncated to prevent memory exhaustion]';
+	const truncationMarker = '... [Output truncated: ';
 
 	t.true(
 		result.fullOutput.includes(truncationMarker),
@@ -472,20 +477,47 @@ test('output cap trips and appends the truncation marker exactly once', async t 
 	t.is(matches, 1, 'The truncation marker should be appended exactly once');
 
 	t.true(
-		result.fullOutput.length < BASH_MAX_OUTPUT_BYTES + 10000,
+		result.fullOutput.length < BASH_MAX_OUTPUT_BYTES + BASH_MAX_OUTPUT_TAIL_BYTES + 10000,
 		`fullOutput length ${result.fullOutput.length} is capped properly`,
+	);
+	t.true(
+		result.fullOutput.trimEnd().endsWith('A'.repeat(1000)),
+		'the bytes after the cap are kept as the tail',
 	);
 });
 
-const STDOUT_TRUNCATION_MARKER = '... [Output truncated to prevent memory exhaustion]';
-const STDERR_TRUNCATION_MARKER = '... [Stderr truncated to prevent memory exhaustion]';
-
-test('flooding stderr past the cap does not truncate stdout - each stream has its own independent budget', async t => {
-	const { BASH_MAX_OUTPUT_BYTES } = await import('../constants.js');
+test('output past the cap keeps its ending, where the summary is', async t => {
+	const { BASH_MAX_OUTPUT_BYTES, BASH_MAX_OUTPUT_TAIL_BYTES } = await import('../constants.js');
 	const executor = createExecutor();
 
+	// Past the cap and the tail window so the middle is dropped, then the line a
+	// build or test run ends with.
+	const lines = Math.ceil(
+		(BASH_MAX_OUTPUT_BYTES + BASH_MAX_OUTPUT_TAIL_BYTES) / 9,
+	) + 100;
 	const { promise } = executor.execute(
-		`python3 -c "import sys; sys.stderr.write('E' * (${BASH_MAX_OUTPUT_BYTES} + 1000)); sys.stderr.flush(); sys.stdout.write('important stdout data')"`,
+		`python3 -c "import sys; sys.stdout.write('progress\\n' * ${lines}); print('SUMMARY: 1 failed')"`,
+	);
+	const result = await promise;
+
+	t.true(
+		result.fullOutput.includes('SUMMARY: 1 failed'),
+		'the summary at the end of the output must survive the cap (#2237)',
+	);
+	t.true(result.fullOutput.trimEnd().endsWith('SUMMARY: 1 failed'));
+	t.regex(result.fullOutput, /bytes omitted of \d+ total to prevent memory exhaustion/);
+});
+
+const STDOUT_TRUNCATION_MARKER = '... [Output truncated: ';
+const STDERR_TRUNCATION_MARKER = '... [Stderr truncated: ';
+
+test('flooding stderr past the cap does not truncate stdout - each stream has its own independent budget', async t => {
+	const { BASH_MAX_OUTPUT_BYTES, BASH_MAX_OUTPUT_TAIL_BYTES } = await import('../constants.js');
+	const executor = createExecutor();
+
+	const flood = BASH_MAX_OUTPUT_BYTES + BASH_MAX_OUTPUT_TAIL_BYTES + 1000;
+	const { promise } = executor.execute(
+		`python3 -c "import sys; sys.stderr.write('E' * ${flood}); sys.stderr.flush(); sys.stdout.write('important stdout data')"`,
 	);
 	const result = await promise;
 
@@ -504,11 +536,12 @@ test('flooding stderr past the cap does not truncate stdout - each stream has it
 });
 
 test('flooding stdout past the cap does not truncate stderr - each stream has its own independent budget', async t => {
-	const { BASH_MAX_OUTPUT_BYTES } = await import('../constants.js');
+	const { BASH_MAX_OUTPUT_BYTES, BASH_MAX_OUTPUT_TAIL_BYTES } = await import('../constants.js');
 	const executor = createExecutor();
 
+	const flood = BASH_MAX_OUTPUT_BYTES + BASH_MAX_OUTPUT_TAIL_BYTES + 1000;
 	const { promise } = executor.execute(
-		`python3 -c "import sys; sys.stdout.write('O' * (${BASH_MAX_OUTPUT_BYTES} + 1000)); sys.stdout.flush(); sys.stderr.write('important stderr data')"`,
+		`python3 -c "import sys; sys.stdout.write('O' * ${flood}); sys.stdout.flush(); sys.stderr.write('important stderr data')"`,
 	);
 	const result = await promise;
 
@@ -555,20 +588,20 @@ test('a trailing incomplete multi-byte sequence is flushed at stream end, not dr
 	t.true(result.fullOutput.startsWith('ab'));
 });
 
-test('truncation cut landing mid-character does not leak a replacement char after the marker', async t => {
+test('a cap landing inside a character keeps the whole character', async t => {
 	const { BASH_MAX_OUTPUT_BYTES } = await import('../constants.js');
 	const executor = createExecutor();
 	const padLen = BASH_MAX_OUTPUT_BYTES - 1;
 
-	// pads to one byte short of the cap, cutting the char that follows
+	// pads to one byte short of the cap, so the character that follows cannot fit
 	const { promise } = executor.execute(
 		`python3 -c "import sys; o = sys.stdout.buffer; o.write(b'A' * ${padLen}); o.write('\\u2014'.encode('utf-8')); o.flush()"`,
 	);
 	const result = await promise;
 
 	t.true(
-		result.fullOutput.endsWith(STDOUT_TRUNCATION_MARKER),
-		'output should end with the truncation marker, not a stray decoded byte',
+		result.fullOutput.endsWith('—'),
+		'the character is kept whole past the cap instead of being cut',
 	);
 	t.false(
 		result.fullOutput.includes('�'),
@@ -589,6 +622,33 @@ test('cancel while a decoder is holding a partial character does not throw and l
 	t.is(result.error, 'Cancelled by user');
 	t.is(typeof result.fullOutput, 'string');
 	t.is(typeof result.stderr, 'string');
+});
+
+test('a timeout past the cap still reports the omitted bytes and the ending', async t => {
+	const { BASH_MAX_OUTPUT_BYTES, BASH_MAX_OUTPUT_TAIL_BYTES } = await import('../constants.js');
+	const executor = createExecutor();
+
+	// A runaway flood is the command most likely to time out. It used to return
+	// exactly the first 5 MB: no notice, no tail, no ending (#2257 review).
+	const total = BASH_MAX_OUTPUT_BYTES + BASH_MAX_OUTPUT_TAIL_BYTES + 1000;
+	const { promise } = executor.execute(
+		`node -e "process.stdout.write('A'.repeat(${total}));process.stdout.write('THE_END');setInterval(()=>{},1000)"`,
+		{timeoutMs: 1000},
+	);
+	const result = await promise;
+
+	t.regex(result.error ?? '', /timed out/, 'the run was stopped by the timeout');
+	t.true(result.fullOutput.includes('THE_END'), 'the ending survives a timed-out flood');
+	t.true(
+		(result.totalBytes ?? 0) > BASH_MAX_OUTPUT_BYTES,
+		'the state still knows the true output size after cancellation',
+	);
+	t.true((result.omittedBytes ?? 0) > 0, 'the flood really dropped bytes');
+	t.regex(result.fullOutput, /Output truncated: \d+ bytes omitted of \d+ total/);
+	t.true(
+		result.fullOutput.indexOf('THE_END') > result.fullOutput.indexOf('bytes omitted'),
+		'the notice sits before the retained tail',
+	);
 });
 
 test('cancel() on a detached process kills a spawned child (process-group assertion)', async t => {
@@ -794,6 +854,28 @@ cmdQuotingTest('cmd.exe quoting - & still chains commands', async t => {
 	const result = await runInCwd('echo a & echo b');
 	t.deepEqual(result.fullOutput.trim().split(/\s*\r?\n/), ['a', 'b']);
 });
+
+// cmd.exe writes in the console's OEM code page unless it is switched to UTF-8,
+// and the output is decoded as UTF-8 (#2344).
+cmdQuotingTest('cmd.exe output - keeps non-ASCII text', async t => {
+	const result = await runInCwd('echo héllo wörld 你好');
+	t.is(result.exitCode, 0, result.stderr);
+	t.is(result.fullOutput.trim(), 'héllo wörld 你好');
+});
+
+cmdQuotingTest('cmd.exe output - keeps non-ASCII file names', async t => {
+	const dir = mkdtempSync(join(tmpdir(), 'nc-utf8-'));
+	t.teardown(() => rmSync(dir, {recursive: true, force: true}));
+	writeFileSync(join(dir, 'résumé-文档.txt'), '');
+	const result = await runInCwd('dir /b', dir);
+	t.is(result.exitCode, 0, result.stderr);
+	t.is(result.fullOutput.trim(), 'résumé-文档.txt');
+});
+
+cmdQuotingTest('cmd.exe output - keeps the command exit code', async t => {
+	const result = await runInCwd('exit /b 3');
+	t.is(result.exitCode, 3);
+});
 /* c8 ignore stop */
 
 // Also run on Windows CI, where the shell is `cmd /c` and only taskkill /T
@@ -966,6 +1048,98 @@ posixOnly('killAll SIGKILLs running commands and leftover jobs without waiting',
 	t.true(await isGoneWithin(runningPgid!, 1000), 'the running command must be gone');
 	t.true(await isGoneWithin(leftoverPgid, 1000), 'the background job must be gone');
 });
+
+// #2342: on Windows, `start /b` returns at once and cmd.exe exits, so the job
+// it started is left running with no live parent. Shutdown must still reach it.
+const windowsOnly = process.platform === 'win32' ? test : test.skip;
+
+/* c8 ignore start -- the callbacks run in the Windows CI job */
+// Writes its pid to the file named by its first argument, then idles. A file
+// rather than stdout, so the pid does not depend on the output drain window.
+const PID_WRITER = join(mkdtempSync(join(tmpdir(), 'nc-pid-writer-')), 'pid-writer.cjs');
+writeFileSync(
+	PID_WRITER,
+	"require('fs').writeFileSync(process.argv[2], String(process.pid)); setInterval(() => {}, 1000);\n",
+);
+
+async function startDetachedJob(
+	t: ExecutionContext,
+	executor: BashExecutor,
+): Promise<number> {
+	const dir = mkdtempSync(join(tmpdir(), 'nc-start-b-'));
+	const pidFile = join(dir, 'pid');
+	let pid: number | undefined;
+	t.teardown(() => {
+		if (pid !== undefined && isLiveProcess(pid)) {
+			execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], {stdio: 'ignore'});
+		}
+		rmSync(dir, {recursive: true, force: true});
+	});
+
+	const result = await executor.execute(
+		`start /b node "${PID_WRITER}" "${pidFile}"`,
+	).promise;
+	t.is(result.exitCode, 0);
+
+	for (let tick = 0; tick < 50 && pid === undefined; tick++) {
+		try {
+			pid = Number(readFileSync(pidFile, 'utf8')) || undefined;
+		} catch {
+			await new Promise(resolve => setTimeout(resolve, 100));
+		}
+	}
+	if (pid === undefined) throw new Error('the start /b job never wrote its pid');
+	return pid;
+}
+
+windowsOnly('tree kill: stopAll stops a job started with start /b after cmd.exe has exited', async t => {
+	const executor = createExecutor();
+	const pid = await startDetachedJob(t, executor);
+	t.true(isLiveProcess(pid), 'the start /b job should still be running');
+
+	await executor.stopAll();
+
+	t.true(await isGoneWithin(pid, 3000), 'the start /b job must be gone');
+});
+
+windowsOnly('tree kill: killAll kills a job started with start /b after cmd.exe has exited', async t => {
+	const executor = createExecutor();
+	const pid = await startDetachedJob(t, executor);
+	t.true(isLiveProcess(pid), 'the start /b job should still be running');
+
+	executor.killAll();
+
+	t.true(await isGoneWithin(pid, 3000), 'the start /b job must be gone');
+});
+
+// Windows reuses pids: once a leftover has exited, its pid may name an
+// unrelated process, so it must be dropped, not signalled at shutdown.
+windowsOnly('tree kill: a leftover that exited is never signalled, even after its pid is reused', async t => {
+	const executor = createExecutor();
+	// A finished cmd.exe that left two jobs behind. Liveness is faked so the
+	// test can reuse a pid, which a real run cannot arrange.
+	const shell = {pid: 4242, exitCode: 0, signalCode: null} as unknown as ChildProcess;
+	const running = new Set([1001, 1002]);
+	const signalled: number[] = [];
+	setOrphanOpsForTests({
+		isAlive: pid => running.has(pid),
+		killTree: pid => signalled.push(pid),
+	});
+	t.teardown(() => setOrphanOpsForTests());
+	setWindowsOrphansForTests(shell, [1001, 1002]);
+	(executor as unknown as {trackLeftovers(proc: ChildProcess): void}).trackLeftovers(
+		shell,
+	);
+
+	running.delete(1001); // the first job exits...
+	await new Promise(resolve => setTimeout(resolve, 1300)); // ...the prune runs...
+	running.add(1001); // ...and an unrelated process gets its pid.
+
+	executor.killAll();
+
+	t.deepEqual(signalled, [1002], 'only the job that is still ours may be signalled');
+});
+/* c8 ignore stop */
 
 // ============================================================================
 // Background jobs

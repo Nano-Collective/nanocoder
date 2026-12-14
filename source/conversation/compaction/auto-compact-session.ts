@@ -1,5 +1,6 @@
 import {defineSessionValue} from '@/services/session-context';
 import type {CompressionMode, CompressionStrategy} from '@/types/config';
+import {compressionBackup} from './compression-backup';
 import {clampThreshold} from './message-compression';
 
 export interface AutoCompactSessionOverrides {
@@ -63,3 +64,19 @@ export const resetAutoCompactSession: () => void = function (): void {
 	modeOverride.reset();
 	strategyOverride.reset();
 };
+
+/**
+ * Drop the /compact state that belongs to the conversation on screen: the
+ * pre-compaction backup and the session overrides above.
+ *
+ * In the TUI these are process-wide (there is no per-session context), so
+ * they outlive the conversation unless whoever replaces it calls this. Left
+ * alone, `/compact --restore` after `/clear` or `/resume` brings back the
+ * previous conversation, and autosave then writes it under the new session id
+ * (#2654). Tune's aggressive-compact preset is a user preference rather than
+ * conversation state, so it is left to the tune selector.
+ */
+export function resetConversationCompactState(): void {
+	compressionBackup.clearBackup();
+	resetAutoCompactSession();
+}

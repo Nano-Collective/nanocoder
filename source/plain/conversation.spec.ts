@@ -1,9 +1,18 @@
-import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
-import {tmpdir} from 'node:os';
-import {join, resolve} from 'node:path';
+import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {join, resolve} from "node:path";
 import test from "ava";
 import { dropOrphanedToolResults } from "@/ai-sdk-client/converters/message-converter";
 import { getAppConfig, reloadAppConfig } from "@/config/index";
+import {
+	resetAgentsMdIgnoreCache,
+	resetAgentsMdTracker,
+} from "@/conversation/agents-md";
+import {
+	resetSessionCwd,
+	setProjectRoot,
+	setSessionCwd,
+} from "@/services/session-cwd";
 import { TOOL_APPROVAL_REQUIRED_KIND } from "@/constants";
 import { setToolManagerGetter, setToolRegistryGetter } from "@/message-handler";
 import {
@@ -29,8 +38,12 @@ import type {
 	ToolEntry,
 	ToolHandler,
 } from "@/types/core";
+import { setRestrictedScope } from "@/utils/restricted-scope";
 import "@/tools/file-ops/write-file";
-import { runPlainConversation } from "./conversation.js";
+import {
+	type PlainConversationProgress,
+	runPlainConversation,
+} from "./conversation.js";
 
 // Suppress ANSI in test output so tokens streamed to stdout stay readable.
 process.env.NO_COLOR = "1";
@@ -75,6 +88,7 @@ interface FakeToolManagerOptions {
 	/** What the mode offers the model; defaults to every known tool. */
 	offeredTools?: Set<string>;
 	needsApprovalByName?: Record<string, ToolApprovalPolicy>;
+	externalSourceByName?: Record<string, "web">;
 }
 
 function makeFakeToolManager(opts: FakeToolManagerOptions = {}): ToolManager {
@@ -98,6 +112,7 @@ function makeFakeToolManager(opts: FakeToolManagerOptions = {}): ToolManager {
 				tool: {} as unknown as AISDKCoreTool,
 				handler: (async () => "ok") as ToolHandler,
 				approval: approvals[name] ?? false,
+				externalSource: opts.externalSourceByName?.[name],
 			};
 		},
 		getToolValidator: () => undefined,
@@ -406,6 +421,67 @@ test("re-checks approval before each call so an earlier call in the batch can't 
 		t.deepEqual(outcome.toolNames, ["move_file"]);
 	}
 });
+test("escalates a later call in the batch once an earlier one read outside text", async (t) => {
+	const toolCalls: ToolCall[] = [
+		{
+			id: "call-1",
+			function: { name: "fetch_url", arguments: { url: "https://a.test" } },
+		},
+		{
+			id: "call-2",
+			function: { name: "execute_bash", arguments: { command: "ls" } },
+		},
+	];
+	const client = makeFakeClient({
+		responses: [
+			{
+				choices: [
+					{
+						message: {
+							role: "assistant",
+							content: "",
+							tool_calls: toolCalls,
+						},
+					},
+				],
+			},
+		],
+	});
+	const toolManager = makeFakeToolManager({
+		knownTools: new Set(["fetch_url", "execute_bash"]),
+		externalSourceByName: { fetch_url: "web" },
+	});
+	const ran: string[] = [];
+	setToolManagerGetter(() => toolManager);
+	t.teardown(() => setToolManagerGetter(() => null));
+	setToolRegistryGetter(() => ({
+		fetch_url: (async () => {
+			ran.push("fetch_url");
+			return "page";
+		}) as ToolHandler,
+		execute_bash: (async () => {
+			ran.push("execute_bash");
+			return "ran";
+		}) as ToolHandler,
+	}));
+
+	const outcome = await runPlainConversation({
+		client,
+		toolManager,
+		systemMessage: SYSTEM,
+		initialMessages: [USER],
+		developmentMode: "auto-accept",
+		nonInteractiveAlwaysAllow: ["execute_bash"],
+		abortSignal: new AbortController().signal,
+	});
+
+	t.deepEqual(ran, ["fetch_url"]);
+	t.is(outcome.kind, TOOL_APPROVAL_REQUIRED_KIND);
+	if (outcome.kind === TOOL_APPROVAL_REQUIRED_KIND) {
+		t.deepEqual(outcome.toolNames, ["execute_bash"]);
+	}
+});
+
 // Mirrors the real policies: file edits are waived in auto-accept, bash is not.
 const waivedInAutoAccept: ToolApprovalPolicy = (_args, mode) =>
 	mode !== "auto-accept";
@@ -1242,6 +1318,9 @@ function makeRecordingClient(
 
 test.afterEach.always(() => {
 	delete process.env.NANOCODER_MAX_TURNS;
+	resetSessionCwd();
+	resetAgentsMdTracker();
+	resetAgentsMdIgnoreCache();
 	reloadAppConfig();
 });
 
@@ -2957,6 +3036,86 @@ test.serial("verify: a run that edited nothing is not held up", async (t) => {
 	if (outcome.kind === "success") t.is(outcome.finalText, "Just an answer.");
 });
 
+test.serial("nested AGENTS.md discovered by a tool reaches the next model request", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "nc-plain-agents-"));
+	try {
+		writeFileSync(join(root, "AGENTS.md"), "ROOT RULES");
+		mkdirSync(join(root, "packages", "api"), { recursive: true });
+		writeFileSync(
+			join(root, "packages", "api", "AGENTS.md"),
+			"NESTED PLAIN RULES",
+		);
+		setProjectRoot(root);
+		setSessionCwd(root);
+
+		const seen: Message[][] = [];
+		const fake = makeFakeClient({
+			responses: [
+				{
+					choices: [
+						{
+							message: {
+								role: "assistant",
+								content: "",
+								tool_calls: [
+									{
+										id: "call-1",
+										function: {
+											name: "read_file",
+											arguments: {
+												path: "packages/api/src/handler.ts",
+											},
+										},
+									},
+								],
+							},
+						},
+					],
+				},
+				{
+					choices: [{ message: { role: "assistant", content: "done" } }],
+				},
+			],
+		});
+		const client: LLMClient = {
+			...fake,
+			chat: async (messages: Message[]) => {
+				seen.push(messages);
+				return fake.chat(messages, {}, {} as never);
+			},
+		} as LLMClient;
+		setToolRegistryGetter(() => ({
+			read_file: (async () => "handler") as ToolHandler,
+		}));
+
+		const outcome = await runPlainConversation({
+			client,
+			toolManager: makeFakeToolManager({
+				knownTools: new Set(["read_file"]),
+				needsApprovalByName: { read_file: false },
+			}),
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "auto-accept",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+		});
+
+		t.is(outcome.kind, "success");
+		const secondRequest = seen[1] ?? [];
+		const systemPrompt = String(secondRequest[0]?.content ?? "");
+		const lastMessage = String(secondRequest.at(-1)?.content ?? "");
+		t.false(systemPrompt.includes("NESTED PLAIN RULES"));
+		t.true(lastMessage.includes("<turn-context>"));
+		t.true(lastMessage.includes("NESTED PLAIN RULES"));
+	} finally {
+		resetSessionCwd();
+		resetAgentsMdTracker();
+		resetAgentsMdIgnoreCache();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 // --- Structured output (`--json-schema`) ---
 
 const reviewSchema = {
@@ -3448,3 +3607,116 @@ test.serial(
 		}
 	},
 );
+
+test.serial("a scoped run refuses unapproved calls and carries on", async (t) => {
+	setRestrictedScope(["src"]);
+	t.teardown(() => setRestrictedScope(undefined));
+
+	const call = (id: string, name: string): ToolCall => ({
+		id,
+		function: { name, arguments: {} },
+	});
+	const client = makeFakeClient({
+		responses: [
+			{
+				choices: [
+					{
+						message: {
+							role: "assistant",
+							content: "",
+							tool_calls: [call("1", "risky_tool"), call("2", "safe_tool")],
+						},
+					},
+				],
+			},
+			{ choices: [{ message: { role: "assistant", content: "all done" } }] },
+		],
+	});
+	const ran: string[] = [];
+	const progress: PlainConversationProgress[] = [];
+	setToolRegistryGetter(() => ({
+		risky_tool: (async () => {
+			ran.push("risky_tool");
+			return "no";
+		}) as ToolHandler,
+		safe_tool: (async () => {
+			ran.push("safe_tool");
+			return "yes";
+		}) as ToolHandler,
+	}));
+
+	const outcome = await runPlainConversation({
+		client,
+		toolManager: makeFakeToolManager({
+			knownTools: new Set(["risky_tool", "safe_tool"]),
+			needsApprovalByName: { risky_tool: true },
+		}),
+		systemMessage: SYSTEM,
+		initialMessages: [USER],
+		developmentMode: "auto-accept",
+		nonInteractiveAlwaysAllow: [],
+		abortSignal: new AbortController().signal,
+		onProgress: event => progress.push(event),
+	});
+
+	t.is(outcome.kind, "success");
+	t.deepEqual(ran, ["safe_tool"]);
+	t.regex(outcome.toolCalls[0]?.error ?? "", /needs approval/);
+	t.deepEqual(progress, [
+		{ type: "model", step: 1 },
+		{ type: "tool", name: "safe_tool" },
+		{ type: "model", step: 2 },
+	]);
+});
+
+// --- <think> blocks streamed as plain text ---
+
+function makeThinkingClient(content: string): LLMClient {
+	return {
+		...makeFakeClient({ responses: [] }),
+		chat: async (
+			_messages: Message[],
+			_tools: Record<string, AISDKCoreTool>,
+			callbacks: { onToken?: (token: string) => void },
+		) => {
+			callbacks.onToken?.(content);
+			return {
+				choices: [{ message: { role: "assistant", content } }],
+			} as LLMChatResponse;
+		},
+	} as unknown as LLMClient;
+}
+
+test.serial("think blocks are left out of the final text and history", async (t) => {
+	const outcome = await runPlainConversation({
+		client: makeThinkingClient("<think>hmm</think>All done."),
+		toolManager: makeFakeToolManager(),
+		systemMessage: SYSTEM,
+		initialMessages: [USER],
+		developmentMode: "auto-accept",
+		nonInteractiveAlwaysAllow: [],
+		abortSignal: new AbortController().signal,
+		outputFormat: "json",
+	});
+
+	t.is(outcome.kind, "success");
+	t.is(outcome.finalText, "All done.");
+	t.is(outcome.messages?.at(-1)?.content, "All done.");
+});
+
+test.serial("json-schema: validates an answer that follows a think block", async (t) => {
+	const outcome = await runPlainConversation({
+		client: makeThinkingClient(
+			'<think>x</think>{"verdict":"pass","issues":[]}',
+		),
+		toolManager: makeFakeToolManager(),
+		systemMessage: SYSTEM,
+		initialMessages: [USER],
+		developmentMode: "auto-accept",
+		nonInteractiveAlwaysAllow: [],
+		abortSignal: new AbortController().signal,
+		jsonSchema: reviewSchema,
+	});
+
+	t.is(outcome.kind, "success");
+});

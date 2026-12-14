@@ -216,6 +216,7 @@ export function createWritePlanTool(
 			return {valid: true};
 		},
 		approval: false,
+		escalateWithExternalContent: false,
 	};
 }
 

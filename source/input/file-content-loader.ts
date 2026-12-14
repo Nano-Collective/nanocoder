@@ -1,8 +1,16 @@
 import {readFile, stat} from 'node:fs/promises';
 import {extname, resolve} from 'node:path';
-import {BINARY_FILE_EXTENSIONS, MAX_FILE_TAG_SIZE_BYTES} from '@/constants.js';
+import {
+	BINARY_FILE_EXTENSIONS,
+	MAX_DIRECTORY_ENTRIES,
+	MAX_DIRECTORY_MENTION_DEPTH,
+	MAX_FILE_TAG_SIZE_BYTES,
+} from '@/constants.js';
 import {getProjectRoot} from '@/services/session-cwd';
+import {getContainingWorkingRoot} from '@/services/working-directories';
 import {formatError} from '@/utils/error-formatter';
+import {walkDirectory} from '@/utils/fs/directory-walker';
+import {realResolvedPrefix} from '@/utils/fs/path-validation';
 import {estimateTokens} from '@/utils/token-calculator';
 
 interface FileContentResult {
@@ -16,6 +24,8 @@ interface FileContentResult {
 		lineCount: number;
 		lineRange?: {start: number; end?: number};
 		tokens: number;
+		isDirectory?: boolean;
+		truncated?: boolean;
 	};
 }
 
@@ -32,6 +42,10 @@ export async function loadFileContent(
 
 		// Check if file exists and get stats
 		const fileStats = await stat(absPath);
+
+		if (fileStats.isDirectory()) {
+			return loadDirectoryContent(filePath, absPath);
+		}
 
 		// Check if it's a file (not directory)
 		if (!fileStats.isFile()) {
@@ -205,6 +219,71 @@ function formatFileContent(
 		: '';
 
 	return `Path: ${filePath}${rangeText}\n\n${lines.join('\n')}`;
+}
+
+async function loadDirectoryContent(
+	filePath: string,
+	absPath: string,
+): Promise<FileContentResult> {
+	try {
+		const root = realResolvedPrefix(getContainingWorkingRoot(absPath));
+		const {entries, hitCap, isIgnored} = await walkDirectory({
+			root,
+			dirPath: absPath,
+			getContainingRoot: getContainingWorkingRoot,
+			recursive: true,
+			maxDepth: MAX_DIRECTORY_MENTION_DEPTH,
+			showHiddenFiles: false,
+			showSizes: false,
+			maxEntries: MAX_DIRECTORY_ENTRIES,
+		});
+
+		const normalizedDisplayPath = filePath.replace(/\\/g, '/');
+		const displayPath = normalizedDisplayPath.endsWith('/')
+			? normalizedDisplayPath
+			: `${normalizedDisplayPath}/`;
+
+		let body = '';
+		if (entries.length === 0) {
+			body = isIgnored ? '(ignored directory)' : '(empty directory)';
+		} else {
+			body = entries
+				.map(e =>
+					e.type === 'directory' ? `${e.relativePath}/` : e.relativePath,
+				)
+				.join('\n');
+		}
+
+		const formattedContent = `Directory: ${displayPath}\n\n${body}`;
+		const tokens = estimateTokens(formattedContent);
+
+		return {
+			success: true,
+			content: formattedContent,
+			metadata: {
+				path: filePath,
+				absolutePath: absPath,
+				size: formattedContent.length,
+				lineCount: formattedContent.split('\n').length,
+				tokens,
+				isDirectory: true,
+				truncated: hitCap,
+			},
+		};
+	} catch (error) {
+		return {
+			success: false,
+			error: formatError(error),
+			metadata: {
+				path: filePath,
+				absolutePath: absPath,
+				size: 0,
+				lineCount: 0,
+				tokens: 0,
+				isDirectory: true,
+			},
+		};
+	}
 }
 
 function formatBytes(bytes: number): string {

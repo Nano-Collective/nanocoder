@@ -1,6 +1,5 @@
-import {existsSync} from 'fs';
 import {Box, Text} from 'ink';
-import {memo} from 'react';
+import {memo, useMemo} from 'react';
 
 import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
 import {confDirMap} from '@/config/index';
@@ -9,10 +8,16 @@ import {
 	PATH_LENGTH_NARROW_TERMINAL,
 	PATH_LENGTH_NORMAL_TERMINAL,
 } from '@/constants';
+import {
+	findProjectInstructionFile,
+	shouldIncludeProjectInstructions,
+} from '@/conversation/instruction-files';
 import {useResponsiveTerminal} from '@/hooks/useTerminalWidth';
+import {getProjectRoot} from '@/services/session-cwd';
 import {getWorkingDirectories} from '@/services/working-directories';
 import {formatGitStatusSummary, type GitStatusSummary} from '@/tools/git/utils';
 import {formatToolAccessSummary, getRunToolAccess} from '@/tools/tool-access';
+import type {TuneConfig} from '@/types/config';
 import type {LSPConnectionStatus, MCPConnectionStatus} from '@/types/core';
 import type {ThemePreset} from '@/types/ui';
 import type {UpdateInfo} from '@/types/utils';
@@ -36,6 +41,7 @@ export default memo(function Status({
 	provider,
 	model,
 	theme,
+	tune,
 	updateInfo,
 	agentsMdLoaded,
 	mcpServersStatus,
@@ -52,6 +58,8 @@ export default memo(function Status({
 	provider: string;
 	model: string;
 	theme: ThemePreset;
+	/** Resolved session tune (preferences + /tune), used by the prompt builder. */
+	tune?: TuneConfig;
 	updateInfo?: UpdateInfo | null;
 	agentsMdLoaded?: boolean;
 	mcpServersStatus?: MCPConnectionStatus[];
@@ -77,8 +85,19 @@ export default memo(function Status({
 	const {boxWidth, isNarrow, truncatePath} = useResponsiveTerminal();
 	const colors = getThemeColors(theme);
 
-	// Check for AGENTS.md synchronously if not provided
-	const hasAgentsMd = agentsMdLoaded ?? existsSync(`${cwd}/AGENTS.md`);
+	// Use the same resolver and gate as the prompt builder so the name shown
+	// here is the file whose rules actually reached the model. Resolve once
+	// per mount: a status panel does not need to re-read the ignore files on
+	// every render.
+	const instructionFile = useMemo(
+		() => findProjectInstructionFile(getProjectRoot()),
+		[],
+	);
+	const instructionFileName = instructionFile?.name ?? 'AGENTS.md';
+	const fileFound = agentsMdLoaded ?? Boolean(instructionFile);
+	const instructionsEnabled = shouldIncludeProjectInstructions(tune, model);
+	const instructionsSent = instructionsEnabled && fileFound;
+	const foundButNotSent = !instructionsEnabled && fileFound;
 
 	// Connection status calculations
 	const mcpStatus = mcpServersStatus || [];
@@ -155,9 +174,13 @@ export default memo(function Status({
 							{formatGitLine(gitStatus)}
 						</Text>
 					)}
-					{hasAgentsMd ? (
+					{instructionsSent ? (
 						<Text color={colors.secondary} italic>
-							✓ AGENTS.md
+							✓ {instructionFileName}
+						</Text>
+					) : foundButNotSent ? (
+						<Text color={colors.secondary} italic>
+							⊘ {instructionFileName} found but not sent
 						</Text>
 					) : (
 						<Text color={colors.secondary} italic>
@@ -270,9 +293,14 @@ export default memo(function Status({
 							{formatGitLine(gitStatus)}
 						</Text>
 					)}
-					{hasAgentsMd ? (
+					{instructionsSent ? (
 						<Text color={colors.secondary} italic>
-							<Text>↳ Using AGENTS.md. Project initialized</Text>
+							<Text>↳ Using {instructionFileName}. Project initialized</Text>
+						</Text>
+					) : foundButNotSent ? (
+						<Text color={colors.secondary} italic>
+							↳ Found {instructionFileName} but not sent (project instructions
+							disabled)
 						</Text>
 					) : (
 						<Text color={colors.secondary} italic>
