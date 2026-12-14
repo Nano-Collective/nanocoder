@@ -4,6 +4,7 @@ import {
 	getModelAcceptsImages,
 	getModelContextLimit,
 	getModelPricing,
+	getModelSupportsReasoning,
 	getSessionContextLimit,
 	getSessionContextOverride,
 	resetSessionContextLimit,
@@ -598,6 +599,23 @@ test('getModelPricing - returns null for unknown model', async t => {
 	t.is(pricing, null);
 });
 
+test('getModelPricing - configured pricing overrides catalogue and unknown models', async t => {
+	t.deepEqual(
+		await getModelPricing('unknown-configured-model', {
+			input: 1.2,
+			output: 4,
+			cacheRead: 0.12,
+			cacheWrite: 1.5,
+			currency: 'USD',
+		}),
+		{input: 1.2, output: 4, cache_read: 0.12, cache_write: 1.5},
+	);
+	t.deepEqual(await getModelPricing('gpt-4o', {input: 2, output: 3}), {
+		input: 2,
+		output: 3,
+	});
+});
+
 test('getModelPricing - returns null for empty string', async t => {
 	const pricing = await getModelPricing('');
 	t.is(pricing, null);
@@ -639,4 +657,16 @@ test('getModelAcceptsImages - false for a text-only model (models.dev)', async t
 
 test('getModelAcceptsImages - null for a local model not on models.dev', async t => {
 	t.is(await getModelAcceptsImages('llama3.2:3b'), null);
+});
+
+test('getModelSupportsReasoning - true for a reasoning model (models.dev)', async t => {
+	t.true(await getModelSupportsReasoning('deepseek-reasoner'));
+});
+
+test('getModelSupportsReasoning - false for a model without reasoning (models.dev)', async t => {
+	t.false(await getModelSupportsReasoning('gpt-4o'));
+});
+
+test('getModelSupportsReasoning - null for a local model not on models.dev', async t => {
+	t.is(await getModelSupportsReasoning('llama3.2:3b'), null);
 });

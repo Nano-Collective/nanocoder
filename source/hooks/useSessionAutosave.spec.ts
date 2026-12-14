@@ -54,6 +54,19 @@ test('clearing a non-empty conversation resets its session ID', t => {
 	t.true(shouldResetSessionId(1, 0));
 });
 
+test('a compaction summary never names the session', t => {
+	const title = deriveSessionTitle([
+		{
+			role: 'user',
+			content: '<conversation-summary>\nEarlier work.\n</conversation-summary>',
+			compactionSummary: true,
+		},
+		{role: 'user', content: 'Add the retry flag'},
+	]);
+
+	t.is(title, 'Add the retry flag');
+});
+
 test('internal walkthrough fallback does not replace the user-derived title', t => {
 	const title = deriveSessionTitle([
 		{role: 'user', content: 'Implement the greeting helper'},

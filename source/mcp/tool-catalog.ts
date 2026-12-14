@@ -1,3 +1,4 @@
+import {filterToolNamesByAccess} from '@/tools/tool-access';
 import type {MCPTool, MCPToolCatalogEntry} from '@/types/mcp';
 
 /**
@@ -141,6 +142,19 @@ export class MCPToolCatalog {
 	}
 
 	/**
+	 * Unloaded tools this run may actually use. The prompt's catalog section
+	 * and `load_tool_schema` both advertise this view: offering a tool the run
+	 * filter excludes only costs the model a turn before the call is refused.
+	 */
+	getVisibleUnloaded(): MCPToolCatalogEntry[] {
+		const unloaded = this.getUnloaded();
+		const allowedNames = new Set(
+			filterToolNamesByAccess(unloaded.map(entry => entry.name)),
+		);
+		return unloaded.filter(entry => allowedNames.has(entry.name));
+	}
+
+	/**
 	 * Returns all tools that have already been hydrated into the active registry.
 	 */
 	getLoaded(): MCPToolCatalogEntry[] {
@@ -201,7 +215,7 @@ export class MCPToolCatalog {
 	 * Formats a compact catalog summary for system prompt injection.
 	 */
 	formatCatalogSection(): string {
-		const unloaded = this.getUnloaded();
+		const unloaded = this.getVisibleUnloaded();
 		if (unloaded.length === 0) {
 			return '';
 		}

@@ -2,7 +2,7 @@ import test from 'ava';
 import type {ProviderConfig} from '../types/config.js';
 import type {McpServerConfig} from './templates/mcp-templates.js';
 import {
-	buildConfigObject,
+	buildMcpConfigObject,
 	buildProviderConfigObject,
 	testProviderConnection,
 	validateConfig,
@@ -210,10 +210,10 @@ test('validateConfig: accumulates multiple errors', t => {
 });
 
 // ============================================================================
-// Tests for buildConfigObject
+// Tests for buildProviderConfigObject and buildMcpConfigObject
 // ============================================================================
 
-test('buildConfigObject: builds correct config with providers only', t => {
+test('buildProviderConfigObject: builds correct config with providers only', t => {
 	const providers: ProviderConfig[] = [
 		{
 			name: 'ollama',
@@ -222,25 +222,17 @@ test('buildConfigObject: builds correct config with providers only', t => {
 		},
 	];
 
-	const config = buildConfigObject(providers, {});
+	const config = buildProviderConfigObject({providers});
 
 	t.truthy(config.nanocoder);
 	t.is(config.nanocoder.providers.length, 1);
 	t.is(config.nanocoder.providers[0].name, 'ollama');
 	t.is(config.nanocoder.providers[0].baseUrl, 'http://localhost:11434');
 	t.deepEqual(config.nanocoder.providers[0].models, ['llama2', 'codellama']);
-	t.is(config.nanocoder.mcpServers, undefined);
+	t.false('mcpServers' in config.nanocoder);
 });
 
-test('buildConfigObject: includes MCP servers when provided', t => {
-	const providers: ProviderConfig[] = [
-		{
-			name: 'ollama',
-			baseUrl: 'http://localhost:11434',
-			models: ['llama2'],
-		},
-	];
-
+test('buildMcpConfigObject: includes MCP servers when provided', t => {
 	const mcpServers: Record<string, McpServerConfig> = {
 		filesystem: {
 			name: 'filesystem',
@@ -250,18 +242,14 @@ test('buildConfigObject: includes MCP servers when provided', t => {
 		},
 	};
 
-	const config = buildConfigObject(providers, mcpServers);
+	const config = buildMcpConfigObject(mcpServers);
 
-	t.truthy(config.nanocoder.mcpServers);
-	t.true(Array.isArray(config.nanocoder.mcpServers));
-	const filesystemServer = config.nanocoder.mcpServers?.find(
-		s => s.name === 'filesystem',
-	);
+	const filesystemServer = config.mcpServers.filesystem;
 	t.truthy(filesystemServer);
 	t.is(filesystemServer?.command, 'npx');
 });
 
-test('buildConfigObject: includes apiKey when present', t => {
+test('buildProviderConfigObject: includes apiKey when present', t => {
 	const providers: ProviderConfig[] = [
 		{
 			name: 'openai',
@@ -270,12 +258,12 @@ test('buildConfigObject: includes apiKey when present', t => {
 		},
 	];
 
-	const config = buildConfigObject(providers, {});
+	const config = buildProviderConfigObject({providers});
 
 	t.is(config.nanocoder.providers[0].apiKey, 'sk-test-key');
 });
 
-test('buildConfigObject: includes organizationId when present', t => {
+test('buildProviderConfigObject: includes organizationId when present', t => {
 	const providers: ProviderConfig[] = [
 		{
 			name: 'openai',
@@ -284,12 +272,12 @@ test('buildConfigObject: includes organizationId when present', t => {
 		},
 	];
 
-	const config = buildConfigObject(providers, {});
+	const config = buildProviderConfigObject({providers});
 
 	t.is(config.nanocoder.providers[0].organizationId, 'org-123');
 });
 
-test('buildConfigObject: includes timeout when present', t => {
+test('buildProviderConfigObject: includes timeout when present', t => {
 	const providers: ProviderConfig[] = [
 		{
 			name: 'ollama',
@@ -299,12 +287,12 @@ test('buildConfigObject: includes timeout when present', t => {
 		},
 	];
 
-	const config = buildConfigObject(providers, {});
+	const config = buildProviderConfigObject({providers});
 
 	t.is(config.nanocoder.providers[0].timeout, 30000);
 });
 
-test('buildConfigObject: omits optional fields when not present', t => {
+test('buildProviderConfigObject: omits optional fields when not present', t => {
 	const providers: ProviderConfig[] = [
 		{
 			name: 'ollama',
@@ -313,14 +301,14 @@ test('buildConfigObject: omits optional fields when not present', t => {
 		},
 	];
 
-	const config = buildConfigObject(providers, {});
+	const config = buildProviderConfigObject({providers});
 
 	t.is(config.nanocoder.providers[0].apiKey, undefined);
 	t.is(config.nanocoder.providers[0].organizationId, undefined);
 	t.is(config.nanocoder.providers[0].timeout, undefined);
 });
 
-test('buildConfigObject: handles multiple providers', t => {
+test('buildProviderConfigObject: handles multiple providers', t => {
 	const providers: ProviderConfig[] = [
 		{
 			name: 'ollama',
@@ -334,22 +322,14 @@ test('buildConfigObject: handles multiple providers', t => {
 		},
 	];
 
-	const config = buildConfigObject(providers, {});
+	const config = buildProviderConfigObject({providers});
 
 	t.is(config.nanocoder.providers.length, 2);
 	t.is(config.nanocoder.providers[0].name, 'ollama');
 	t.is(config.nanocoder.providers[1].name, 'openai');
 });
 
-test('buildConfigObject: handles multiple MCP servers', t => {
-	const providers: ProviderConfig[] = [
-		{
-			name: 'ollama',
-			baseUrl: 'http://localhost:11434',
-			models: ['llama2'],
-		},
-	];
-
+test('buildMcpConfigObject: handles multiple MCP servers', t => {
 	const mcpServers: Record<string, McpServerConfig> = {
 		filesystem: {
 			name: 'filesystem',
@@ -366,17 +346,11 @@ test('buildConfigObject: handles multiple MCP servers', t => {
 		},
 	};
 
-	const config = buildConfigObject(providers, mcpServers);
+	const config = buildMcpConfigObject(mcpServers);
 
-	t.is(Object.keys(config.nanocoder.mcpServers ?? {}).length, 2);
-	const filesystemServer = config.nanocoder.mcpServers?.find(
-		s => s.name === 'filesystem',
-	);
-	const githubServer = config.nanocoder.mcpServers?.find(
-		s => s.name === 'github',
-	);
-	t.truthy(filesystemServer);
-	t.truthy(githubServer);
+	t.is(Object.keys(config.mcpServers).length, 2);
+	t.is(config.mcpServers.filesystem?.name, 'filesystem');
+	t.is(config.mcpServers.github?.name, 'github');
 });
 
 // ============================================================================
@@ -445,7 +419,7 @@ test('testProviderConnection: returns connected=true for reachable localhost', a
 });
 
 // ============================================================================
-test('buildConfigObject: includes caCertPath when present', t => {
+test('buildProviderConfigObject: includes caCertPath when present', t => {
 	const providers = [
 		{
 			name: 'Custom Provider',
@@ -455,7 +429,7 @@ test('buildConfigObject: includes caCertPath when present', t => {
 		},
 	];
 
-	const config = buildConfigObject(providers, {});
+	const config = buildProviderConfigObject({providers});
 
 	t.is(config.nanocoder.providers[0].caCertPath, '/tmp/custom-ca.pem');
 });
@@ -463,7 +437,7 @@ test('buildConfigObject: includes caCertPath when present', t => {
 // Tests for sdkProvider field
 // ============================================================================
 
-test('buildConfigObject: includes sdkProvider when present', t => {
+test('buildProviderConfigObject: includes sdkProvider when present', t => {
 	const providers: ProviderConfig[] = [
 		{
 			name: 'Gemini',
@@ -473,12 +447,12 @@ test('buildConfigObject: includes sdkProvider when present', t => {
 		},
 	];
 
-	const config = buildConfigObject(providers, {});
+	const config = buildProviderConfigObject({providers});
 
 	t.is(config.nanocoder.providers[0].sdkProvider, 'google');
 });
 
-test('buildConfigObject: omits sdkProvider when not present', t => {
+test('buildProviderConfigObject: omits sdkProvider when not present', t => {
 	const providers: ProviderConfig[] = [
 		{
 			name: 'ollama',
@@ -487,12 +461,12 @@ test('buildConfigObject: omits sdkProvider when not present', t => {
 		},
 	];
 
-	const config = buildConfigObject(providers, {});
+	const config = buildProviderConfigObject({providers});
 
 	t.is(config.nanocoder.providers[0].sdkProvider, undefined);
 });
 
-test('buildConfigObject: handles Gemini provider with all fields', t => {
+test('buildProviderConfigObject: handles Gemini provider with all fields', t => {
 	const providers: ProviderConfig[] = [
 		{
 			name: 'Gemini',
@@ -503,7 +477,7 @@ test('buildConfigObject: handles Gemini provider with all fields', t => {
 		},
 	];
 
-	const config = buildConfigObject(providers, {});
+	const config = buildProviderConfigObject({providers});
 
 	t.is(config.nanocoder.providers[0].name, 'Gemini');
 	t.is(config.nanocoder.providers[0].sdkProvider, 'google');
@@ -512,7 +486,7 @@ test('buildConfigObject: handles Gemini provider with all fields', t => {
 	t.deepEqual(config.nanocoder.providers[0].models, ['gemini-3-flash-preview', 'gemini-3-pro-preview']);
 });
 
-test('buildConfigObject: handles GitHub Copilot provider with sdkProvider github-copilot', t => {
+test('buildProviderConfigObject: handles GitHub Copilot provider with sdkProvider github-copilot', t => {
 	const providers: ProviderConfig[] = [
 		{
 			name: 'GitHub Copilot',
@@ -522,7 +496,7 @@ test('buildConfigObject: handles GitHub Copilot provider with sdkProvider github
 		},
 	];
 
-	const config = buildConfigObject(providers, {});
+	const config = buildProviderConfigObject({providers});
 
 	const p = config.nanocoder.providers[0];
 	t.is(p.name, 'GitHub Copilot');

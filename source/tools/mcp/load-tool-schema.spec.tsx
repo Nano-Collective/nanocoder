@@ -1,6 +1,7 @@
 import test from 'ava';
 import type React from 'react';
 import {renderWithTheme} from '@/test-utils/render-with-theme';
+import {resetRunToolAccess, setRunToolAccess} from '@/tools/tool-access';
 import {ToolManager} from '@/tools/tool-manager';
 import {
 	createLoadToolSchemaTool,
@@ -29,6 +30,31 @@ test('executeLoadToolSchema handles missing tool gracefully', async (t) => {
 	const manager = new ToolManager();
 	const output = await executeLoadToolSchema({tool_name: 'non_existent'}, manager);
 	t.true(output.includes('was not found in the MCP catalog'));
+});
+
+test.serial('executeLoadToolSchema refuses a tool excluded by the run filter', async (t) => {
+	const manager = new ToolManager();
+	manager.getMcpCatalog().add('fs', {
+		name: 'fs_read',
+		description: 'Read a file',
+		serverName: 'fs',
+	});
+	manager.getMcpCatalog().add('echo', {
+		name: 'echo_tool',
+		description: 'Echo text',
+		serverName: 'echo',
+	});
+
+	setRunToolAccess({allowed: ['fs_*'], disallowed: []});
+	try {
+		const output = await executeLoadToolSchema({tool_name: 'echo_tool'}, manager);
+		t.true(output.includes('is not available for this run'));
+		t.false(output.includes('Successfully loaded'));
+		t.true(output.includes('`fs_read` (fs)'));
+		t.false(output.includes('`echo_tool` (echo)'));
+	} finally {
+		resetRunToolAccess();
+	}
 });
 
 test('loadToolSchemaTool formatter renders output properly', async (t) => {

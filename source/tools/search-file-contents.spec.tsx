@@ -1510,6 +1510,62 @@ test.serial(
 	},
 );
 
+test.serial(
+	'search_file_contents searches a path above the session cwd without throwing',
+	async t => {
+		const root = mkdtempSync(join(tmpdir(), 'nc-search-root-'));
+		try {
+			mkdirSync(join(root, 'packages', 'a'), {recursive: true});
+			mkdirSync(join(root, 'packages', 'b'), {recursive: true});
+			writeFileSync(join(root, 'packages', 'a', 'x.ts'), 'aboveCwdTarget\n');
+			writeFileSync(join(root, 'packages', 'b', 'y.ts'), 'aboveCwdTarget\n');
+			setProjectRoot(root);
+			setSessionCwd(join(root, 'packages', 'a')); // like a bash `cd packages/a`
+
+			const result = await searchFileContentsTool.tool.execute!(
+				{query: 'aboveCwdTarget', path: root, maxResults: 30},
+				{toolCallId: 'test', messages: []},
+			);
+
+			t.regex(result, /Found 2 matches/);
+			t.true(result.includes('b/y.ts'), 'finds the sibling package');
+		} finally {
+			resetSessionCwd();
+			rmSync(root, {recursive: true, force: true});
+		}
+	},
+);
+
+test.serial(
+	"search_file_contents applies the project root's ignore files after a cd into a subdir",
+	async t => {
+		const root = mkdtempSync(join(tmpdir(), 'nc-search-root-'));
+		try {
+			mkdirSync(join(root, 'pkg', 'generated'), {recursive: true});
+			mkdirSync(join(root, 'pkg', 'fixtures'), {recursive: true});
+			writeFileSync(join(root, '.gitignore'), 'generated/\n');
+			writeFileSync(join(root, '.nanocoderignore'), 'fixtures/\n');
+			writeFileSync(join(root, 'pkg', 'index.ts'), 'rootIgnoreTarget\n');
+			writeFileSync(join(root, 'pkg', 'generated', 'big.ts'), 'rootIgnoreTarget\n');
+			writeFileSync(join(root, 'pkg', 'fixtures', 'huge.ts'), 'rootIgnoreTarget\n');
+			setProjectRoot(root);
+			setSessionCwd(join(root, 'pkg'));
+
+			const result = await searchFileContentsTool.tool.execute!(
+				{query: 'rootIgnoreTarget', maxResults: 30},
+				{toolCallId: 'test', messages: []},
+			);
+
+			t.true(result.includes('index.ts'));
+			t.false(result.includes('big.ts'), 'root .gitignore applies');
+			t.false(result.includes('huge.ts'), 'root .nanocoderignore applies');
+		} finally {
+			resetSessionCwd();
+			rmSync(root, {recursive: true, force: true});
+		}
+	},
+);
+
 // ============================================================================
 // Tests for include/path formatter display
 // ============================================================================

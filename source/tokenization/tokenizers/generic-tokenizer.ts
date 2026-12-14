@@ -11,6 +11,7 @@
 import {get_encoding} from 'tiktoken';
 import type {Message} from '@/types/core';
 import type {Tokenizer} from '../../types/tokenization';
+import {toolCallsText} from '../tool-calls-text';
 import {FallbackTokenizer} from './fallback-tokenizer';
 
 export class GenericTokenizer implements Tokenizer {
@@ -43,7 +44,11 @@ export class GenericTokenizer implements Tokenizer {
 		// Content + role, matching the other real-encoder tokenizers. A precise
 		// per-message chat-format overhead is provider-specific and unknown here,
 		// so we don't guess one.
-		return this.encode(content) + this.encode(role);
+		return (
+			this.encode(content) +
+			this.encode(toolCallsText(message)) +
+			this.encode(role)
+		);
 	}
 
 	getName(): string {

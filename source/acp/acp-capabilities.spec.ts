@@ -8,6 +8,7 @@ import {
 	isVsCodeClient,
 	mergeDisabledTools,
 	parseDisabledTools,
+	parseStartSelection,
 } from '@/acp/acp-capabilities';
 
 console.log('\nacp-capabilities.spec.ts');
@@ -39,6 +40,10 @@ test('getAgentCapabilities - returns session capabilities with close', t => {
 					'_nanocoder/retryTurn',
 					'_nanocoder/timeline/read',
 					'_nanocoder/cancelSubagent',
+					'_nanocoder/trust/status',
+					'_nanocoder/trust/grant',
+					'_nanocoder/trust/revoke',
+					'_nanocoder/models/list',
 				],
 				extNotifications: [
 					'_nanocoder/sessionTitleChanged',
@@ -183,6 +188,15 @@ test('acpMcpServersToConfig - an empty or missing list maps to nothing', t => {
 	t.deepEqual(acpMcpServersToConfig(undefined), {servers: [], skipped: []});
 });
 
+test('acpMcpServersToConfig - an empty env list maps to no env, so the server does not inherit the parent environment', t => {
+	const {servers} = acpMcpServersToConfig([
+		{name: 'plain', command: 'node', args: [], env: []},
+	]);
+
+	t.is(servers.length, 1);
+	t.is(servers[0].env, undefined);
+});
+
 // ============================================================================
 // Disabled tools
 // ============================================================================
@@ -218,4 +232,24 @@ test('mergeDisabledTools - the session adds to the user\'s list and never replac
 	t.deepEqual(mergeDisabledTools(undefined, ['browser']), ['browser']);
 	t.deepEqual(mergeDisabledTools(['web_search']), ['web_search']);
 	t.deepEqual(mergeDisabledTools(), []);
+});
+
+test('parseStartSelection - reads the provider and model a client sent under _meta', t => {
+	t.deepEqual(
+		parseStartSelection({
+			'nanocoder/startWith': {provider: 'p', model: 'm'},
+		}),
+		{provider: 'p', model: 'm'},
+	);
+});
+
+test('parseStartSelection - ignores anything that is not a non-empty string', t => {
+	t.deepEqual(
+		parseStartSelection({'nanocoder/startWith': {provider: 3, model: ''}}),
+		{provider: undefined, model: undefined},
+	);
+	t.deepEqual(parseStartSelection(undefined), {
+		provider: undefined,
+		model: undefined,
+	});
 });

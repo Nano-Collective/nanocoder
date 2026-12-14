@@ -5,6 +5,7 @@ import {join} from 'path';
 import {loadAllMCPConfigs, loadGlobalMCPConfig, loadProjectMCPConfig, loadAllProviderConfigs, mergeMCPConfigs} from '@/config/mcp-config-loader';
 import {setMessageQueueSink} from '@/utils/message-queue-core';
 import {TransportFactory} from '@/mcp/transport-factory';
+import {isProtectedEnvKey} from '@/config/project-dotenv';
 
 test.beforeEach(t => {
     // Create a temporary directory for testing
@@ -732,11 +733,11 @@ test('hierarchical precedence - env overrides project and global', t => {
     const testDir = t.context.testDir as string;
     const originalMcpServers = process.env.NANOCODER_MCPSERVERS;
     const originalConfigDir = process.env.NANOCODER_CONFIG_DIR;
-    const originalNodeEnv = process.env.NODE_ENV;
+    const originalSkipGlobal = process.env.NANOCODER_SKIP_GLOBAL_CONFIG;
 
     try {
         // Enable global config loading for this test
-        delete process.env.NODE_ENV;
+        delete process.env.NANOCODER_SKIP_GLOBAL_CONFIG;
 
         // Set up project config (object format as used by .mcp.json)
         const projectConfig = {
@@ -792,10 +793,10 @@ test('hierarchical precedence - env overrides project and global', t => {
         } else {
             delete process.env.NANOCODER_CONFIG_DIR;
         }
-        if (originalNodeEnv !== undefined) {
-            process.env.NODE_ENV = originalNodeEnv;
+        if (originalSkipGlobal !== undefined) {
+            process.env.NANOCODER_SKIP_GLOBAL_CONFIG = originalSkipGlobal;
         } else {
-            delete process.env.NODE_ENV;
+            delete process.env.NANOCODER_SKIP_GLOBAL_CONFIG;
         }
     }
 });
@@ -804,11 +805,11 @@ test('hierarchical precedence - NANOCODER_PROVIDERS overrides all', t => {
     const testDir = t.context.testDir as string;
     const originalProviders = process.env.NANOCODER_PROVIDERS;
     const originalConfigDir = process.env.NANOCODER_CONFIG_DIR;
-    const originalNodeEnv = process.env.NODE_ENV;
+    const originalSkipGlobal = process.env.NANOCODER_SKIP_GLOBAL_CONFIG;
 
     try {
         // Enable global config loading for this test
-        delete process.env.NODE_ENV;
+        delete process.env.NANOCODER_SKIP_GLOBAL_CONFIG;
 
         // Set up global config in a separate directory
         const globalDir = join(testDir, 'global-config');
@@ -868,10 +869,10 @@ test('hierarchical precedence - NANOCODER_PROVIDERS overrides all', t => {
         } else {
             delete process.env.NANOCODER_CONFIG_DIR;
         }
-        if (originalNodeEnv !== undefined) {
-            process.env.NODE_ENV = originalNodeEnv;
+        if (originalSkipGlobal !== undefined) {
+            process.env.NANOCODER_SKIP_GLOBAL_CONFIG = originalSkipGlobal;
         } else {
-            delete process.env.NODE_ENV;
+            delete process.env.NANOCODER_SKIP_GLOBAL_CONFIG;
         }
     }
 });
@@ -1003,7 +1004,7 @@ test('loadAllProviderConfigs - skips a null provider entry and keeps valid ones 
 		t.is(result[0].name, 'valid-provider');
 		t.true(
 			messages.some(message =>
-				message.includes(`providers[0] in ${join(testDir, 'agents.config.json')} is not an object`),
+				/providers\[0\] in \S*agents\.config\.json is not an object/.test(message),
 			),
 			`expected a clear message for providers[0], got: ${JSON.stringify(messages)}`,
 		);
@@ -1141,4 +1142,52 @@ test('loadAllProviderConfigs - skips invalid entries from NANOCODER_PROVIDERS (#
 			delete process.env.NANOCODER_PROVIDERS;
 		}
 	}
+});
+
+test('NODE_ENV=test does not hide the global providers and MCP servers (#2499)', t => {
+    const testDir = t.context.testDir as string;
+    const globalDir = join(testDir, 'global-config');
+    const projectDir = join(testDir, 'empty-project');
+    mkdirSync(globalDir, {recursive: true});
+    mkdirSync(projectDir, {recursive: true});
+    writeFileSync(
+        join(globalDir, 'agents.config.json'),
+        JSON.stringify({
+            nanocoder: {
+                providers: [
+                    {name: 'global-one', baseUrl: 'http://global.example.com', models: ['m']},
+                ],
+            },
+        }),
+    );
+    writeFileSync(
+        join(globalDir, '.mcp.json'),
+        JSON.stringify({mcpServers: {'global-server': {transport: 'stdio', command: 'global-cmd'}}}),
+    );
+
+    const originalConfigDir = process.env.NANOCODER_CONFIG_DIR;
+    const originalSkipGlobal = process.env.NANOCODER_SKIP_GLOBAL_CONFIG;
+    const originalNodeEnv = process.env.NODE_ENV;
+    try {
+        process.env.NANOCODER_CONFIG_DIR = globalDir;
+        delete process.env.NANOCODER_SKIP_GLOBAL_CONFIG;
+        process.env.NODE_ENV = 'test';
+
+        const providers = loadAllProviderConfigs(projectDir).map(p => p.name);
+        const servers = loadAllMCPConfigs(projectDir).map(s => s.server.name);
+
+        t.true(providers.includes('global-one'));
+        t.true(servers.includes('global-server'));
+    } finally {
+        if (originalConfigDir === undefined) delete process.env.NANOCODER_CONFIG_DIR;
+        else process.env.NANOCODER_CONFIG_DIR = originalConfigDir;
+        if (originalSkipGlobal === undefined) delete process.env.NANOCODER_SKIP_GLOBAL_CONFIG;
+        else process.env.NANOCODER_SKIP_GLOBAL_CONFIG = originalSkipGlobal;
+        if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = originalNodeEnv;
+    }
+});
+
+test('a project .env cannot turn off the global config layer', t => {
+    t.true(isProtectedEnvKey('NANOCODER_SKIP_GLOBAL_CONFIG'));
 });

@@ -165,6 +165,7 @@ export function createWriteTasksTool(
 		validator: writeTasksValidator,
 		// Task bookkeeping is low risk - never gated.
 		approval: false,
+		escalateWithExternalContent: false,
 	};
 }
 

@@ -24,7 +24,10 @@ import {
 import {resolveTune} from '@/config/tune';
 import {TOOL_APPROVAL_REQUIRED_KIND} from '@/constants';
 import {applyTuneCompaction} from '@/conversation/compaction/auto-compact';
-import {setLastBuiltPrompt} from '@/conversation/prompt-builder';
+import {
+	modeTurnContext,
+	setLastBuiltPrompt,
+} from '@/conversation/prompt-builder';
 import {buildProjectContextSection} from '@/memory/project-context';
 import {SemanticMemoryManager} from '@/memory/semantic-memory-manager';
 import {runPlainConversation} from '@/plain/conversation';
@@ -35,7 +38,7 @@ import {
 	summarizeFileMutations,
 } from '@/plain/runtime-helpers';
 import {writeError, writeStatus, writeWarning} from '@/plain/writer';
-import {appendActivePlanContext} from '@/plans/context';
+import {appendActivePlanContext, planTurnContext} from '@/plans/context';
 import {loadPlugins} from '@/plugins/host';
 import {
 	type HeadlessReviewJson,
@@ -467,7 +470,17 @@ async function runNanocoderTaskInContext(
 					hookContext
 						? `<hook-context>\n${hookContext}\n</hook-context>\n\n${input.prompt}`
 						: input.prompt,
-					[projectContext.content],
+					[
+						// Under `promptLanes` the system prompt carries no mode, so
+						// the guidance arrives here. A hosted task never changes
+						// mode, so this is for uniformity, not cache (#1574).
+						modeTurnContext(input.mode, tune, availableNames, init.model),
+						// The plan block travels with the message too under the flag, so
+						// an `update_plan_node` no longer rewrites the system prompt and
+						// every schema after it (#1574). Empty without the flag.
+						await planTurnContext(),
+						projectContext.content,
+					],
 				),
 			},
 		];

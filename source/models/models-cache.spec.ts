@@ -98,6 +98,31 @@ test('readCache returns null when cache is expired', async t => {
 	t.is(result, null);
 });
 
+test('readCache returns expired data when allowExpired is set', async t => {
+	const expiredData: CachedModelsData = {
+		data: { models: [] } as any,
+		fetchedAt: Date.now() - 1000000,
+		expiresAt: Date.now() - 1000, // Expired
+	};
+
+	const dir = join(actualCachePath, '..');
+	await mkdir(dir, { recursive: true });
+	await writeFile(actualCachePath, JSON.stringify(expiredData), 'utf-8');
+
+	const result = await readCache({ allowExpired: true });
+
+	t.deepEqual(result?.data, expiredData.data);
+	t.is(result?.expiresAt, expiredData.expiresAt);
+});
+
+test('readCache with allowExpired still returns null when there is no cache', async t => {
+	if (existsSync(actualCachePath)) {
+		await unlink(actualCachePath);
+	}
+
+	t.is(await readCache({ allowExpired: true }), null);
+});
+
 test('readCache returns null on JSON parse error', async t => {
 	// Ensure directory exists
 	const dir = join(actualCachePath, '..');

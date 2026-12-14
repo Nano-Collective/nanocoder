@@ -786,13 +786,21 @@ export async function getCommits(
 	options: CommitSelection & {
 		count?: number;
 		file?: string;
+		follow?: boolean;
 		author?: string;
 		since?: string;
 		grep?: string;
 	},
 ): Promise<CommitInfo[]> {
 	try {
-		const args = ['log', '--format=%H|%h|%an|%ae|%ad|%ar|%s', '--date=short'];
+		// Fields are separated by NUL, which no field can contain: a `|` is
+		// valid in an author name or a subject. A record is one line because
+		// %s is the subject line only.
+		const args = [
+			'log',
+			'--format=%H%x00%h%x00%an%x00%ae%x00%ad%x00%ar%x00%s',
+			'--date=short',
+		];
 
 		if (options.count) args.push(`-n`, options.count.toString());
 		if (options.range) args.push(options.range);
@@ -800,6 +808,7 @@ export async function getCommits(
 		if (options.author) args.push(`--author=${options.author}`);
 		if (options.since) args.push(`--since=${options.since}`);
 		if (options.grep) args.push(`--grep=${options.grep}`);
+		if (options.follow && options.file) args.push('--follow');
 		// Always close the revisions with `--`: a branch that shares its name
 		// with a file or folder (a `docs` branch next to `docs/`) is otherwise
 		// rejected as ambiguous, which would surface here as "no commits".
@@ -810,12 +819,8 @@ export async function getCommits(
 		if (!output.trim()) return [];
 
 		return output.split('\n').map(line => {
-			// The subject is the last field and may itself contain `|`
-			// (`fix: handle a || b`), so everything after the sixth separator
-			// belongs to it.
-			const [hash, shortHash, author, email, date, relativeDate, ...rest] =
-				line.split('|');
-			const subject = rest.join('|');
+			const [hash, shortHash, author, email, date, relativeDate, subject] =
+				line.split('\0');
 			return {
 				hash: hash || '',
 				shortHash: shortHash || '',
@@ -823,7 +828,7 @@ export async function getCommits(
 				email: email || '',
 				date: date || '',
 				relativeDate: relativeDate || '',
-				subject,
+				subject: subject || '',
 				body: '',
 			};
 		});

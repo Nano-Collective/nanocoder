@@ -7,6 +7,7 @@ import {ThemeContext} from '@/hooks/useTheme';
 import {getContainedSessionCwd} from '@/services/session-cwd';
 import {
 	createWorkingDirectoryFilter,
+	getContainingWorkingRoot,
 	getNestedWorkingRoots,
 	getWorkingDirectories,
 } from '@/services/working-directories';
@@ -29,6 +30,7 @@ async function findFilesByPattern(
 		cwd,
 		maxResults,
 		getNestedWorkingRoots(cwd),
+		getContainingWorkingRoot(cwd),
 	);
 }
 

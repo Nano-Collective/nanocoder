@@ -56,6 +56,10 @@ export const COMPLETION_SUBCOMMANDS: readonly CompletionSubcommand[] = [
 		description: 'Start in a new worktree for a GitHub PR',
 	},
 	{
+		name: 'swarm',
+		description: 'Split a goal across parallel agents in Git worktrees',
+	},
+	{
 		name: 'verify',
 		description: 'Headless, read-only PR review (--pr <n>)',
 	},
@@ -85,7 +89,8 @@ export const COMPLETION_SUBCOMMANDS: readonly CompletionSubcommand[] = [
 	},
 	{
 		name: 'trust',
-		description: 'Check or grant trust for this folder (--status, --grant)',
+		description:
+			'Check, grant or remove trust (--status, --grant, --revoke, --list)',
 		flags: [
 			{
 				name: 'status',
@@ -99,9 +104,19 @@ export const COMPLETION_SUBCOMMANDS: readonly CompletionSubcommand[] = [
 				description: 'Trust this folder if its fingerprint still matches',
 			},
 			{
+				name: 'revoke',
+				takesValue: false,
+				description: 'Remove the saved trust for this folder or a path',
+			},
+			{
+				name: 'list',
+				takesValue: false,
+				description: 'List the folders that have saved trust',
+			},
+			{
 				name: 'json',
 				takesValue: false,
-				description: 'Print --status as JSON',
+				description: 'Print --status or --list as JSON',
 			},
 		],
 	},
@@ -178,6 +193,17 @@ export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
 			'Skip the first-run directory trust prompt (run, review, daemon start)',
 	},
 	{
+		name: 'restricted-scope',
+		takesValue: true,
+		valueName: 'paths',
+		description: 'Limit file editing tools to these paths (run)',
+	},
+	{
+		name: 'telemetry',
+		takesValue: false,
+		description: 'Print turn and tool events to stderr (plain run)',
+	},
+	{
 		name: 'plain',
 		takesValue: false,
 		description: 'Use a lightweight, Ink-free runtime (run mode only)',
@@ -208,10 +234,29 @@ export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
 		description: 'Disable mouse reporting in fullscreen mode',
 	},
 	{
+		name: 'no-color',
+		takesValue: false,
+		description: 'Disable colour in the TUI (NO_COLOR=1 does the same)',
+	},
+	{
 		name: 'prompt-file',
 		takesValue: true,
 		valueName: 'file',
 		description: 'Read the run prompt from a file (run mode only)',
+	},
+	{
+		name: 'allowed-tools',
+		takesValue: true,
+		valueName: 'tools',
+		description:
+			'Only offer these comma-separated tools for this run (* globs allowed)',
+	},
+	{
+		name: 'disallowed-tools',
+		takesValue: true,
+		valueName: 'tools',
+		description:
+			'Remove these comma-separated tools for this run (deny wins over allow)',
 	},
 	{
 		name: 'json',
@@ -237,6 +282,11 @@ export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
 		name: 'acp',
 		takesValue: false,
 		description: 'Run as an ACP (Agent Client Protocol) server',
+	},
+	{
+		name: 'wait-for-trust',
+		takesValue: false,
+		description: 'With --acp, wait for an untrusted folder to be trusted',
 	},
 
 	{

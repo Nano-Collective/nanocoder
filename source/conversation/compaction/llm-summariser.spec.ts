@@ -373,3 +373,53 @@ test('summariseWithLLM keeps a display-only notice that falls in the recent tail
 	t.truthy(notice, 'recent notices stay in history for rendering');
 	t.true(notice!.displayOnly, 'and stay filtered from the payload');
 });
+
+test('summariseWithLLM strips <think> blocks from the model summary', async t => {
+	const tokenizer = makeTokenizer();
+	const client = makeClient(
+		() =>
+			'<think>\nLet me summarise the conversation carefully.\n</think>\n\n## Context\nConcise summary.',
+	);
+
+	const messages: Message[] = [
+		{role: 'user', content: 'a'.repeat(2000)},
+		{role: 'assistant', content: 'b'.repeat(2000)},
+		{role: 'user', content: 'recent question'},
+		{role: 'assistant', content: 'recent answer'},
+	];
+
+	const {messages: result} = await summariseWithLLM({
+		messages,
+		systemMessage,
+		client,
+		tokenizer,
+		keepRecentMessages: 2,
+	});
+
+	t.truthy(result);
+	t.false(result![0]!.content.includes('<think>'));
+	t.true(result![0]!.content.includes('Concise summary.'));
+});
+
+test('summariseWithLLM returns failed when summary contains only <think> blocks', async t => {
+	const tokenizer = makeTokenizer();
+	const client = makeClient(() => '<think>\nonly reasoning\n</think>');
+
+	const messages: Message[] = [
+		{role: 'user', content: 'a'.repeat(2000)},
+		{role: 'assistant', content: 'b'.repeat(2000)},
+		{role: 'user', content: 'recent question'},
+		{role: 'assistant', content: 'recent answer'},
+	];
+
+	const {messages: result, reason} = await summariseWithLLM({
+		messages,
+		systemMessage,
+		client,
+		tokenizer,
+		keepRecentMessages: 2,
+	});
+
+	t.is(result, null);
+	t.is(reason, 'failed');
+});
