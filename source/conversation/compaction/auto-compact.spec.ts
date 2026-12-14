@@ -4,6 +4,11 @@ import {
 	setSessionContextLimit,
 } from '@/models/index';
 import {createTokenizer} from '@/tokenization/index';
+import {
+	clearReadTracker,
+	matchReadContent,
+	rememberReadContent,
+} from '@/tools/runtime/read-tracker';
 import type {LLMChatResponse, LLMClient, Message} from '@/types/core';
 import {jsonSchema, tool} from '@/types/core';
 import {
@@ -1527,4 +1532,119 @@ test('maybeAutoCompact uses caller-supplied provider and model over the client',
 	);
 
 	t.not(result, messages, 'compaction must run on the caller-supplied model');
+});
+
+// ==================== Tool-result clearing tier (#2715) ====================
+
+/** `count` model turns, each reading a large file. */
+function bigReadTurns(count: number, size = 2000): Message[] {
+	const messages: Message[] = [{role: 'user', content: 'refactor it'}];
+	for (let i = 0; i < count; i++) {
+		messages.push(
+			{
+				role: 'assistant',
+				content: '',
+				tool_calls: [
+					{
+						id: `c${i}`,
+						function: {name: 'read_file', arguments: {path: `/tmp/f${i}.ts`}},
+					},
+				],
+			},
+			{role: 'tool', tool_call_id: `c${i}`, name: 'read_file', content: 'y'.repeat(size)},
+		);
+	}
+	return messages;
+}
+
+test('performAutoCompact clears old tool results and skips the LLM summary when that is enough', async t => {
+	// 16 reads of 2000 chars ≈ 8000 tokens; clearing 10 of them leaves ≈ 3000.
+	setupAutoCompactEnv(10_000);
+	const client = makeStubClient(() => 'summary');
+	const notices: string[] = [];
+	const messages = bigReadTurns(16);
+
+	const result = await performAutoCompact(
+		messages,
+		{role: 'system', content: 'sys'},
+		'openai',
+		'gpt-4',
+		{enabled: true, threshold: 60, mode: 'default', strategy: 'llm', notifyUser: true},
+		n => notices.push(n),
+		client,
+	);
+
+	t.is(client.calls, 0, 'no summary round trip');
+	t.truthy(result);
+	t.is(result!.length, messages.length);
+	const tools = result!.filter(m => m.role === 'tool');
+	t.is(tools.filter(m => m.content.startsWith('[result cleared: ')).length, 10);
+	t.true(tools.every(m => m.tool_call_id && m.name === 'read_file'));
+	t.true(tools.slice(-6).every(m => m.content === 'y'.repeat(2000)));
+	t.regex(notices.join('\n'), /cleared 10 old tool results/);
+});
+
+test('performAutoCompact forgets the read stub of a cleared read so read_file returns the body again', async t => {
+	clearReadTracker();
+	setupAutoCompactEnv(10_000);
+	const stats = {mtimeMs: 1, size: 2000};
+	rememberReadContent('/tmp/f0.ts', stats, 10);
+	rememberReadContent('/tmp/f15.ts', stats, 10);
+
+	await performAutoCompact(
+		bigReadTurns(16),
+		{role: 'system', content: 'sys'},
+		'openai',
+		'gpt-4',
+		{enabled: true, threshold: 60, mode: 'default', notifyUser: false},
+	);
+
+	t.is(matchReadContent('/tmp/f0.ts', stats), undefined, 'cleared read re-reads');
+	t.truthy(matchReadContent('/tmp/f15.ts', stats), 'recent read still stubs');
+	clearReadTracker();
+});
+
+test('performAutoCompact falls through to the LLM summary when clearing is not enough', async t => {
+	// Only 2 of 8 large results are old enough to clear.
+	setupAutoCompactEnv(5000);
+	const client = makeStubClient(() => 'short summary');
+	const notices: string[] = [];
+
+	const result = await performAutoCompact(
+		bigReadTurns(8),
+		{role: 'system', content: 'sys'},
+		'openai',
+		'gpt-4',
+		{enabled: true, threshold: 60, mode: 'default', strategy: 'llm', notifyUser: true},
+		n => notices.push(n),
+		client,
+	);
+
+	t.truthy(result);
+	t.is(client.calls, 1);
+	t.regex(notices.join('\n'), /clearing 2 old tool results was not enough/);
+});
+
+test('performAutoCompact skips clearing when autoCompact.clearToolResults is false', async t => {
+	setupAutoCompactEnv(10_000);
+	const client = makeStubClient(() => 'summary');
+
+	await performAutoCompact(
+		bigReadTurns(16),
+		{role: 'system', content: 'sys'},
+		'openai',
+		'gpt-4',
+		{
+			enabled: true,
+			threshold: 60,
+			mode: 'default',
+			strategy: 'llm',
+			notifyUser: false,
+			clearToolResults: false,
+		},
+		undefined,
+		client,
+	);
+
+	t.is(client.calls, 1);
 });

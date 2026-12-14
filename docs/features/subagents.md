@@ -160,6 +160,8 @@ A project-level agent with the same `name` as a built-in or user-level agent ove
 Subagents run on the same agent loop as `--plain` and ACP, with the same [retry limits](../configuration/index.md#retry-limits). There is nobody to ask inside a delegated run, so none of them pauses: hitting one fails the run with an error naming the setting.
 
 - **Repeated calls** (`maxRepeatedToolCalls`, default 3): a subagent that re-issues the identical tool call(s) on consecutive turns is stopped before the repeat that hits the cap runs. Calls to nonexistent tools, and calls whose arguments aren't valid JSON, count toward the streak too.
+- **Calls in a cycle** (`maxCycleTurns`, default 6): alternating two calls, or rotating three, never repeats a signature twice in a row, so the streak above cannot see it. When the same pattern comes round again with the same results, the subagent is nudged once and stops on the next trip.
+- **Failing on one target** (`maxFailuresPerTarget`, default 3): the same tool failing on the same path with the same error text stops the run even though the arguments differ each time, which is what a model rewriting its search string does instead of re-reading the file.
 - **Empty turns** (`maxEmptyTurns`): a turn with no text and no tool calls is nudged to continue, then the run stops.
 - **Malformed tool calls** (`maxMalformedRetries`): a model on the XML/JSON fallback path that writes an unparseable tool call is shown the error and asked to retry.
 - **Truncated turns** (`maxTruncatedTurns`): a reply cut off at the provider's output-token limit is asked to continue rather than returned as the answer.
