@@ -1051,6 +1051,14 @@ test('write_file: keeps CRLF line endings when overwriting a CRLF file', async t
 	t.is(content, 'one\r\ntwo\r\nthree\r\n');
 });
 
+test('write_file: keeps a UTF-8 BOM when overwriting a BOM file', async t => {
+	const filePath = await createTestFile('bom.cs', '\uFEFFclass A {}\r\n');
+
+	await executeWriteFile({path: filePath, content: 'class B {}\n'});
+
+	t.is(await readFile(filePath, 'utf-8'), '\uFEFFclass B {}\r\n');
+});
+
 test('write_file: converts mixed content for a CRLF file', async t => {
 	const filePath = await createTestFile('crlf-mixed.txt', 'one\r\ntwo\r\n');
 
@@ -1102,6 +1110,29 @@ test('write_file formatter: diffs an LF rewrite of a CRLF file by line, not by l
 		render(<TestThemeProvider>{after}</TestThemeProvider>).lastFrame()!,
 	);
 	t.regex(resultOutput, /Diff:\s*\+1\s*-1/);
+});
+
+test('write_file formatter: excludes a preserved BOM from the diff', async t => {
+	const filePath = await createTestFile(
+		'bom-preview.cs',
+		'\uFEFFclass A {}\r\nsecond line\r\n',
+	);
+
+	if (!writeFileTool.formatter) {
+		t.fail('Formatter not defined');
+		return;
+	}
+
+	const element = await writeFileTool.formatter({
+		path: filePath,
+		content: 'class B {}\nsecond line\n',
+	});
+	const output = stripAnsi(
+		render(<TestThemeProvider>{element}</TestThemeProvider>).lastFrame()!,
+	);
+
+	t.regex(output, /Diff:\s*\+1\s*-1/);
+	t.false(output.includes('\uFEFF'));
 });
 
 test('write_file formatter: still dumps full content for a brand-new file', async t => {

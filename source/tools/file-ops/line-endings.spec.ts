@@ -1,6 +1,7 @@
 import test from 'ava';
 import {
 	detectLineEnding,
+	fitContentToFileStyle,
 	fitContentToLineEndings,
 	fitEditToLineEndings,
 	toLineEnding,
@@ -65,4 +66,23 @@ test('fitContentToLineEndings: converts mixed content for a CRLF file', t => {
 
 test('fitContentToLineEndings: keeps CRLF content for an LF file as sent', t => {
 	t.is(fitContentToLineEndings('a\nb\n', 'x\r\ny\r\n'), 'x\r\ny\r\n');
+});
+
+test('fitContentToFileStyle: preserves an existing BOM and CRLF endings', t => {
+	t.is(
+		fitContentToFileStyle('\uFEFFa\r\nb\r\n', 'x\ny\n'),
+		'\uFEFFx\r\ny\r\n',
+	);
+});
+
+test('fitContentToFileStyle: does not duplicate a replacement BOM', t => {
+	t.is(
+		fitContentToFileStyle('\uFEFFa\n', '\uFEFFx\n'),
+		'\uFEFFx\n',
+	);
+});
+
+test('fitContentToFileStyle: leaves new files and BOM-less files unchanged', t => {
+	t.is(fitContentToFileStyle(null, '\uFEFFx\n'), '\uFEFFx\n');
+	t.is(fitContentToFileStyle('a\n', 'x\n'), 'x\n');
 });

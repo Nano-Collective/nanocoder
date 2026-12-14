@@ -8,7 +8,7 @@ import type {
 import {getSafeSessionCwd} from '@/services/session-cwd';
 import {getNotebookEditPreview} from '@/tools/file-ops/edit-notebook';
 import {
-	fitContentToLineEndings,
+	fitContentToFileStyle,
 	fitEditToLineEndings,
 } from '@/tools/file-ops/line-endings';
 import {
@@ -286,11 +286,11 @@ async function buildWriteFileDiff(
 		oldText = null; // New file.
 	}
 
-	// Match the file's line endings the same way the tool does.
+	// Match the file's BOM and line endings the same way the tool does.
 	return {
 		type: 'diff',
 		path: absPath,
 		oldText,
-		newText: fitContentToLineEndings(oldText, newText),
+		newText: fitContentToFileStyle(oldText, newText),
 	};
 }
