@@ -539,6 +539,20 @@ test('parseToolCalls - handles escaped characters', t => {
 	t.deepEqual(result[0].parameters, {value: '&lt;tag&gt;'});
 });
 
+test('parseToolCalls - parses tool and parameter names containing hyphens and dots', t => {
+	const content = [
+		'<mcp-github-search><search-query>nanocoder</search-query></mcp-github-search>',
+		'<tool.name><param.key>value</param.key></tool.name>',
+	].join('\n');
+	const result = XMLToolCallParser.parseToolCalls(content);
+
+	t.is(result.length, 2);
+	t.is(result[0].toolName, 'mcp-github-search');
+	t.deepEqual(result[0].parameters, {'search-query': 'nanocoder'});
+	t.is(result[1].toolName, 'tool.name');
+	t.deepEqual(result[1].parameters, {'param.key': 'value'});
+});
+
 // Edge cases
 test('parseToolCalls - returns empty array for no tool calls', t => {
 	const content = 'Just some regular text without any tool calls';

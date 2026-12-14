@@ -68,8 +68,8 @@ interface ParsedToolCall {
  * Expected format: <tool_name><param1>value1</param1><param2>value2</param2></tool_name>
  */
 export class XMLToolCallParser {
-	private static readonly TOOL_CALL_REGEX = /<(\w+)>(.*?)<\/\1>/gs;
-	private static readonly PARAMETER_REGEX = /<(\w+)>(.*?)<\/\1>/gs;
+	private static readonly TOOL_CALL_REGEX = /<([\w.-]+)>(.*?)<\/\1>/gs;
+	private static readonly PARAMETER_REGEX = /<([\w.-]+)>(.*?)<\/\1>/gs;
 	// Fenced code (an unclosed fence runs to the end) and inline code spans.
 	private static readonly CODE_REGEX = /```[\s\S]*?(?:```|$)|`[^`\n]*`/g;
 
@@ -101,7 +101,9 @@ export class XMLToolCallParser {
 			// Ignore prose and incomplete tags before the fence. Besides not
 			// participating in tool-call parsing, many unclosed tags can make the
 			// XML matcher repeatedly scan a large prefix.
-			const parseablePrefix = /<\/\w+>/.test(beforeBlock) ? beforeBlock : '';
+			const parseablePrefix = /<\/[\w.-]+>/.test(beforeBlock)
+				? beforeBlock
+				: '';
 			processedContent =
 				`${parseablePrefix}\n${codeBlockMatch[1]}\n${processedContent.slice(afterBlock)}`.trim();
 		}
@@ -168,7 +170,7 @@ export class XMLToolCallParser {
 		// Most replies have no offered tool tag followed by another tag, so
 		// they skip the scans below. The second tag is a lookahead, so in
 		// `<a><read_file><path>` the `<read_file>` is still tried.
-		const tagThenTag = content.matchAll(/<(\w+)>(?=\s*<\w+>)/g);
+		const tagThenTag = content.matchAll(/<([\w.-]+)>(?=\s*<[\w.-]+>)/g);
 		if (!Array.from(tagThenTag).some(match => offered.has(match[1]))) {
 			return undefined;
 		}
@@ -183,7 +185,7 @@ export class XMLToolCallParser {
 		}
 		rest = rest.replace(new RegExp(this.CODE_REGEX), blank);
 
-		const opening = /^[ \t]*<(\w+)>(?=\s*<\w+>)/gm;
+		const opening = /^[ \t]*<([\w.-]+)>(?=\s*<[\w.-]+>)/gm;
 		const lastClose = new Map<string, number>();
 		for (const match of rest.matchAll(opening)) {
 			const name = match[1];
@@ -206,13 +208,13 @@ export class XMLToolCallParser {
 	 * end). Prose there means the tag was written about, not called.
 	 */
 	private static isCallTail(content: string, from: number): boolean {
-		const piece = /\s+|<(\w+)>[\s\S]*?<\/\1>|<\/\w+>/y;
+		const piece = /\s+|<([\w.-]+)>[\s\S]*?<\/\1>|<\/[\w.-]+>/y;
 		let at = from;
 		piece.lastIndex = at;
 		while (at < content.length && piece.exec(content)) {
 			at = piece.lastIndex;
 		}
-		const openParameter = /<\w+>/y;
+		const openParameter = /<[\w.-]+>/y;
 		openParameter.lastIndex = at;
 		return at === content.length || openParameter.test(content);
 	}
@@ -280,7 +282,7 @@ export class XMLToolCallParser {
 	private static pairTags(content: string, name: string): Map<number, number> {
 		const ends = new Map<number, number>();
 		const open: number[] = [];
-		for (const tag of content.matchAll(/<(\/?)(\w+)>/g)) {
+		for (const tag of content.matchAll(/<(\/?)([\w.-]+)>/g)) {
 			if (tag[2] !== name) continue;
 			if (!tag[1]) {
 				open.push(tag.index);
@@ -304,10 +306,10 @@ export class XMLToolCallParser {
 		// A call around the index opens a tag before it and closes that tag
 		// after it; checking this first spares most fences the full scan.
 		const closedAfter = new Set(
-			Array.from(content.slice(index).matchAll(/<\/(\w+)>/g), m => m[1]),
+			Array.from(content.slice(index).matchAll(/<\/([\w.-]+)>/g), m => m[1]),
 		);
 		const openedBefore = Array.from(
-			content.slice(0, index).matchAll(/<(\w+)>/g),
+			content.slice(0, index).matchAll(/<([\w.-]+)>/g),
 			m => m[1],
 		);
 		if (!openedBefore.some(name => closedAfter.has(name))) return false;
@@ -398,14 +400,14 @@ export class XMLToolCallParser {
 
 		// Valid tool calls should contain parameter tags (other XML tags inside)
 		// This prevents matching on standalone parameter tags from malformed XML
-		const hasNestedTags = /<\w+>/.test(innerContent);
+		const hasNestedTags = /<[\w.-]+>/.test(innerContent);
 
-		// Tool names should contain underscores (snake_case convention for tools)
+		// Tool names should contain underscores, hyphens or dots (naming conventions for tools)
 		// or be reasonably long compound words
-		const hasUnderscore = toolName.includes('_');
+		const hasToolDelimiter = /[_.-]/.test(toolName);
 
 		// Allow if it has nested tags OR follows naming convention
-		if (!hasNestedTags && !hasUnderscore) {
+		if (!hasNestedTags && !hasToolDelimiter) {
 			return false;
 		}
 
@@ -487,7 +489,7 @@ export class XMLToolCallParser {
 	 */
 	private static findBrokenTag(innerXml: string): string | undefined {
 		const leftover = innerXml.replace(new RegExp(this.PARAMETER_REGEX), ' ');
-		return /<\/?\w+>/.exec(leftover)?.[0];
+		return /<\/?[\w.-]+>/.exec(leftover)?.[0];
 	}
 
 	/**
@@ -547,10 +549,10 @@ export class XMLToolCallParser {
 		content: string,
 		toolNames: ReadonlySet<string>,
 	): Generator<[number, number]> {
-		const pattern = /<(\w+)>(.*?)<\/\1>/sy;
+		const pattern = /<([\w.-]+)>(.*?)<\/\1>/sy;
 		const callEnd = this.callEnds(content);
 		let end = 0;
-		for (const opening of content.matchAll(/<(\w+)>/g)) {
+		for (const opening of content.matchAll(/<([\w.-]+)>/g)) {
 			if (opening.index < end || !toolNames.has(opening[1])) continue;
 			pattern.lastIndex = opening.index;
 			const match = pattern.exec(content);
@@ -585,7 +587,7 @@ export class XMLToolCallParser {
 		const patterns = [
 			{
 				// [tool_use: name] or [Tool: name] syntax (common with some models like GLM)
-				regex: /\[(?:tool_use|Tool):\s*(\w+)\]/i,
+				regex: /\[(?:tool_use|Tool):\s*([\w.-]+)\]/i,
 				error:
 					'Invalid syntax: [tool_use: name] or [Tool: name] format is not supported',
 			},
@@ -594,12 +596,12 @@ export class XMLToolCallParser {
 				// started building a function-call wrapper but didn't include
 				// JSON args. <function=name>{json}</function> is parsed as a
 				// real Llama 3.x tool call before this branch runs.
-				regex: /<parameter=(\w+)>/,
+				regex: /<parameter=([\w.-]+)>/,
 				error: 'Invalid syntax: <parameter=name> is not supported',
 			},
 			{
 				// Generic closing </parameter> without proper name
-				regex: /<parameter=\w+>[\s\S]*?<\/parameter>/,
+				regex: /<parameter=[\w.-]+>[\s\S]*?<\/parameter>/,
 				error:
 					'Invalid parameter syntax: parameters must use named tags, not generic <parameter> wrapper',
 			},
