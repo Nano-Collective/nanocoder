@@ -21,6 +21,7 @@ import type {HooksConfig} from '@/types/config';
 import type {ToolCall} from '@/types/core';
 import {withValidation} from '@/tools/runtime/tool-validation';
 import {truncateToolResult} from '@/tools/runtime/truncate-tool-result';
+import {setMessageQueueSink} from '@/utils/message-queue-core';
 import {
 	addPendingHookContext,
 	beginSessionStartHooks,
@@ -1851,7 +1852,7 @@ test.serial('a json-io hook gets the whole payload on stdin', async t => {
 				io: 'json',
 				command: jsonHook(
 					'payload',
-					`reply({decision: 'deny', reason: [payload.event, payload.toolName, payload.toolArgs.content.length, payload.toolArgs.path, typeof payload.sessionId, payload.cwd === process.cwd()].join(' ')});`,
+					`reply({decision: 'deny', reason: [payload.event, payload.toolName, payload.toolArgs.content.length, payload.toolArgs.path, typeof payload.sessionId, require('node:fs').realpathSync(payload.cwd)].join(' ')});`,
 				),
 			},
 		],
@@ -1865,7 +1866,9 @@ test.serial('a json-io hook gets the whole payload on stdin', async t => {
 	t.true(outcome.blocked);
 	t.is(
 		outcome.reason,
-		`Blocked by hook "${getConfiguredHooks('pre-tool-use')[0].command}": pre-tool-use write_file ${content.length} big.txt string true`,
+		// The temp dir can sit behind a symlink (macOS /var -> /private/var), so
+		// compare resolved paths.
+		`Blocked by hook "${getConfiguredHooks('pre-tool-use')[0].command}": pre-tool-use write_file ${content.length} big.txt string ${realpathSync(testDir)}`,
 	);
 });
 
@@ -1977,6 +1980,46 @@ test.serial('an unknown decision fails closed on a vetoing event', async t => {
 		outcome.reason,
 		'Blocked because hook "typo" returned decision "denied", which pre-tool-use does not accept.',
 	);
+});
+
+test.serial('a json-io hook that cannot be read is reported plainly', async t => {
+	withHooks({
+		'pre-tool-use': [
+			{
+				name: 'bad-input',
+				io: 'json',
+				command: jsonHook('bad-input', `reply({updatedInput: 'rm -rf'});`),
+			},
+		],
+		'post-tool-use': [
+			{
+				name: 'broken',
+				io: 'json',
+				command: jsonHook('broken-post', `process.stdout.write('{not json');`),
+			},
+			{
+				name: 'typo',
+				io: 'json',
+				command: jsonHook('typo-post', `reply({decision: 'denied'});`),
+			},
+		],
+	});
+	const errors: string[] = [];
+	setMessageQueueSink((type, message) => {
+		if (type === 'error') errors.push(message);
+	});
+	try {
+		await runLifecycleHooks('pre-tool-use', {toolName: 'write_file'});
+		await runLifecycleHooks('post-tool-use', {toolName: 'write_file'});
+	} finally {
+		setMessageQueueSink(null);
+	}
+
+	t.deepEqual(errors, [
+		'Hook "bad-input" (pre-tool-use) returned an updatedInput that is not a JSON object, ignoring it.',
+		'Hook "broken" (post-tool-use) printed invalid JSON on stdout, treating it as text.',
+		'Hook "typo" (post-tool-use) returned decision "denied", which post-tool-use does not accept, ignoring it.',
+	]);
 });
 
 test.serial('allow is a plain pass and ask is reported', async t => {

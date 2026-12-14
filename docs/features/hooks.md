@@ -123,6 +123,7 @@ Two behaviours are worth knowing:
 Surfaces:
 
 - `pre-tool-use` and `post-tool-use` fire everywhere tools run: the interactive TUI (including streamed `execute_bash`), `nanocoder run`, the `--plain` shell, ACP, and subagents.
+- `pre-tool-use` runs before the approval prompt, on every surface. So it also runs for calls you then decline at the prompt. A hook that logs from `pre-tool-use` logs those calls too. A declined call never ran, so `post-tool-use` does not fire for it; log from there to record only calls that ran.
 - `post-tool-use` fires for every call that produces a result, successful or not — a handler that threw, a validation failure, malformed arguments. An audit-log hook therefore sees the failures too, which is usually the point. A call refused by `pre-tool-use` is the one exception: it never ran, so `post-tool-use` does not fire for it.
 - `session-start`, `session-end`, and `user-prompt-submit` fire in the interactive TUI, in `run` / `--plain`, and in ACP. In `run`, the prompt on the command line is the submitted prompt, and a veto exits 1 before any model call. In ACP each editor chat is a session: `session-start` fires when the chat is created, loaded or resumed, `session-end` when the editor closes or deletes it (and at shutdown for any still open), and a `user-prompt-submit` veto ends that prompt with the stop reason `refusal` before any model call.
 - `pre-compact` fires for automatic compaction and for `/compact`.
@@ -272,6 +273,7 @@ The rules that keep a JSON hook as safe as an exit-code hook:
 - **The exit code still wins.** A non-zero exit blocks a vetoing event whatever stdout says.
 - **Plain text still works.** Stdout that does not start with `{` is handled exactly as for any other hook.
 - **Broken JSON fails closed.** Stdout that starts with `{` but does not parse blocks `pre-tool-use` and `user-prompt-submit`. So does an unknown `decision`, so a typo like `"denied"` cannot let a call through.
+- **`ask` overrides yolo.** Yolo mode otherwise runs every call with no prompt. A JSON hook's `ask` is the one exception: the prompt still appears.
 - **A rewrite goes through every check.** `updatedInput` replaces the call's arguments before the approval decision. The approval policy, the confirmation prompt, the tool's schema check, and its validator (path checks included) all see the rewrite, never the original.
 - **Later hooks see the rewrite.** Hooks after the rewriting one get the new `toolArgs`, and their `matchPaths` is checked against it. Earlier hooks do not run again, so put guards after rewriters.
 

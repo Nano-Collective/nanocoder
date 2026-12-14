@@ -1136,11 +1136,11 @@ async function runShellHooks(
 			if (canVeto && run.failedToStart) {
 				const reason = `Blocked because hook "${label}" could not start: ${run.failure}.`;
 				notifyError(
-					`Hook "${label}" (${event}) could not safely run — blocking action.`,
+					`Hook "${label}" (${event}) could not safely run, blocking the action.`,
 				);
 				return block(reason);
 			}
-			notifyError(`Hook "${label}" (${event}) ${run.failure} — skipping.`);
+			notifyError(`Hook "${label}" (${event}) ${run.failure}, skipping.`);
 			continue;
 		}
 
@@ -1184,7 +1184,7 @@ async function runShellHooks(
 				);
 			}
 			notifyError(
-				`Hook "${label}" (${event}) printed invalid JSON on stdout — treating it as text.`,
+				`Hook "${label}" (${event}) printed invalid JSON on stdout, treating it as text.`,
 			);
 		}
 
@@ -1210,7 +1210,7 @@ async function runShellHooks(
 					notifyError(
 						`Hook "${label}" (${event}) returned decision ${JSON.stringify(
 							verdict,
-						)}, which ${event} does not accept — ignoring it.`,
+						)}, which ${event} does not accept, ignoring it.`,
 					);
 				} else if (verdict === 'deny' || verdict === 'block') {
 					if (canVeto) {
@@ -1237,7 +1237,7 @@ async function runShellHooks(
 					env = buildEnv(event, context, cwd);
 				} else {
 					notifyError(
-						`Hook "${label}" (${event}) returned an updatedInput that is not a JSON object — ignoring it.`,
+						`Hook "${label}" (${event}) returned an updatedInput that is not a JSON object, ignoring it.`,
 					);
 				}
 			}
