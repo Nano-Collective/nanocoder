@@ -45,6 +45,7 @@ import {
 	onSubagentRunEvent,
 	type SubagentRunEvent,
 } from '@/services/subagent-events';
+import {stripThinkTags} from '@/tool-calling/index';
 import {
 	type ExternalContentApproval,
 	escalationExplainsApproval,
@@ -245,6 +246,54 @@ function acpReadScope(sessionId: string): string {
 	return `acp:${sessionId}`;
 }
 
+// `<think>` and `</think>` can arrive split across tokens. Hold back a suffix
+// that is still a prefix of either tag so a later token can complete it, and
+// let stripThinkTags drop a finished or unclosed block. Text already sent
+// stays a prefix of the stripped reply.
+const THINK_TAGS = ['<think>', '</think>'];
+
+function thinkTagHoldback(visible: string): number {
+	const lower = visible.toLowerCase();
+	let hold = 0;
+	for (const tag of THINK_TAGS) {
+		const max = Math.min(tag.length - 1, lower.length);
+		for (let size = max; size > hold; size--) {
+			if (lower.endsWith(tag.slice(0, size))) {
+				hold = size;
+				break;
+			}
+		}
+	}
+	return hold;
+}
+
+function createThinkTagStream(): {
+	push(token: string): string;
+	finish(): string;
+} {
+	let raw = '';
+	let emitted = '';
+	const take = (done: boolean): string => {
+		const visible = stripThinkTags(raw);
+		const safe = done
+			? visible
+			: visible.slice(0, visible.length - thinkTagHoldback(visible));
+		if (!safe.startsWith(emitted)) return '';
+		const delta = safe.slice(emitted.length);
+		emitted = safe;
+		return delta;
+	};
+	return {
+		push(token: string) {
+			raw += token;
+			return take(false);
+		},
+		finish() {
+			return take(true);
+		},
+	};
+}
+
 /** Forget read stubs for a chat whose history was cut, swapped, or deleted. */
 export function clearAcpReadStubs(sessionId: string): void {
 	clearReadContentScope(acpReadScope(sessionId));
@@ -391,6 +440,12 @@ async function runTurn(
 		// answering with nothing or emitting broken tool calls is stopped well
 		// short of maxTurns instead of spending a request on every one of them.
 		retryLimits: getRetryLimits(),
+		policy: {
+			// The TUI passes this so a provider that streams reasoning as raw
+			// <think> text does not leave it in history or in the plan fallback.
+			// Protocol reasoning never puts the tags in the message.
+			stripThinkTags: true,
+		},
 		adapter: {
 			// The turn writes straight to the session's history, so a throw part
 			// way through keeps the round-trips that already ran.
@@ -442,6 +497,17 @@ async function runTurn(
 			},
 			beginModelCall: () => {
 				let streamedReasoning = '';
+				const thinkStream = createThinkTagStream();
+				const emitMessageChunk = (text: string) => {
+					if (!text) return;
+					conn.sessionUpdate({
+						sessionId: session.sessionId,
+						update: {
+							sessionUpdate: 'agent_message_chunk',
+							content: {type: 'text', text},
+						},
+					});
+				};
 				return {
 					callbacks: {
 						onReasoningToken: (token: string) => {
@@ -465,17 +531,16 @@ async function runTurn(
 							});
 						},
 						onToken: (token: string) => {
-							conn.sessionUpdate({
-								sessionId: session.sessionId,
-								update: {
-									sessionUpdate: 'agent_message_chunk',
-									content: {type: 'text', text: token},
-								},
-							});
+							emitMessageChunk(thinkStream.push(token));
 						},
 					},
 					reasoning: () =>
 						streamedReasoning.trim() ? streamedReasoning : undefined,
+					// A token can end on a partial tag. Flush it when the call
+					// settles, and drop an unclosed <think> the same way history does.
+					end: () => {
+						emitMessageChunk(thinkStream.finish());
+					},
 				};
 			},
 			onModelResponse: response => recordUsage(response?.usage),
