@@ -1,3 +1,4 @@
+import type {Stats} from 'node:fs';
 import {readFile, stat} from 'node:fs/promises';
 import {extname, resolve} from 'node:path';
 import {
@@ -11,6 +12,7 @@ import {getContainingWorkingRoot} from '@/services/working-directories';
 import {formatError} from '@/utils/error-formatter';
 import {walkDirectory} from '@/utils/fs/directory-walker';
 import {realResolvedPrefix} from '@/utils/fs/path-validation';
+import {findOverlongLine, looksBinary} from '@/utils/text-content-checks';
 import {estimateTokens} from '@/utils/token-calculator';
 
 interface FileContentResult {
@@ -66,28 +68,7 @@ export async function loadFileContent(
 		// Binary extension check
 		const ext = extname(absPath).toLowerCase();
 		if (BINARY_FILE_EXTENSIONS.has(ext)) {
-			const fileType = ext.slice(1).toUpperCase();
-			const metadataContent = [
-				`[Binary file: ${filePath}]`,
-				`Type: ${fileType}`,
-				`Size: ${fileStats.size} bytes (${formatBytes(fileStats.size)})`,
-				`Last Modified: ${fileStats.mtime.toISOString()}`,
-				'',
-				'(Binary files cannot be included as text content)',
-			].join('\n');
-
-			return {
-				success: true,
-				content: metadataContent,
-				metadata: {
-					path: filePath,
-					absolutePath: absPath,
-					size: fileStats.size,
-					lineCount: 0,
-					lineRange,
-					tokens: estimateTokens(metadataContent),
-				},
-			};
+			return binaryFileResult(filePath, absPath, fileStats, lineRange);
 		}
 
 		// Size check
@@ -136,6 +117,13 @@ export async function loadFileContent(
 			};
 		}
 
+		// Content checks shared with read_file: an extension the list above does
+		// not know (an extensionless executable, .sqlite, .jar) still decodes to
+		// NULs and replacement characters, and a minified bundle is one huge line.
+		if (looksBinary(content)) {
+			return binaryFileResult(filePath, absPath, fileStats, lineRange);
+		}
+
 		// Split into lines
 		const allLines = content.split('\n');
 		if (content.endsWith('\n')) {
@@ -163,6 +151,18 @@ export async function loadFileContent(
 		} else {
 			// No line range, use all lines
 			selectedLines = allLines;
+		}
+
+		const overlong = findOverlongLine(selectedLines);
+		if (overlong) {
+			const lineNumber = (actualLineRange?.start ?? 1) + overlong.index;
+			return binaryFileResult(
+				filePath,
+				absPath,
+				fileStats,
+				lineRange,
+				`(Line ${lineNumber} has ${overlong.length} characters: minified or binary content cannot be included as text content)`,
+			);
 		}
 
 		// Format with path header (no line numbers)
@@ -204,6 +204,41 @@ export async function loadFileContent(
 			},
 		};
 	}
+}
+
+/**
+ * The metadata block a mention gets in place of content that cannot be
+ * included as text: a binary extension, binary bytes, or a minified line.
+ */
+function binaryFileResult(
+	filePath: string,
+	absPath: string,
+	fileStats: Stats,
+	lineRange: {start: number; end?: number} | undefined,
+	reason = '(Binary files cannot be included as text content)',
+): FileContentResult {
+	const ext = extname(absPath).toLowerCase();
+	const metadataContent = [
+		`[Binary file: ${filePath}]`,
+		`Type: ${ext ? ext.slice(1).toUpperCase() : 'Unknown'}`,
+		`Size: ${fileStats.size} bytes (${formatBytes(fileStats.size)})`,
+		`Last Modified: ${fileStats.mtime.toISOString()}`,
+		'',
+		reason,
+	].join('\n');
+
+	return {
+		success: true,
+		content: metadataContent,
+		metadata: {
+			path: filePath,
+			absolutePath: absPath,
+			size: fileStats.size,
+			lineCount: 0,
+			lineRange,
+			tokens: estimateTokens(metadataContent),
+		},
+	};
 }
 
 /**

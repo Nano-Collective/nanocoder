@@ -5,11 +5,9 @@ import {Box, Text} from 'ink';
 import React from 'react';
 import ToolMessage from '@/components/tool-message';
 import {
-	BINARY_DETECTION_CHUNK_CHARS,
 	EMPTY_CONTENT_MARKER,
 	FILE_READ_PREVIEW_LINES,
 	FILE_READ_PREVIEW_THRESHOLD_LINES,
-	MAX_LINE_LENGTH_CHARS,
 	MAX_TOOL_RESULT_CHARS,
 } from '@/constants';
 import {ThemeContext} from '@/hooks/useTheme';
@@ -44,6 +42,7 @@ import {formatError} from '@/utils/error-formatter';
 import {getCachedFileContent} from '@/utils/fs/file-cache';
 import {getFileType} from '@/utils/fs/file-type-detector';
 import {isValidFilePath, resolveFilePath} from '@/utils/fs/path-validation';
+import {findOverlongLine, looksBinary} from '@/utils/text-content-checks';
 import {estimateTokens} from '@/utils/token-calculator';
 
 function formatReadStub(path: string, lineCount: number, size: number): string {
@@ -654,10 +653,7 @@ const readFileValidator = async (
 			// Binary files (images, archives, compiled output) decode to U+FFFD and
 			// control characters. A NUL byte in the leading chunk is the usual tell.
 			// Derived content (PDF/DOCX) is a markdown transcript, not the raw bytes.
-			if (
-				!cached.derived &&
-				cached.content.slice(0, BINARY_DETECTION_CHUNK_CHARS).includes('\0')
-			) {
+			if (!cached.derived && looksBinary(cached.content)) {
 				return {
 					valid: false,
 					error: `File "${args.path}" is a binary file and cannot be read as text. Use metadata_only to inspect its size and type.`,
@@ -671,14 +667,12 @@ const readFileValidator = async (
 				? Math.min(totalLines, args.end_line)
 				: totalLines;
 
-			for (let i = startLine - 1; i < endLine; i++) {
-				const line = allLines[i];
-				if (line && line.length > MAX_LINE_LENGTH_CHARS) {
-					return {
-						valid: false,
-						error: `File "${args.path}" contains minified or binary content (line ${i + 1} has ${line.length} characters). This file cannot be read as it would consume excessive tokens without providing useful information.`,
-					};
-				}
+			const overlong = findOverlongLine(allLines, startLine - 1, endLine);
+			if (overlong) {
+				return {
+					valid: false,
+					error: `File "${args.path}" contains minified or binary content (line ${overlong.index + 1} has ${overlong.length} characters). This file cannot be read as it would consume excessive tokens without providing useful information.`,
+				};
 			}
 		}
 
