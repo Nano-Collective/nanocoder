@@ -324,6 +324,7 @@ export async function handleChat(
 				providerConfig,
 				finalSystemContent,
 				modeOverrides?.modelParameters,
+				currentModel,
 			);
 
 			// Resolved out here, not inside the `modelParameters` spread below,

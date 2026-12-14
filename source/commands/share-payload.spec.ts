@@ -218,6 +218,77 @@ test('redact: false keeps the session as it is', t => {
 	t.is(redactionCount, 0);
 });
 
+// #2695: the provider and model labels and the tool-call ids and names used to
+// be copied into the payload verbatim, so a credential embedded in one of them
+// was published while the notice said no secrets were found.
+const GHP = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789';
+const SK_LIVE = 'sk-live-abcdefghijklmnop12345678';
+
+test('redaction covers provider, model and every tool-call field', t => {
+	const {payload, redactionCount} = buildSharePayload(
+		[
+			{role: 'user', content: 'Check the MCP server'},
+			{
+				role: 'assistant',
+				content: 'Calling it',
+				tool_calls: [
+					{
+						id: `call_${GHP}`,
+						function: {name: `mcp_${GHP}_search`, arguments: {q: 'x'}},
+					},
+				],
+			},
+			{
+				role: 'tool',
+				tool_call_id: `call_${GHP}`,
+				name: `mcp_${GHP}_search`,
+				content: 'ok',
+			},
+		],
+		{provider: `prov-${SK_LIVE}`, model: `model-${SK_LIVE}`},
+		{redact: true, env: NO_SECRETS_ENV, extraSecrets: [GHP, SK_LIVE]},
+	);
+
+	const json = serializeSharePayload(payload);
+	t.false(json.includes(GHP));
+	t.false(json.includes(SK_LIVE));
+	t.is(payload.provider, 'prov-[REDACTED]');
+	t.is(payload.model, 'model-[REDACTED]');
+	t.deepEqual(payload.messages[1]?.toolCalls?.[0], {
+		id: 'call_[REDACTED]',
+		name: 'mcp_[REDACTED]_search',
+		arguments: {q: 'x'},
+	});
+	t.is(payload.messages[2]?.toolCallId, 'call_[REDACTED]');
+	t.is(payload.messages[2]?.name, 'mcp_[REDACTED]_search');
+	// Both labels and all four tool-call fields carry a marker now, so the
+	// notice beside the written file no longer claims there was nothing to do.
+	t.is(redactionCount, 6);
+});
+
+test('redact: false leaves the provider and model as they are', t => {
+	const {payload, redactionCount} = buildSharePayload(
+		[{role: 'user', content: 'Hi'}],
+		{provider: `prov-${SK_LIVE}`, model: SK_LIVE},
+		{redact: false, env: NO_SECRETS_ENV, extraSecrets: [SK_LIVE]},
+	);
+
+	t.is(payload.provider, `prov-${SK_LIVE}`);
+	t.is(payload.model, SK_LIVE);
+	t.is(redactionCount, 0);
+});
+
+test('redaction keeps the serialisation byte-stable', t => {
+	const fresh = () =>
+		buildSharePayload(
+			conversation,
+			{provider: `prov-${SK_LIVE}`, model: 'test-model'},
+			{redact: true, env: NO_SECRETS_ENV, extraSecrets: [SK_LIVE]},
+		).payload;
+
+	t.is(serializeSharePayload(fresh()), serializeSharePayload(fresh()));
+});
+
 // The turns nanocoder itself sends as role 'user', built the way the app
 // builds them. Each is checked against its own predicate, so a change to one
 // of their prefixes breaks this test instead of silently naming a share.

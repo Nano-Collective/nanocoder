@@ -12,9 +12,20 @@ import {
 	getRetryLimits,
 	getSubagentMaxTurns,
 } from '@/config/index';
-import {getProjectContextPreferences} from '@/config/preferences';
+import {
+	getProjectContextPreferences,
+	loadPreferences,
+} from '@/config/preferences';
+import {resolveTune} from '@/config/tune';
 import {isUntrustedContentEscalationEnabled} from '@/config/untrusted-content';
-import {loadSection} from '@/conversation/prompt-builder';
+import {
+	getNestedAgentsMdSection,
+	noteAgentsMdAccessForTool,
+} from '@/conversation/agents-md';
+import {
+	loadSection,
+	shouldIncludeAgentsMd,
+} from '@/conversation/prompt-builder';
 import {invalidArgumentsResult} from '@/hooks/chat-handler/utils/tool-filters';
 import {
 	buildProjectContextSection,
@@ -854,6 +865,18 @@ export class SubagentExecutor {
 		let model = 'unknown';
 		let finalAnswer = '';
 
+		// Resolve preferences, tune and any system-prompt override file once per
+		// delegated run; the nested layer itself is still read per request.
+		const includeAgentsMd = shouldIncludeAgentsMd(
+			resolveTune(
+				getAppConfig(),
+				client.getProviderConfig(),
+				loadPreferences(),
+			),
+			client.getCurrentModel(),
+			getAppConfig().systemPrompt,
+		);
+
 		const result = await runTurnEngine<never>({
 			client,
 			signal: signal ?? new AbortController().signal,
@@ -865,6 +888,8 @@ export class SubagentExecutor {
 			// with an error naming the setting.
 			retryLimits: getRetryLimits(),
 			sessionId: executionContext?.sessionId,
+			// Reasoning streamed as plain text is not part of the answer.
+			policy: {stripThinkTags: true},
 			// A delegated run starts marked when the parent had read outside
 			// text: the task string it was handed was written by a model looking
 			// at that text, so delegation must not clear the escalation.
@@ -883,6 +908,13 @@ export class SubagentExecutor {
 					},
 				},
 				getSystemMessage: () => systemMessage,
+				// Delegated work gets the nested rules it discovers itself, not
+				// just the ones the parent found before spawning it.
+				getTurnContextSections: () => {
+					if (!includeAgentsMd) return [];
+					const section = getNestedAgentsMdSection();
+					return section ? [section] : [];
+				},
 				prepareTurn: async context => {
 					iterations++;
 
@@ -1366,6 +1398,9 @@ export class SubagentExecutor {
 					'isError' in result &&
 					!!result.isError) ||
 				content.startsWith('Error');
+			if (!failed) {
+				noteAgentsMdAccessForTool(toolName, parsedArgs);
+			}
 			const formatted = failed
 				? truncated
 				: await formatWrittenFile(toolName, parsedArgs, truncated);
