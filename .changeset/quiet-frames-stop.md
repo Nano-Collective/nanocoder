@@ -2,4 +2,4 @@
 '@nanocollective/nanocoder': patch
 ---
 
-Discard buffered stream frames when a chat request is cancelled so no late token callbacks fire.
+Stop stream token callbacks once a chat request is cancelled. Text buffered at the moment of the cancel is still delivered, so the interrupted reply that is kept is complete.
