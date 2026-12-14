@@ -1,3 +1,4 @@
+import {neutralizeModelMarkdown} from './neutralize-model-markdown';
 import {redactSecrets} from './redact-secrets';
 
 export interface FormatCiReportInput {
@@ -32,7 +33,7 @@ export function formatCiReport(input: FormatCiReportInput): string {
 		'',
 		`Run: [#${runId}](${url})`,
 		'',
-		subagentOutput.trim(),
+		neutralizeModelMarkdown(subagentOutput.trim()),
 		'',
 		'---',
 		footer,

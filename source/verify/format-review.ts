@@ -1,3 +1,4 @@
+import {neutralizeModelMarkdown} from './neutralize-model-markdown';
 import {redactSecrets} from './redact-secrets';
 import type {SecurityScanResult} from './security-scan';
 import {formatFindingsSection} from './security-scan';
@@ -22,7 +23,7 @@ export function formatReviewBody(input: FormatReviewInput): string {
 	const body = [
 		`## Nanocoder Automated Review — PR #${prNumber}`,
 		'',
-		subagentOutput.trim(),
+		neutralizeModelMarkdown(subagentOutput.trim()),
 		'',
 		'---',
 		'### Static Analysis (semgrep)',

