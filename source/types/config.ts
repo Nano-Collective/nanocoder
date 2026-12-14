@@ -141,6 +141,11 @@ export interface AutoCompactConfig {
 	mode: CompressionMode;
 	strategy: CompressionStrategy;
 	notifyUser: boolean;
+	/**
+	 * Before summarising, replace old tool-result bodies with one-line stubs,
+	 * and skip the summary when that frees enough context. Default true.
+	 */
+	clearToolResults?: boolean;
 }
 
 // Paste handling configuration

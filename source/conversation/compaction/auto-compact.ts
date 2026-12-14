@@ -16,6 +16,7 @@ import type {AISDKCoreTool, LLMClient, Message} from '@/types/core';
 import type {Tokenizer} from '@/types/tokenization';
 import {calculateToolDefinitionsTokensFromDefs} from '@/usage/calculator';
 import {getLogger} from '@/utils/logging';
+import {forgetDroppedReadBodies} from '../message-capping';
 import {filterModelFacing} from '../message-visibility';
 import {
 	autoCompactSessionOverrides,
@@ -24,6 +25,7 @@ import {
 import {compressionBackup} from './compression-backup';
 import {type SummariseSkipReason, summariseWithLLM} from './llm-summariser';
 import {COMPRESSION_CONSTANTS, compressMessages} from './message-compression';
+import {clearOldToolResults} from './tool-result-clearing';
 
 export {
 	autoCompactSessionOverrides,
@@ -59,6 +61,15 @@ const warnedFixedOverheadKey = defineSessionValue<string>();
  * full prefill rather than letting them grow without bound.
  */
 const SUMMARY_ANCHOR_BUDGET_FRACTION = 0.1;
+
+/**
+ * Tool-result clearing (#2715) replaces the summary only when it brings usage
+ * below this share of the threshold. Stopping just under the threshold would
+ * leave the next turn over it again, and each later pass would clear the few
+ * results that have just aged out: a prefix-cache break on every turn instead
+ * of one per compaction.
+ */
+const CLEARING_TARGET_FRACTION = 0.8;
 
 /**
  * The `anchorTokenBudget` both automatic compaction and `/compact` pass to the
@@ -153,6 +164,7 @@ export async function performAutoCompact(
 		mode: CompressionMode;
 		strategy?: CompressionStrategy;
 		notifyUser: boolean;
+		clearToolResults?: boolean;
 	},
 	onNotify?: (message: string) => void,
 	client?: LLMClient,
@@ -275,6 +287,41 @@ export async function performAutoCompact(
 
 		compressionBackup.storeBackup(messages);
 
+		// Cheap first tier: stub out old tool-result bodies. When that alone
+		// brings usage well under the threshold, skip the summary round trip and
+		// keep the conversation text and every tool call intact.
+		let clearingNotice = '';
+		if (config.clearToolResults !== false) {
+			const clearing = clearOldToolResults(messages);
+			if (clearing.cleared.length > 0) {
+				const clearedTokens =
+					fixedTokens +
+					filterModelFacing([
+						...clearing.messages,
+						...countOnlyMessages,
+					]).reduce((sum, msg) => sum + tokenizer.countTokens(msg), 0);
+				const clearedPercentage = (clearedTokens / contextLimit) * 100;
+				if (clearedPercentage < threshold * CLEARING_TARGET_FRACTION) {
+					if (config.notifyUser && onNotify) {
+						const reduction =
+							totalTokens > 0
+								? Math.round(
+										((totalTokens - clearedTokens) / totalTokens) * 100,
+									)
+								: 0;
+						onNotify(
+							`Context at ${Math.round(usagePercentage)}% capacity - cleared ${clearing.cleared.length} old tool result${clearing.cleared.length === 1 ? '' : 's'} (no summary needed; set autoCompact.clearToolResults to false to always summarise)\n\nContext Compacted: ${totalTokens.toLocaleString()} tokens → ${clearedTokens.toLocaleString()} tokens (${reduction}% reduction)`,
+						);
+					}
+					// Only the cleared bodies left the context: forget their read
+					// stubs and receipts, and keep the rest (no generation bump).
+					forgetDroppedReadBodies(clearing.cleared, clearing.messages);
+					return clearing.messages;
+				}
+				clearingNotice = ` (clearing ${clearing.cleared.length} old tool results was not enough)`;
+			}
+		}
+
 		// LLM strategy: ask the model to summarise the compressible segment into
 		// a single synthetic message. Falls back to mechanical on any failure
 		// (network error, malformed response, etc.) so a transient model issue
@@ -321,7 +368,7 @@ export async function performAutoCompact(
 					if (config.notifyUser && onNotify) {
 						const reduction = Math.round(reductionPercentage);
 						onNotify(
-							`Context at ${Math.round(usagePercentage)}% capacity - auto-compacting (LLM summary)...\n\nContext Compacted: ${totalTokens.toLocaleString()} tokens → ${compressedTokenCount.toLocaleString()} tokens (${reduction}% reduction)`,
+							`Context at ${Math.round(usagePercentage)}% capacity - auto-compacting (LLM summary)${clearingNotice}...\n\nContext Compacted: ${totalTokens.toLocaleString()} tokens → ${compressedTokenCount.toLocaleString()} tokens (${reduction}% reduction)`,
 						);
 					}
 
@@ -361,7 +408,7 @@ export async function performAutoCompact(
 				? LLM_SKIP_NOTICES[llmSkipReason]
 				: '';
 			onNotify(
-				`Context at ${Math.round(usagePercentage)}% capacity - auto-compacting${fallbackNotice}...\n\nContext Compacted: ${result.originalTokenCount.toLocaleString()} tokens → ${result.compressedTokenCount.toLocaleString()} tokens (${reduction}% reduction)`,
+				`Context at ${Math.round(usagePercentage)}% capacity - auto-compacting${fallbackNotice}${clearingNotice}...\n\nContext Compacted: ${result.originalTokenCount.toLocaleString()} tokens → ${result.compressedTokenCount.toLocaleString()} tokens (${reduction}% reduction)`,
 			);
 		}
 
