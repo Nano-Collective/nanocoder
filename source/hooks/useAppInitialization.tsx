@@ -21,6 +21,10 @@ import {
 } from '@/config/preferences';
 import {validateProjectConfigSecurity} from '@/config/validation';
 import {TIMEOUT_OUTPUT_FLUSH_MS} from '@/constants';
+import {
+	prepareRepoMapSection,
+	startRepoMapScan,
+} from '@/conversation/repo-map-context';
 import {CustomCommandExecutor} from '@/custom-commands/executor';
 import {CustomCommandLoader} from '@/custom-commands/loader';
 import {resolveStartupProvider} from '@/hooks/startup-provider';
@@ -484,6 +488,14 @@ export function useAppInitialization({
 					);
 				}
 				setAgentToolExecutor(executor);
+
+				// The scan started with the session; wait for it here, now that
+				// the model (and so the 3% context clamp) is known, so the first
+				// prompt already carries the map. Bounded by the scan timeout.
+				await prepareRepoMapSection({
+					model: client.getCurrentModel(),
+					providerConfig: client.getProviderConfig(),
+				});
 			}
 		} catch (error) {
 			// Check if it's a ConfigurationError
@@ -700,6 +712,10 @@ export function useAppInitialization({
 			// Not awaited: a slow session-start hook must not hold up the UI. The
 			// first prompt waits for it instead, when it drains the buffer.
 			void beginSessionStartHooks();
+
+			// Opt-in repository map for the system prompt: scan in the background
+			// while the client and subagents load; start() waits for it.
+			startRepoMapScan();
 
 			// === CRITICAL PATH ===
 			// LLM client + subagents are independent — run in parallel.

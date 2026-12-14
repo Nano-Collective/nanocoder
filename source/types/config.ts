@@ -148,6 +148,16 @@ export interface PasteConfig {
 	singleLineThreshold: number;
 }
 
+/** Default token budget of the repository map, for `/repomap` and `nanocoder.repoMap`. */
+export const DEFAULT_REPO_MAP_TOKENS = 1024;
+
+export interface RepoMapConfig {
+	/** Include the map in the system prompt. Off by default. */
+	enabled?: boolean;
+	/** Token budget for the map (default 1024). Clamped to 3% of the model's context window when the window is known. */
+	maxTokens?: number;
+}
+
 // Agent-loop retry limits: caps on how many times the conversation loop
 // auto-retries a failing pattern without user intervention. Distinct from the
 // per-provider `maxRetries` setting, which governs network request retries.
@@ -466,6 +476,8 @@ export interface DiskNanocoderConfig {
 	autoCommit?: boolean;
 	/** Add a snapshot of the git repository (branch, upstream, status, recent commits) to the system prompt at session start. On by default; never added under the nano tool profile. */
 	gitContext?: boolean;
+	/** Add the ranked repository map (the one `/repomap` shows) to the system prompt, built once at session start. Off by default; never added under the nano tool profile. */
+	repoMap?: RepoMapConfig;
 	/**
 	 * Hold the system prompt and the tool schemas byte-identical for a whole
 	 * session, so a local backend keeps its KV cache (#1574). AGENTS.md, the
@@ -667,6 +679,9 @@ export interface AppConfig {
 
 	// Git snapshot (branch, status, recent commits) in the system prompt.
 	gitContext?: boolean;
+
+	// Ranked repository map in the system prompt (off by default).
+	repoMap?: RepoMapConfig;
 
 	// Keep the system prompt and tool schemas byte-identical for the session,
 	// masking a mode's tools instead of removing them (#1574).
