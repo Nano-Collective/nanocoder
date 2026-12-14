@@ -212,6 +212,20 @@ test.serial('ignores tools that do not edit files', async t => {
 	}
 });
 
+test.serial('commits edit_notebook changes', async t => {
+	const dir = makeRepo();
+	try {
+		const file = join(dir, 'analysis.ipynb');
+		writeFileSync(file, '{"cells":[]}\n');
+		const note = await maybeAutoCommit('edit_notebook', {path: file});
+		t.truthy(note);
+		t.is(commitCount(dir), 2);
+		t.is(git(dir, 'log -1 --format=%s'), 'chore: update analysis.ipynb');
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
 test.serial('skips an edit that left the file unchanged', async t => {
 	const dir = makeRepo();
 	try {
