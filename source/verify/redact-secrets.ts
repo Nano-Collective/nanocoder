@@ -78,13 +78,17 @@ const SECRET_PATTERNS: readonly RedactionRule[] = [
 	// `postgres://user:password@host`. The user and host stay readable: that is
 	// what makes the leaked line diagnosable without the credential in it.
 	{
-		pattern: /(?<=\/\/[^\s/:@]+:)[^\s/@]+(?=@)/g,
+		pattern: /(?<=\/\/[^\s/:@]*:)[^\s/@]+(?=@)/g,
 	},
 ];
 
-// `PASS`, `PWD`, `CREDENTIAL` and `AUTH` cover `DB_PASS`, `PGPASS`-style
-// spellings and `AWS_CREDENTIALS`, which the longer words alone miss (#2328).
-const SECRET_ENV_NAME = /TOKEN|KEY|SECRET|PASSWORD|PASS|PWD|CREDENTIAL|AUTH/i;
+// `PASS`, `PASSWD` and `CREDENTIALS` cover `DB_PASS` and `AWS_CREDENTIALS`,
+// which the longer words alone miss. They must be a whole part of the name so
+// `BYPASS_CACHE` is left alone. `PWD` and `AUTH` are deliberately absent: `PWD`
+// is the working directory, so masking it would hide every absolute path in a
+// report, and `AUTH` matches `GIT_AUTHOR_NAME`.
+const SECRET_ENV_NAME =
+	/TOKEN|KEY|SECRET|PASSWORD|(?:^|_)(?:PASS|PASSWD|CREDENTIALS?)(?:_|$)/i;
 const MIN_ENV_SECRET_LENGTH = 8;
 
 /**
