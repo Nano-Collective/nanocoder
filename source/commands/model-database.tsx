@@ -1,4 +1,3 @@
-import clipboard from 'clipboardy';
 import {Box, Text, useFocus, useInput} from 'ink';
 import {Tab, Tabs} from 'ink-tab';
 import {useEffect, useState} from 'react';
@@ -15,6 +14,7 @@ import {useTerminalWidth} from '@/hooks/useTerminalWidth';
 import {useTheme} from '@/hooks/useTheme';
 import {modelMatchingEngine} from '@/model-database/model-engine';
 import {Colors, ModelEntry} from '@/types/index';
+import {copyTextToClipboard} from '@/utils/clipboard';
 import {addToMessageQueue} from '@/utils/message-queue-core';
 
 type TabType = 'latest' | 'open' | 'proprietary';
@@ -127,15 +127,30 @@ function ModelDatabaseDisplay({
 				// live provider name with strict equality, so a
 				// differently-cased configured name (e.g. "OpenRouter")
 				// would otherwise be misdetected as a provider change.
-				void clipboard.write(model.id).catch(reportClipboardError);
+				void copyTextToClipboard(model.id)
+					.then(route => {
+						if (route !== 'system')
+							addToMessageQueue(
+								successMsg(
+									route === 'osc52'
+										? `Sent model ID to the terminal clipboard via OSC 52: ${model.id} (receipt is not confirmed)`
+										: `Copied model ID to the remote machine clipboard: ${model.id}`,
+									'model-database-copy',
+								),
+							);
+					})
+					.catch(reportClipboardError);
 				void onModelSelect?.(switchProvider, model.id);
 			} else {
-				void clipboard
-					.write(model.id)
-					.then(() => {
+				void copyTextToClipboard(model.id)
+					.then(route => {
 						addToMessageQueue(
 							successMsg(
-								`Copied model ID to clipboard: ${model.id}`,
+								route === 'osc52'
+									? `Sent model ID to the terminal clipboard via OSC 52: ${model.id} (receipt is not confirmed)`
+									: route === 'system'
+										? `Copied model ID to clipboard: ${model.id}`
+										: `Copied model ID to the remote machine clipboard: ${model.id}`,
 								'model-database-copy',
 							),
 						);

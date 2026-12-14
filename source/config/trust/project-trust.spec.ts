@@ -447,3 +447,27 @@ test('a profile lspServers entry is counted and changes the fingerprint', t => {
 		rmSync(root, {recursive: true, force: true});
 	}
 });
+
+for (const profile of [false, true]) {
+	test(`additional directories ${profile ? 'in a profile' : 'in project config'} change the trust fingerprint`, t => {
+		const root = tempRoot();
+		t.teardown(() => rmSync(root, {recursive: true, force: true}));
+		const write = (additionalDirectories: unknown[]) => {
+			const settings = {additionalDirectories};
+			writeFileSync(
+				join(root, 'agents.config.json'),
+				JSON.stringify({nanocoder: profile ? {profiles: {work: settings}} : settings}),
+			);
+		};
+		const clean = describeProjectTrust(root);
+		write([{path: '../shared', mode: 'read-only'}]);
+		const initial = describeProjectTrust(root);
+		t.is(initial.permissionSettings, 1);
+		t.not(initial.fingerprint, clean.fingerprint);
+		write([{path: '../other', mode: 'read-only'}]);
+		const moved = describeProjectTrust(root);
+		t.not(moved.fingerprint, initial.fingerprint);
+		write([{path: '../other', mode: 'read-write'}]);
+		t.not(describeProjectTrust(root).fingerprint, moved.fingerprint);
+	});
+}

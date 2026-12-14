@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import {ClientSideConnection} from '@agentclientprotocol/sdk';
 import {ACP_EXT_PREFIX, type ACP_EXT_METHODS, VSCODE_CLIENT_NAME} from '../../../source/acp/acp-capabilities';
+import {isNewerVersion} from '../../../source/utils/version-compare';
 import {AcpStateManager, ACPStatus} from './acp-state';
 import {PromptAttempt} from './prompt-attempt';
 import { resolveExtensionCwd } from './workspace-utils';
@@ -31,6 +32,16 @@ const NO_SESSION = 'no active session';
 
 function errorText(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * The `nanocoder.mode` the user set at some scope, or undefined. `get()`
+ * cannot tell: the manifest default always fills it in, which would mask the
+ * `nanocoder.defaultMode` the agent starts new sessions in.
+ */
+function explicitModeSetting(): string | undefined {
+	const inspected = vscode.workspace.getConfiguration('nanocoder').inspect<string>('mode');
+	return inspected?.workspaceFolderValue ?? inspected?.workspaceValue ?? inspected?.globalValue;
 }
 
 export class NanocoderAcpClient {
@@ -102,7 +113,7 @@ export class NanocoderAcpClient {
 		// Settings Bridge: Listen for configuration changes
 		vscode.workspace.onDidChangeConfiguration((e) => {
 			if (e.affectsConfiguration('nanocoder.mode')) {
-				const newMode = vscode.workspace.getConfiguration('nanocoder').get<string>('mode');
+				const newMode = explicitModeSetting();
 				if (newMode && newMode !== this.currentMode) {
 					this.setSessionMode(newMode, false);
 				}
@@ -304,7 +315,7 @@ export class NanocoderAcpClient {
 		try {
 			// Get VS Code settings for initial preferences
 			const config = vscode.workspace.getConfiguration('nanocoder');
-			const initialMode = config.get<string>('mode') || 'auto-accept';
+			const initialMode = explicitModeSetting();
 			const initialModel = config.get<string>('model');
 
 			const result = await this.connection!.newSession({ cwd, mcpServers: [] });
@@ -328,8 +339,10 @@ export class NanocoderAcpClient {
 				this._parseConfigOptions(result.configOptions);
 			}
 
-			// Force initial preferences if they differ
-			if (this.currentMode && this.currentMode !== initialMode && this.availableModes.includes(initialMode)) {
+			// Force initial preferences if they differ. Without an explicit mode
+			// setting the agent's mode stands: it already applied `--mode` or the
+			// folder's `nanocoder.defaultMode`.
+			if (initialMode && this.currentMode && this.currentMode !== initialMode && this.availableModes.includes(initialMode)) {
 				await this.setSessionMode(initialMode, false);
 			}
 			if (initialModel && this.currentModel && this.currentModel !== initialModel && this.availableModels.includes(initialModel)) {
@@ -549,15 +562,7 @@ export class NanocoderAcpClient {
 	}
 
 	private isVersionIncompatible(serverVersion: string): boolean {
-		const parseVersion = (v: string) => v.split('.').map(n => parseInt(n, 10) || 0);
-		const [sMajor, sMinor, sPatch] = parseVersion(serverVersion);
-		const [rMajor, rMinor, rPatch] = parseVersion(MINIMUM_CLI_VERSION);
-
-		if (sMajor < rMajor) return true;
-		if (sMajor === rMajor && sMinor < rMinor) return true;
-		if (sMajor === rMajor && sMinor === rMinor && sPatch < rPatch) return true;
-		
-		return false; 
+		return isNewerVersion(serverVersion, MINIMUM_CLI_VERSION);
 	}
 
 	async listSessions(): Promise<Array<{sessionId: string; cwd: string; title?: string | null; updatedAt?: string | null}>> {

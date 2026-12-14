@@ -94,7 +94,7 @@ The tab covers:
 - **Providers** - the configured providers, their base URLs and model lists. API keys are masked; the tab only shows whether a key is set.
 - **MCP servers** - each server's name and transport, plus its command or URL.
 - **Tool auto-approval** - the always-allow list.
-- **Default mode** - the mode new terminal CLI sessions start in (`nanocoder.defaultMode`). Sidebar chat sessions don't use it: they start in the mode stored in the VS Code `nanocoder.mode` setting (Auto-Accept by default), which the mode selector updates.
+- **Default mode** - the mode new sessions start in (`nanocoder.defaultMode`), in the terminal CLI and the sidebar chat. For sidebar chat sessions, a `nanocoder.mode` value set in your VS Code settings takes precedence; the mode selector saves one there whenever you pick a mode, so clear `nanocoder.mode` to go back to this default. With neither set, sidebar sessions start in Auto-Accept and terminal sessions in Normal.
 - **Auto-compact** - whether it's enabled, its threshold, and its mode.
 - **Reasoning traces** - whether thinking is expanded by default.
 - **Sessions** - autosave on or off.

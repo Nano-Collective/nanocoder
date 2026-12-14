@@ -5,6 +5,7 @@ import {
 	PlaceholderType,
 } from '../types/hooks.js';
 import {notifyError} from '../utils/message-queue-core.js';
+import {replaceMentionText} from './file-mention-handler.js';
 import {allocatePlaceholderId} from './placeholders.js';
 
 /**
@@ -30,6 +31,7 @@ export async function handleResourceMention(
 	currentDisplayValue: string,
 	currentPlaceholderContent: Record<string, PlaceholderContent>,
 	mentionText: string, // The original "@resource:uri" text to replace
+	mentionStart?: number, // Index of mentionText in currentDisplayValue
 ): Promise<InputState | null> {
 	try {
 		const blocks = await mcpClient.readResource(serverName, resourceUri);
@@ -74,9 +76,11 @@ export async function handleResourceMention(
 		};
 
 		// Replace the @mention text with placeholder in display
-		const newDisplayValue = currentDisplayValue.replace(
+		const newDisplayValue = replaceMentionText(
+			currentDisplayValue,
 			mentionText,
 			placeholder,
+			mentionStart,
 		);
 
 		return {

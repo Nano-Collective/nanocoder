@@ -6,11 +6,16 @@ import type {
 	ToolKind,
 } from '@agentclientprotocol/sdk';
 import {getSafeSessionCwd} from '@/services/session-cwd';
+import {getNotebookEditPreview} from '@/tools/file-ops/edit-notebook';
 import {
 	fitContentToLineEndings,
 	fitEditToLineEndings,
 } from '@/tools/file-ops/line-endings';
-import {replaceFirstLiteral} from '@/tools/file-ops/literal-replace';
+import {
+	countLiteralOccurrences,
+	replaceFirstLiteral,
+} from '@/tools/file-ops/literal-replace';
+import type {EditNotebookArgs} from '@/tools/file-ops/notebook-edit';
 import type {ToolCall} from '@/types/core';
 import {truncateText} from '@/utils/truncate-text';
 
@@ -40,6 +45,7 @@ const TOOL_KINDS: Record<string, ToolKind> = {
 	string_replace: 'edit',
 	write_file: 'edit',
 	diff_edit: 'edit',
+	edit_notebook: 'edit',
 	execute_bash: 'execute',
 	bash_output: 'read',
 	kill_bash: 'execute',
@@ -126,6 +132,15 @@ export async function buildToolCallMeta(
 				if (diff) content.push(diff);
 			} else if (name === 'write_file') {
 				content.push(await buildWriteFileDiff(path, args));
+			} else if (name === 'edit_notebook') {
+				const preview = await getNotebookEditPreview(
+					args as unknown as EditNotebookArgs,
+				).catch(() => undefined);
+				if (preview)
+					content.push({
+						type: 'content',
+						content: {type: 'text', text: preview},
+					});
 			}
 		}
 	}
@@ -236,7 +251,7 @@ async function buildStringReplaceDiff(
 	// Only synthesize a whole-file diff when the replacement is unambiguous,
 	// mirroring the tool's own uniqueness requirement. Otherwise fall back to
 	// the hunk so the user still sees what is changing.
-	const occurrences = current.split(fitted.oldStr).length - 1;
+	const occurrences = countLiteralOccurrences(current, fitted.oldStr);
 	if (occurrences !== 1) {
 		return {
 			type: 'diff',

@@ -3,13 +3,19 @@ import {TIMEOUT_UPDATE_CHECK_MS} from '@/constants';
 import type {NpmRegistryResponse, UpdateInfo} from '@/types/index';
 import {formatError} from '@/utils/error-formatter';
 import {getLogger} from '@/utils/logging';
+import {isNewerVersion} from '@/utils/version-compare';
 import {getPackageVersion, UNKNOWN_VERSION} from '../utils/package-version';
 import {detectInstallationMethod} from './installation-detector';
 
 const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 const UPDATE_COMMANDS = {
-	NPM: 'npm update -g @nanocollective/nanocoder',
+	// `npm i -g ...@latest` (not `npm update -g`): `npm update` only moves
+	// within the already-installed semver range and can exit 0 without
+	// touching anything, so /update used to report success on a stale copy.
+	NPM: 'npm i -g @nanocollective/nanocoder@latest',
+	PNPM: 'pnpm add -g @nanocollective/nanocoder@latest',
+	BUN: 'bun add -g @nanocollective/nanocoder@latest',
 	// Check if package exists before upgrading to provide better error messages
 	HOMEBREW:
 		'brew list nanocoder >/dev/null 2>&1 && brew upgrade nanocoder || (echo "Error: nanocoder not found in Homebrew. Please install it first with: brew install nanocoder" && exit 1)',
@@ -20,35 +26,6 @@ const UPDATE_MESSAGES = {
 	UNKNOWN:
 		'A new version is available. Please update using your package manager.',
 } as const;
-
-/**
- * Compare two semver version strings
- * Returns true if latest is greater than current
- */
-function isNewerVersion(current: string, latest: string): boolean {
-	const parseVersion = (version: string) => {
-		const clean = version.replace(/^v/, '').split('-')[0]; // Remove 'v' prefix and pre-release info
-		return clean.split('.').map(num => parseInt(num) || 0);
-	};
-
-	const currentParts = parseVersion(current);
-	const latestParts = parseVersion(latest);
-
-	const maxLength = Math.max(currentParts.length, latestParts.length);
-
-	for (let i = 0; i < maxLength; i++) {
-		const currentPart = currentParts[i] || 0;
-		const latestPart = latestParts[i] || 0;
-
-		if (latestPart > currentPart) {
-			return true;
-		} else if (latestPart < currentPart) {
-			return false;
-		}
-	}
-
-	return false;
-}
 
 /**
  * Fetch the latest version from npm registry
@@ -127,6 +104,10 @@ function getUpdateDetails(): {command?: string; message?: string} {
 	switch (detectInstallationMethod()) {
 		case 'npm':
 			return {command: UPDATE_COMMANDS.NPM};
+		case 'pnpm':
+			return {command: UPDATE_COMMANDS.PNPM};
+		case 'bun':
+			return {command: UPDATE_COMMANDS.BUN};
 		case 'homebrew':
 			return {command: UPDATE_COMMANDS.HOMEBREW};
 		case 'nix':

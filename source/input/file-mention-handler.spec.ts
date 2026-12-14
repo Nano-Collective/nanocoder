@@ -1,3 +1,4 @@
+import {setProjectRoot, resetSessionCwd} from '@/services/session-cwd';
 import {mkdir, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -6,6 +7,7 @@ import {type PlaceholderContent, PlaceholderType} from '../types/hooks.js';
 import {
 	handleFileMention,
 	parseLineRangeFromMention,
+	replaceMentionText,
 } from './file-mention-handler.js';
 
 console.log(`\nfile-mention-handler.spec.ts`);
@@ -17,6 +19,7 @@ test.before(async () => {
 	// Create a unique temp directory for our tests
 	testDir = join(tmpdir(), `nanocoder-handler-test-${Date.now()}`);
 	await mkdir(testDir, {recursive: true});
+	setProjectRoot(testDir);
 
 	// Create test files
 	await writeFile(
@@ -30,9 +33,17 @@ test.before(async () => {
 		'import React from "react";\n\nexport function App() {\n  return <div>Hello</div>;\n}',
 		'utf-8',
 	);
+
+	await mkdir(join(testDir, 'components'), {recursive: true});
+	await writeFile(
+		join(testDir, 'components', 'Button.tsx'),
+		'export const Button = 1;',
+		'utf-8',
+	);
 });
 
 test.after.always(async () => {
+	resetSessionCwd();
 	// Clean up temp directory
 	try {
 		await rm(testDir, {recursive: true, force: true});
@@ -59,6 +70,29 @@ test('creates placeholder for existing file', async t => {
 	const placeholder = Object.values(result!.placeholderContent)[0];
 	t.is(placeholder.type, PlaceholderType.FILE);
 	t.true(placeholder.content.includes('Line 1'));
+});
+
+test('creates placeholder for existing directory', async t => {
+	const dirPath = `${join(testDir, 'components').replace(/\\/g, '/')}/`;
+	const result = await handleFileMention(
+		dirPath,
+		`Check @${dirPath}`,
+		{},
+		`@${dirPath}`,
+	);
+
+	t.truthy(result);
+	t.is(result!.displayValue, `Check [@${dirPath}]`);
+	t.is(Object.keys(result!.placeholderContent).length, 1);
+
+	const placeholder = Object.values(result!.placeholderContent)[0];
+	t.is(placeholder.type, PlaceholderType.FILE);
+	if (placeholder.type === PlaceholderType.FILE) {
+		t.true(placeholder.isDirectory);
+		t.false(placeholder.truncated);
+	}
+	t.true(placeholder.content.includes('Directory:'));
+	t.true(placeholder.content.includes('Button.tsx'));
 });
 
 test('creates placeholder with line range', async t => {
@@ -197,6 +231,30 @@ test('handles multiple mentions in display value', async t => {
 
 	t.truthy(result2);
 	t.is(result2!.displayValue, `Compare [@${testPath}] and [@${appPath}]`);
+});
+
+test('replaces the mention at mentionStart, not an earlier match inside a placeholder', async t => {
+	const filePath = join(testDir, 'app.tsx');
+	const display = '[@app.tsx] and @app';
+	const result = await handleFileMention(
+		filePath,
+		display,
+		{},
+		'@app',
+		undefined,
+		display.lastIndexOf('@app'),
+	);
+
+	t.truthy(result);
+	t.is(result!.displayValue, `[@app.tsx] and [@${filePath}]`);
+});
+
+test('replaceMentionText falls back to the first match when mentionStart does not point at the mention', t => {
+	t.is(replaceMentionText('see @a and @a', '@a', '[@a]', 11), 'see @a and [@a]');
+	t.is(replaceMentionText('see @a and @a', '@a', '[@a]', 2), 'see [@a] and @a');
+	t.is(replaceMentionText('see @a and @a', '@a', '[@a]'), 'see [@a] and @a');
+	// `$&` in a placeholder is literal text, not a replacement pattern.
+	t.is(replaceMentionText('@a', '@a', '[@$&]'), '[@$&]');
 });
 
 test('stores absolute path in placeholder', async t => {

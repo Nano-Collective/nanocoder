@@ -10,6 +10,7 @@ import {
 } from '@/config/preferences';
 import {setToolRegistryGetter} from '@/message-handler';
 import {getLastBuiltPrompt} from '@/conversation/prompt-builder';
+import {appendTurnContext, stripTurnContext} from '@/utils/turn-context';
 import {getBaseSystemPrompt, useChatHandler} from './useChatHandler';
 import type {UseChatHandlerProps, ChatHandlerReturn} from './types';
 import type {LLMClient, Message} from '../../types/core';
@@ -52,6 +53,7 @@ const createMockClient = (): LLMClient => ({
 	setModel: () => {},
 	getContextSize: () => 0,
 	getAvailableModels: async () => [],
+	getProviderConfig: () => ({config: {}}),
 	chat: async (_messages, _tools, callbacks) => {
 		callbacks.onFinish?.();
 		return {
@@ -71,6 +73,7 @@ const createMockClient = (): LLMClient => ({
 
 const createMockToolManager = () => ({
 	getAvailableToolNames: () => ['read_file'],
+	getOfferedToolNames: () => ['read_file'],
 	getToolNames: () => ['read_file'],
 	getFilteredTools: () => ({}),
 	getFilteredToolsForProvider: () => ({}),
@@ -490,6 +493,7 @@ test('useChatHandler - offers review after write_plan succeeds', async t => {
 	let callCount = 0;
 	const client: LLMClient = {
 		...createMockClient(),
+		getProviderConfig: () => ({config: {}}),
 		chat: async (_messages, _tools, callbacks) => {
 			callbacks.onFinish?.();
 			callCount++;
@@ -520,6 +524,7 @@ test('useChatHandler - offers review after write_plan succeeds', async t => {
 	const toolManager = {
 		...createMockToolManager(),
 		getAvailableToolNames: () => ['write_plan'],
+		getOfferedToolNames: () => ['write_plan'],
 		getToolNames: () => ['write_plan'],
 		hasTool: (name: string) => name === 'write_plan',
 		getToolEntry: () => ({
@@ -577,6 +582,7 @@ test('useChatHandler - offers review after Architect mutation succeeds', async t
 
         const client: LLMClient = {
                 ...createMockClient(),
+                getProviderConfig: () => ({config: {}}),
                 chat: async (_messages, _tools, callbacks) => {
                         callbacks.onFinish?.();
                         callCount++;
@@ -617,6 +623,7 @@ test('useChatHandler - offers review after Architect mutation succeeds', async t
         const toolManager = {
                 ...createMockToolManager(),
                 getAvailableToolNames: () => ['write_file'],
+                getOfferedToolNames: () => ['write_file'],
                 getToolNames: () => ['write_file'],
                 hasTool: (name: string) => name === 'write_file',
                 getToolEntry: () => ({
@@ -689,6 +696,7 @@ test('useChatHandler - persists a prose plan when write_plan was omitted', async
 	let hookResult: ChatHandlerReturn | null = null;
 	const client: LLMClient = {
 		...createMockClient(),
+		getProviderConfig: () => ({config: {}}),
 		chat: async (_messages, _tools, callbacks) => {
 			callbacks.onFinish?.();
 			return {
@@ -706,6 +714,7 @@ test('useChatHandler - persists a prose plan when write_plan was omitted', async
 	const toolManager = {
 		...createMockToolManager(),
 		getAvailableToolNames: () => ['write_plan'],
+		getOfferedToolNames: () => ['write_plan'],
 		getToolNames: () => ['write_plan'],
 		hasTool: (name: string) => name === 'write_plan',
 		getToolEntry: () => ({
@@ -829,13 +838,101 @@ test('useChatHandler - handleChatMessage splices historyMessages ahead of the ne
 	);
 
 	t.deepEqual(
-		firstMessages?.map(m => ({role: m.role, content: m.content})),
+		firstMessages?.map(m => ({
+			role: m.role,
+			content: stripTurnContext(m.content),
+		})),
 		[
 			{role: 'user', content: 'example input'},
 			{role: 'assistant', content: 'example output'},
 			{role: 'user', content: 'real question'},
 		],
 	);
+});
+
+test('useChatHandler - replaces the old turn and sends the retry notice to the model', async t => {
+	const earlier: Message[] = [
+		{role: 'user', content: 'Earlier request'},
+		{role: 'assistant', content: 'Earlier response'},
+	];
+	const messages: Message[] = [
+		...earlier,
+		{role: 'user', content: 'Check the build'},
+		{
+			role: 'assistant',
+			content: '',
+			tool_calls: [
+				{id: 'old', function: {name: 'read_file', arguments: {path: 'build.log'}}},
+			],
+		},
+		{role: 'tool', name: 'read_file', tool_call_id: 'old', content: 'Old result'},
+		{role: 'assistant', content: 'Old response'},
+	];
+	const client = createMockClient();
+	const chat = client.chat;
+	let providerMessages: Message[] = [];
+	client.chat = async (request, ...args) => {
+		providerMessages = request.filter(message => message.role !== 'system');
+		return chat(request, ...args);
+	};
+	let hookResult: ChatHandlerReturn | null = null;
+	let savedMessages: Message[] = [];
+	const app = render(
+		<TestHookComponent
+			{...createMockProps({
+				client,
+				toolManager: createMockToolManager(),
+				messages,
+				setMessages: updated => {
+					savedMessages = updated;
+				},
+			})}
+			onResult={result => {
+				hookResult = result;
+			}}
+		/>,
+	);
+	try {
+		await waitForCondition(() => hookResult !== null);
+		await hookResult!.handleChatMessage(
+			'Check the build',
+			undefined,
+			undefined,
+			undefined,
+			2,
+		);
+		const expectedPrompt = appendTurnContext('Check the build', [
+			'[Retry: Any file edits from the previous attempt are still on disk. Reread files before editing and check which changes have already been applied.]',
+		]);
+		const retried: Message[] = [
+			...earlier,
+			{role: 'user', content: stripTurnContext(expectedPrompt)},
+		];
+		t.true(
+			String(providerMessages.at(-1)?.content).includes(
+				'[Retry: Any file edits from the previous attempt',
+			),
+		);
+		// User messages carry a rewind id; it is local metadata, not part of
+		// what the retry replacement is asserting.
+		t.deepEqual(
+			providerMessages.map(({role, content}) => ({
+				role,
+				content: stripTurnContext(content),
+			})),
+			retried,
+		);
+		t.is(stripTurnContext(providerMessages.at(-1)?.content ?? ''), 'Check the build');
+		t.deepEqual(
+			savedMessages.map(({role, content}) => ({
+				role,
+				content: stripTurnContext(content),
+			})),
+			[...retried, {role: 'assistant', content: 'ok'}],
+		);
+	} finally {
+		app.unmount();
+	}
 });
 
 // The signal must be scoped to plan mode — a normal-mode turn completing must
@@ -905,6 +1002,7 @@ test('getBaseSystemPrompt - headless mode ignores cached prompt', t => {
 	// rather than whatever the interactive TUI cached at boot.
 	const toolManager = {
 		getAvailableToolNames: (_tune: unknown, mode: string) => [`tool-for-${mode}`],
+		getOfferedToolNames: () => ['tool-for-any-mode'],
 	} as NonNullable<UseChatHandlerProps['toolManager']>;
 
 	const result = getBaseSystemPrompt(
@@ -919,9 +1017,30 @@ test('getBaseSystemPrompt - headless mode ignores cached prompt', t => {
 	t.true(result.includes('Current Date:'));
 });
 
+test('getBaseSystemPrompt - an MCP-only session gets the external content guidance', t => {
+	// Without the manager the prompt builder cannot see that any tool reaches
+	// outside the machine, and an MCP-only session would get no guidance at all.
+	const toolManager = {
+		getAvailableToolNames: () => ['list_issues'],
+		getOfferedToolNames: () => ['list_issues'],
+		getMCPToolInfo: (name: string) => ({isMCPTool: name === 'list_issues'}),
+	} as unknown as NonNullable<UseChatHandlerProps['toolManager']>;
+
+	const result = getBaseSystemPrompt(
+		'normal',
+		null,
+		toolManager,
+		undefined,
+		false,
+	);
+
+	t.true(result.includes('EXTERNAL CONTENT'));
+});
+
 test('getBaseSystemPrompt - normal mode reuses cached prompt', t => {
 	const toolManager = {
 		getAvailableToolNames: (_tune: unknown, mode: string) => [`tool-for-${mode}`],
+		getOfferedToolNames: () => ['tool-for-any-mode'],
 	} as NonNullable<UseChatHandlerProps['toolManager']>;
 
 	const result = getBaseSystemPrompt(
@@ -978,6 +1097,7 @@ test('useChatHandler - injects project context from memory finder', async t => {
 	const queuedComponents: React.ReactNode[] = [];
 	const client: LLMClient = {
 		...createMockClient(),
+		getProviderConfig: () => ({config: {}}),
 		chat: async (messages, _tools, callbacks) => {
 			sentMessages = messages;
 			callbacks.onFinish?.();
@@ -1055,6 +1175,7 @@ test('useChatHandler - sends a byte-identical system prompt across turns', async
 	const sentUserMessages: string[] = [];
 	const client: LLMClient = {
 		...createMockClient(),
+		getProviderConfig: () => ({config: {}}),
 		chat: async (messages, _tools, callbacks) => {
 			sentSystemPrompts.push(String(messages[0]?.content ?? ''));
 			sentUserMessages.push(String(messages.at(-1)?.content ?? ''));
@@ -1140,6 +1261,7 @@ test('useChatHandler - Escape during a plan turn stops the plan review', async t
 	const cancel = createCancellableProps();
 	const client: LLMClient = {
 		...createMockClient(),
+		getProviderConfig: () => ({config: {}}),
 		chat: async (_messages, _tools, callbacks) => {
 			// The user presses Escape while the reply streams; the provider
 			// still returns what it had.
@@ -1168,6 +1290,7 @@ test('useChatHandler - Escape during a plan turn stops the plan review', async t
 					toolManager: {
 						...createMockToolManager(),
 						getAvailableToolNames: () => ['write_plan'],
+						getOfferedToolNames: () => ['write_plan'],
 					} as NonNullable<UseChatHandlerProps['toolManager']>,
 					developmentMode: 'plan',
 					setAbortController: cancel.setAbortController,
@@ -1198,6 +1321,7 @@ test('useChatHandler - Escape during memory recall stops the model call', async 
 	const cancel = createCancellableProps();
 	const client: LLMClient = {
 		...createMockClient(),
+		getProviderConfig: () => ({config: {}}),
 		chat: async (_messages, _tools, callbacks, signal) => {
 			chatSignal = signal;
 			callbacks.onFinish?.();
@@ -1247,6 +1371,7 @@ test('useChatHandler - sends per-turn skills to the model in the user message', 
 	const matchedAgainst: string[] = [];
 	const client: LLMClient = {
 		...createMockClient(),
+		getProviderConfig: () => ({config: {}}),
 		chat: async (messages, _tools, callbacks) => {
 			sentMessages = messages;
 			callbacks.onFinish?.();
@@ -1306,6 +1431,7 @@ test('useChatHandler - a turn with no skills and no memories is sent verbatim', 
 	let sentMessages: Message[] = [];
 	const client: LLMClient = {
 		...createMockClient(),
+		getProviderConfig: () => ({config: {}}),
 		chat: async (messages, _tools, callbacks) => {
 			sentMessages = messages;
 			callbacks.onFinish?.();
@@ -1334,6 +1460,9 @@ test('useChatHandler - a turn with no skills and no memories is sent verbatim', 
 
 	// Byte-identical, not merely "contains": an empty wrapper would still be a
 	// new prefix for every backend that caches on exact bytes.
-	t.is(String(sentMessages.at(-1)?.content ?? ''), 'just a question');
+	t.is(
+		stripTurnContext(String(sentMessages.at(-1)?.content ?? '')),
+		'just a question',
+	);
 	rendered.unmount();
 });

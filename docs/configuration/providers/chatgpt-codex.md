@@ -57,4 +57,4 @@ Override either setting with a `tune.modelParameters` block on the provider entr
 
 - No API key is required. Authentication is handled by the device-code login described above
 - The default provider name is `ChatGPT`. The name you log in with must match the provider's `name` exactly for credential lookup to work
-- Available models depend on your ChatGPT subscription tier
+- Available models depend on your ChatGPT subscription tier. Nanocoder asks the Codex backend which models your account can use and adds them to the `models` you list, so new releases appear without a config change. If the lookup fails, only the models in your config are offered.

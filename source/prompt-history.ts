@@ -7,7 +7,6 @@ import {atomicWriteFile} from '@/utils/fs/atomic-write';
 import {notifyError} from '@/utils/message-queue-core';
 import type {InputState} from './types/hooks';
 
-const ENTRY_SEPARATOR = '\n---ENTRY_SEPARATOR---\n';
 const JSON_FORMAT_MARKER = '---JSON_FORMAT---';
 
 function isEnoent(error: unknown): boolean {
@@ -53,48 +52,26 @@ function normalizeHistoryEntries(entries: unknown[]): InputState[] {
 	return normalized;
 }
 
-function migrateStringArrayToInputState(stringEntries: string[]): InputState[] {
-	return stringEntries.map(entry => ({
-		displayValue: entry,
-		placeholderContent: {},
-	}));
-}
-
 /**
  * Parse the history file's content. Throws a SyntaxError when the content is
- * not valid history (e.g. a truncated JSON payload).
+ * not valid history: a truncated JSON payload, or a file in one of the
+ * pre-1.27.0 plain-text formats, which are no longer migrated.
  */
 function parseHistoryContent(content: string): InputState[] {
-	if (content.trim() === '{}') {
+	const trimmed = content.trim();
+	if (trimmed === '' || trimmed === '{}') {
 		// getClosestConfigFile seeds a missing file with an empty JSON
-		// object. It is not history; reading it through the legacy
-		// line-per-entry path below made "{}" every new user's oldest
-		// Up-arrow entry.
+		// object. Neither it nor an empty file is history.
 		return [];
-	} else if (content.startsWith(JSON_FORMAT_MARKER)) {
-		// New JSON format with InputState objects
-		const jsonContent = content.slice(JSON_FORMAT_MARKER.length);
-		const parsed: unknown = JSON.parse(jsonContent);
-		if (!Array.isArray(parsed)) {
-			throw new SyntaxError('Prompt history file does not contain an array');
-		}
-		return normalizeHistoryEntries(parsed);
-	} else if (content.includes(ENTRY_SEPARATOR)) {
-		// LEGACY_MIGRATION_REMOVE_AFTER: 1.27.0
-		// Old format using ENTRY_SEPARATOR. Migrate to InputState on read.
-		const stringEntries = content
-			.split(ENTRY_SEPARATOR)
-			.filter(entry => entry.trim() !== '');
-		return migrateStringArrayToInputState(stringEntries);
-	} else {
-		// LEGACY_MIGRATION_REMOVE_AFTER: 1.27.0
-		// Very old format using bare newlines. Migrate to InputState on read.
-		// Drop this branch and the ENTRY_SEPARATOR branch above once 1.27.0 ships.
-		const stringEntries = content
-			.split('\n')
-			.filter(line => line.trim() !== '');
-		return migrateStringArrayToInputState(stringEntries);
 	}
+	if (!content.startsWith(JSON_FORMAT_MARKER)) {
+		throw new SyntaxError('Prompt history file is not in the JSON format');
+	}
+	const parsed: unknown = JSON.parse(content.slice(JSON_FORMAT_MARKER.length));
+	if (!Array.isArray(parsed)) {
+		throw new SyntaxError('Prompt history file does not contain an array');
+	}
+	return normalizeHistoryEntries(parsed);
 }
 
 /** Atomic-write temp files older than this belong to a save that died. */
@@ -197,6 +174,11 @@ export class PromptHistory {
 		);
 		try {
 			await fs.rename(this.historyFile, backupPath);
+			try {
+				await fs.chmod(backupPath, 0o600);
+			} catch {
+				// Best effort on filesystems/platforms without POSIX permissions.
+			}
 		} catch (renameError) {
 			notifyError(
 				`Failed to back up corrupt prompt history: ${formatError(renameError)}`,
@@ -225,20 +207,14 @@ export class PromptHistory {
 
 	/**
 	 * Where to write: the real file behind a symlink (a renamed-over link would
-	 * be replaced by a plain file and leave its target stale), and the mode the
-	 * existing file has, if any.
+	 * be replaced by a plain file and leave its target stale).
 	 */
-	private async resolveWriteTarget(): Promise<{path: string; mode?: number}> {
-		let path = this.historyFile;
+	private async resolveWriteTarget(): Promise<string> {
 		try {
-			path = await fs.realpath(this.historyFile);
+			return await fs.realpath(this.historyFile);
 		} catch {
 			// Not there yet: write the path as given.
-		}
-		try {
-			return {path, mode: (await fs.stat(path)).mode & 0o777};
-		} catch {
-			return {path};
+			return this.historyFile;
 		}
 	}
 
@@ -254,14 +230,13 @@ export class PromptHistory {
 				// truncates in place, so a crash mid-save used to leave a file
 				// starting with the marker followed by broken JSON, which the
 				// next load discarded. Rename replaces whatever is at the path,
-				// so write to the real file behind a symlink and give the new
-				// file the old one's permissions, as an in-place write would.
+				// so write to the real file behind a symlink. Prompts and pasted
+				// content can contain credentials, so every saved file is owner-only,
+				// including files created with a more permissive mode by older versions.
 				const target = await this.resolveWriteTarget();
-				await atomicWriteFile(
-					target.path,
-					JSON_FORMAT_MARKER + jsonContent,
-					target.mode === undefined ? undefined : {mode: target.mode},
-				);
+				await atomicWriteFile(target, JSON_FORMAT_MARKER + jsonContent, {
+					mode: 0o600,
+				});
 			} catch (error) {
 				// Silently fail to avoid disrupting the user experience
 				const errorMessage = formatError(error);
@@ -357,20 +332,7 @@ export class PromptHistory {
 		}
 	}
 
-	// LEGACY_MIGRATION_REMOVE_AFTER: 1.27.0
-	// String-returning variants kept for backward compatibility with older callers.
-	// No production code uses them; they are only exercised by tests. Delete the
-	// three legacy methods below (and their specs) once 1.27.0 ships.
-	getPreviousString(): string | null {
-		const result = this.getPrevious();
-		return result?.displayValue ?? null;
-	}
-
-	getNextString(): string | null {
-		const result = this.getNext();
-		return result?.displayValue ?? null;
-	}
-
+	/** Restart Up-arrow navigation from the newest entry. */
 	resetIndex(): void {
 		this.currentIndex = -1;
 	}

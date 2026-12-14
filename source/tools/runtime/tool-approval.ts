@@ -5,9 +5,9 @@ import type {DevelopmentMode} from '@/types/core';
  * Every tool whose approval runs through `createFileToolApproval`, which is
  * the same thing as every tool that mutates files.
  *
- * Architect mode reads this to decide what to checkpoint. Keeping one set for
+ * Architect mode reads this to decide what to checkpoint or explicitly approve. Keeping one set for
  * both questions is the point: architect waives approval for this exact group,
- * so anything added to it is auto-executed, and a hand-maintained capture list
+ * so anything added to it is auto-executed inside the primary project, and a hand-maintained capture list
  * would silently leave new members unrevertable. `lsp_format_document` and
  * every custom file tool joined the group this way.
  */

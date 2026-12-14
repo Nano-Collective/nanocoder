@@ -1,5 +1,5 @@
 import {constants} from 'node:fs';
-import {access, lstat} from 'node:fs/promises';
+import {access, lstat, realpath} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {Box, Text} from 'ink';
 import React from 'react';
@@ -11,7 +11,11 @@ import {
 import {ThemeContext} from '@/hooks/useTheme';
 import {getSafeSessionCwd} from '@/services/session-cwd';
 import {EditRecoveryError} from '@/tools/file-ops/edit-recovery';
-import {replaceFirstLiteral} from '@/tools/file-ops/literal-replace';
+import {fitEditToLineEndings} from '@/tools/file-ops/line-endings';
+import {
+	countLiteralOccurrences,
+	replaceFirstLiteral,
+} from '@/tools/file-ops/literal-replace';
 import {
 	validateEditableEncoding,
 	validateEditableFormat,
@@ -19,11 +23,14 @@ import {
 } from '@/tools/file-ops/path-validators';
 import {
 	forgetReadContent,
+	forgetVisibilityReceipt,
 	getLineNumbersForText,
 	hasSeenFile,
 	hasVisibleLines,
 	markFileSeen,
+	matchesFileSnapshot,
 	recordEditVisibility,
+	rememberFileSnapshot,
 } from '@/tools/runtime/read-tracker';
 import {createFileToolApproval} from '@/tools/runtime/tool-approval';
 import type {NanocoderToolExport} from '@/types/core';
@@ -36,6 +43,7 @@ import {
 	isVSCodeConnected,
 	sendFileChangeToVSCode,
 } from '@/vscode/index';
+import {matchesCurrentFileContent} from './file-snapshot';
 
 interface DiffEditArgs {
 	path: string;
@@ -138,8 +146,22 @@ export function parseDiffEditBlocks(diff: string): DiffEditBlock[] {
 	return blocks;
 }
 
-function countOccurrences(content: string, search: string): number {
-	return content.split(search).length - 1;
+/**
+ * Fit every block to the file's line endings, so LF blocks from the model
+ * match a CRLF file and replacement lines are written as CRLF.
+ */
+function fitBlocksToLineEndings(
+	fileContent: string,
+	blocks: DiffEditBlock[],
+): DiffEditBlock[] {
+	return blocks.map(block => {
+		const {oldStr, newStr} = fitEditToLineEndings(
+			fileContent,
+			block.search,
+			block.replace,
+		);
+		return {search: oldStr, replace: newStr};
+	});
 }
 
 function validateBlocks(
@@ -158,7 +180,7 @@ function validateBlocks(
 		}
 		seenSearchBlocks.add(block.search);
 
-		const occurrences = countOccurrences(fileContent, block.search);
+		const occurrences = countLiteralOccurrences(fileContent, block.search);
 
 		if (occurrences === 0) {
 			throw new EditRecoveryError(
@@ -186,7 +208,7 @@ function applyBlocks(fileContent: string, blocks: DiffEditBlock[]): string {
 	let newContent = fileContent;
 
 	blocks.forEach((block, index) => {
-		const occurrences = countOccurrences(newContent, block.search);
+		const occurrences = countLiteralOccurrences(newContent, block.search);
 		if (occurrences !== 1) {
 			throw new Error(
 				`Search block ${index + 1} could not be applied cleanly after earlier edits.`,
@@ -286,13 +308,16 @@ const executeDiffEdit = async (args: DiffEditArgs): Promise<string> => {
 	}
 
 	const absPath = resolve(getSafeSessionCwd(), path);
-	const blocks = parseDiffEditBlocks(diff);
+	const parsedBlocks = parseDiffEditBlocks(diff);
 	const cached = await getCachedFileContent(absPath);
 	const encodingResult = validateEditableEncoding(path, cached);
 	if (!encodingResult.valid) {
 		throw new Error(encodingResult.error);
 	}
 	const fileContent = cached.content;
+	const blocks = fitBlocksToLineEndings(fileContent, parsedBlocks);
+	const hadMatchingSnapshot =
+		matchesFileSnapshot(absPath, fileContent) === true;
 
 	const newContent = validateBlocks(fileContent, blocks, path);
 
@@ -303,7 +328,35 @@ const executeDiffEdit = async (args: DiffEditArgs): Promise<string> => {
 	);
 	const firewallWarning = enforceFirewall(firewallResult);
 
-	await atomicWriteUserFile(absPath, newContent);
+	const expectedTargetPath = await realpath(absPath);
+	const staleFileError = () =>
+		new Error(
+			`File "${path}" changed since it was read. Re-read it before editing.`,
+		);
+	if (
+		!(await matchesCurrentFileContent(absPath, fileContent, expectedTargetPath))
+	) {
+		invalidateCache(absPath);
+		forgetReadContent(absPath);
+		forgetVisibilityReceipt(absPath);
+		throw staleFileError();
+	}
+
+	await atomicWriteUserFile(absPath, newContent, async targetPath => {
+		if (
+			targetPath !== expectedTargetPath ||
+			!(await matchesCurrentFileContent(
+				absPath,
+				fileContent,
+				expectedTargetPath,
+			))
+		) {
+			invalidateCache(absPath);
+			forgetReadContent(absPath);
+			forgetVisibilityReceipt(absPath);
+			throw staleFileError();
+		}
+	});
 	invalidateCache(absPath);
 	markFileSeen(absPath);
 	forgetReadContent(absPath);
@@ -312,6 +365,7 @@ const executeDiffEdit = async (args: DiffEditArgs): Promise<string> => {
 	// are applied in order, so positions follow the evolving content.
 	try {
 		const stats = await lstat(absPath);
+		if (hadMatchingSnapshot) rememberFileSnapshot(absPath, newContent);
 		let working = fileContent;
 		for (const block of blocks) {
 			const blockLines = getLineNumbersForText(working, block.search);
@@ -322,6 +376,7 @@ const executeDiffEdit = async (args: DiffEditArgs): Promise<string> => {
 				blockLines[0],
 				blockLines.length,
 				block.replace.replace(/\r\n/g, '\n').split('\n').length,
+				newContent,
 			);
 			working = replaceFirstLiteral(working, block.search, block.replace);
 		}
@@ -451,9 +506,12 @@ const diffEditFormatter = async (
 
 	if (result === undefined && isVSCodeConnected()) {
 		try {
-			const blocks = parseDiffEditBlocks(args.diff);
 			const cached = await getCachedFileContent(absPath);
 			const fileContent = cached.content;
+			const blocks = fitBlocksToLineEndings(
+				fileContent,
+				parseDiffEditBlocks(args.diff),
+			);
 			const newContent = validateBlocks(fileContent, blocks, args.path);
 			const changeId = sendFileChangeToVSCode(
 				absPath,
@@ -529,13 +587,14 @@ const diffEditValidator = async (
 		const cached = await getCachedFileContent(absPath);
 		const encodingResult = validateEditableEncoding(args.path, cached);
 		if (!encodingResult.valid) return encodingResult;
-		validateBlocks(cached.content, blocks, args.path);
+		const fittedBlocks = fitBlocksToLineEndings(cached.content, blocks);
+		validateBlocks(cached.content, fittedBlocks, args.path);
 
 		// Line-level visibility check: ensure the agent has actually read the lines
 		// in each SEARCH block. This prevents blind edits where the model hallucinates
 		// SEARCH content it never saw.
 		const allTargetLines: number[] = [];
-		for (const block of blocks) {
+		for (const block of fittedBlocks) {
 			const blockLines = getLineNumbersForText(cached.content, block.search);
 			allTargetLines.push(...blockLines);
 		}

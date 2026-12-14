@@ -7,6 +7,7 @@ import {
 	setAutoCompactEnabled,
 	setAutoCompactStrategy,
 	setAutoCompactThreshold,
+	summaryAnchorBudget,
 } from '@/conversation/compaction/auto-compact';
 import {compressionBackup} from '@/conversation/compaction/compression-backup';
 import {
@@ -20,6 +21,7 @@ import {
 	compressMessages,
 	isThresholdInRange,
 } from '@/conversation/compaction/message-compression';
+import {clearOldToolResults} from '@/conversation/compaction/tool-result-clearing';
 import {getLastBuiltPrompt} from '@/conversation/prompt-builder';
 import {getModelContextLimit, getSessionContextLimit} from '@/models/index';
 import {runLifecycleHooks} from '@/services/lifecycle-hooks';
@@ -44,6 +46,28 @@ import {generateKey} from '@/utils/key-generator';
  * which already carries a `?context-max` once-value when one was given,
  * so the two overrides compose.
  */
+async function resolveContextLimit(deps: {
+	provider: string;
+	model: string;
+	providerConfig?: AIProviderConfig | null;
+}): Promise<number | null> {
+	let limit = getSessionContextLimit({
+		provider: deps.provider,
+		model: deps.model,
+	});
+	if (limit === null) {
+		try {
+			limit =
+				(await getModelContextLimit(deps.model, {
+					providerConfig: deps.providerConfig ?? undefined,
+				})) ?? null;
+		} catch {
+			return null;
+		}
+	}
+	return limit !== null && limit > 0 ? limit : null;
+}
+
 async function checkOnceThresholdGate(
 	deps: {
 		provider: string;
@@ -63,18 +87,8 @@ async function checkOnceThresholdGate(
 			for (const msg of [systemMessage, ...messages]) {
 				totalTokens += tokenizer.countTokens(msg);
 			}
-			let limit = getSessionContextLimit();
+			const limit = await resolveContextLimit(deps);
 			if (limit === null) {
-				try {
-					limit =
-						(await getModelContextLimit(deps.model, {
-							providerConfig: deps.providerConfig ?? undefined,
-						})) ?? null;
-				} catch {
-					return null;
-				}
-			}
-			if (limit === null || limit <= 0) {
 				return null;
 			}
 			return {usagePct: (totalTokens / limit) * 100};
@@ -104,6 +118,9 @@ async function checkOnceThresholdGate(
  * --auto-off      - Disable auto-compact for this session
  * --threshold <n> - Set auto-compact threshold (50-95%) for this session
  */
+const COMPACT_USAGE =
+	'Usage: /compact [--llm | --mechanical] [--aggressive | --conservative | --default] [--preview], or one of --restore, --auto-on, --auto-off, --threshold <n>, --strategy llm|mechanical';
+
 export const compactCommand: StatefulCommand = {
 	name: 'compact',
 	description:
@@ -238,6 +255,18 @@ export const compactCommand: StatefulCommand = {
 					),
 				);
 				return 'done-after-render';
+			} else {
+				// An argument /compact cannot use (a typo of --preview, say, or
+				// --strategy / --threshold with no value) must not fall through to
+				// a real compaction: say so and leave the history as it is.
+				const problem =
+					arg === '--strategy' || arg === '--threshold'
+						? `${arg} needs a value.`
+						: `Unknown argument "${arg}".`;
+				onAddToChatQueue(
+					errorMsg(`${problem} ${COMPACT_USAGE}`, 'compact-args-error'),
+				);
+				return 'done-after-render';
 			}
 		}
 
@@ -300,6 +329,29 @@ export const compactCommand: StatefulCommand = {
 				0,
 			);
 
+			// What auto-compaction's first tier (clearing old tool-result bodies)
+			// would free on its own, so --preview can compare it with the summary.
+			let clearingPreview = '';
+			if (preview) {
+				const clearing = clearOldToolResults(messages);
+				if (clearing.cleared.length > 0) {
+					const clearedTokenCount = [
+						systemMessage,
+						...clearing.messages,
+					].reduce((sum, msg) => sum + tokenizer.countTokens(msg), 0);
+					const clearedReduction =
+						originalTokenCount > 0
+							? ((originalTokenCount - clearedTokenCount) /
+									originalTokenCount) *
+								100
+							: 0;
+					clearingPreview = `\n\nClearing ${clearing.cleared.length} old tool result${clearing.cleared.length === 1 ? '' : 's'} instead: ${originalTokenCount.toLocaleString()} tokens → ${clearedTokenCount.toLocaleString()} tokens (${Math.round(clearedReduction)}% reduction)`;
+				} else {
+					clearingPreview =
+						'\n\nClearing old tool results instead: nothing to clear';
+				}
+			}
+
 			let llmResult: Message[] | null = null;
 			if (effectiveStrategy === 'llm' && client) {
 				// Lock input during the LLM round-trip so the user can't submit a
@@ -313,12 +365,23 @@ export const compactCommand: StatefulCommand = {
 				);
 				setIsToolExecuting?.(true);
 				try {
-					llmResult = await summariseWithLLM({
-						messages,
-						systemMessage,
-						client,
-						tokenizer,
+					const contextLimit = await resolveContextLimit({
+						provider,
+						model,
+						providerConfig: providerConfig ?? client.getProviderConfig(),
 					});
+					llmResult = (
+						await summariseWithLLM({
+							messages,
+							systemMessage,
+							client,
+							tokenizer,
+							anchorTokenBudget:
+								contextLimit === null
+									? undefined
+									: summaryAnchorBudget(contextLimit),
+						})
+					).messages;
 				} finally {
 					setIsToolExecuting?.(false);
 				}
@@ -353,7 +416,10 @@ export const compactCommand: StatefulCommand = {
 
 				if (preview) {
 					onAddToChatQueue(
-						infoMsg(`Preview: ${summaryMessage}`, 'compact-preview'),
+						infoMsg(
+							`Preview: ${summaryMessage}${clearingPreview}`,
+							'compact-preview',
+						),
 					);
 				} else {
 					compressionBackup.storeBackup(messages);
@@ -376,7 +442,7 @@ export const compactCommand: StatefulCommand = {
 			const stats = `${result.preservedInfo.fileModifications} file modifications, ${result.preservedInfo.toolResults} tool results, ${result.preservedInfo.recentMessages} recent messages kept at full detail`;
 
 			if (preview) {
-				const message = `Preview: Context would be compacted: ${result.originalTokenCount.toLocaleString()} tokens → ${result.compressedTokenCount.toLocaleString()} tokens (${Math.round(result.reductionPercentage)}% reduction)\n\nPreserved: ${stats}`;
+				const message = `Preview: Context would be compacted: ${result.originalTokenCount.toLocaleString()} tokens → ${result.compressedTokenCount.toLocaleString()} tokens (${Math.round(result.reductionPercentage)}% reduction)\n\nPreserved: ${stats}${clearingPreview}`;
 				onAddToChatQueue(
 					React.createElement(InfoMessage, {
 						key: generateKey('compact-preview'),

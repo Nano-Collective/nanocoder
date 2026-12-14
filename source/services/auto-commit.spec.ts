@@ -489,3 +489,13 @@ test.serial(
 		}
 	},
 );
+
+test('cleanMessage strips <think> blocks before removing code fences', t => {
+	t.is(
+		cleanMessage(
+			'<think>\nInspecting diff...\n</think>\n\n```\nfeat: add helper\n```',
+		),
+		'feat: add helper',
+	);
+	t.is(cleanMessage('<think>\nonly reasoning\n</think>'), '');
+});

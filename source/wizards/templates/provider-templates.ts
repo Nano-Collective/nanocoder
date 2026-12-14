@@ -321,6 +321,12 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 		defaultBaseUrl: 'http://localhost:8080/v1',
 	}),
 	localServerTemplate({
+		id: 'rapid-mlx',
+		name: 'Rapid-MLX',
+		defaultProviderName: 'Rapid-MLX',
+		defaultBaseUrl: 'http://localhost:8000/v1',
+	}),
+	localServerTemplate({
 		id: 'lmstudio',
 		name: 'LM Studio',
 		defaultProviderName: 'LM Studio',
@@ -592,7 +598,7 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 		name: 'Together AI',
 		baseUrl: 'https://api.together.ai/v1',
 		apiKeyPrompt: 'API Key (from api.together.ai/settings/api-keys)',
-		modelDefault: 'deepseek-ai/DeepSeek-V4-Pro-0813',
+		modelDefault: 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
 	}),
 	{
 		id: 'custom',
@@ -611,7 +617,7 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 			},
 			{
 				name: 'apiKey',
-				prompt: 'API Key (optional)',
+				prompt: 'API Key (optional for local servers like Ollama or LM Studio)',
 				required: false,
 				sensitive: true,
 			},

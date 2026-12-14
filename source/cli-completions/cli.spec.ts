@@ -163,7 +163,11 @@ test('every top-level command and run flag is in the completion spec', t => {
 	for (const command of COMMANDS) {
 		t.true(subcommands.has(command), `missing subcommand ${command}`);
 	}
-	const flags = new Set(COMPLETION_FLAGS.map(f => `--${f.name}`));
+	const flags = new Set(
+		COMPLETION_FLAGS.flatMap(f =>
+			f.short ? [`--${f.name}`, `-${f.short}`] : [`--${f.name}`],
+		),
+	);
 	for (const flag of KNOWN_RUN_FLAGS) {
 		t.true(flags.has(flag), `missing flag ${flag}`);
 	}
@@ -190,7 +194,7 @@ test.serial('subcommand flags are offered after their subcommand only', t => {
 	t.false(globalFlags.includes('--grant'));
 	t.true(globalFlags.includes('--json'));
 
-	t.regex(scriptFor('bash'), /trust\)\s+flags="--status --grant --json"/);
+	t.regex(scriptFor('bash'), /trust\)\s+flags="--status --grant --revoke --list --json"/);
 	t.regex(scriptFor('zsh'), /trust\)\s+_arguments [^\n]*--status[^\n]*--grant/);
 	t.regex(
 		scriptFor('fish'),

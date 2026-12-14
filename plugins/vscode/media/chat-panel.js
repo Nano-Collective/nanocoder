@@ -55,8 +55,8 @@
 
 	let showTokenUsage = false;
 
-	// Highlight fenced code in every marked.parse() below: streaming text,
-	// finished text and thought bubbles.
+	// Highlight fenced code and keep raw HTML inert in every marked.parse()
+	// below: streaming text, finished text, user messages and thought bubbles.
 	globalThis.NanocoderMarkdownHighlight.configureMarkdown(globalThis.marked, globalThis.hljs);
 
 	// ── Slash command autocomplete state ────────────────────

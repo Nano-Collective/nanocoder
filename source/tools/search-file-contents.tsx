@@ -1,4 +1,4 @@
-import {lstat} from 'node:fs/promises';
+import {lstat, open, realpath} from 'node:fs/promises';
 import path from 'node:path';
 import {Box, Text} from 'ink';
 import React from 'react';
@@ -9,20 +9,95 @@ import {
 	TOOL_OUTPUT_DISPLAY_LINES,
 } from '@/constants';
 import {ThemeContext} from '@/hooks/useTheme';
+import {getContainedSessionCwd, getSessionCwd} from '@/services/session-cwd';
 import {
-	getContainedSessionCwd,
-	getProjectRoot,
-	getSessionCwd,
-} from '@/services/session-cwd';
+	createWorkingDirectoryFilter,
+	getContainingWorkingRoot,
+	getNestedWorkingRoots,
+	getWorkingDirectories,
+	getWorkingRoots,
+} from '@/services/working-directories';
 import {recordVisibilityReceipt} from '@/tools/runtime/read-tracker';
 import type {NanocoderToolExport} from '@/types/core';
 import {jsonSchema, tool} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
-import {searchProjectContents} from '@/utils/fs/file-search';
-import {isValidFilePath, resolveFilePath} from '@/utils/fs/path-validation';
+import {
+	normalizeMaxResults,
+	searchProjectContents,
+} from '@/utils/fs/file-search';
+import {
+	isRealPathInside,
+	isValidFilePath,
+	resolveFilePath,
+} from '@/utils/fs/path-validation';
 import {estimateTokens} from '@/utils/token-calculator';
 
 const MAX_CONTEXT_LINES = 10;
+
+type DisplayedLine = {
+	content: string;
+	truncated: boolean;
+	trimmed: boolean;
+};
+
+function getDisplayedSearchLines(
+	match: {line: number; content: string},
+	contextLines: number,
+): Map<number, DisplayedLine> | undefined {
+	const hasContext = contextLines > 0;
+	const truncationLimit = hasContext ? 1500 : 300;
+	const truncated = match.content.length === truncationLimit + 1;
+	const outputLines = hasContext ? match.content.split('\n') : [match.content];
+	const displayed = new Map<number, DisplayedLine>();
+
+	for (const [index, outputLine] of outputLines.entries()) {
+		let lineNumber = match.line;
+		let content = outputLine;
+		if (hasContext) {
+			const separator = outputLine.indexOf(': ');
+			if (separator < 1) return undefined;
+			lineNumber = Number(outputLine.slice(0, separator));
+			if (!Number.isSafeInteger(lineNumber) || lineNumber < 1) return undefined;
+			content = outputLine.slice(separator + 2);
+		}
+
+		const isTruncatedLine = truncated && index === outputLines.length - 1;
+		if (isTruncatedLine) {
+			if (!content.endsWith('…')) return undefined;
+			content = content.slice(0, -1);
+		}
+		const previous = displayed.get(lineNumber);
+		if (previous !== undefined && previous.content !== content)
+			return undefined;
+		displayed.set(lineNumber, {
+			content,
+			truncated: isTruncatedLine,
+			trimmed: !hasContext,
+		});
+	}
+
+	return displayed;
+}
+
+function displayedLinesStillMatch(
+	displayed: Map<number, DisplayedLine>,
+	fileContent: Buffer,
+): boolean {
+	const lines = fileContent.toString('utf-8').split('\n');
+	for (const [lineNumber, expected] of displayed) {
+		let actual = lines[lineNumber - 1]?.replace(/\r$/, '');
+		if (actual === undefined) return false;
+		if (expected.trimmed) actual = actual.trim();
+		if (
+			expected.truncated
+				? !actual.startsWith(expected.content)
+				: actual !== expected.content
+		) {
+			return false;
+		}
+	}
+	return true;
+}
 
 interface SearchFileContentsArgs {
 	query: string;
@@ -43,8 +118,9 @@ const executeSearchFileContents = async (
 	}
 
 	const cwd = getSessionCwd();
-	const maxResults = Math.min(
-		args.maxResults || DEFAULT_SEARCH_RESULTS,
+	const maxResults = normalizeMaxResults(
+		args.maxResults,
+		DEFAULT_SEARCH_RESULTS,
 		MAX_SEARCH_RESULTS,
 	);
 	const caseSensitive = args.caseSensitive || false;
@@ -55,7 +131,7 @@ const executeSearchFileContents = async (
 	// has `cd`-ed into a subdir. Containment must be symlink-aware: ripgrep
 	// follows a symlink named on its command line even without --follow, so a
 	// lexically in-project `link -> ~` would grep the home directory.
-	const root = getProjectRoot();
+	const root = getWorkingRoots();
 	let searchPath: string | undefined;
 	if (args.path) {
 		if (!isValidFilePath(args.path, root)) {
@@ -66,25 +142,72 @@ const executeSearchFileContents = async (
 		} catch {
 			return `Error: Path escapes project directory: ${args.path}`;
 		}
+		try {
+			searchPath = await realpath(searchPath);
+		} catch (error) {
+			return `Error: Cannot access path "${args.path}": ${formatError(error)}`;
+		}
 	}
 
-	// Default search root when no path is given: clamp to the project so a `cd`
-	// outside it (e.g. `cd /etc`) can't grep the whole filesystem.
-	const searchRoot = getContainedSessionCwd();
-
-	const contextLines = Math.min(args.contextLines ?? 0, MAX_CONTEXT_LINES);
+	// The runtime schema check lets any scalar through, and a value that is not
+	// a finite number would record no line range, marking the whole file read.
+	const requestedContext = Number(args.contextLines ?? 0);
+	const contextLines = Number.isFinite(requestedContext)
+		? Math.max(0, Math.min(Math.floor(requestedContext), MAX_CONTEXT_LINES))
+		: 0;
 
 	try {
-		const {matches, truncated} = await searchProjectContents(
-			args.query,
-			searchRoot,
-			maxResults,
-			caseSensitive,
-			args.include,
-			searchPath,
-			args.wholeWord,
-			contextLines,
-		);
+		// Use on-disk paths consistently for searches, ignore rules and exclusions.
+		const searchRoot = await realpath(getContainedSessionCwd());
+		const sessionCwdReal = await realpath(cwd).catch(() => undefined);
+		const matches: {file: string; line: number; content: string}[] = [];
+		let truncated = false;
+		const seen = new Set<string>();
+		const roots = searchPath
+			? [
+					getContainingWorkingRoot(searchPath),
+					...getNestedWorkingRoots(searchPath),
+				]
+			: [
+					searchRoot,
+					...getWorkingDirectories()
+						.slice(1)
+						.map(directory => directory.path),
+				];
+		for (const workingRoot of roots) {
+			const root = await realpath(workingRoot);
+			const ownsPath = createWorkingDirectoryFilter(root);
+			const result = await searchProjectContents(
+				args.query,
+				root,
+				maxResults + 1,
+				caseSensitive,
+				args.include,
+				searchPath && isRealPathInside(root, searchPath) ? root : searchPath,
+				args.wholeWord,
+				contextLines,
+				undefined,
+				undefined,
+				getNestedWorkingRoots(root),
+				getContainingWorkingRoot(root),
+			);
+			truncated ||= result.truncated;
+			for (const match of result.matches) {
+				const absolute = path.resolve(root, match.file);
+				if (!ownsPath(absolute)) continue;
+				const key = `${absolute}:${match.line}`;
+				if (seen.has(key)) continue;
+				seen.add(key);
+				if (matches.length === maxResults) {
+					truncated = true;
+					break;
+				}
+				matches.push({
+					...match,
+					file: root === searchRoot ? match.file : absolute,
+				});
+			}
+		}
 
 		if (matches.length === 0) {
 			return `No matches found for "${args.query}"`;
@@ -92,32 +215,76 @@ const executeSearchFileContents = async (
 
 		// Record visibility receipts for lines shown in search results
 		// Group matches by file to batch the receipt recording
-		const matchesByFile = new Map<string, number[]>();
+		const matchesByFile = new Map<string, {line: number; content: string}[]>();
 		for (const match of matches) {
-			// Resolve relative to searchRoot (where the search actually ran),
-			// not project root, so the key matches what edit tools will use
-			const absPath = path.resolve(searchRoot, match.file);
+			// Match the path spelling used by file tools. When cwd was opened
+			// through a symlink, `searchRoot` is its real path but edits retain the
+			// session's lexical path in read-tracker state.
+			const absPath =
+				!path.isAbsolute(match.file) && sessionCwdReal === searchRoot
+					? path.resolve(cwd, match.file)
+					: path.resolve(searchRoot, match.file);
 			if (!matchesByFile.has(absPath)) {
 				matchesByFile.set(absPath, []);
 			}
-			// Record the match line and context lines if present
-			const fileLines = matchesByFile.get(absPath);
-			if (!fileLines) continue;
-			const startLine = Math.max(1, match.line - contextLines);
-			const endLine = match.line + contextLines;
-			for (let i = startLine; i <= endLine; i++) {
-				if (!fileLines.includes(i)) {
-					fileLines.push(i);
-				}
-			}
+			matchesByFile.get(absPath)?.push({
+				line: match.line,
+				content: match.content,
+			});
 		}
 
-		// Record visibility receipts for each file's shown lines
-		for (const [absPath, lines] of matchesByFile) {
+		// Bind each search receipt to the exact bytes whose displayed lines were
+		// verified below. Metadata alone cannot safely merge ranges across saves.
+		for (const [absPath, fileMatches] of matchesByFile) {
+			let handle: Awaited<ReturnType<typeof open>> | undefined;
 			try {
-				const stats = await lstat(absPath);
+				handle = await open(absPath, 'r');
+				const before = await handle.stat();
+				if (!before.isFile()) continue;
+				const fileContent = await handle.readFile();
+				const after = await handle.stat();
+				const pathStats = await lstat(absPath);
+				if (
+					before.dev !== after.dev ||
+					before.ino !== after.ino ||
+					before.mtimeMs !== after.mtimeMs ||
+					before.size !== after.size ||
+					after.dev !== pathStats.dev ||
+					after.ino !== pathStats.ino ||
+					after.mtimeMs !== pathStats.mtimeMs ||
+					after.size !== pathStats.size
+				) {
+					continue;
+				}
+
+				const displayed = new Map<number, DisplayedLine>();
+				let validReceipt = true;
+				for (const match of fileMatches) {
+					const matchLines = getDisplayedSearchLines(match, contextLines);
+					if (!matchLines) {
+						validReceipt = false;
+						break;
+					}
+					for (const [lineNumber, line] of matchLines) {
+						const previous = displayed.get(lineNumber);
+						if (previous && previous.content !== line.content) {
+							validReceipt = false;
+							break;
+						}
+						displayed.set(lineNumber, line);
+					}
+					if (!validReceipt) break;
+				}
+				if (
+					!validReceipt ||
+					!displayedLinesStillMatch(displayed, fileContent)
+				) {
+					continue;
+				}
+
+				const lines = Array.from(displayed.keys()).sort((a, b) => a - b);
+				if (lines.length === 0) continue;
 				// Record each range of consecutive lines
-				lines.sort((a, b) => a - b);
 				let rangeStart = lines[0];
 				let rangeEnd = lines[0];
 
@@ -127,15 +294,29 @@ const executeSearchFileContents = async (
 						rangeEnd = lines[i];
 					} else {
 						// Gap found, record current range and start new one
-						recordVisibilityReceipt(absPath, stats, rangeStart, rangeEnd);
+						recordVisibilityReceipt(
+							absPath,
+							after,
+							rangeStart,
+							rangeEnd,
+							fileContent,
+						);
 						rangeStart = lines[i];
 						rangeEnd = lines[i];
 					}
 				}
 				// Record the last range
-				recordVisibilityReceipt(absPath, stats, rangeStart, rangeEnd);
+				recordVisibilityReceipt(
+					absPath,
+					after,
+					rangeStart,
+					rangeEnd,
+					fileContent,
+				);
 			} catch {
 				// If we can't stat the file, skip recording (file may have been deleted)
+			} finally {
+				await handle?.close().catch(() => {});
 			}
 		}
 
@@ -182,6 +363,7 @@ const searchFileContentsCoreTool = tool({
 			},
 			maxResults: {
 				type: 'number',
+				minimum: 1,
 				description:
 					'Maximum number of matches to return (default: 30, max: 100)',
 			},
@@ -206,7 +388,8 @@ const searchFileContentsCoreTool = tool({
 					'Match whole words only, preventing partial matches (default: false). Useful for finding exact variable/function names.',
 			},
 			contextLines: {
-				type: 'number',
+				type: 'integer',
+				minimum: 0,
 				description:
 					'Number of lines to show before and after each match (default: 0, max: 10). Useful for understanding surrounding code context.',
 			},

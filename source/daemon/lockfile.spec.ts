@@ -60,6 +60,27 @@ test.serial('readLockfile returns null on malformed JSON', async t => {
 	}
 });
 
+test.serial('readLockfile returns null for non-positive or non-integer pids', async t => {
+	const root = await tempProject();
+	try {
+		for (const pid of [0, -1, 1.5]) {
+			await writeFile(
+				getLockfilePath(root),
+				JSON.stringify({
+					pid,
+					socketPath: 's',
+					startedAt: 1,
+					projectRoot: root,
+				}),
+				'utf-8',
+			);
+			t.is(await readLockfile(root), null, `pid ${pid}`);
+		}
+	} finally {
+		await rm(root, {recursive: true, force: true});
+	}
+});
+
 test.serial('removeLockfile deletes the file (no-op when missing)', async t => {
 	const root = await tempProject();
 	try {
@@ -77,13 +98,62 @@ test.serial('removeLockfile deletes the file (no-op when missing)', async t => {
 	}
 });
 
+test.serial('removeLockfile with expectedPid removes file when pid matches', async t => {
+	const root = await tempProject();
+	try {
+		await writeLockfile({
+			pid: 1234,
+			socketPath: 's',
+			startedAt: 0,
+			projectRoot: root,
+		});
+		await removeLockfile(root, 1234);
+		t.is(await readLockfile(root), null);
+	} finally {
+		await rm(root, {recursive: true, force: true});
+	}
+});
+
+test.serial('removeLockfile with expectedPid preserves file when pid differs', async t => {
+	const root = await tempProject();
+	try {
+		await writeLockfile({
+			pid: 5678,
+			socketPath: 's',
+			startedAt: 0,
+			projectRoot: root,
+		});
+		await removeLockfile(root, 1234);
+		const lock = await readLockfile(root);
+		t.is(lock?.pid, 5678);
+	} finally {
+		await rm(root, {recursive: true, force: true});
+	}
+});
+
+test.serial('removeLockfile with expectedPid is a no-op when file is missing', async t => {
+	const root = await tempProject();
+	try {
+		await t.notThrowsAsync(async () => {
+			await removeLockfile(root, 1234);
+		});
+		t.is(await readLockfile(root), null);
+	} finally {
+		await rm(root, {recursive: true, force: true});
+	}
+});
+
 test('isProcessAlive returns true for current process', t => {
 	t.true(isProcessAlive(process.pid));
 });
 
+test('isProcessAlive returns false for non-positive or non-integer pids', t => {
+	t.false(isProcessAlive(0));
+	t.false(isProcessAlive(-1));
+	t.false(isProcessAlive(1.5));
+});
+
 test('isProcessAlive returns false for a clearly-dead PID', t => {
-	// PID 0 is the kernel scheduler; passing 0 to process.kill on most
-	// platforms returns false (Linux: EINVAL/EPERM behavior varies).
 	// Use a very large PID that almost certainly isn't a real process.
 	t.false(isProcessAlive(99_999_999));
 });

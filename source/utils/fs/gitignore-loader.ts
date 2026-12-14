@@ -1,4 +1,5 @@
 import {existsSync, readFileSync} from 'node:fs';
+import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import ignore from 'ignore';
 
@@ -93,7 +94,6 @@ export function loadGitignore(
 	const {nanocoderIgnore = true} = options;
 	const ig = ignore();
 	const gitignorePath = join(workspaceRoot, '.gitignore');
-	const nanocoderignorePath = join(workspaceRoot, NANOCODER_IGNORE_FILENAME);
 
 	// Always ignore common directories
 	ig.add(DEFAULT_IGNORE_DIRS);
@@ -111,17 +111,105 @@ export function loadGitignore(
 
 	// Load .nanocoderignore if it exists. Added last so its patterns layer on top
 	// of .gitignore and the defaults, including `!` negations of either.
-	if (nanocoderIgnore && existsSync(nanocoderignorePath)) {
+	if (nanocoderIgnore) ig.add(loadNanocoderIgnore(workspaceRoot));
+
+	return ig;
+}
+
+/** Only the .nanocoderignore rules, so walkers can layer them after nested .gitignore files. */
+export function loadNanocoderIgnore(
+	workspaceRoot: string,
+): ReturnType<typeof ignore> {
+	const ig = ignore();
+	const nanocoderIgnorePath = findNanocoderIgnoreFile(workspaceRoot);
+
+	if (nanocoderIgnorePath) {
 		try {
-			const nanocoderignoreContent = readFileSync(nanocoderignorePath, 'utf-8');
-			ig.add(nanocoderignoreContent);
+			ig.add(readFileSync(nanocoderIgnorePath, 'utf-8'));
 		} catch {
-			// Silently fail if we can't read .nanocoderignore
-			// The gitignore + hardcoded ignores above will still apply
+			// Unreadable file: skip it, same as loadGitignore does.
 		}
 	}
 
 	return ig;
+}
+
+/**
+ * Rewrite one line of a nested .gitignore so it can be added to an ignore
+ * instance that matches project-root-relative paths.
+ *
+ * Git scopes a nested .gitignore to its own directory. An unanchored `foo`
+ * matches at any depth below that directory; a pattern with a leading or
+ * inner slash stays relative to it (`dirPrefix/foo`).
+ *
+ * @param line - A line of the .gitignore
+ * @param dirPrefix - The directory holding the file, root-relative, with
+ * forward slashes; empty for the project root
+ * @returns The rewritten pattern, or undefined for a blank line or a comment
+ */
+export function prefixGitignoreLine(
+	line: string,
+	dirPrefix: string,
+): string | undefined {
+	const trimmed = line.trimEnd();
+	if (!trimmed || trimmed.startsWith('#')) {
+		return undefined;
+	}
+	if (!dirPrefix) {
+		return trimmed;
+	}
+
+	const negated = trimmed.startsWith('!');
+	const pattern = negated ? trimmed.slice(1) : trimmed;
+	const isAnchoredOrNested =
+		pattern.startsWith('/') || pattern.replace(/\/$/, '').includes('/');
+	const prefixed = isAnchoredOrNested
+		? `${dirPrefix}/${pattern.replace(/^\//, '')}`
+		: `${dirPrefix}/**/${pattern}`;
+	return negated ? `!${prefixed}` : prefixed;
+}
+
+/**
+ * Add the .gitignore of one directory below the project root to an ignore
+ * instance, scoped to that directory the way git scopes it.
+ *
+ * Walkers call this on entering a directory so that a nested .gitignore hides
+ * the same files from every tool. Patterns are added after the ones already
+ * in `ig`, so they take precedence over the project root's, as in git. A
+ * missing or unreadable file is skipped.
+ *
+ * The project root's own .gitignore is loaded by {@link loadGitignore}; pass
+ * a non-empty `dirPrefix` only, or it would be added twice.
+ *
+ * @param ig - The ignore instance to extend
+ * @param absoluteDir - Absolute path of the directory to read
+ * @param dirPrefix - The same directory, root-relative, with forward slashes
+ * @returns Whether any patterns were added
+ */
+export async function addNestedGitignore(
+	ig: ReturnType<typeof ignore>,
+	absoluteDir: string,
+	dirPrefix: string,
+): Promise<boolean> {
+	if (dirPrefix === '') {
+		return false;
+	}
+	const content = await readFile(
+		join(absoluteDir, '.gitignore'),
+		'utf-8',
+	).catch(() => undefined);
+	if (content === undefined) {
+		return false;
+	}
+	const patterns = content
+		.split('\n')
+		.map(line => prefixGitignoreLine(line, dirPrefix))
+		.filter((line): line is string => line !== undefined);
+	if (patterns.length === 0) {
+		return false;
+	}
+	ig.add(patterns);
+	return true;
 }
 
 /**

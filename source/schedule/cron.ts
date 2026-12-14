@@ -125,7 +125,8 @@ export function formatCronHuman(expression: string): string {
 		time !== null &&
 		dayMatch &&
 		monthMatch &&
-		!weekdayMatch
+		!weekdayMatch &&
+		!hasSpecialWeekdayChar(dayOfWeek)
 	) {
 		const days = formatDayOfWeek(dayOfWeek);
 		return `${days} at ${time}`;
@@ -138,6 +139,7 @@ export function formatCronHuman(expression: string): string {
 		hour !== '*' &&
 		time !== null &&
 		!dayMatch &&
+		!hasSpecialDayOfMonthChar(dayOfMonth) &&
 		monthMatch &&
 		weekdayMatch
 	) {
@@ -181,6 +183,14 @@ function hasStep(field: string | undefined): boolean {
 	return field !== undefined && field.includes('/');
 }
 
+function hasSpecialDayOfMonthChar(field: string | undefined): boolean {
+	return field !== undefined && /[#LW?]/i.test(field);
+}
+
+function hasSpecialWeekdayChar(field: string | undefined): boolean {
+	return field !== undefined && /[#L?]/i.test(field);
+}
+
 function stepValue(field: string | undefined): number | null {
 	if (field === undefined) return null;
 	const match = /^\*\/(\d+)$/.exec(field);
@@ -206,17 +216,16 @@ const DAY_NAMES: Record<string, string> = {
 };
 
 function formatDayOfWeek(dow: string): string {
-	// Handle ranges like 1-5
-	if (dow.includes('-')) {
-		const [start, end] = dow.split('-');
-		return `${DAY_NAMES[start?.toUpperCase()] ?? start}-${DAY_NAMES[end?.toUpperCase()] ?? end}`;
-	}
-	// Handle lists like 1,3,5
-	if (dow.includes(',')) {
-		return dow
-			.split(',')
-			.map(d => DAY_NAMES[d.toUpperCase()] ?? d)
-			.join(', ');
-	}
-	return DAY_NAMES[dow.toUpperCase()] ?? dow;
+	const dayName = (d: string) => DAY_NAMES[d.toUpperCase()] ?? d;
+	// Split a list like 1,3,5 first, so a part of it can be a range like 1-3
+	return dow
+		.split(',')
+		.map(part => {
+			if (part.includes('-')) {
+				const [start, end] = part.split('-');
+				return `${dayName(start ?? '')}-${dayName(end ?? '')}`;
+			}
+			return dayName(part);
+		})
+		.join(', ');
 }

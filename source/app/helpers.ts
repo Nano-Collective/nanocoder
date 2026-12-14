@@ -70,3 +70,26 @@ export function getExitCodeForReason(reason: NonInteractiveExitReason): number {
 		? 1
 		: 0;
 }
+
+export interface SubagentPromptState {
+	pendingSubagentApproval: unknown | null;
+	pendingToolConfirmation: unknown | null;
+	isQuestionMode: boolean;
+	pendingVoiceInstall: unknown | null;
+}
+
+/**
+ * Returns true when an interactive approval, confirmation, or question prompt
+ * is waiting for the user. While attached to SubagentView, InteractiveApp is
+ * unmounted, so the view must detach for the prompt to be visible.
+ */
+export function shouldDetachSubagentForPrompt(
+	state: SubagentPromptState,
+): boolean {
+	return (
+		state.pendingSubagentApproval !== null ||
+		state.pendingToolConfirmation !== null ||
+		state.isQuestionMode ||
+		state.pendingVoiceInstall !== null
+	);
+}

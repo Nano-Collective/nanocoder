@@ -1,13 +1,23 @@
+import {type CliMode, VALID_MODES} from './app/types.js';
 import {
 	RUN_FLAGS_STANDALONE,
 	RUN_FLAGS_WITH_VALUES,
 } from './run-prompt-args.js';
+import {
+	DEFAULT_SWARM_TIMEOUT_MINUTES,
+	DEFAULT_SWARM_WORKERS,
+	MAX_SWARM_WORKERS,
+	SWARM_MODES,
+	type SwarmConfig,
+	type SwarmMode,
+} from './swarm/types.js';
 
 /** Top-level commands. Exported so the completion spec can be checked against it. */
 export const COMMANDS = [
 	'run',
 	'review',
 	'worktree',
+	'swarm',
 	'init',
 	'copilot',
 	'codex',
@@ -17,6 +27,7 @@ export const COMMANDS = [
 	'config',
 	'trust',
 	'storage',
+	'mcp',
 	'completion',
 ] as const;
 
@@ -25,7 +36,9 @@ const FLAGS_WITHOUT_VALUES = new Set([
 	...RUN_FLAGS_STANDALONE,
 	'--continue',
 	'--resume',
+	'--save-session',
 	'--acp',
+	'--wait-for-trust',
 	'-c',
 	'-r',
 	'-v',
@@ -49,7 +62,12 @@ interface FlagSet {
 }
 
 /** Flags whose value may legitimately start with `-` (a negative number). */
-const NEGATIVE_VALUE_FLAGS = new Set(['--context-max', '--vscode-port']);
+const NEGATIVE_VALUE_FLAGS = new Set([
+	'--context-max',
+	'--vscode-port',
+	'--workers',
+	'--timeout',
+]);
 
 const GLOBAL_FLAGS: FlagSet = {
 	withValues: [...FLAGS_WITH_VALUES],
@@ -71,6 +89,87 @@ const INIT_FLAGS: FlagSet = {
 	withValues: INIT_FLAGS_WITH_VALUES,
 	withoutValues: INIT_FLAGS_WITHOUT_VALUES,
 };
+
+const MCP_FLAGS: FlagSet = {
+	withValues: ['--provider', '--model', '--mode'],
+	withoutValues: ['--trust-directory'],
+};
+
+export const MCP_SERVER_CLI_USAGE = `Usage: nanocoder mcp serve [options]
+
+Start Nanocoder as an MCP server over stdio.
+
+Options:
+  --provider <name>  Use a configured AI provider
+  --model <name>     Use a model available to the provider
+  --mode <mode>      Set the maximum tool permission mode (default: plan)
+  --trust-directory  Skip the directory trust check for this run only`;
+
+export interface McpServeCliOptions {
+	provider?: string;
+	model?: string;
+	mode?: CliMode;
+	trustDirectory: boolean;
+}
+
+/** Parse the small option set accepted by `nanocoder mcp serve`. */
+export function parseMcpServeArgs(
+	args: string[],
+): {options: McpServeCliOptions} | {error: string} {
+	const options: McpServeCliOptions = {trustDirectory: false};
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		if (arg === '--trust-directory') {
+			options.trustDirectory = true;
+			continue;
+		}
+
+		const flag = MCP_FLAGS.withValues.find(
+			candidate => arg === candidate || arg.startsWith(`${candidate}=`),
+		);
+		if (!flag) {
+			if (arg.startsWith('-')) {
+				return {
+					error: unknownOptionError(arg, [
+						...MCP_FLAGS.withValues,
+						...MCP_FLAGS.withoutValues,
+					]),
+				};
+			}
+			return {error: MCP_SERVER_CLI_USAGE};
+		}
+
+		const hasInlineValue = arg.startsWith(`${flag}=`);
+		const value = hasInlineValue ? arg.slice(flag.length + 1) : args[i + 1];
+		if (!value || value.startsWith('-')) {
+			return {error: `${flag} requires a value.`};
+		}
+		if (!hasInlineValue) i++;
+
+		if (flag === '--provider') {
+			if (!/^[a-zA-Z0-9 _./():+@-]+$/.test(value) || !value.trim()) {
+				return {
+					error: `Invalid --provider value: "${value}". Provider name may contain letters, digits, spaces and _ . / ( ) : + @ - only.`,
+				};
+			}
+			options.provider = value.trim();
+		} else if (flag === '--model') {
+			if (!/^[a-zA-Z0-9_/.:@+-]+$/.test(value)) {
+				return {
+					error: `Invalid --model value: "${value}". Model name must contain only alphanumeric characters and - _ . / : @ +`,
+				};
+			}
+			options.model = value;
+		} else if ((VALID_MODES as readonly string[]).includes(value)) {
+			options.mode = value as CliMode;
+		} else {
+			return {
+				error: `Invalid --mode value: "${value}". Must be one of: ${VALID_MODES.join(', ')}`,
+			};
+		}
+	}
+	return {options};
+}
 
 function editDistance(left: string, right: string): number {
 	const row = Array.from({length: right.length + 1}, (_, index) => index);
@@ -265,6 +364,87 @@ export function parseWorktreeArgs(
 	return {positionals: values};
 }
 
+const SWARM_USAGE =
+	'Usage: nanocoder swarm "<goal>" [--workers 1-10] [--swarm-mode review|apply|yolo] [--timeout <minutes>]';
+
+/** `swarm` takes only these: any other option would be silently ignored. */
+const SWARM_FLAGS: FlagSet = {
+	withValues: [
+		'--provider',
+		'--model',
+		'--profile',
+		'--context-max',
+		'--workers',
+		'--swarm-mode',
+		'--timeout',
+	],
+	withoutValues: ['--trust-directory'],
+};
+
+function flagValue(args: string[], flag: string): string | undefined {
+	const index = args.findIndex(
+		arg => arg === flag || arg.startsWith(`${flag}=`),
+	);
+	if (index === -1) return undefined;
+	return args[index] === flag
+		? (args[index + 1] ?? '')
+		: args[index].slice(flag.length + 1);
+}
+
+export function parseSwarmArgs(
+	args: string[],
+): {config: SwarmConfig; trustDirectory: boolean} | {error: string} {
+	const {positionals, error} = scanArgs(args, 1, args.length, SWARM_FLAGS);
+	if (error) return {error};
+
+	const prompt = positionals
+		.map(index => args[index])
+		.join(' ')
+		.trim();
+	if (!prompt) return {error: SWARM_USAGE};
+
+	const integer = (value: string) =>
+		/^\d+$/.test(value) ? Number(value) : Number.NaN;
+
+	const workersValue = flagValue(args, '--workers');
+	const workers =
+		workersValue === undefined ? DEFAULT_SWARM_WORKERS : integer(workersValue);
+	if (!(workers >= 1 && workers <= MAX_SWARM_WORKERS)) {
+		return {
+			error: `Invalid --workers value: "${workersValue}". Must be an integer between 1 and ${MAX_SWARM_WORKERS}.`,
+		};
+	}
+
+	const modeValue = flagValue(args, '--swarm-mode') ?? 'review';
+	if (!(SWARM_MODES as readonly string[]).includes(modeValue)) {
+		return {
+			error: `Invalid --swarm-mode value: "${modeValue}". Must be 'review', 'apply', or 'yolo'.`,
+		};
+	}
+
+	const timeoutValue = flagValue(args, '--timeout');
+	const minutes =
+		timeoutValue === undefined
+			? DEFAULT_SWARM_TIMEOUT_MINUTES
+			: integer(timeoutValue);
+	// A day, which also keeps the delay within what a timer accepts.
+	if (!(minutes >= 1 && minutes <= 1440)) {
+		return {
+			error: `Invalid --timeout value: "${timeoutValue}". Must be a whole number of minutes between 1 and 1440.`,
+		};
+	}
+
+	return {
+		config: {
+			prompt,
+			workers,
+			swarmMode: modeValue as SwarmMode,
+			timeoutMs: minutes * 60_000,
+		},
+		trustDirectory: args.includes('--trust-directory'),
+	};
+}
+
 /**
  * Reject options `nanocoder init` does not honour. `init` has its own fast
  * path in `cli.tsx` that runs before the global scan, so it calls this
@@ -292,8 +472,27 @@ export function validateCliArgs(args: string[]): string | undefined {
 		return scanArgs(args, 1, args.length, REVIEW_FLAGS).error;
 	}
 
+	if (args[0] === 'mcp') {
+		if (!args[1] || args[1] === '--help' || args[1] === '-h') {
+			return undefined;
+		}
+		if (args[1] !== 'serve') {
+			const match = findSuggestion(args[1], ['serve']);
+			return match
+				? `Unknown mcp subcommand "${args[1]}". Did you mean "${match}"?`
+				: MCP_SERVER_CLI_USAGE;
+		}
+		const result = parseMcpServeArgs(args.slice(2));
+		return 'error' in result ? result.error : undefined;
+	}
+
 	if (args[0] === 'worktree') {
 		const result = parseWorktreeArgs(args);
+		return 'error' in result ? result.error : undefined;
+	}
+
+	if (args[0] === 'swarm') {
+		const result = parseSwarmArgs(args);
 		return 'error' in result ? result.error : undefined;
 	}
 

@@ -12,7 +12,7 @@ Nanocoder can run as an [Agent Client Protocol](https://agentclientprotocol.com)
 nanocoder --acp
 ```
 
-You normally don't run this command yourself — the editor or extension spawns it for you (see [Setup in Zed](#setup-in-zed), [Setup in Xcode](#setup-in-xcode) and the [VS Code extension](vscode-extension.md)).
+You normally don't run this command yourself — the editor or extension spawns it for you (see [Setup in Zed](#setup-in-zed), [Xcode](#setup-in-xcode), [JetBrains IDEs](#setup-in-jetbrains-ides), [Neovim](#setup-in-neovim-codecompanion), [Emacs](#setup-in-emacs-agent-shell) and the [VS Code extension](vscode-extension.md)).
 
 ## ACP vs. the VS Code companion
 
@@ -31,7 +31,7 @@ With ACP the **client is the UI**: the agent runs headless and everything (strea
 - **Tool calls with rich cards** - file tools report their kind and the files they touch, and edits (`string_replace`, `write_file`) include a **before/after diff** the editor can preview. A call that fails (a non-zero exit, a missing file, a validation error) settles with status `failed`. Every tool call a subagent makes is announced as well, not only the ones that need approval, and settles with its real status; a call the subagent is refused leaves a failed card.
 - **Permission prompts** — tools that need approval surface as the editor's own allow/deny prompt, respecting the current [development mode](development-modes.md).
 - **Approval policy** — tools in an [`alwaysAllow`](../configuration/index.md#tool-auto-approval) list (the top-level one, or an MCP server's) never prompt in `normal` mode. The `session/new`, `session/load` and `session/resume` responses list the offered tools that skip the prompt this way under `_meta["nanocoder/approval"].alwaysAllow`, so a client can show them. The report does not change how approvals are decided.
-- **Development modes** - `normal`, `auto-accept`, `yolo`, `plan`, and `architect` are exposed as ACP session modes and selectable from the editor (sessions start in `auto-accept`, which still asks before bash commands and before `file_op` deletes a file or overwrites one with a move or copy). Pass `--mode <mode>` in `args` to start every session in another mode. An unknown mode ID is rejected with an invalid-params error and leaves the mode unchanged, and each change is confirmed with a `current_mode_update` notification. A mode change sent while a prompt is running applies to that prompt straight away: the next model request is offered the new mode's tools, each call is approved under the new mode, and a call the new mode no longer offers (for example an edit after switching to `plan`) is refused. A call that is already running is not interrupted.
+- **Development modes** - `normal`, `auto-accept`, `yolo`, `plan`, and `architect` are exposed as ACP session modes and selectable from the editor (sessions start in the `defaultMode` from `agents.config.json`, read for the session's folder and then your global config, or in `auto-accept` when none is set; `auto-accept` still asks before bash commands and before `file_op` deletes a file or overwrites one with a move or copy). Pass `--mode <mode>` in `args` to start every session in another mode, whatever `defaultMode` says. An unknown mode ID is rejected with an invalid-params error and leaves the mode unchanged, and each change is confirmed with a `current_mode_update` notification. A mode change sent while a prompt is running applies to that prompt straight away: the next model request is offered the new mode's tools, each call is approved under the new mode, and a call the new mode no longer offers (for example an edit after switching to `plan`) is refused. A call that is already running is not interrupted.
 - **Model display and switching** — the editor shows the current model and lets you switch between the models configured for your active provider.
 - **Per-session model** — the provider and model belong to each session. Changing them with `session/set_config_option` affects only that session: other sessions keep theirs, and a turn that is already running finishes on the model it started with, so the change applies from the next turn. The config options returned by `session/new`, `session/load`, `session/resume` and `session/set_config_option` are the session's own, and the saved session records them. `session/resume` and `session/load` put a session back on the provider and model it was saved with; if either is no longer available it stays on the default and the response carries `_meta["nanocoder/modelFallback"]` with the saved `{provider, model}`. A new session starts from the default, which is the model the agent started with or the most recent selection made in any session (a session in another project can start on that project's provider instead; see [Requirements](#requirements)). `agentCapabilities._meta.nanocoder.perSessionModel` is `true` when the agent works this way, so a client can offer per-thread model controls only then. A session only gets a client of its own once it picks a different provider or model, and the last-used model and auto-commit follow the most recent selection. The subagents a session starts use the provider and model the session is on. The provider's tune settings, including aggressive compaction, apply to that session only. A provider that lists no models leaves the session with no model, not the previous provider's.
 - **`ask_user`** — when the agent asks a clarifying question, the options appear as selectable buttons in the editor. (Selection only; a free-form typed answer is not available over ACP.)
@@ -52,7 +52,7 @@ ACP reserves method names starting with `_` for custom methods. Nanocoder's are:
 | `_nanocoder/renameSession` | `sessionId`, `title` | Sets a session's title |
 | `_nanocoder/pinSession` | `sessionId`, `pinned` | Marks a session as retained, or clears the mark, so retention skips it (see [Pinned sessions](session-management.md#retention-and-pinned-sessions)) |
 | `_nanocoder/timeline/list` | `sessionId` | Lists the session's file-change checkpoints, including which `filesChanged` were `createdFiles` and the `turnId` of the prompt that made them |
-| `_nanocoder/timeline/revert` | `sessionId`, `checkpointId` | Reverts the files and history to before a checkpoint |
+| `_nanocoder/timeline/revert` | `sessionId`, `checkpointId` | Reverts the files and history to before a checkpoint. Returns `filesRestored` and `filesFailed`, so a partial restore is visible to the client |
 | `_nanocoder/timeline/read` | `sessionId`, `checkpointId`, `path` | Reads a file as it was just before a checkpoint's tool call (read-only; see [Reading before-images](#reading-before-images)) |
 | `_nanocoder/retryTurn` | `sessionId`, optional `promptText` | Removes the last turn so the prompt can be sent again |
 | `_nanocoder/cancelSubagent` | `sessionId`, `childRunId` | Cancels one running subagent; the turn and the other subagents carry on (see [Subagent events](#subagent-events)) |
@@ -77,7 +77,7 @@ Take the names from that list as they are rather than building them from a prefi
 
 - `{"kind": "text", "content": "..."}` - the file's contents before the call.
 - `{"kind": "created"}` - the file did not exist before the call, so there is no before-image.
-- `{"kind": "unavailable", "reason": "..."}` - there is nothing to return. This covers a checkpoint that was reverted or pruned, a path the checkpoint does not hold, a binary file, and a saved copy that is missing from disk.
+- `{"kind": "unavailable", "reason": "..."}` - there is nothing to return. This covers a checkpoint that was reverted or pruned, a path the checkpoint does not hold, a binary file, a saved copy that is not valid UTF-8 (returning it as text would lose the original bytes; a revert still restores it exactly), and a saved copy that is missing from disk.
 
 `path` is relative to the session's working directory, or an absolute path inside it. A path outside the working directory fails with an error. The session must be loaded, as for `timeline/list`.
 
@@ -166,6 +166,118 @@ The flag is `--acp`, not a bare `acp` (the form some other agents use).
 
 If the agent fails to start because `node` can't be found, set the command to the output of `which node` and **Arguments** to the Nanocoder path followed by `--acp`.
 
+## Setup in JetBrains IDEs
+
+JetBrains IDEs run custom ACP agents from the AI Chat tool window. A JetBrains AI subscription is not needed for a custom agent.
+
+1. Find the full path to Nanocoder with `which nanocoder` (`where nanocoder` on Windows). JetBrains recommends an absolute path in `command`.
+2. Trust your project folder once: open a terminal in it, run `nanocoder` and accept the trust prompt (see [Trusting a folder from a client](#trusting-a-folder-from-a-client)).
+3. In the **AI Chat** tool window, open the **⋯** menu and choose **Add Custom Agent**. This creates and opens `~/.jetbrains/acp.json`.
+4. Add Nanocoder under `agent_servers`. The key is the name shown in AI Chat:
+
+```json
+{
+  "agent_servers": {
+    "Nanocoder": {
+      "command": "/absolute/path/to/nanocoder",
+      "args": ["--acp"]
+    }
+  }
+}
+```
+
+5. Save the file, then pick **Nanocoder** from the agent selector in AI Chat.
+
+Add `--provider` and `--model` to `args` to pin them, as in the [Zed example](#setup-in-zed). The **⋯** menu also has **Get ACP Logs** for startup errors. The JetBrains AI Assistant [ACP page](https://www.jetbrains.com/help/ai-assistant/acp.html) has the full `acp.json` format, including `default_mcp_settings` for the MCP servers the IDE passes to agents.
+
+This is the supported way to use Nanocoder in JetBrains IDEs until a native plugin exists.
+
+## Setup in Neovim (CodeCompanion)
+
+[CodeCompanion.nvim](https://codecompanion.olimorris.dev) talks to ACP agents through adapters. Nanocoder has no built-in adapter, so define one under `adapters.acp` and make it the chat adapter:
+
+```lua
+require("codecompanion").setup({
+  adapters = {
+    acp = {
+      nanocoder = function()
+        local helpers = require("codecompanion.adapters.acp.helpers")
+        return {
+          name = "nanocoder",
+          formatted_name = "Nanocoder",
+          type = "acp",
+          roles = {
+            llm = "assistant",
+            user = "user",
+          },
+          commands = {
+            default = { "nanocoder", "--acp" },
+          },
+          defaults = {
+            mcpServers = {},
+            timeout = 20000, -- milliseconds
+          },
+          parameters = {
+            protocolVersion = 1,
+            clientCapabilities = {
+              fs = { readTextFile = true, writeTextFile = true },
+            },
+            clientInfo = {
+              name = "CodeCompanion.nvim",
+              version = "1.0.0",
+            },
+          },
+          handlers = {
+            lifecycle = {
+              setup = function(self)
+                return true
+              end,
+              auth = function(self)
+                return true
+              end,
+            },
+            request = {
+              build_messages = helpers.build_messages,
+            },
+          },
+        }
+      end,
+    },
+  },
+  interactions = {
+    chat = {
+      adapter = "nanocoder",
+    },
+  },
+})
+```
+
+This follows CodeCompanion's [custom ACP adapter example](https://codecompanion.olimorris.dev/configuration/adapters-acp#creating-custom-acp-adapters). Run `:CodeCompanionChat` in a trusted project folder to start a thread. To pin a provider or model, add them to `commands.default`, e.g. `{ "nanocoder", "--acp", "--provider", "ollama", "--model", "qwen2.5-coder:7b" }`.
+
+## Setup in Emacs (agent-shell)
+
+[agent-shell](https://github.com/xenodium/agent-shell) runs ACP agents in an Emacs buffer. Add a Nanocoder config and register it in `agent-shell-agent-configs`:
+
+```elisp
+(defun my/nanocoder-agent-config ()
+  (agent-shell-make-agent-config
+   :identifier 'nanocoder
+   :mode-line-name "Nanocoder"
+   :buffer-name "Nanocoder"
+   :shell-prompt "Nanocoder> "
+   :shell-prompt-regexp "Nanocoder> "
+   :client-maker (lambda (buffer)
+                   (acp-make-client :command "nanocoder"
+                                    :command-params '("--acp")
+                                    :context-buffer buffer))))
+
+(add-to-list 'agent-shell-agent-configs #'my/nanocoder-agent-config)
+```
+
+Then run `M-x agent-shell` in a trusted project folder and pick **Nanocoder**. To start it directly, evaluate `(agent-shell-start :config (my/nanocoder-agent-config))`. To pin a provider or model, add them to `:command-params`, e.g. `'("--acp" "--provider" "ollama" "--model" "qwen2.5-coder:7b")`.
+
+If you set `agent-shell-agent-configs` to a function instead of a list, add `#'my/nanocoder-agent-config` to the list that function returns.
+
 ## Requirements
 
 - Nanocoder installed and on your `PATH` (a global install puts `nanocoder` on `PATH`).
@@ -187,9 +299,34 @@ Run these in the project folder. Neither loads the folder's config, `.env` or an
 - `nanocoder trust --status [--json]` prints the folder, a `status` (`trusted`, `not-trusted`, `changed` or `needs-re-approval`), a `summary` of what the folder will run, and its `fingerprint`.
 - `nanocoder trust --grant <fingerprint>` saves the folder only if its fingerprint still matches the one given. It exits `1` if the folder changed in the meantime, so the user can be asked about the new contents.
 
+- `nanocoder trust --list [--json]` lists the folders that have saved trust, and `nanocoder trust --revoke [<path>]` removes the entry for the folder, or for `<path>`, so it is asked about again.
+
 Each trust entry records which fingerprint version it was saved with. An entry from another version reads as `needs-re-approval` instead of `changed`.
 
+A client that stays connected can do the same without starting a CLI process, with these requests. Each takes an absolute `cwd`, and none of them loads anything the folder defines. They are advertised in `agentCapabilities._meta.nanocoder.extMethods`.
+
+- `_nanocoder/trust/status` returns `{path, status, summary, fingerprint}`, as `trust --status --json` does.
+- `_nanocoder/trust/grant` takes `{cwd, fingerprint}` and saves the folder only if its fingerprint still matches. It fails if the folder changed in the meantime, and returns the new status when it succeeds.
+- `_nanocoder/trust/revoke` removes the entry and returns `{path, revoked, closedSessions}`. It ends every session open in that folder and disconnects the MCP servers it set up for them. An agent that was started in that folder keeps what it loaded at startup until it restarts.
+
+### Choosing a model before a session exists
+
+A client can show the model picker on an empty thread without opening a session, which would otherwise create one per click.
+
+- `_nanocoder/models/list` takes `{cwd, provider?}` and returns `{providers, provider, model, models}`: the providers configured for the folder, what a new session there would start on, and the models of that provider. With `provider` it returns that provider's models instead, which may ask the provider over the network. It opens no session, saves nothing and does not change the last used provider or model. It needs the folder to be trusted, like `session/new`.
+- `session/new` reads `_meta["nanocoder/startWith"]` as `{provider?, model?}` and starts the session on that choice. A choice Nanocoder cannot use is logged and skipped, and the response's config options show what is in effect.
+
 A session's `cwd` is checked too. `session/new`, `session/load` and `session/resume` for a folder other than the one `nanocoder --acp` started in fail unless that folder is trusted on its own. The error has code `-32003` and `data["nanocoder/trustRequired"]` = `{cwd, status}` (status as in `trust --status`), so a client can run the two commands above in that folder and retry.
+
+### Waiting for trust
+
+By default `nanocoder --acp` exits with code `3` when the folder it starts in is not trusted, so a client has to start it once just to find that out. With `--wait-for-trust` it stays running instead, so a client that stays connected can use the requests above and then open a session without restarting it.
+
+- Until the folder is trusted, nothing it defines is loaded: no `.env`, `agents.config.json`, hooks, plugins, MCP servers or LSP servers. `initialize` and the `_nanocoder/trust/*` requests answer as usual, and `initialize` leaves out `nanocoder/retention`.
+- Requests that would read the folder's config fail with the `-32003` error above. They are opening a session, listing, resuming or deleting saved sessions, and `_nanocoder/renameSession` and `_nanocoder/pinSession`. The error's `cwd` is the folder `nanocoder --acp` started in, whatever folder the request named.
+- The first such request after the folder is trusted, by `_nanocoder/trust/grant` or by `nanocoder trust --grant` in another terminal, loads the folder's config and then runs. If loading fails, the error is returned and the next request tries again.
+
+Without the flag nothing changes, and `--wait-for-trust` is refused without `--acp`. Keep it off for clients that rely on exit code `3`, such as the VS Code extension.
 
 ## Troubleshooting
 

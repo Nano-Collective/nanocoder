@@ -25,8 +25,12 @@ import {
 	getAppConfig,
 	getRetryLimits,
 } from '@/config/index';
+import {isUntrustedContentEscalationEnabled} from '@/config/untrusted-content';
+import {getNestedAgentsMdSection} from '@/conversation/agents-md';
+import {modeTurnContext} from '@/conversation/prompt-builder';
 import {partitionUnknownToolCalls} from '@/hooks/chat-handler/utils/tool-filters';
 import {processToolUse} from '@/message-handler';
+import {planTurnContext} from '@/plans/context';
 import {
 	consultPluginPermission,
 	withTrustedProjectPlugins,
@@ -41,7 +45,16 @@ import {
 	onSubagentRunEvent,
 	type SubagentRunEvent,
 } from '@/services/subagent-events';
-import {resolveToolApproval} from '@/tools/approval-policy';
+import {stripThinkTags} from '@/tool-calling/index';
+import {
+	type ExternalContentApproval,
+	escalationExplainsApproval,
+	resolveToolApproval,
+} from '@/tools/approval-policy';
+import {
+	EXTERNAL_CONTENT_REASON,
+	externalContentIn,
+} from '@/tools/runtime/external-content';
 import {
 	clearReadContentScope,
 	runWithReadContentScope,
@@ -56,7 +69,6 @@ import type {
 	ApiUsage,
 	DevelopmentMode,
 	LLMClient,
-	Message,
 	ToolCall,
 	ToolResult,
 } from '@/types/core';
@@ -136,7 +148,7 @@ function createSubagentToolBridge(
 				// The call still runs; the client just never saw its card.
 			}
 		},
-		approve: async (toolCall, abortSignal, subagentRunId) => {
+		approve: async (toolCall, abortSignal, subagentRunId, reason) => {
 			const call = announced(toolCall);
 			try {
 				return await requestToolPermission(
@@ -146,6 +158,7 @@ function createSubagentToolBridge(
 					metas.get(call.id),
 					abortSignal,
 					subagentRunId ? {'nanocoder/childRunId': subagentRunId} : undefined,
+					reason,
 				);
 			} catch {
 				return 'denied';
@@ -233,39 +246,60 @@ function acpReadScope(sessionId: string): string {
 	return `acp:${sessionId}`;
 }
 
+// `<think>` and `</think>` can arrive split across tokens. Hold back a suffix
+// that is still a prefix of either tag so a later token can complete it, and
+// let stripThinkTags drop a finished or unclosed block. Text already sent
+// stays a prefix of the stripped reply.
+const THINK_TAGS = ['<think>', '</think>'];
+
+function thinkTagHoldback(visible: string): number {
+	const lower = visible.toLowerCase();
+	let hold = 0;
+	for (const tag of THINK_TAGS) {
+		const max = Math.min(tag.length - 1, lower.length);
+		for (let size = max; size > hold; size--) {
+			if (lower.endsWith(tag.slice(0, size))) {
+				hold = size;
+				break;
+			}
+		}
+	}
+	return hold;
+}
+
+function createThinkTagStream(): {
+	push(token: string): string;
+	finish(): string;
+} {
+	let raw = '';
+	let emitted = '';
+	const take = (done: boolean): string => {
+		const visible = stripThinkTags(raw);
+		const safe = done
+			? visible
+			: visible.slice(0, visible.length - thinkTagHoldback(visible));
+		if (!safe.startsWith(emitted)) return '';
+		const delta = safe.slice(emitted.length);
+		emitted = safe;
+		return delta;
+	};
+	return {
+		push(token: string) {
+			raw += token;
+			return take(false);
+		},
+		finish() {
+			return take(true);
+		},
+	};
+}
+
 /** Forget read stubs for a chat whose history was cut, swapped, or deleted. */
 export function clearAcpReadStubs(sessionId: string): void {
 	clearReadContentScope(acpReadScope(sessionId));
 }
 
 const SUBAGENT_TOOL_CALL_PREFIX = 'subagent:';
-
-/**
- * Give every tool call of the latest assistant message a result, for a turn
- * that threw part way through its batch. History keeps the round-trips that
- * ran, and a stored tool call with no result would have the provider reject
- * every later prompt of the session.
- */
-export function settleUnansweredToolCalls(messages: Message[]): Message[] {
-	let index = messages.length - 1;
-	while (index >= 0 && messages[index].role === 'tool') index--;
-	const calls = index >= 0 ? (messages[index].tool_calls ?? []) : [];
-	const answered = new Set(
-		messages.slice(index + 1).map(message => message.tool_call_id),
-	);
-	const unanswered = calls.filter(call => !answered.has(call.id));
-	if (unanswered.length === 0) return messages;
-	return [
-		...messages,
-		...unanswered.map(call => ({
-			role: 'tool' as const,
-			tool_call_id: call.id,
-			name: call.function.name,
-			content:
-				'Error: the turn ended before the result of this tool call was recorded.',
-		})),
-	];
-}
 
 async function runTurn(
 	options: RunAcpConversationOptions,
@@ -343,6 +377,11 @@ async function runTurn(
 		const priced = await buildResponseUsage(
 			turnUsage,
 			client.getCurrentModel(),
+			{
+				baseURL: client.getProviderConfig().config.baseURL,
+				pricingOverride:
+					client.getProviderConfig().pricing?.[client.getCurrentModel()],
+			},
 		);
 		const input = turnUsage.inputTokens ?? 0;
 		const output = turnUsage.outputTokens ?? 0;
@@ -395,11 +434,18 @@ async function runTurn(
 		client,
 		signal: abortController.signal,
 		maxTurns,
+		sessionId: session.sessionId,
 		// The `nanocoder.retries` caps the plain shell applies. Nobody is there
 		// to ask whether to carry on, so a model stuck repeating a call,
 		// answering with nothing or emitting broken tool calls is stopped well
 		// short of maxTurns instead of spending a request on every one of them.
 		retryLimits: getRetryLimits(),
+		policy: {
+			// The TUI passes this so a provider that streams reasoning as raw
+			// <think> text does not leave it in history or in the plan fallback.
+			// Protocol reasoning never puts the tags in the message.
+			stripThinkTags: true,
+		},
 		adapter: {
 			// The turn writes straight to the session's history, so a throw part
 			// way through keeps the round-trips that already ran.
@@ -410,6 +456,13 @@ async function runTurn(
 				},
 			},
 			getSystemMessage: () => session.systemMessage,
+			// The tracker lives in this session's context, so concurrent editor
+			// sessions never inject each other's nested rules.
+			getTurnContextSections: () => {
+				if (!session.includeAgentsMd) return [];
+				const section = getNestedAgentsMdSection();
+				return section ? [section] : [];
+			},
 			prepareTurn: () => {
 				// The client's per-session list on top of the user's own
 				// disabledTools.
@@ -419,18 +472,42 @@ async function runTurn(
 					session.developmentMode,
 					disabledTools,
 				);
+				// Under `nanocoder.promptLanes` the schemas are the same in
+				// every mode, so a session/set_mode mid-session no longer
+				// rewrites them and costs the prefill (#1574). `availableNames`
+				// still carries the mode, and the per-call check below re-reads
+				// it live, so a masked tool is refused rather than run.
+				const offeredNames =
+					getAppConfig().promptLanes === true
+						? toolManager.getOfferedToolNames(undefined, disabledTools)
+						: availableNames;
 				return {
-					tools: toolManager.getFilteredTools(availableNames),
+					tools: toolManager.getFilteredTools(offeredNames),
 					availableNames,
+					offeredNames,
 					modeOverrides: {
 						nonInteractiveMode: true,
 						nonInteractiveAlwaysAllow,
 						nativeToolsDisabled: session.nativeToolsDisabled,
+						...(session.reasoningEffort && {
+							modelParameters: {reasoningEffort: session.reasoningEffort},
+						}),
 					},
 				};
 			},
 			beginModelCall: () => {
 				let streamedReasoning = '';
+				const thinkStream = createThinkTagStream();
+				const emitMessageChunk = (text: string) => {
+					if (!text) return;
+					conn.sessionUpdate({
+						sessionId: session.sessionId,
+						update: {
+							sessionUpdate: 'agent_message_chunk',
+							content: {type: 'text', text},
+						},
+					});
+				};
 				return {
 					callbacks: {
 						onReasoningToken: (token: string) => {
@@ -454,23 +531,37 @@ async function runTurn(
 							});
 						},
 						onToken: (token: string) => {
-							conn.sessionUpdate({
-								sessionId: session.sessionId,
-								update: {
-									sessionUpdate: 'agent_message_chunk',
-									content: {type: 'text', text: token},
-								},
-							});
+							emitMessageChunk(thinkStream.push(token));
 						},
 					},
 					reasoning: () =>
 						streamedReasoning.trim() ? streamedReasoning : undefined,
+					// A token can end on a partial tag. Flush it when the call
+					// settles, and drop an unclosed <think> the same way history does.
+					end: () => {
+						emitMessageChunk(thinkStream.finish());
+					},
 				};
 			},
 			onModelResponse: response => recordUsage(response?.usage),
 			partitionToolCalls: toolCalls =>
 				partitionUnknownToolCalls(toolCalls, toolManager),
 			compactOptions: () => ({aggressiveCompact: session.aggressiveCompact}),
+			// See the TUI adapter: compaction takes the mode block with it, and
+			// the turn has to keep being told which mode it is in (#1574).
+			postCompactionContext: async () => [
+				modeTurnContext(
+					session.developmentMode,
+					undefined,
+					toolManager.getAvailableToolNames(
+						undefined,
+						session.developmentMode,
+						session.effectiveDisabledTools(),
+					),
+					session.model,
+				),
+				await planTurnContext(),
+			],
 			onFinalAnswer: async ({content, finalTurn, turn, prepared}) => {
 				if (
 					session.developmentMode === 'plan' &&
@@ -527,7 +618,11 @@ async function runTurn(
 					? {kind: 'continue', messages: [evidenceRejection]}
 					: {kind: 'finish'};
 			},
-			executeTools: async validToolCalls => {
+			executeTools: async (validToolCalls, context) => {
+				const externalContent: ExternalContentApproval = {
+					inContext: context.externalContent.inContext,
+					escalate: isUntrustedContentEscalationEnabled(),
+				};
 				const announcedBatch =
 					validToolCalls.length > 1 && !abortController.signal.aborted;
 				if (announcedBatch) {
@@ -659,6 +754,7 @@ async function runTurn(
 						toolManager,
 						nonInteractiveAlwaysAllow,
 						session.developmentMode,
+						externalContent,
 					);
 
 					if (needsApproval) {
@@ -689,6 +785,19 @@ async function runTurn(
 							conn,
 							meta,
 							abortController.signal,
+							undefined,
+							(await escalationExplainsApproval(
+								toolCall.function.name,
+								toolManager.getToolEntry(toolCall.function.name),
+								toolCall.function.arguments,
+								{
+									mode: session.developmentMode,
+									alwaysAllow: nonInteractiveAlwaysAllow,
+									externalContent,
+								},
+							))
+								? EXTERNAL_CONTENT_REASON
+								: undefined,
 						);
 
 						if (permission === 'cancelled') {
@@ -753,6 +862,9 @@ async function runTurn(
 						...(options.sessionTools && {toolManager: options.sessionTools}),
 						toolCallId: toolCall.id,
 						client,
+						// Handed to `agent`, so a subagent started from tainted
+						// context inherits the escalation.
+						externalContentTouched: context.externalContent.inContext,
 					});
 					await finishTimelineCapture(session, timelineCapture);
 
@@ -836,7 +948,9 @@ async function runTurn(
 			}
 			return stopWithNotice(
 				result.message,
-				result.guard === 'repeated-tool-calls'
+				result.guard === 'repeated-tool-calls' ||
+					result.guard === 'tool-cycle' ||
+					result.guard === 'tool-failure-cluster'
 					? 'max_turn_requests'
 					: 'end_turn',
 			);
@@ -857,6 +971,9 @@ async function executePlanFallback(
 		abortSignal: session.abortController.signal,
 		sessionId: session.sessionId,
 		workingDirectory: session.cwd,
+		// No turn context here: read the mark off the session's own history, which
+		// is the same view the next request would send.
+		externalContentTouched: externalContentIn(session.messages).inContext,
 	});
 	await emitToolCallUpdate(
 		session,
@@ -1038,12 +1155,13 @@ async function evaluateNeedsApproval(
 	toolManager: ToolManager,
 	nonInteractiveAlwaysAllow: string[],
 	mode: DevelopmentMode,
+	externalContent?: ExternalContentApproval,
 ): Promise<boolean> {
 	const toolEntry = toolManager.getToolEntry(toolCall.function.name);
 	return resolveToolApproval(
 		toolCall.function.name,
 		toolEntry,
 		toolCall.function.arguments,
-		{mode, alwaysAllow: nonInteractiveAlwaysAllow},
+		{mode, alwaysAllow: nonInteractiveAlwaysAllow, externalContent},
 	);
 }

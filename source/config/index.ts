@@ -1,5 +1,5 @@
 import {existsSync, realpathSync} from 'fs';
-import {join, resolve} from 'path';
+import {isAbsolute, join, resolve} from 'path';
 import {type CliMode, VALID_MODES} from '@/app/types';
 import {
 	clearConfigFileCache,
@@ -34,7 +34,9 @@ import {
 import {defaultTheme, getThemeColors} from '@/config/themes';
 import {
 	DEFAULT_SINGLE_LINE_PASTE_THRESHOLD,
+	MAX_CYCLE_TURNS,
 	MAX_EMPTY_TURNS,
+	MAX_FAILURES_PER_TARGET,
 	MAX_MALFORMED_RETRIES,
 	MAX_REPEATED_TOOL_CALLS,
 	MAX_TRUNCATED_TURNS,
@@ -44,6 +46,7 @@ import {
 	getActiveSessionContext,
 	getConfigRoot,
 } from '@/services/session-context';
+import type {DiskProfileConfig} from '@/types/config';
 import {HOOK_EVENTS} from '@/types/config';
 import type {FirewallConfig} from '@/types/firewall';
 import type {
@@ -101,6 +104,9 @@ function tryLoadConfig<T>(
 
 	try {
 		const config = readCachedConfigFile(configPath);
+		if (config === null) {
+			return null;
+		}
 		return extract(config);
 	} catch (error) {
 		notifyError(
@@ -124,14 +130,20 @@ function loadHierarchicalConfig<T>(
 	extract: (config: any) => T | null,
 ): T | null {
 	if (fileName === 'agents.config.json') {
-		const activeProfile = getActiveProfile(cwd);
+		// The active profile may have been removed (or renamed) after the
+		// session started: fall back to the files instead of throwing, the
+		// same way loadAllProviderConfigs already guards this call.
+		let activeProfile: DiskProfileConfig | undefined;
+		try {
+			activeProfile = getActiveProfile(cwd);
+		} catch {
+			activeProfile = undefined;
+		}
 		if (activeProfile) {
 			const synthetic = {
 				nanocoder: {
 					...activeProfile,
-					defaultMode:
-						activeProfile.mode ??
-						(activeProfile as Record<string, unknown>).defaultMode,
+					defaultMode: activeProfile.mode ?? activeProfile.defaultMode,
 				},
 			};
 			const profileResult = extract(synthetic);
@@ -171,6 +183,7 @@ export const DEFAULT_AUTO_COMPACT_CONFIG: AutoCompactConfig = {
 	mode: 'conservative',
 	strategy: 'llm',
 	notifyUser: true,
+	clearToolResults: true,
 };
 
 // Load auto-compact configuration and Returns default config if not specified
@@ -201,6 +214,10 @@ function loadAutoCompactConfig(cwd: string): AutoCompactConfig {
 							autoCompact.notifyUser !== undefined
 								? Boolean(autoCompact.notifyUser)
 								: defaults.notifyUser,
+						clearToolResults:
+							autoCompact.clearToolResults !== undefined
+								? Boolean(autoCompact.clearToolResults)
+								: defaults.clearToolResults,
 					};
 				}
 				return null;
@@ -244,12 +261,13 @@ function validateStrategy(strategy: unknown): CompressionStrategy {
 	return 'llm';
 }
 
-// Load session configuration and Returns default config if not specified
-function loadSessionConfig(cwd: string): AppConfig['sessions'] {
+// Load session configuration from the global config directory only.
+// The session store is global across all projects, so a project-level
+// nanocoder-preferences.json must not override retention or store location.
+function loadSessionConfig(): AppConfig['sessions'] {
 	return (
-		loadHierarchicalConfig(
-			cwd,
-			'nanocoder-preferences.json',
+		tryLoadConfig(
+			join(getConfigPath(), 'nanocoder-preferences.json'), // nosemgrep
 			'session',
 			config => normalizeSessionConfig(config.nanocoder?.sessions),
 		) ?? {...DEFAULT_SESSION_CONFIG}
@@ -325,6 +343,8 @@ export const DEFAULT_RETRY_LIMITS: RetryLimitsConfig = {
 	maxEmptyTurns: MAX_EMPTY_TURNS,
 	maxMalformedRetries: MAX_MALFORMED_RETRIES,
 	maxTruncatedTurns: MAX_TRUNCATED_TURNS,
+	maxCycleTurns: MAX_CYCLE_TURNS,
+	maxFailuresPerTarget: MAX_FAILURES_PER_TARGET,
 };
 
 function loadRetryLimitsConfig(cwd: string): RetryLimitsConfig {
@@ -347,6 +367,14 @@ function loadRetryLimitsConfig(cwd: string): RetryLimitsConfig {
 			return Math.max(min, Math.round(value));
 		}
 		return fallback;
+	};
+
+	// A cycle needs two rounds of a two-call pattern, so a window under 4 turns
+	// can never show one. Read 1, 2 and 3 as 0 (off) instead of as a guard that
+	// silently never fires.
+	const normalizeCycleTurns = (value: unknown, fallback: number): number => {
+		const limit = normalizeLimit(value, 0, fallback);
+		return limit > 0 && limit < 4 ? 0 : limit;
 	};
 
 	return (
@@ -373,6 +401,15 @@ function loadRetryLimitsConfig(cwd: string): RetryLimitsConfig {
 						retries.maxTruncatedTurns,
 						0,
 						defaults.maxTruncatedTurns,
+					),
+					maxCycleTurns: normalizeCycleTurns(
+						retries.maxCycleTurns,
+						defaults.maxCycleTurns,
+					),
+					maxFailuresPerTarget: normalizeLimit(
+						retries.maxFailuresPerTarget,
+						0,
+						defaults.maxFailuresPerTarget,
 					),
 				};
 			}
@@ -468,6 +505,40 @@ function loadAutoCommitConfig(cwd: string): boolean {
 	);
 }
 
+function loadGitContextConfig(cwd: string): boolean {
+	return (
+		loadHierarchicalConfig(cwd, 'agents.config.json', 'gitContext', config => {
+			const value = config.nanocoder?.gitContext;
+			if (value === true) return true;
+			if (value === false) return false;
+			if (value !== undefined) {
+				notifyWarning(
+					`nanocoder.gitContext must be true or false (got ${JSON.stringify(value)}); treating as on`,
+				);
+				return true;
+			}
+			return null;
+		}) ?? true
+	);
+}
+
+function loadPromptLanesConfig(cwd: string): boolean {
+	return (
+		loadHierarchicalConfig(cwd, 'agents.config.json', 'promptLanes', config => {
+			const value = config.nanocoder?.promptLanes;
+			if (value === true) return true;
+			if (value === false) return false;
+			if (value !== undefined) {
+				notifyWarning(
+					`nanocoder.promptLanes must be true or false (got ${JSON.stringify(value)}); treating as on`,
+				);
+				return true;
+			}
+			return null;
+		}) ?? true
+	);
+}
+
 function loadFirewallConfig(cwd: string): Partial<FirewallConfig> | undefined {
 	return (
 		loadHierarchicalConfig(cwd, 'agents.config.json', 'firewall', config => {
@@ -477,6 +548,31 @@ function loadFirewallConfig(cwd: string): Partial<FirewallConfig> | undefined {
 			}
 			return null;
 		}) ?? undefined
+	);
+}
+
+function loadUntrustedContentConfig(
+	cwd: string,
+): AppConfig['untrustedContent'] {
+	return (
+		loadHierarchicalConfig(
+			cwd,
+			'agents.config.json',
+			'untrustedContent',
+			config => {
+				const untrustedContent = config.nanocoder?.untrustedContent;
+				if (!untrustedContent || typeof untrustedContent !== 'object') {
+					return null;
+				}
+				const escalate = untrustedContent.escalate;
+				if (escalate === undefined) return {};
+				if (typeof escalate === 'boolean') return {escalate};
+				notifyWarning(
+					'nanocoder.untrustedContent.escalate must be true or false; ignoring it.',
+				);
+				return {};
+			},
+		) ?? undefined
 	);
 }
 
@@ -491,6 +587,75 @@ function loadAlwaysAllowConfig(cwd: string): string[] | undefined {
 			}
 			return null;
 		}) ?? undefined
+	);
+}
+
+/**
+ * Fallback project instruction filenames. This option is deliberately read
+ * only from the user-level config: a cloned `agents.config.json` (or project
+ * profile) is untrusted until the folder is approved, and it must not be able
+ * to name an arbitrary project file for inclusion in the system prompt. Keep
+ * entries relative to the project root as defence in depth.
+ */
+function loadInstructionFilesConfig(): string[] | undefined {
+	return (
+		tryLoadConfig(
+			join(getConfigPath(), 'agents.config.json'), // nosemgrep
+			'instructionFiles',
+			config => {
+				const value = config.nanocoder?.instructionFiles;
+				if (!Array.isArray(value)) return null;
+
+				const files: string[] = [];
+				const seen = new Set<string>();
+				for (const item of value) {
+					if (typeof item !== 'string') continue;
+					const name = item.trim();
+					if (!name || isAbsolute(name)) continue;
+					if (name.split(/[\\/]/).includes('..')) continue;
+					const key = name.toLowerCase();
+					if (seen.has(key)) continue;
+					seen.add(key);
+					files.push(name);
+				}
+				return files;
+			},
+		) ?? undefined
+	);
+}
+
+export function loadAdditionalDirectoriesConfig(
+	cwd = getConfigRoot(),
+): NonNullable<AppConfig['additionalDirectories']> {
+	return (
+		loadHierarchicalConfig(
+			cwd,
+			'agents.config.json',
+			'additionalDirectories',
+			config => {
+				const directories = config.nanocoder?.additionalDirectories;
+				if (directories === undefined) return null;
+				if (!Array.isArray(directories))
+					throw new Error('additionalDirectories must be a list');
+				return directories.map((entry: unknown) => {
+					if (typeof entry === 'string' && entry.trim()) return {path: entry};
+					if (
+						entry &&
+						typeof entry === 'object' &&
+						'path' in entry &&
+						typeof entry.path === 'string' &&
+						entry.path.trim()
+					) {
+						const mode = 'mode' in entry ? entry.mode : 'read-write';
+						if (mode === 'read-only' || mode === 'read-write')
+							return {path: entry.path, mode};
+					}
+					throw new Error(
+						'Invalid additionalDirectories entry: expected a path or {path, mode: "read-only" | "read-write"}',
+					);
+				});
+			},
+		) ?? []
 	);
 }
 
@@ -920,20 +1085,22 @@ function loadCiWatchConfig(cwd: string): CiWatchConfig | undefined {
 	};
 }
 
+export function parseDefaultMode(value: unknown): CliMode | undefined {
+	if (typeof value !== 'string') return undefined;
+	const mode = value.toLowerCase().trim() as CliMode;
+	return VALID_MODES.includes(mode) ? mode : undefined;
+}
+
 export function loadDefaultMode(
 	cwd: string = getConfigRoot(),
 ): CliMode | undefined {
 	return (
-		loadHierarchicalConfig(cwd, 'agents.config.json', 'defaultMode', config => {
-			const defaultMode = config.nanocoder?.defaultMode;
-			if (typeof defaultMode === 'string') {
-				const normalized = defaultMode.toLowerCase().trim();
-				if ((VALID_MODES as readonly string[]).includes(normalized)) {
-					return normalized as CliMode;
-				}
-			}
-			return null;
-		}) ?? undefined
+		loadHierarchicalConfig(
+			cwd,
+			'agents.config.json',
+			'defaultMode',
+			config => parseDefaultMode(config.nanocoder?.defaultMode) ?? null,
+		) ?? undefined
 	);
 }
 
@@ -955,7 +1122,7 @@ function loadAppConfig(cwd: string): AppConfig {
 	const autoCompact = loadAutoCompactConfig(cwd);
 
 	// Load session configuration
-	const sessions = loadSessionConfig(cwd);
+	const sessions = loadSessionConfig();
 
 	// Load headless conversation limits
 	const headless = loadHeadlessConfig(cwd);
@@ -974,6 +1141,9 @@ function loadAppConfig(cwd: string): AppConfig {
 
 	// Load top-level disabledTools (filtered out of every tool-availability path)
 	const disabledTools = loadDisabledToolsConfig(cwd);
+
+	// Load fallback project instruction filenames from the user-level config.
+	const instructionFiles = loadInstructionFilesConfig();
 
 	// Load custom system prompt override
 	const systemPrompt = loadSystemPromptConfig(cwd);
@@ -1001,7 +1171,13 @@ function loadAppConfig(cwd: string): AppConfig {
 
 	const autoCommit = loadAutoCommitConfig(cwd);
 
+	const gitContext = loadGitContextConfig(cwd);
+
+	const promptLanes = loadPromptLanesConfig(cwd);
+
 	const firewall = loadFirewallConfig(cwd);
+
+	const untrustedContent = loadUntrustedContentConfig(cwd);
 
 	// Load user-defined LSP servers (auto-discovery still runs alongside)
 	const lspServers = loadLspServersConfig(cwd);
@@ -1020,6 +1196,8 @@ function loadAppConfig(cwd: string): AppConfig {
 		nanocoderTools,
 		alwaysAllow,
 		disabledTools,
+		instructionFiles,
+		additionalDirectories: loadAdditionalDirectoriesConfig(cwd),
 		systemPrompt,
 		hooks,
 		formatters,
@@ -1030,7 +1208,10 @@ function loadAppConfig(cwd: string): AppConfig {
 		tune,
 		sandbox,
 		autoCommit,
+		gitContext,
+		promptLanes,
 		firewall,
+		untrustedContent,
 	};
 }
 
@@ -1139,6 +1320,9 @@ export function getRetryLimits(): RetryLimitsConfig {
 		maxEmptyTurns: retries?.maxEmptyTurns ?? MAX_EMPTY_TURNS,
 		maxMalformedRetries: retries?.maxMalformedRetries ?? MAX_MALFORMED_RETRIES,
 		maxTruncatedTurns: retries?.maxTruncatedTurns ?? MAX_TRUNCATED_TURNS,
+		maxCycleTurns: retries?.maxCycleTurns ?? MAX_CYCLE_TURNS,
+		maxFailuresPerTarget:
+			retries?.maxFailuresPerTarget ?? MAX_FAILURES_PER_TARGET,
 	};
 }
 

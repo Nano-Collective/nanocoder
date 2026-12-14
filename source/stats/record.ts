@@ -9,17 +9,26 @@
  * ShutdownManager, and plain/headless paths call `finalizeStatsForExit()`.
  */
 
+import * as path from 'node:path';
 import type {ModelInfo} from '@/models/models-types';
+import type {ModelPricingConfig} from '@/types/config';
+import {notifyWarning} from '@/utils/message-queue-core';
 import {getShutdownManager} from '@/utils/shutdown';
 import {toLocalDateKey} from './date-utils';
 import {
 	applyPromptIncrement,
 	applySessionIncrement,
 	applyTokenIncrement,
+	backupStatsLedgerFile,
 	clearStatsLedger,
 	createEmptyLedger,
 	readStatsLedger,
+	readStatsLedgerAsyncResult,
+	readStatsLedgerResult,
+	STATS_FILE_NAME,
+	type StatsLedgerReadResult,
 	writeStatsLedger,
+	writeStatsLedgerAsync,
 } from './storage';
 import {parsePairKey, type StatsLedger} from './types';
 
@@ -32,6 +41,9 @@ let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let dirty = false;
 let shutdownRegistered = false;
 let resetGeneration = 0;
+let inFlight: Promise<void> | null = null;
+/** A blocked ledger (corrupt or newer version) was already reported once. */
+let blockedLedgerReported = false;
 
 /** Test/helpers: reset module state. */
 export function _resetStatsRecorderForTests(): void {
@@ -43,6 +55,7 @@ export function _resetStatsRecorderForTests(): void {
 	cached = null;
 	pending = null;
 	dirty = false;
+	blockedLedgerReported = false;
 	if (shutdownRegistered) {
 		try {
 			getShutdownManager().unregister(STATS_SHUTDOWN_HANDLER_NAME);
@@ -81,7 +94,7 @@ export function ensureStatsFlushOnShutdown(): void {
 			// Before TUI teardown (0), after session autosave (-10).
 			priority: -5,
 			handler: async () => {
-				finalizeStatsForExit();
+				await finalizeStatsForExit();
 			},
 		});
 	} catch {
@@ -95,7 +108,7 @@ function scheduleFlush(): void {
 	if (flushTimer) return;
 	flushTimer = setTimeout(() => {
 		flushTimer = null;
-		flushStatsLedgerSync();
+		void flushStatsLedgerAsync();
 	}, FLUSH_DEBOUNCE_MS);
 	// Don't keep the process alive solely for stats flush — exit paths
 	// must call finalizeStatsForExit / shutdown handler instead.
@@ -104,23 +117,19 @@ function scheduleFlush(): void {
 	}
 }
 
-/** Force a synchronous flush (tests / shutdown). */
-export function flushStatsLedgerSync(): void {
-	if (!dirty || !pending) return;
-
-	const merged = readStatsLedger();
-	for (const day of pending.daily) {
+function applyBatch(target: StatsLedger, batch: StatsLedger): void {
+	for (const day of batch.daily) {
 		if (day.sessions > 0) {
-			applySessionIncrement(merged, day.date, day.sessions);
+			applySessionIncrement(target, day.date, day.sessions);
 		}
 		for (const [key, usage] of Object.entries(day.byPair)) {
 			const {provider, model} = parsePairKey(key);
 			if (usage.prompts > 0) {
-				applyPromptIncrement(merged, provider, model, day.date, usage.prompts);
+				applyPromptIncrement(target, provider, model, day.date, usage.prompts);
 			}
 			if (usage.tokens > 0) {
 				applyTokenIncrement(
-					merged,
+					target,
 					provider,
 					model,
 					usage.tokens,
@@ -130,6 +139,49 @@ export function flushStatsLedgerSync(): void {
 			}
 		}
 	}
+}
+
+/**
+ * A read was blocked: do not write an empty ledger over the unreadable
+ * file. Back the original up once and warn once, telling the user how to
+ * recover.
+ */
+function handleBlockedLedger(read: StatsLedgerReadResult): void {
+	if (blockedLedgerReported) return;
+	blockedLedgerReported = true;
+	let backupNote = '';
+	if (read.sourcePath) {
+		const backupPath = backupStatsLedgerFile(read.sourcePath);
+		if (backupPath) {
+			backupNote = ` (backup: ${path.basename(backupPath)})`;
+		}
+	}
+	const reason =
+		read.blockedBy === 'unsupported-version'
+			? 'was written by a newer version of Nanocoder and cannot be read'
+			: 'could not be read';
+	const fileName = read.sourcePath
+		? path.basename(read.sourcePath)
+		: STATS_FILE_NAME;
+	notifyWarning(
+		`Stats ledger ${reason}; leaving it untouched${backupNote}. To start a fresh ledger, move or delete ${fileName}.`,
+	);
+}
+
+/** Force a synchronous flush (tests / shutdown). */
+export function flushStatsLedgerSync(): void {
+	if (inFlight) return;
+	if (!dirty || !pending) return;
+
+	const read = readStatsLedgerResult();
+	if (!read.writable) {
+		handleBlockedLedger(read);
+		pending = null;
+		dirty = false;
+		return;
+	}
+	const merged = read.ledger;
+	applyBatch(merged, pending);
 	if (!writeStatsLedger(merged)) {
 		return;
 	}
@@ -139,13 +191,85 @@ export function flushStatsLedgerSync(): void {
 }
 
 /**
+ * Debounced flush: same read-merge-write as the sync version, but the file I/O
+ * is async. Calls while a flush is running join it instead of starting another.
+ */
+export function flushStatsLedgerAsync(): Promise<void> {
+	if (!inFlight) {
+		inFlight = runAsyncFlush().finally(() => {
+			inFlight = null;
+		});
+	}
+	return inFlight;
+}
+
+async function runAsyncFlush(): Promise<void> {
+	if (!dirty || !pending) return;
+
+	const generation = resetGeneration;
+	// Take the batch out BEFORE the first await so increments recorded while we
+	// are writing land in a fresh `pending` instead of being wiped afterwards.
+	const batch = pending;
+	pending = null;
+	dirty = false;
+
+	const restoreBatch = () => {
+		if (generation !== resetGeneration) return;
+		if (pending) {
+			applyBatch(pending, batch);
+		} else {
+			pending = batch;
+		}
+		dirty = true;
+	};
+
+	try {
+		const read = await readStatsLedgerAsyncResult();
+		if (generation !== resetGeneration) return;
+		if (!read.writable) {
+			handleBlockedLedger(read);
+			// The file was left untouched, so keep the batch alive (as the
+			// normal write-failure path does) instead of dropping it. No
+			// reschedule: retrying every debounce would re-read and re-parse
+			// the blocked file for the rest of the session.
+			restoreBatch();
+			return;
+		}
+		const merged = read.ledger;
+		applyBatch(merged, batch);
+		const written = await writeStatsLedgerAsync(
+			merged,
+			() => generation === resetGeneration,
+		);
+		if (generation !== resetGeneration) return;
+		if (!written) {
+			restoreBatch();
+			return;
+		}
+
+		cached = merged;
+		if (pending) {
+			applyBatch(cached, pending);
+		}
+	} catch {
+		restoreBatch();
+		return;
+	}
+
+	if (dirty) scheduleFlush();
+}
+
+/**
  * Cancel debounce and flush immediately. Call at the end of plain/headless
  * runs and from the shutdown handler.
  */
-export function finalizeStatsForExit(): void {
+export async function finalizeStatsForExit(): Promise<void> {
 	if (flushTimer) {
 		clearTimeout(flushTimer);
 		flushTimer = null;
+	}
+	if (inFlight) {
+		await inFlight;
 	}
 	flushStatsLedgerSync();
 }
@@ -160,6 +284,8 @@ export function resetStatsLedger(): void {
 	cached = null;
 	pending = null;
 	dirty = false;
+	// The ledger file is gone; warn again if a future read is blocked.
+	blockedLedgerReported = false;
 	if (shutdownRegistered) {
 		try {
 			getShutdownManager().unregister(STATS_SHUTDOWN_HANDLER_NAME);
@@ -228,6 +354,8 @@ export type ApiUsageLike = {
 	totalTokens?: number;
 	cacheReadTokens?: number;
 	cacheWriteTokens?: number;
+	baseURL?: string;
+	pricingOverride?: ModelPricingConfig;
 };
 
 /**
@@ -238,6 +366,7 @@ export async function recordApiCallForStats(
 	record: ApiUsageLike,
 	options?: {
 		dateKey?: string;
+		pricingOverride?: ModelPricingConfig;
 		getPricing?: (model: string) => Promise<ModelInfo['cost'] | null>;
 	},
 ): Promise<void> {
@@ -253,7 +382,11 @@ export async function recordApiCallForStats(
 				cacheWriteTokens: record.cacheWriteTokens,
 			},
 			record.model,
-			{getPricing: options?.getPricing},
+			{
+				getPricing: options?.getPricing,
+				baseURL: record.baseURL,
+				pricingOverride: options?.pricingOverride ?? record.pricingOverride,
+			},
 		);
 		// A reset may have happened while pricing was resolving. Do not let a
 		// pre-reset request repopulate the freshly cleared ledger.

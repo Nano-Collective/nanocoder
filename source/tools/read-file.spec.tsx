@@ -11,6 +11,7 @@ import type {VisualToolOutput} from '../types/core';
 import {
 	bumpReadContentGeneration,
 	clearReadTracker,
+	hasSeenFile,
 } from './runtime/read-tracker.js';
 import {readFileTool} from './read-file';
 
@@ -98,7 +99,7 @@ test('ReadFileFormatter shows truncated preview range', async t => {
 
 		const element = await formatter(
 			{path: join(testDir, 'large.ts')},
-			`line-1\nline-${FILE_READ_PREVIEW_LINES}\n[Truncated at line ${FILE_READ_PREVIEW_LINES} of 1600. Use read_file with start_line: ${FILE_READ_PREVIEW_LINES + 1} and end_line to continue.]`,
+			`line-1\nline-${FILE_READ_PREVIEW_LINES}\n[Truncated at line ${FILE_READ_PREVIEW_LINES} of 1600. Use read_file with start_line: ${FILE_READ_PREVIEW_LINES + 1} and end_line: 1600 to continue.]`,
 		);
 		const {lastFrame} = render(
 			<TestThemeProvider>{element}</TestThemeProvider>,
@@ -607,6 +608,73 @@ test.serial('read_file validator rejects start_line < 1', async t => {
 	}
 });
 
+test.serial('read_file rejects start_line past EOF without marking the file seen', async t => {
+	t.timeout(10000);
+	const testDir = join(process.cwd(), 'test-read-past-eof-temp');
+	const filePath = join(testDir, 'ten-lines.txt');
+
+	try {
+		mkdirSync(testDir, {recursive: true});
+		writeFileSync(
+			filePath,
+			Array.from({length: 10}, (_, index) => `line-${index + 1}`).join('\n'),
+		);
+
+		await t.throwsAsync(
+			readFileTool.tool.execute!(
+				{path: filePath, start_line: 500},
+				{toolCallId: 'test', messages: []},
+			),
+			{message: /start_line 500 exceeds file length \(10 lines\)/},
+		);
+		t.false(hasSeenFile(filePath));
+	} finally {
+		rmSync(testDir, {recursive: true, force: true});
+	}
+});
+
+test.serial('read_file rejects start_line past EOF when the file ends with a newline', async t => {
+	t.timeout(10000);
+	const testDir = join(process.cwd(), 'test-read-trailing-newline-temp');
+	const filePath = join(testDir, 'two-lines.txt');
+
+	try {
+		mkdirSync(testDir, {recursive: true});
+		writeFileSync(filePath, 'line-1\nline-2\n');
+
+		for (const startLine of [3, 4]) {
+			await t.throwsAsync(
+				readFileTool.tool.execute!(
+					{path: filePath, start_line: startLine},
+					{toolCallId: 'test', messages: []},
+				),
+				{
+					message: `start_line ${startLine} exceeds file length (2 lines)`,
+				},
+			);
+			t.false(hasSeenFile(filePath));
+		}
+
+		const fullReadPath = join(testDir, 'full-read.txt');
+		writeFileSync(fullReadPath, 'line-1\nline-2\n');
+		const fullRead = await readFileTool.tool.execute!(
+			{path: fullReadPath},
+			{toolCallId: 'test', messages: []},
+		);
+		t.is(fullRead, 'line-1\nline-2\n');
+
+		const finalLinePath = join(testDir, 'final-line.txt');
+		writeFileSync(finalLinePath, 'line-1\nline-2\n');
+		const finalLine = await readFileTool.tool.execute!(
+			{path: finalLinePath, start_line: 2},
+			{toolCallId: 'test', messages: []},
+		);
+		t.is(finalLine, 'line-2\n');
+	} finally {
+		rmSync(testDir, {recursive: true, force: true});
+	}
+});
+
 test.serial('read_file validator rejects end_line < start_line', async t => {
 	t.timeout(10000);
 	const testDir = join(process.cwd(), 'test-read-validate-range-temp');
@@ -714,6 +782,86 @@ test.serial(
 		}
 	},
 );
+
+test.serial(
+	'read_file validator rejects binary files with a NUL byte even with short lines',
+	async t => {
+		t.timeout(10000);
+		const testDir = join(process.cwd(), 'test-read-validate-binary-temp');
+		const originalCwd = process.cwd();
+
+		try {
+			mkdirSync(testDir, {recursive: true});
+			// PNG-style bytes in a non-image file, followed by short, newline-separated binary chunks:
+			// passes the long-line guard, so only the NUL check can catch it.
+			const png = Buffer.from([
+				0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00,
+				0x0d, 0x49, 0x48, 0x44, 0x52, 0x0a, 0x00, 0x01, 0x02, 0x0a,
+			]);
+			writeFileSync(join(testDir, 'data.bin'), png);
+			process.chdir(testDir);
+
+			const result = await readFileTool.validator!({path: 'data.bin'});
+
+			t.false(result.valid);
+			if (!result.valid) {
+				t.regex(result.error, /is a binary file/);
+				t.regex(result.error, /data\.bin/);
+			}
+		} finally {
+			process.chdir(originalCwd);
+			rmSync(testDir, {recursive: true, force: true});
+		}
+	},
+);
+
+test.serial(
+	'read_file validator allows metadata_only for binary files',
+	async t => {
+		t.timeout(10000);
+		const testDir = join(
+			process.cwd(),
+			'test-read-validate-binary-metadata-temp',
+		);
+		const originalCwd = process.cwd();
+
+		try {
+			mkdirSync(testDir, {recursive: true});
+			writeFileSync(join(testDir, 'data.bin'), Buffer.from([0x00, 0x01, 0x02]));
+			process.chdir(testDir);
+
+			const result = await readFileTool.validator!({
+				path: 'data.bin',
+				metadata_only: true,
+			});
+
+			t.true(result.valid);
+		} finally {
+			process.chdir(originalCwd);
+			rmSync(testDir, {recursive: true, force: true});
+		}
+	},
+);
+
+test.serial('read_file validator still accepts ordinary text files', async t => {
+	t.timeout(10000);
+	const testDir = join(process.cwd(), 'test-read-validate-text-temp');
+	const originalCwd = process.cwd();
+
+	try {
+		mkdirSync(testDir, {recursive: true});
+		// Non-ASCII UTF-8 is text, not binary.
+		writeFileSync(join(testDir, 'notes.txt'), 'héllo wörld\n日本語\n');
+		process.chdir(testDir);
+
+		const result = await readFileTool.validator!({path: 'notes.txt'});
+
+		t.true(result.valid);
+	} finally {
+		process.chdir(originalCwd);
+		rmSync(testDir, {recursive: true, force: true});
+	}
+});
 
 // ============================================================================
 // Tests for read_file Handler - Error Handling

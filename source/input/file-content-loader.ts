@@ -1,7 +1,16 @@
 import {readFile, stat} from 'node:fs/promises';
 import {extname, resolve} from 'node:path';
-import {BINARY_FILE_EXTENSIONS, MAX_FILE_TAG_SIZE_BYTES} from '@/constants.js';
+import {
+	BINARY_FILE_EXTENSIONS,
+	MAX_DIRECTORY_ENTRIES,
+	MAX_DIRECTORY_MENTION_DEPTH,
+	MAX_FILE_TAG_SIZE_BYTES,
+} from '@/constants.js';
+import {getProjectRoot} from '@/services/session-cwd';
+import {getContainingWorkingRoot} from '@/services/working-directories';
 import {formatError} from '@/utils/error-formatter';
+import {walkDirectory} from '@/utils/fs/directory-walker';
+import {realResolvedPrefix} from '@/utils/fs/path-validation';
 import {estimateTokens} from '@/utils/token-calculator';
 
 interface FileContentResult {
@@ -15,6 +24,8 @@ interface FileContentResult {
 		lineCount: number;
 		lineRange?: {start: number; end?: number};
 		tokens: number;
+		isDirectory?: boolean;
+		truncated?: boolean;
 	};
 }
 
@@ -27,10 +38,14 @@ export async function loadFileContent(
 	lineRange?: {start: number; end?: number},
 ): Promise<FileContentResult> {
 	try {
-		const absPath = resolve(filePath);
+		const absPath = resolve(getProjectRoot(), filePath);
 
 		// Check if file exists and get stats
 		const fileStats = await stat(absPath);
+
+		if (fileStats.isDirectory()) {
+			return loadDirectoryContent(filePath, absPath);
+		}
 
 		// Check if it's a file (not directory)
 		if (!fileStats.isFile()) {
@@ -123,6 +138,9 @@ export async function loadFileContent(
 
 		// Split into lines
 		const allLines = content.split('\n');
+		if (content.endsWith('\n')) {
+			allLines.pop();
+		}
 		const totalLines = allLines.length;
 
 		// Extract line range if specified
@@ -148,7 +166,11 @@ export async function loadFileContent(
 		}
 
 		// Format with path header (no line numbers)
-		const formattedContent = formatFileContent(selectedLines, filePath);
+		const formattedContent = formatFileContent(
+			selectedLines,
+			filePath,
+			actualLineRange,
+		);
 
 		// Calculate metadata
 		const size = content.length;
@@ -167,8 +189,8 @@ export async function loadFileContent(
 			},
 		};
 	} catch (error) {
-		// File doesn't exist or other error
-		const absPath = resolve(filePath);
+		// Preserve metadata when the explicitly mentioned file cannot be loaded.
+		const absPath = resolve(getProjectRoot(), filePath);
 		return {
 			success: false,
 			error: formatError(error),
@@ -187,8 +209,81 @@ export async function loadFileContent(
 /**
  * Format file content with path header (no line numbers for clean content-based editing)
  */
-function formatFileContent(lines: string[], filePath: string): string {
-	return `Path: ${filePath}\n\n${lines.join('\n')}`;
+function formatFileContent(
+	lines: string[],
+	filePath: string,
+	actualLineRange?: {start: number; end?: number},
+): string {
+	const rangeText = actualLineRange
+		? ` (lines ${actualLineRange.start}-${actualLineRange.end ?? actualLineRange.start})`
+		: '';
+
+	return `Path: ${filePath}${rangeText}\n\n${lines.join('\n')}`;
+}
+
+async function loadDirectoryContent(
+	filePath: string,
+	absPath: string,
+): Promise<FileContentResult> {
+	try {
+		const root = realResolvedPrefix(getContainingWorkingRoot(absPath));
+		const {entries, hitCap, isIgnored} = await walkDirectory({
+			root,
+			dirPath: absPath,
+			getContainingRoot: getContainingWorkingRoot,
+			recursive: true,
+			maxDepth: MAX_DIRECTORY_MENTION_DEPTH,
+			showHiddenFiles: false,
+			showSizes: false,
+			maxEntries: MAX_DIRECTORY_ENTRIES,
+		});
+
+		const normalizedDisplayPath = filePath.replace(/\\/g, '/');
+		const displayPath = normalizedDisplayPath.endsWith('/')
+			? normalizedDisplayPath
+			: `${normalizedDisplayPath}/`;
+
+		let body = '';
+		if (entries.length === 0) {
+			body = isIgnored ? '(ignored directory)' : '(empty directory)';
+		} else {
+			body = entries
+				.map(e =>
+					e.type === 'directory' ? `${e.relativePath}/` : e.relativePath,
+				)
+				.join('\n');
+		}
+
+		const formattedContent = `Directory: ${displayPath}\n\n${body}`;
+		const tokens = estimateTokens(formattedContent);
+
+		return {
+			success: true,
+			content: formattedContent,
+			metadata: {
+				path: filePath,
+				absolutePath: absPath,
+				size: formattedContent.length,
+				lineCount: formattedContent.split('\n').length,
+				tokens,
+				isDirectory: true,
+				truncated: hitCap,
+			},
+		};
+	} catch (error) {
+		return {
+			success: false,
+			error: formatError(error),
+			metadata: {
+				path: filePath,
+				absolutePath: absPath,
+				size: 0,
+				lineCount: 0,
+				tokens: 0,
+				isDirectory: true,
+			},
+		};
+	}
 }
 
 function formatBytes(bytes: number): string {

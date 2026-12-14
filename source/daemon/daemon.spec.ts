@@ -51,6 +51,48 @@ test.serial('startDaemon registers skill tools into the tool manager it is given
 	}
 });
 
+// #2490: the "already running" check and the lockfile write used to sit on
+// either side of the watcher and IPC start, so two starts in one tick both
+// passed the check and the loser failed with a raw `listen EADDRINUSE`.
+test.serial(
+	'two starts in the same tick give one daemon and one "already running" error',
+	async t => {
+		t.timeout(20_000);
+		const root = await mkdtemp(join(tmpdir(), 'daemon-race-'));
+		const opts = {
+			projectRoot: root,
+			buildExecutor: () => ({
+				execute: async () =>
+					({success: true, output: '', toolCalls: 0}) as never,
+			}),
+		};
+
+		const results = await Promise.allSettled([
+			startDaemon(opts),
+			startDaemon(opts),
+		]);
+		const started = results.filter(
+			(r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof startDaemon>>> =>
+				r.status === 'fulfilled',
+		);
+		const failed = results.filter(r => r.status === 'rejected');
+
+		try {
+			t.is(started.length, 1, 'exactly one daemon should start');
+			t.is(failed.length, 1, 'the other start should be refused');
+			const reason = (failed[0] as PromiseRejectedResult).reason as Error;
+			// The whole point of the fix: the loser names the daemon that won,
+			// not the raw listen error the IPC server used to throw.
+			t.regex(reason.message, /Daemon already running/);
+			t.notRegex(reason.message, /EADDRINUSE/);
+			t.true(existsSync(getLockfilePath(root)));
+		} finally {
+			for (const result of started) await result.value.stop();
+			await rm(root, {recursive: true, force: true});
+		}
+	},
+);
+
 test.serial('stop cancels active runs and waits for cleanup before releasing resources', async t => {
 	t.timeout(10_000);
 	const root = await mkdtemp(join(tmpdir(), 'daemon-drain-'));
@@ -123,6 +165,76 @@ test.serial('stop cancels active runs and waits for cleanup before releasing res
 		await rm(root, {recursive: true, force: true});
 	}
 });
+
+test.serial(
+	'stop preserves the lockfile and IPC socket while disconnectMCP is in progress',
+	async t => {
+		t.timeout(10_000);
+		const root = await mkdtemp(join(tmpdir(), 'daemon-mcp-stop-'));
+		await mkdir(join(root, '.nanocoder'), {recursive: true});
+		let releaseDisconnect!: () => void;
+		const disconnectBlocked = new Promise<void>(resolve => {
+			releaseDisconnect = resolve;
+		});
+		let disconnectStarted!: () => void;
+		const disconnectBegun = new Promise<void>(resolve => {
+			disconnectStarted = resolve;
+		});
+
+		const toolManager = new ToolManager();
+		toolManager.disconnectMCP = async () => {
+			disconnectStarted();
+			await disconnectBlocked;
+		};
+
+		const handle = await startDaemon({
+			projectRoot: root,
+			toolManager,
+			buildExecutor: () => ({
+				execute: async () => ({success: true, output: '', toolCalls: 0}) as never,
+			}),
+		});
+
+		try {
+			t.true(existsSync(getLockfilePath(root)));
+
+			let stopped = false;
+			const stopping = handle.stop();
+			void stopping.then(() => {
+				stopped = true;
+			});
+
+			await disconnectBegun;
+			t.false(stopped);
+
+			// Lockfile must still be present while disconnectMCP is running
+			t.true(existsSync(getLockfilePath(root)));
+
+			// IPC socket must still accept connections while disconnectMCP is running
+			const client = new DaemonIpcClient(getSocketPath(root));
+			await t.notThrowsAsync(async () => {
+				await client.connect();
+				await client.disconnect();
+			});
+
+			// Now release disconnectMCP and let stop() finish
+			releaseDisconnect();
+			await stopping;
+			t.true(stopped);
+
+			// Lockfile and IPC socket should both be cleaned up
+			t.false(existsSync(getLockfilePath(root)));
+			const deadClient = new DaemonIpcClient(getSocketPath(root));
+			await t.throwsAsync(async () => {
+				await deadClient.connect();
+			});
+		} finally {
+			releaseDisconnect();
+			await handle.stop();
+			await rm(root, {recursive: true, force: true});
+		}
+	},
+);
 
 // ---- CI watch tests ----
 

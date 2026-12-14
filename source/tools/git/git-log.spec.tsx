@@ -157,11 +157,34 @@ test('git_log formatter shows file filter', t => {
 	t.regex(output!, /file.*src\/index\.ts/i);
 });
 
+test('git_log formatter shows follow filter', t => {
+	const formatter = gitLogTool.formatter;
+	if (!formatter) {
+		t.fail('Formatter is not defined');
+		return;
+	}
+
+	const element = formatter(
+		{file: 'src/index.ts', follow: true},
+		'Showing 5 commit(s) on main:',
+	);
+	const {lastFrame} = render(<TestThemeProvider>{element}</TestThemeProvider>);
+
+	const output = lastFrame();
+	t.truthy(output);
+	t.regex(output!, /file: src\/index\.ts.*follow: true/i);
+});
+
 // ============================================================================
 // Execution Tests
 // ============================================================================
 
-type GitLogArgs = {branch?: string; count?: number; file?: string};
+type GitLogArgs = {
+	branch?: string;
+	count?: number | string;
+	file?: string;
+	follow?: boolean;
+};
 
 // biome-ignore lint/suspicious/noExplicitAny: Test accesses the AI SDK execute function.
 const executeGitLog = (gitLogTool.tool as any).execute as (
@@ -320,5 +343,173 @@ test.serial(
 			process.chdir(originalCwd);
 			rmSync(dir, {recursive: true, force: true});
 		}
+	},
+);
+
+// One repo with more commits than the 50 commit cap, shared by the count tests.
+// fast-import writes all commits in a single git call, which keeps this quick.
+let manyCommitsRepo: string | undefined;
+
+function getManyCommitsRepo(): string {
+	if (manyCommitsRepo) return manyCommitsRepo;
+	const dir = mkdtempSync(join(tmpdir(), 'nanocoder-git-log-test-'));
+	git(dir, 'init', '-q', '-b', 'main');
+	let stream = '';
+	for (let i = 1; i <= 55; i++) {
+		const message = `commit ${i}`;
+		stream += `commit refs/heads/main
+committer Test <test@example.com> ${1700000000 + i} +0000
+data ${message.length}
+${message}
+
+`;
+	}
+	execFileSync('git', ['fast-import', '--quiet'], {
+		cwd: dir,
+		input: stream,
+		stdio: ['pipe', 'pipe', 'pipe'],
+	});
+	manyCommitsRepo = dir;
+	return dir;
+}
+
+test.after.always(() => {
+	if (manyCommitsRepo) {
+		rmSync(manyCommitsRepo, {recursive: true, force: true});
+	}
+});
+
+async function runInRepoWithManyCommits(args: GitLogArgs): Promise<string> {
+	const dir = getManyCommitsRepo();
+	const originalCwd = process.cwd();
+	try {
+		process.chdir(dir);
+		return await executeGitLog(args);
+	} finally {
+		process.chdir(originalCwd);
+	}
+}
+
+test.serial('git_log caps a large count at 50 commits', async t => {
+	const result = await runInRepoWithManyCommits({count: 100});
+
+	t.regex(result, /^Showing 50 commit\(s\) on main:/);
+});
+
+test.serial(
+	'git_log uses the default for a negative count instead of the whole history',
+	async t => {
+		const result = await runInRepoWithManyCommits({count: -1});
+
+		t.regex(result, /^Showing 10 commit\(s\) on main:/);
+	},
+);
+
+test.serial('git_log uses the default for a count of zero', async t => {
+	const result = await runInRepoWithManyCommits({count: 0});
+
+	t.regex(result, /^Showing 10 commit\(s\) on main:/);
+});
+
+test.serial('git_log rounds a fractional count down', async t => {
+	const result = await runInRepoWithManyCommits({count: 2.7});
+
+	t.regex(result, /^Showing 2 commit\(s\) on main:/);
+});
+
+test.serial('git_log shows at least one commit for a count below 1', async t => {
+	const result = await runInRepoWithManyCommits({count: 0.5});
+
+	t.regex(result, /^Showing 1 commit\(s\) on main:/);
+});
+
+test.serial('git_log accepts a numeric string count', async t => {
+	const result = await runInRepoWithManyCommits({count: '3'});
+
+	t.regex(result, /^Showing 3 commit\(s\) on main:/);
+});
+
+test.serial('git_log uses the default for a non-numeric count', async t => {
+	const result = await runInRepoWithManyCommits({count: 'abc'});
+
+	t.regex(result, /^Showing 10 commit\(s\) on main:/);
+});
+
+test('git_log input schema requires a count of at least 1', t => {
+	// biome-ignore lint/suspicious/noExplicitAny: Test accessing internal tool structure
+	const schema = (gitLogTool.tool as any).inputSchema.jsonSchema;
+	t.is(schema.properties.count.minimum, 1);
+});
+
+test('git_log input schema defines follow as a boolean', t => {
+	// biome-ignore lint/suspicious/noExplicitAny: Test accessing internal tool structure
+	const schema = (gitLogTool.tool as any).inputSchema.jsonSchema;
+	t.is(schema.properties.follow.type, 'boolean');
+});
+
+test.serial(
+	'git_log follows file history past renames when follow is true',
+	async t => {
+		const dir = mkdtempSync(join(tmpdir(), 'nanocoder-git-log-follow-'));
+		const originalCwd = process.cwd();
+		try {
+			git(dir, 'init', '-q', '-b', 'main');
+			commit(dir, 'old-name.txt', 'create original file');
+			git(dir, 'mv', 'old-name.txt', 'new-name.txt');
+			git(
+				dir,
+				'-c',
+				'user.email=test@example.com',
+				'-c',
+				'user.name=Test',
+				'-c',
+				'commit.gpgsign=false',
+				'commit',
+				'-q',
+				'-m',
+				'rename file to new-name.txt',
+			);
+
+			process.chdir(dir);
+
+			const withoutFollow = await executeGitLog({file: 'new-name.txt'});
+			t.regex(withoutFollow, /^Showing 1 commit\(s\) on main:/);
+			t.regex(withoutFollow, /rename file to new-name\.txt/);
+			t.false(withoutFollow.includes('create original file'));
+
+			const withFollow = await executeGitLog({
+				file: 'new-name.txt',
+				follow: true,
+			});
+			t.regex(withFollow, /^Showing 2 commit\(s\) on main:/);
+			t.regex(withFollow, /rename file to new-name\.txt/);
+			t.regex(withFollow, /create original file/);
+		} finally {
+			process.chdir(originalCwd);
+			rmSync(dir, {recursive: true, force: true});
+		}
+	},
+);
+
+test.serial('git_log returns an error when follow is set without file', async t => {
+	const result = await executeGitLog({follow: true});
+	t.is(result, 'Error: The "follow" option requires a "file" parameter.');
+
+	const blankResult = await executeGitLog({file: '   ', follow: true});
+	t.is(blankResult, 'Error: The "follow" option requires a "file" parameter.');
+});
+
+test.serial(
+	'git_log includes follow in the empty-result filter summary',
+	async t => {
+		const result = await runInRepoWithFeatureBranch({
+			file: 'does-not-exist.txt',
+			follow: true,
+		});
+
+		t.is(
+			result,
+			'No commits found matching filters: file: does-not-exist.txt, follow: true',
+		);
 	},
 );

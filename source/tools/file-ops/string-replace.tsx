@@ -1,5 +1,5 @@
 import {constants} from 'node:fs';
-import {access, lstat} from 'node:fs/promises';
+import {access, lstat, realpath} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import React from 'react';
 import {getColors} from '@/config/index';
@@ -10,7 +10,10 @@ import {
 import {getSafeSessionCwd} from '@/services/session-cwd';
 import {EditRecoveryError} from '@/tools/file-ops/edit-recovery';
 import {fitEditToLineEndings} from '@/tools/file-ops/line-endings';
-import {replaceFirstLiteral} from '@/tools/file-ops/literal-replace';
+import {
+	countLiteralOccurrences,
+	replaceFirstLiteral,
+} from '@/tools/file-ops/literal-replace';
 import {
 	validateEditableEncoding,
 	validateEditableFormat,
@@ -18,11 +21,14 @@ import {
 } from '@/tools/file-ops/path-validators';
 import {
 	forgetReadContent,
+	forgetVisibilityReceipt,
 	getLineNumbersForText,
 	hasSeenFile,
 	hasVisibleLines,
 	markFileSeen,
+	matchesFileSnapshot,
 	recordEditVisibility,
+	rememberFileSnapshot,
 } from '@/tools/runtime/read-tracker';
 import {createFileToolApproval} from '@/tools/runtime/tool-approval';
 import type {NanocoderToolExport} from '@/types/core';
@@ -35,7 +41,7 @@ import {
 	isVSCodeConnected,
 	sendFileChangeToVSCode,
 } from '@/vscode/index';
-
+import {matchesCurrentFileContent} from './file-snapshot';
 import {formatStringReplacePreview} from './string-replace-preview';
 
 interface StringReplaceArgs {
@@ -115,13 +121,15 @@ const executeStringReplace = async (
 		throw new Error(encodingResult.error);
 	}
 	const fileContent = cached.content;
+	const hadMatchingSnapshot =
+		matchesFileSnapshot(absPath, fileContent) === true;
 	const {oldStr: old_str, newStr: new_str} = fitEditToLineEndings(
 		fileContent,
 		args.old_str,
 		args.new_str,
 	);
 
-	const occurrences = fileContent.split(old_str).length - 1;
+	const occurrences = countLiteralOccurrences(fileContent, old_str);
 
 	if (occurrences === 0) {
 		throw new EditRecoveryError(
@@ -146,7 +154,35 @@ const executeStringReplace = async (
 	);
 	const firewallWarning = enforceFirewall(firewallResult);
 
-	await atomicWriteUserFile(absPath, newContent);
+	const expectedTargetPath = await realpath(absPath);
+	const staleFileError = () =>
+		new Error(
+			`File "${path}" changed since it was read. Re-read it before editing.`,
+		);
+	if (
+		!(await matchesCurrentFileContent(absPath, fileContent, expectedTargetPath))
+	) {
+		invalidateCache(absPath);
+		forgetReadContent(absPath);
+		forgetVisibilityReceipt(absPath);
+		throw staleFileError();
+	}
+
+	await atomicWriteUserFile(absPath, newContent, async targetPath => {
+		if (
+			targetPath !== expectedTargetPath ||
+			!(await matchesCurrentFileContent(
+				absPath,
+				fileContent,
+				expectedTargetPath,
+			))
+		) {
+			invalidateCache(absPath);
+			forgetReadContent(absPath);
+			forgetVisibilityReceipt(absPath);
+			throw staleFileError();
+		}
+	});
 	invalidateCache(absPath);
 	// The model now knows the file's current contents, so a follow-up edit is
 	// not blind.
@@ -157,6 +193,7 @@ const executeStringReplace = async (
 	// rest of what the agent had read forward instead of forgetting it.
 	try {
 		const stats = await lstat(absPath);
+		if (hadMatchingSnapshot) rememberFileSnapshot(absPath, newContent);
 		const editStart = fileContent
 			.slice(0, fileContent.indexOf(old_str))
 			.split('\n').length;
@@ -166,6 +203,7 @@ const executeStringReplace = async (
 			editStart,
 			old_str.split('\n').length,
 			new_str.split('\n').length,
+			newContent,
 		);
 	} catch {
 		// If stat fails, fall back to file-level tracking only
@@ -242,7 +280,7 @@ const stringReplaceFormatter = async (
 			const fileContent = cached.content;
 			const fitted = fitEditToLineEndings(fileContent, old_str, new_str);
 
-			const occurrences = fileContent.split(fitted.oldStr).length - 1;
+			const occurrences = countLiteralOccurrences(fileContent, fitted.oldStr);
 			if (occurrences === 1) {
 				const newContent = replaceFirstLiteral(
 					fileContent,
@@ -333,7 +371,7 @@ const stringReplaceValidator = async (
 		if (!encodingResult.valid) return encodingResult;
 		const fileContent = cached.content;
 		const {oldStr} = fitEditToLineEndings(fileContent, old_str, args.new_str);
-		const occurrences = fileContent.split(oldStr).length - 1;
+		const occurrences = countLiteralOccurrences(fileContent, oldStr);
 
 		if (occurrences === 0) {
 			return {

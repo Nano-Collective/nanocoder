@@ -124,6 +124,8 @@ export function useFileMentions({
 					displayValue,
 					state.placeholderContent,
 					mentionText,
+					undefined,
+					displayValue.length - mentionText.length,
 				);
 
 				if (result) {
@@ -234,12 +236,15 @@ export function useFileMentions({
 						currentState.displayValue,
 						currentState.placeholderContent,
 						mentionText,
+						mention.startIndex,
 					)
 				: await handleFileMention(
 						selectedPath,
 						currentState.displayValue,
 						currentState.placeholderContent,
 						mentionText,
+						undefined,
+						mention.startIndex,
 					);
 
 		if (result) {

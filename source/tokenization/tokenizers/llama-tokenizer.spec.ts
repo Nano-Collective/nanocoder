@@ -259,3 +259,23 @@ test('LlamaTokenizer handles mixtral model', t => {
 	t.true(count > 0);
 	t.is(tokenizer.getName(), 'llama-mixtral-8x7b');
 });
+
+test('LlamaTokenizer counts tool call arguments (#2512)', t => {
+	const tokenizer = new LlamaTokenizer('llama-3-8b');
+	const message: Message = {
+		role: 'assistant',
+		content: '',
+		tool_calls: [
+			{
+				id: 'c1',
+				function: {
+					name: 'write_file',
+					arguments: {path: 'a.ts', content: 'x'.repeat(20000)},
+				},
+			},
+		],
+	} as Message;
+
+	// 20,000 characters of arguments should not count as a handful of tokens.
+	t.true(tokenizer.countTokens(message) > 1000);
+});

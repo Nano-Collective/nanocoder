@@ -45,7 +45,7 @@ import path from 'node:path';
  */
 export function isValidFilePath(
 	filePath: string,
-	containmentRoot?: string,
+	containmentRoot?: string | readonly string[],
 ): boolean {
 	// Reject empty paths
 	if (!filePath || filePath.trim().length === 0) {
@@ -86,16 +86,20 @@ export function isValidFilePath(
 		if (!containmentRoot) {
 			return false;
 		}
-		const root = path.resolve(containmentRoot);
-		const abs = path.resolve(filePath);
-		if (isPathInside(abs, root)) {
-			return true;
-		}
-		try {
-			return isPathInside(realResolvedPrefix(abs), realResolvedPrefix(root));
-		} catch {
-			return false; // symlink loop
-		}
+		const roots =
+			typeof containmentRoot === 'string' ? [containmentRoot] : containmentRoot;
+		return roots.some(containmentRoot => {
+			const root = path.resolve(containmentRoot);
+			const abs = path.resolve(filePath);
+			if (isPathInside(abs, root)) {
+				return true;
+			}
+			try {
+				return isPathInside(realResolvedPrefix(abs), realResolvedPrefix(root));
+			} catch {
+				return false; // symlink loop
+			}
+		});
 	}
 
 	// A relative path must not start with a separator
@@ -139,7 +143,7 @@ export function isValidFilePath(
 export function resolveFilePath(
 	filePath: string,
 	cwd: string,
-	containmentRoot: string = cwd,
+	containmentRoot: string | readonly string[] = cwd,
 ): string {
 	// Relative paths resolve against `cwd` (the session cwd, which follows `cd`);
 	// containment is checked against `containmentRoot` (the project root, which
@@ -150,7 +154,9 @@ export function resolveFilePath(
 	}
 
 	const normalizedCwd = path.resolve(cwd);
-	const normalizedRoot = path.resolve(containmentRoot);
+	const roots = (
+		typeof containmentRoot === 'string' ? [containmentRoot] : containmentRoot
+	).map(root => path.resolve(root));
 	const absolutePath = path.resolve(normalizedCwd, filePath);
 
 	// Symlink-aware containment. `path.resolve` is purely lexical and never
@@ -160,21 +166,21 @@ export function resolveFilePath(
 	// /tmp -> /private/tmp on macOS). The real-path check is authoritative:
 	// the other spelling of the root is the same directory and must pass.
 	// A symlink loop throws here, which rejects the path.
-	const realRoot = realResolvedPrefix(normalizedRoot);
+	const realRoots = roots.map(root => realResolvedPrefix(root));
 	const realTarget = realResolvedPrefix(absolutePath);
 
 	// Lexical containment only picks the clearer message. The trailing
 	// separator stops a sibling with a shared prefix (`/proj-evil` for `/proj`).
 	if (
-		!isPathInside(absolutePath, normalizedRoot) &&
-		!isPathInside(realTarget, realRoot)
+		!roots.some(root => isPathInside(absolutePath, root)) &&
+		!realRoots.some(root => isPathInside(realTarget, root))
 	) {
 		throw new Error(
 			`File path escapes project directory: ${filePath} -> ${absolutePath}`,
 		);
 	}
 
-	if (!isPathInside(realTarget, realRoot)) {
+	if (!realRoots.some(root => isPathInside(realTarget, root))) {
 		throw new Error(
 			`File path escapes project directory via symlink: ${filePath} -> ${realTarget}`,
 		);
@@ -194,19 +200,59 @@ export function resolveFilePath(
  * fail when the workspace root is a drive or `/` (containers, root-owned
  * checkouts). See #1240.
  *
+ * Windows paths are case-insensitive, so path comparisons are normalized to
+ * lowercase on win32 to prevent false containment failures when drive letters
+ * or directories differ only in case. Note that purely lexical comparisons
+ * intentionally assume standard Windows case-insensitivity and do not account
+ * for per-directory case sensitivity (e.g. NTFS case-sensitive flag via WSL).
+ *
  * This is purely lexical — it never touches the filesystem, so a symlink
  * inside the root can still point outside it. Use `isRealPathInside` when the
  * path may be attacker- or config-controlled.
  */
-export function isPathInside(target: string, root: string): boolean {
-	const normalizedRoot = path.resolve(root);
-	const normalizedTarget = path.resolve(target);
+/**
+ * Normalizes a path for comparison: resolves it to an absolute path,
+ * and on Windows (win32) lowercases it because Windows filesystems
+ * are case-insensitive by default.
+ *
+ * Note: Lexical normalization explicitly excludes NTFS per-directory
+ * case-sensitivity modes (e.g. `fsutil file setCaseSensitiveInfo`). For
+ * filesystem-authoritative trust boundaries where case-sensitive directories
+ * may be present on Windows, callers must use `isRealPathInside`.
+ *
+ * @param p - The path to normalize.
+ * @param platform - Test seam; production code must leave this as the default (`process.platform`).
+ */
+export function normalizeForCompare(
+	p: string,
+	platform: NodeJS.Platform = process.platform,
+): string {
+	const resolved = path.resolve(p); // nosemgrep
+	return platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+/**
+ * Lexical containment check with platform-aware case sensitivity.
+ *
+ * @param target - The path being checked.
+ * @param root - The containing root directory.
+ * @param platform - Test seam; production callers must leave this as the default (`process.platform`).
+ */
+export function isPathInside(
+	target: string,
+	root: string,
+	platform: NodeJS.Platform = process.platform,
+): boolean {
+	const normalizedRoot = normalizeForCompare(root, platform);
+	const normalizedTarget = normalizeForCompare(target, platform);
 	if (normalizedTarget === normalizedRoot) {
 		return true;
 	}
-	const prefix = normalizedRoot.endsWith(path.sep)
-		? normalizedRoot
-		: normalizedRoot + path.sep;
+	const sep = platform === 'win32' ? '\\' : path.sep;
+	const prefix =
+		normalizedRoot.endsWith(sep) || normalizedRoot.endsWith(path.sep)
+			? normalizedRoot
+			: normalizedRoot + sep;
 	return normalizedTarget.startsWith(prefix);
 }
 
@@ -260,7 +306,7 @@ export function isRealPathInside(target: string, root: string): boolean {
  * rest is appended lexically. Throws on a symlink loop: there is no real path,
  * and falling back to the lexical one would let containment pass.
  */
-function realResolvedPrefix(target: string): string {
+export function realResolvedPrefix(target: string): string {
 	const absolute = path.resolve(target);
 	const {root} = path.parse(absolute);
 	const pending = splitSegments(absolute.slice(root.length));
@@ -278,9 +324,8 @@ function realResolvedPrefix(target: string): string {
 		try {
 			isLink = lstatSync(next).isSymbolicLink();
 		} catch {
-			// Missing (or not inspectable): fail safe to the lexical remainder so
-			// the caller's lexical containment check stays authoritative.
-			return path.join(next, ...pending);
+			// Keep the on-disk spelling of the existing prefix for new files too.
+			return path.join(realpathSync.native(real), segment, ...pending);
 		}
 		if (!isLink) {
 			real = next;
@@ -300,7 +345,8 @@ function realResolvedPrefix(target: string): string {
 			pending.unshift(...splitSegments(linkTarget));
 		}
 	}
-	return real;
+	// Native realpath also restores on-disk casing on case-insensitive volumes.
+	return realpathSync.native(real);
 }
 
 // Matches Linux's MAXSYMLINKS.

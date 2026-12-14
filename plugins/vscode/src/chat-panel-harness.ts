@@ -25,12 +25,19 @@ const SLASH_COMMAND_UTILS_SOURCE = readFileSync(
 	'utf8',
 );
 // chat-panel.js calls NanocoderMarkdownHighlight.configureMarkdown at load. The
-// real marked and highlight.js bundles are not loaded here, and it does nothing
-// without them, so the hook alone is enough.
+// real marked and highlight.js bundles are only loaded for panels created with
+// `realMarkdown`, since most specs inspect structure rather than rendered prose.
 const MARKDOWN_HIGHLIGHT_SOURCE = readFileSync(
 	mediaUrl('markdown-highlight.js'),
 	'utf8',
 );
+let markdownLibSources: string[] | undefined;
+const readMarkdownLibs = () => {
+	markdownLibSources ??= ['marked.min.js', 'highlight.min.js'].map(name =>
+		readFileSync(mediaUrl(name), 'utf8'),
+	);
+	return markdownLibSources;
+};
 const PANEL_SOURCE = readFileSync(mediaUrl('chat-panel.js'), 'utf8');
 
 const SHELL_IDS = [
@@ -297,7 +304,9 @@ function findById(root: StubElement, id: string): StubElement | null {
 	return null;
 }
 
-export function createPanel(options: {marked?: boolean} = {}) {
+export function createPanel(
+	options: {marked?: boolean; realMarkdown?: boolean} = {},
+) {
 	const clock = {now: 1_700_000_000_000};
 
 	class FakeDate extends Date {
@@ -402,11 +411,17 @@ export function createPanel(options: {marked?: boolean} = {}) {
 		console,
 	};
 	if (options.marked) {
-		sandbox.marked = {parse: (value: string) => `<md>${value}</md>`};
+		sandbox.marked = {
+			parse: (value: string) => `<md>${value}</md>`,
+			use: () => {},
+		};
 	}
 
 	sandbox.globalThis = sandbox;
 	createContext(sandbox);
+	if (options.realMarkdown) {
+		for (const source of readMarkdownLibs()) runInContext(source, sandbox);
+	}
 	runInContext(MENTION_UTILS_SOURCE, sandbox);
 
 	runInContext(URI_UTILS_SOURCE, sandbox);

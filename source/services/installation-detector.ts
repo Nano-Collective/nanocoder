@@ -3,7 +3,13 @@ import {dirname, join, sep} from 'path';
 import {fileURLToPath} from 'url';
 import {notifyWarning} from '../utils/message-queue-core';
 
-export type InstallationMethod = 'npm' | 'homebrew' | 'nix' | 'unknown';
+export type InstallationMethod =
+	| 'npm'
+	| 'pnpm'
+	| 'bun'
+	| 'homebrew'
+	| 'nix'
+	| 'unknown';
 
 // Define a safe process wrapper to avoid using `any` while keeping compatibility
 type MaybeProcess = {
@@ -27,17 +33,33 @@ export function detectFromPath(modulePath: string): InstallationMethod | null {
 		return 'nix';
 	}
 
-	// Strategy 2: Check for Homebrew installation via path
-	// Homebrew puts packages under Cellar directory in standard locations
-	// Common paths: /opt/homebrew, /usr/local, /home/linuxbrew/.linuxbrew
+	// Strategy 2: Check for pnpm / bun global installs before the generic
+	// node_modules check: their global paths contain `node_modules` too,
+	// so a plain node_modules match would misreport them as npm.
+	// pnpm 11 links global packages into the shared store
+	// (`pnpm/store/v11/links/`), so the resolved path has neither segment
+	// pnpm 10 used.
 	if (
-		modulePath.includes(`${sep}Cellar${sep}`) ||
-		modulePath.includes(`${sep}homebrew${sep}`)
+		modulePath.includes(`${sep}.pnpm${sep}`) ||
+		/[\\/]pnpm[\\/](global|store[\\/]v\d+[\\/]links)[\\/]/.test(modulePath)
 	) {
+		return 'pnpm';
+	}
+
+	if (modulePath.includes(`${sep}.bun${sep}install${sep}global${sep}`)) {
+		return 'bun';
+	}
+
+	// Strategy 3: Check for a real Homebrew formula install.
+	// Only a `/Cellar/nanocoder/` path means Homebrew owns the package.
+	// A Homebrew-installed Node still puts npm globals under
+	// `/opt/homebrew/lib/node_modules/`, which is an npm install, so a
+	// generic `/homebrew/` match must NOT run before the node_modules check.
+	if (modulePath.includes(`${sep}Cellar${sep}nanocoder${sep}`)) {
 		return 'homebrew';
 	}
 
-	// Strategy 3: Check for npm/pnpm/yarn installation using multiple signals
+	// Strategy 4: Check for npm/pnpm/yarn installation using multiple signals
 	if (isNpmBasedInstallation(modulePath)) {
 		return 'npm';
 	}
@@ -51,11 +73,18 @@ export function detectFromPath(modulePath: string): InstallationMethod | null {
  * @returns The detected installation method or null if not detected from env
  */
 export function detectFromEnv(): InstallationMethod | null {
+	// PNPM_HOME and BUN_INSTALL are set in the shell profile of anyone who
+	// has those tools, however nanocoder was installed, so they say nothing
+	// about this install. npm is the safer guess when the path says nothing
+	// (a real pnpm/bun install is caught by the path check first).
+	if (safeProcess.env?.PNPM_HOME || safeProcess.env?.BUN_INSTALL) {
+		return 'npm';
+	}
+
 	// Check npm-specific env vars first (more specific to npm context)
 	if (
 		safeProcess.env?.npm_config_prefix ||
 		safeProcess.env?.npm_config_global ||
-		safeProcess.env?.PNPM_HOME ||
 		safeProcess.env?.npm_execpath
 	) {
 		return 'npm';
@@ -83,6 +112,8 @@ export function detectInstallationMethod(): InstallationMethod {
 	if (envOverride) {
 		const validMethods: InstallationMethod[] = [
 			'npm',
+			'pnpm',
+			'bun',
 			'homebrew',
 			'nix',
 			'unknown',
@@ -115,7 +146,9 @@ export function detectInstallationMethod(): InstallationMethod {
 }
 
 /**
- * Checks if this is an npm-based installation (npm, pnpm, or yarn) based on the module path.
+ * Checks if this is an npm-based installation (npm or yarn) based on the module path.
+ * pnpm and bun paths are detected before this runs (see detectFromPath),
+ * so they never reach here.
  * Environment variable checks are handled separately by detectFromEnv().
  */
 function isNpmBasedInstallation(modulePath: string): boolean {
@@ -124,19 +157,14 @@ function isNpmBasedInstallation(modulePath: string): boolean {
 		return true;
 	}
 
-	// Check 2: pnpm store structure (.pnpm directory)
-	if (modulePath.includes(`.pnpm${sep}`)) {
-		return true;
-	}
-
-	// Check 3: Look for .bin directory in parent paths (all package managers use this)
+	// Check 2: Look for .bin directory in parent paths (all package managers use this)
 	// This handles symlinked executables
 	const binDirPattern = `${sep}.bin${sep}`;
 	if (modulePath.includes(binDirPattern)) {
 		return true;
 	}
 
-	// Check 4: Look for package.json in expected locations relative to the module
+	// Check 3: Look for package.json in expected locations relative to the module
 	// For global installs, package.json should be in parent directories
 	// This handles edge cases like custom install locations
 	return hasPackageJsonMarker(modulePath);

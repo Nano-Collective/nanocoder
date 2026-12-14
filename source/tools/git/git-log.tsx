@@ -11,6 +11,7 @@ import {useTheme} from '@/hooks/useTheme';
 import type {NanocoderToolExport} from '@/types/core';
 import {jsonSchema, tool} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
+import {normalizeMaxResults} from '@/utils/fs/file-search';
 import {getCommits, getCurrentBranch} from './utils';
 
 // ============================================================================
@@ -20,6 +21,7 @@ import {getCommits, getCurrentBranch} from './utils';
 interface GitLogInput {
 	count?: number;
 	file?: string;
+	follow?: boolean;
 	author?: string;
 	since?: string;
 	grep?: string;
@@ -30,6 +32,9 @@ interface GitLogInput {
 // Execution
 // ============================================================================
 
+const DEFAULT_GIT_LOG_COUNT = 10;
+const MAX_GIT_LOG_COUNT = 50;
+
 const executeGitLog = async (args: GitLogInput): Promise<string> => {
 	try {
 		// The branch is passed to git as a positional argument, so a value
@@ -38,13 +43,23 @@ const executeGitLog = async (args: GitLogInput): Promise<string> => {
 			return `Error: Invalid branch name: ${args.branch}`;
 		}
 
-		const count = Math.min(args.count || 10, 50); // Cap at 50
+		if (args.follow && !args.file?.trim()) {
+			return 'Error: The "follow" option requires a "file" parameter.';
+		}
+
+		// A negative count reaches git as `-n -1`, which means "no limit".
+		const count = normalizeMaxResults(
+			args.count,
+			DEFAULT_GIT_LOG_COUNT,
+			MAX_GIT_LOG_COUNT,
+		);
 		const branch = args.branch || (await getCurrentBranch());
 
 		const commits = await getCommits({
 			count,
 			branch: args.branch,
 			file: args.file,
+			follow: args.follow,
 			author: args.author,
 			since: args.since,
 			grep: args.grep,
@@ -57,6 +72,7 @@ const executeGitLog = async (args: GitLogInput): Promise<string> => {
 			if (args.since) filters.push(`since: ${args.since}`);
 			if (args.grep) filters.push(`grep: ${args.grep}`);
 			if (args.file) filters.push(`file: ${args.file}`);
+			if (args.follow) filters.push('follow: true');
 
 			if (filters.length > 0) {
 				return `No commits found matching filters: ${filters.join(', ')}`;
@@ -87,17 +103,23 @@ const executeGitLog = async (args: GitLogInput): Promise<string> => {
 
 const gitLogCoreTool = tool({
 	description:
-		'View git commit history. Supports filtering by count, file, author, date, and commit message search.',
+		'View git commit history. Supports filtering by count, file (with optional rename following), author, date, and commit message search.',
 	inputSchema: jsonSchema<GitLogInput>({
 		type: 'object',
 		properties: {
 			count: {
 				type: 'number',
+				minimum: 1,
 				description: 'Number of commits to show (default: 10, max: 50)',
 			},
 			file: {
 				type: 'string',
 				description: 'Show history for a specific file',
+			},
+			follow: {
+				type: 'boolean',
+				description:
+					'Continue listing file history beyond renames (requires file, default: false)',
 			},
 			author: {
 				type: 'string',
@@ -169,6 +191,7 @@ function GitLogFormatter({
 	if (args.since) filters.push(`since: ${args.since}`);
 	if (args.grep) filters.push(`grep: "${args.grep}"`);
 	if (args.file) filters.push(`file: ${args.file}`);
+	if (args.follow) filters.push('follow: true');
 
 	return (
 		<Box flexDirection="column" marginBottom={1} width={boxWidth}>
