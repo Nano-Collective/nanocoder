@@ -12,12 +12,58 @@ export const MAX_GLOB_PATTERN_LENGTH = 1000;
 
 const MAX_BRACE_EXPANSIONS = 64;
 
+/**
+ * The first balanced `{...}` group with a non-empty body: its `{`/`}` offsets
+ * and the alternatives split on that group's own top-level commas. Nested
+ * braces are stepped over, so `{a,{b,c}}` splits into `a` and `{b,c}` and the
+ * inner comma never breaks the outer group. An empty `{}` and an unbalanced
+ * `{` are not groups.
+ *
+ * Expanding this outermost group first expands each alternative exactly once.
+ * Matching the innermost `{...}` first instead re-expanded every outer
+ * alternative once per inner alternative, so a nested pattern produced
+ * duplicate combinations and could exceed MAX_BRACE_EXPANSIONS even when its
+ * real expansion was well under the limit.
+ */
+function firstBraceGroup(
+	pattern: string,
+): {open: number; close: number; parts: string[]} | null {
+	for (
+		let open = pattern.indexOf('{');
+		open !== -1;
+		open = pattern.indexOf('{', open + 1)
+	) {
+		let depth = 0;
+		let last = open + 1;
+		const parts: string[] = [];
+		for (let i = open; i < pattern.length; i++) {
+			const char = pattern[i];
+			if (char === '{') {
+				depth++;
+			} else if (char === ',' && depth === 1) {
+				parts.push(pattern.slice(last, i));
+				last = i + 1;
+			} else if (char === '}') {
+				depth--;
+				if (depth === 0) {
+					parts.push(pattern.slice(last, i));
+					if (i > open + 1) {
+						return {open, close: i, parts};
+					}
+					break;
+				}
+			}
+		}
+	}
+	return null;
+}
+
 function expandBraces(pattern: string): string[] {
 	let combinationCount = 0;
 
 	const expand = (current: string): string[] => {
-		const match = current.match(/\{([^{}]+)\}/);
-		if (!match || match.index === undefined) {
+		const group = firstBraceGroup(current);
+		if (group === null) {
 			combinationCount++;
 			if (combinationCount > MAX_BRACE_EXPANSIONS) {
 				throw new Error(
@@ -27,12 +73,12 @@ function expandBraces(pattern: string): string[] {
 			return [current];
 		}
 
-		const before = current.slice(0, match.index);
-		const after = current.slice(match.index + match[0].length);
+		const before = current.slice(0, group.open);
+		const after = current.slice(group.close + 1);
 
-		return match[1]
-			.split(',')
-			.flatMap(part => expand(`${before}${part.trim()}${after}`));
+		return group.parts.flatMap(part =>
+			expand(`${before}${part.trim()}${after}`),
+		);
 	};
 
 	return expand(pattern);
