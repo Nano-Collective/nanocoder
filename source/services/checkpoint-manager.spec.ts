@@ -32,6 +32,56 @@ async function cleanupTempDir(dir: string): Promise<void> {
 	}
 }
 
+test.serial(
+	'CheckpointManager restores uncommitted edits from a repository subfolder',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			execFileSync('git', ['init', '-q'], {cwd: tempDir});
+			const workspace = path.join(tempDir, 'packages/app');
+			await fs.mkdir(workspace, {recursive: true});
+			const file = path.join(workspace, 'index.ts');
+			await fs.writeFile(file, 'original');
+			execFileSync('git', ['add', '.'], {cwd: tempDir});
+			execFileSync(
+				'git',
+				[
+					'-c',
+					'user.name=Test',
+					'-c',
+					'user.email=test@example.com',
+					'-c',
+					'core.hooksPath=',
+					'commit',
+					'--no-gpg-sign',
+					'-qm',
+					'initial',
+				],
+				{cwd: tempDir},
+			);
+			await fs.writeFile(file, 'user work in progress');
+			const manager = new CheckpointManager(workspace);
+			const metadata = await manager.saveCheckpoint(
+				'before-agent',
+				[],
+				'provider',
+				'model',
+			);
+			t.true(metadata.filesChanged.includes('index.ts'));
+			t.false(
+				metadata.filesMissing?.includes('packages/app/index.ts') ?? false,
+			);
+			await fs.writeFile(file, 'agent broke it');
+			const checkpoint = await manager.loadCheckpoint('before-agent');
+			t.deepEqual(await manager.restoreFiles(checkpoint), []);
+			t.is(await fs.readFile(file, 'utf-8'), 'user work in progress');
+			t.false(existsSync(path.join(workspace, 'packages')));
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
 // Helper to create mock messages
 function createMockMessages(count: number): Message[] {
 	const messages: Message[] = [];
@@ -1367,6 +1417,55 @@ test.serial(
 			await manager.restoreFiles(loaded);
 
 			t.false(existsSync(newFile));
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
+	'CheckpointManager prunes the oldest checkpoints of one provider and prefix',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			const manager = new CheckpointManager(tempDir);
+			await manager.saveCheckpoint('my-checkpoint', [], 'TestProvider', 'm');
+			for (let i = 1; i <= 5; i++) {
+				await manager.saveCheckpoint(`trigger-${i}`, [], 'trigger', `run ${i}`);
+			}
+
+			const deleted = await manager.pruneCheckpoints('trigger', 'trigger-', 2);
+
+			t.deepEqual(deleted.sort(), ['trigger-1', 'trigger-2', 'trigger-3']);
+			const left = (await manager.listCheckpoints()).map(c => c.name).sort();
+			t.deepEqual(left, ['my-checkpoint', 'trigger-4', 'trigger-5']);
+			// Pruning again keeps the same newest ones.
+			t.deepEqual(await manager.pruneCheckpoints('trigger', 'trigger-', 2), []);
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
+	'CheckpointManager does not prune a checkpoint that matches only the provider or only the prefix',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			const manager = new CheckpointManager(tempDir);
+			// A user whose own provider is called `trigger` saves a checkpoint.
+			await manager.saveCheckpoint('my-important', [], 'trigger', 'm');
+			// A user names a checkpoint with the prefix under another provider.
+			await manager.saveCheckpoint('trigger-mine', [], 'ollama', 'm');
+			for (let i = 1; i <= 3; i++) {
+				await manager.saveCheckpoint(`trigger-${i}`, [], 'trigger', `run ${i}`);
+			}
+
+			const deleted = await manager.pruneCheckpoints('trigger', 'trigger-', 1);
+
+			t.deepEqual(deleted.sort(), ['trigger-1', 'trigger-2']);
+			const left = (await manager.listCheckpoints()).map(c => c.name).sort();
+			t.deepEqual(left, ['my-important', 'trigger-3', 'trigger-mine']);
 		} finally {
 			await cleanupTempDir(tempDir);
 		}

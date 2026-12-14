@@ -22,6 +22,7 @@ import {
 	getLastBuiltPrompt,
 	resetSectionCache,
 	setLastBuiltPrompt,
+	shouldIncludeAgentsMd,
 } from './prompt-builder.js';
 import {clearAppConfig, getAppConfig} from '@/config/index';
 import type {SystemPromptConfig, TuneConfig} from '@/types/config';
@@ -545,6 +546,71 @@ test('buildSystemPrompt - non-nano with includeAgentsMd=false omits AGENTS.md', 
 });
 
 // ============================================================================
+// shouldIncludeAgentsMd: gating shared with every conversation frontend
+// ============================================================================
+
+test('shouldIncludeAgentsMd - includeAgentsMd=false disables every layer', t => {
+	t.false(
+		shouldIncludeAgentsMd({...TUNE_DEFAULTS, includeAgentsMd: false}, 'gpt-4o'),
+	);
+});
+
+test('shouldIncludeAgentsMd - nano profile is off by default', t => {
+	t.false(shouldIncludeAgentsMd(TUNE_NANO, 'gpt-4o'));
+});
+
+test('shouldIncludeAgentsMd - auto resolves to nano and is off', t => {
+	t.false(
+		shouldIncludeAgentsMd(
+			{...TUNE_DEFAULTS, toolProfile: 'auto'},
+			'llama3.2:1b',
+		),
+	);
+});
+
+test('shouldIncludeAgentsMd - auto resolving to full keeps AGENTS.md', t => {
+	t.true(
+		shouldIncludeAgentsMd({...TUNE_DEFAULTS, toolProfile: 'auto'}, 'gpt-4o'),
+	);
+});
+
+test('shouldIncludeAgentsMd - a resolved replace override disables AGENTS.md', t => {
+	t.false(
+		shouldIncludeAgentsMd(TUNE_DEFAULTS, 'gpt-4o', {
+			mode: 'replace',
+			content: 'custom prompt',
+		}),
+	);
+});
+
+test('shouldIncludeAgentsMd - append override keeps AGENTS.md', t => {
+	t.true(
+		shouldIncludeAgentsMd(TUNE_DEFAULTS, 'gpt-4o', {
+			mode: 'append',
+			content: 'custom prompt',
+		}),
+	);
+});
+
+test('shouldIncludeAgentsMd - an unreadable replace file falls back to AGENTS.md', t => {
+	t.true(
+		shouldIncludeAgentsMd(TUNE_DEFAULTS, 'gpt-4o', {
+			mode: 'replace',
+			file: join(tmpdir(), 'nanocoder-missing-system-prompt.md'),
+		}),
+	);
+});
+
+test('shouldIncludeAgentsMd - an empty replace content falls back to AGENTS.md', t => {
+	t.true(
+		shouldIncludeAgentsMd(TUNE_DEFAULTS, 'gpt-4o', {
+			mode: 'replace',
+			content: '',
+		}),
+	);
+});
+
+// ============================================================================
 // buildSystemPrompt — ACP session working directory (#1707)
 // ============================================================================
 
@@ -1009,4 +1075,26 @@ test('buildSystemPrompt - the MCP discovery catalog counts as an external source
 	]);
 
 	t.true(result.includes('EXTERNAL CONTENT'));
+});
+
+test('buildSystemPrompt - reports the local calendar date, not the UTC one', t => {
+	const RealDate = globalThis.Date;
+	const originalTz = process.env.TZ;
+	process.env.TZ = 'America/Los_Angeles';
+	// 02:00 UTC on the 15th is still the evening of the 14th in Los Angeles
+	globalThis.Date = class extends RealDate {
+		constructor() {
+			super('2026-03-15T02:00:00Z');
+		}
+	} as DateConstructor;
+
+	try {
+		const result = buildSystemPrompt('normal', undefined, ALL_TOOLS);
+		t.true(result.includes('2026-03-14'));
+		t.false(result.includes('2026-03-15'));
+	} finally {
+		globalThis.Date = RealDate;
+		if (originalTz === undefined) delete process.env.TZ;
+		else process.env.TZ = originalTz;
+	}
 });

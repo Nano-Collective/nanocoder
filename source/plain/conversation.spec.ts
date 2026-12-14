@@ -1,9 +1,18 @@
-import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
-import {tmpdir} from 'node:os';
-import {join, resolve} from 'node:path';
+import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {join, resolve} from "node:path";
 import test from "ava";
 import { dropOrphanedToolResults } from "@/ai-sdk-client/converters/message-converter";
 import { getAppConfig, reloadAppConfig } from "@/config/index";
+import {
+	resetAgentsMdIgnoreCache,
+	resetAgentsMdTracker,
+} from "@/conversation/agents-md";
+import {
+	resetSessionCwd,
+	setProjectRoot,
+	setSessionCwd,
+} from "@/services/session-cwd";
 import { TOOL_APPROVAL_REQUIRED_KIND } from "@/constants";
 import { setToolManagerGetter, setToolRegistryGetter } from "@/message-handler";
 import {
@@ -1309,6 +1318,9 @@ function makeRecordingClient(
 
 test.afterEach.always(() => {
 	delete process.env.NANOCODER_MAX_TURNS;
+	resetSessionCwd();
+	resetAgentsMdTracker();
+	resetAgentsMdIgnoreCache();
 	reloadAppConfig();
 });
 
@@ -3024,6 +3036,86 @@ test.serial("verify: a run that edited nothing is not held up", async (t) => {
 	if (outcome.kind === "success") t.is(outcome.finalText, "Just an answer.");
 });
 
+test.serial("nested AGENTS.md discovered by a tool reaches the next model request", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "nc-plain-agents-"));
+	try {
+		writeFileSync(join(root, "AGENTS.md"), "ROOT RULES");
+		mkdirSync(join(root, "packages", "api"), { recursive: true });
+		writeFileSync(
+			join(root, "packages", "api", "AGENTS.md"),
+			"NESTED PLAIN RULES",
+		);
+		setProjectRoot(root);
+		setSessionCwd(root);
+
+		const seen: Message[][] = [];
+		const fake = makeFakeClient({
+			responses: [
+				{
+					choices: [
+						{
+							message: {
+								role: "assistant",
+								content: "",
+								tool_calls: [
+									{
+										id: "call-1",
+										function: {
+											name: "read_file",
+											arguments: {
+												path: "packages/api/src/handler.ts",
+											},
+										},
+									},
+								],
+							},
+						},
+					],
+				},
+				{
+					choices: [{ message: { role: "assistant", content: "done" } }],
+				},
+			],
+		});
+		const client: LLMClient = {
+			...fake,
+			chat: async (messages: Message[]) => {
+				seen.push(messages);
+				return fake.chat(messages, {}, {} as never);
+			},
+		} as LLMClient;
+		setToolRegistryGetter(() => ({
+			read_file: (async () => "handler") as ToolHandler,
+		}));
+
+		const outcome = await runPlainConversation({
+			client,
+			toolManager: makeFakeToolManager({
+				knownTools: new Set(["read_file"]),
+				needsApprovalByName: { read_file: false },
+			}),
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "auto-accept",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+		});
+
+		t.is(outcome.kind, "success");
+		const secondRequest = seen[1] ?? [];
+		const systemPrompt = String(secondRequest[0]?.content ?? "");
+		const lastMessage = String(secondRequest.at(-1)?.content ?? "");
+		t.false(systemPrompt.includes("NESTED PLAIN RULES"));
+		t.true(lastMessage.includes("<turn-context>"));
+		t.true(lastMessage.includes("NESTED PLAIN RULES"));
+	} finally {
+		resetSessionCwd();
+		resetAgentsMdTracker();
+		resetAgentsMdIgnoreCache();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 // --- Structured output (`--json-schema`) ---
 
 const reviewSchema = {
@@ -3575,4 +3667,56 @@ test.serial("a scoped run refuses unapproved calls and carries on", async (t) =>
 		{ type: "tool", name: "safe_tool" },
 		{ type: "model", step: 2 },
 	]);
+});
+
+// --- <think> blocks streamed as plain text ---
+
+function makeThinkingClient(content: string): LLMClient {
+	return {
+		...makeFakeClient({ responses: [] }),
+		chat: async (
+			_messages: Message[],
+			_tools: Record<string, AISDKCoreTool>,
+			callbacks: { onToken?: (token: string) => void },
+		) => {
+			callbacks.onToken?.(content);
+			return {
+				choices: [{ message: { role: "assistant", content } }],
+			} as LLMChatResponse;
+		},
+	} as unknown as LLMClient;
+}
+
+test.serial("think blocks are left out of the final text and history", async (t) => {
+	const outcome = await runPlainConversation({
+		client: makeThinkingClient("<think>hmm</think>All done."),
+		toolManager: makeFakeToolManager(),
+		systemMessage: SYSTEM,
+		initialMessages: [USER],
+		developmentMode: "auto-accept",
+		nonInteractiveAlwaysAllow: [],
+		abortSignal: new AbortController().signal,
+		outputFormat: "json",
+	});
+
+	t.is(outcome.kind, "success");
+	t.is(outcome.finalText, "All done.");
+	t.is(outcome.messages?.at(-1)?.content, "All done.");
+});
+
+test.serial("json-schema: validates an answer that follows a think block", async (t) => {
+	const outcome = await runPlainConversation({
+		client: makeThinkingClient(
+			'<think>x</think>{"verdict":"pass","issues":[]}',
+		),
+		toolManager: makeFakeToolManager(),
+		systemMessage: SYSTEM,
+		initialMessages: [USER],
+		developmentMode: "auto-accept",
+		nonInteractiveAlwaysAllow: [],
+		abortSignal: new AbortController().signal,
+		jsonSchema: reviewSchema,
+	});
+
+	t.is(outcome.kind, "success");
 });
