@@ -86,6 +86,7 @@ interface ProbeOverrides {
 	} | null;
 	handleModelSelect?: () => Promise<boolean>;
 	cancelSessionAutosave?: () => Promise<void>;
+	flushSessionAutosave?: () => Promise<void>;
 }
 
 let captured: AppHandlers | null = null;
@@ -165,6 +166,7 @@ function makeProps(overrides: ProbeOverrides) {
 			(async () => {
 				cancelSessionAutosave();
 			}),
+		flushSessionAutosave: overrides.flushSessionAutosave,
 		updateMessages,
 		setIsCancelling,
 		setDevelopmentMode,
@@ -1156,6 +1158,37 @@ test.serial('the session picker switches the client to the resumed session', asy
 		]);
 		t.true(appliedBeforeSwitch, 'the conversation is applied before the switch');
 	});
+});
+
+test.serial('the session picker saves the conversation on screen before replacing it', async t => {
+	await withStoredSession(otherProviderSession, async () => {
+		let updatesAtFlush = -1;
+		const {handlers, spies} = setup({
+			flushSessionAutosave: async () => {
+				updatesAtFlush = spies.updateMessages.calls.length;
+			},
+		});
+
+		await handlers.handleSessionSelect(otherProviderSession.id);
+
+		t.is(updatesAtFlush, 0);
+		t.is(spies.updateMessages.calls.length, 1);
+	});
+});
+
+test('clearMessages saves the conversation before emptying it', async t => {
+	let updatesAtFlush = -1;
+	const {handlers, spies} = setup({
+		messages: [{role: 'user', content: 'test'}],
+		flushSessionAutosave: async () => {
+			updatesAtFlush = spies.updateMessages.calls.length;
+		},
+	});
+
+	await handlers.clearMessages();
+
+	t.is(updatesAtFlush, 0);
+	t.deepEqual(spies.updateMessages.calls, [[[]]]);
 });
 
 test.serial('the session picker names a corrupt file instead of saying not found', async t => {

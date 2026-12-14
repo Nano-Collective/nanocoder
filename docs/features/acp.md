@@ -309,6 +309,13 @@ A client that stays connected can do the same without starting a CLI process, wi
 - `_nanocoder/trust/grant` takes `{cwd, fingerprint}` and saves the folder only if its fingerprint still matches. It fails if the folder changed in the meantime, and returns the new status when it succeeds.
 - `_nanocoder/trust/revoke` removes the entry and returns `{path, revoked, closedSessions}`. It ends every session open in that folder and disconnects the MCP servers it set up for them. An agent that was started in that folder keeps what it loaded at startup until it restarts.
 
+### Choosing a model before a session exists
+
+A client can show the model picker on an empty thread without opening a session, which would otherwise create one per click.
+
+- `_nanocoder/models/list` takes `{cwd, provider?}` and returns `{providers, provider, model, models}`: the providers configured for the folder, what a new session there would start on, and the models of that provider. With `provider` it returns that provider's models instead, which may ask the provider over the network. It opens no session, saves nothing and does not change the last used provider or model. It needs the folder to be trusted, like `session/new`.
+- `session/new` reads `_meta["nanocoder/startWith"]` as `{provider?, model?}` and starts the session on that choice. A choice Nanocoder cannot use is logged and skipped, and the response's config options show what is in effect.
+
 A session's `cwd` is checked too. `session/new`, `session/load` and `session/resume` for a folder other than the one `nanocoder --acp` started in fail unless that folder is trusted on its own. The error has code `-32003` and `data["nanocoder/trustRequired"]` = `{cwd, status}` (status as in `trust --status`), so a client can run the two commands above in that folder and retry.
 
 ### Waiting for trust
