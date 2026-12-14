@@ -78,7 +78,7 @@ test.serial('read_file validator refuses a denied path and names the rule', asyn
 	t.false(result.valid);
 	if (!result.valid) {
 		t.regex(result.error, /Read denied/);
-		t.regex(result.error, /"\.env\*"/);
+		t.regex(result.error, /"\.env"/);
 		t.regex(result.error, /nanocoder\.permissions\.denyRead/);
 		t.false(result.error.includes('sk-super-secret'));
 	}
@@ -195,7 +195,7 @@ test.serial('list_directory marks denied entries and refuses a denied directory'
 			callOptions,
 		),
 	);
-	t.regex(listing, /\.env \[read denied by rule "\.env\*"/);
+	t.regex(listing, /\.env \[read denied by rule "\.env"/);
 	t.regex(listing, /server\.pem \[read denied by rule "\*\.pem"/);
 	t.regex(listing, /\.env\.example\n/);
 
@@ -220,7 +220,7 @@ test.serial('an @.env mention is refused with a clear message', async t => {
 	const unresolved = await findUnresolvedFileMentions('look at @.env please');
 	t.is(unresolved.length, 1);
 	t.is(unresolved[0]?.rawText, '@.env');
-	t.regex(unresolved[0]?.reason ?? '', /read denied by rule "\.env\*"/);
+	t.regex(unresolved[0]?.reason ?? '', /read denied by rule "\.env"/);
 	t.regex(unresolved[0]?.reason ?? '', /nanocoder\.permissions\.denyRead/);
 });
 

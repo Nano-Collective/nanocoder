@@ -30,9 +30,13 @@ import {isPathInside} from '@/utils/fs/path-validation';
 
 /** Built-in read-deny patterns, applied unless the user negates them. */
 export const DEFAULT_DENY_READ_PATTERNS: readonly string[] = [
-	'.env*',
+	'.env',
+	'.env.*',
 	'*.pem',
 	'id_rsa*',
+	'id_ed25519*',
+	'id_ecdsa*',
+	'id_dsa*',
 	'.aws/credentials',
 	'.npmrc',
 	'.netrc',

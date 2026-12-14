@@ -867,9 +867,9 @@ A conservative set of defaults is always on:
 
 | Pattern | Covers |
 |---|---|
-| `.env*` | `.env`, `.env.local`, `.env.production`, ... at any depth |
+| `.env`, `.env.*` | `.env`, `.env.local`, `.env.production`, ... at any depth (leaves unrelated files like `.environment.md` readable) |
 | `*.pem` | certificates and private keys |
-| `id_rsa*` | SSH keys such as `~/.ssh/id_rsa` |
+| `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*` | SSH keys such as `~/.ssh/id_rsa` and `~/.ssh/id_ed25519` |
 | `.aws/credentials` | AWS credentials, in the project or in `~` |
 | `.npmrc` | npm auth tokens |
 | `.netrc` | machine passwords |
@@ -890,9 +890,9 @@ Add your own entries in your user-level `agents.config.json`:
 ```
 
 - **Syntax.** Patterns are `.gitignore`-style globs. A pattern starting with `~/` is anchored at your home directory. Any other pattern is matched against the path relative to the project root and relative to `~` (and, if unanchored, at any depth anywhere), so `id_rsa*` catches `~/.ssh/id_rsa` and `.aws/credentials` catches both `<project>/.aws/credentials` and `~/.aws/credentials`. A `dir/` pattern denies the directory and everything in it. Symlinks are followed, so a link to `.env` is denied too.
-- **Negation.** `!pattern` re-allows a path. In your user-level config it can undo a default: `"!.npmrc"` drops that default, `"!.env.test"` re-allows just that one file. As in `.gitignore`, a file inside a denied directory cannot be re-allowed.
+- **Negation.** `!pattern` re-allows a path. In your user-level config it can undo a default or re-allow a false-positive match: `"!.npmrc"` drops that default, `"!.env.test"` re-allows a specific env file, and `"!docs/id_rsa_guide.md"` re-allows a doc file that happens to match `id_rsa*`. As in `.gitignore`, a file inside a denied directory cannot be re-allowed.
 - **A project cannot remove your rules.** The project `agents.config.json` can only **add** entries. A `!pattern` there only undoes the project's own entries; it can never re-allow a path that the defaults or your user-level config deny, whether or not you have trusted the folder. Project `denyRead` entries are also part of the folder's [trust fingerprint](../getting-started/index.md#directory-trust), so changing them asks you to approve the folder again. `denyRead` cannot be set in a [profile](#named-configuration-profiles).
-- **What a denied read looks like.** The tool returns an error that names the matching rule and its source, for example `Read denied: ".env" matches the denyRead rule ".env*" (built-in default, nanocoder.permissions.denyRead)`, and never the contents. The model is told to ask you for the values it needs. `search_file_contents` and `find_files` leave denied paths out of their results. `list_directory` still shows a denied file, marked `[read denied by rule "..."]`, and refuses to list a denied directory. The file explorer hides denied files. An `@.env` mention is not attached; the prompt shows `Could not attach @.env: read denied by rule ".env*" ...` instead.
+- **What a denied read looks like.** The tool returns an error that names the matching rule and its source, for example `Read denied: ".env" matches the denyRead rule ".env" (built-in default, nanocoder.permissions.denyRead)`, and never the contents. The model is told to ask you for the values it needs. `search_file_contents` and `find_files` omit denied paths from their results so searches stay clean, while `list_directory` intentionally still lists denied filenames with a `[read denied by rule "..."]` marker so you can see the file exists without exposing its contents (and refuses to list a denied directory). The file explorer hides denied files. An `@.env` mention is not attached; the prompt shows `Could not attach @.env: read denied by rule ".env" ...` instead.
 
 > **`execute_bash` is only covered best-effort.** Before a command runs, Nanocoder looks for `cat`, `head`, `tail`, `less`, `more` and `cp` (source arguments) with a literal path, and for `< file` redirection, and refuses the command if one of those paths matches `denyRead`. Anything else, such as `grep '' .env`, `base64 .env`, a script, a variable holding the path or a `cd` into another directory first, is not detected. The [OS sandbox](#os-sandbox) does not enforce `denyRead` either: it restricts writes and network, not reads. Treat `denyRead` as defence in depth for the file tools, keep approval prompts on for `execute_bash` (they are on in every mode except yolo, headless and an `alwaysAllow` entry), and keep real secrets out of the workspace where you can.
 
@@ -916,7 +916,7 @@ docs/generated/
 
 **What it does not affect:** `read_file` and `execute_bash`. If the model is given an exact path it can still read the file, and nothing stops a `cat` in a shell command.
 
-> **Important:** `.nanocoderignore` is a context-hygiene tool, not a secrets boundary. Listing `.env` in it makes the file harder for the model to stumble across, but it does not prevent the file being read. To stop the file tools reading a file, use [read-deny rules](#read-deny-rules) (`nanocoder.permissions.denyRead`), which already cover `.env*` and other common secret files by default.
+> **Important:** `.nanocoderignore` is a context-hygiene tool, not a secrets boundary. Listing `.env` in it makes the file harder for the model to stumble across, but it does not prevent the file being read. To stop the file tools reading a file, use [read-deny rules](#read-deny-rules) (`nanocoder.permissions.denyRead`), which already cover `.env`, `.env.*`, SSH keys and other common secret files by default.
 
 Patterns are applied after `.gitignore` and Nanocoder's built-in defaults, so a leading `!` can un-ignore something:
 

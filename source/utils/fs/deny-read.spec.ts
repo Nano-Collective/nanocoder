@@ -23,9 +23,13 @@ test('the built-in defaults cover the documented secret files', t => {
 	t.deepEqual(
 		[...DEFAULT_DENY_READ_PATTERNS],
 		[
-			'.env*',
+			'.env',
+			'.env.*',
 			'*.pem',
 			'id_rsa*',
+			'id_ed25519*',
+			'id_ecdsa*',
+			'id_dsa*',
 			'.aws/credentials',
 			'.npmrc',
 			'.netrc',
@@ -34,9 +38,9 @@ test('the built-in defaults cover the documented secret files', t => {
 	);
 	const m = matcher();
 	for (const [path, rule] of [
-		[`${PROJECT}/.env`, '.env*'],
-		[`${PROJECT}/.env.local`, '.env*'],
-		[`${PROJECT}/packages/api/.env.production`, '.env*'],
+		[`${PROJECT}/.env`, '.env'],
+		[`${PROJECT}/.env.local`, '.env.*'],
+		[`${PROJECT}/packages/api/.env.production`, '.env.*'],
 		[`${PROJECT}/certs/server.pem`, '*.pem'],
 		[`${HOME}/.ssh/id_rsa`, 'id_rsa*'],
 		[`${PROJECT}/.aws/credentials`, '.aws/credentials'],
@@ -167,10 +171,10 @@ test('comments and blank entries are ignored', t => {
 
 test('the error names the rule, its source and the config key', t => {
 	const message = formatDenyReadError('.env', {
-		rule: '.env*',
+		rule: '.env',
 		source: 'default',
 	});
-	t.regex(message, /^Read denied: "\.env" matches the denyRead rule "\.env\*"/);
+	t.regex(message, /^Read denied: "\.env" matches the denyRead rule "\.env"/);
 	t.regex(message, /built-in default/);
 	t.regex(message, /nanocoder\.permissions\.denyRead/);
 	t.regex(message, /Ask the user/);
@@ -178,4 +182,31 @@ test('the error names the rule, its source and the config key', t => {
 		describeDenyReadMatch({rule: 'secrets/', source: 'project'}),
 		'read denied by rule "secrets/" (project config)',
 	);
+});
+
+test('default patterns deny modern SSH keys (ed25519, ecdsa, dsa) under home', t => {
+	const m = matcher();
+	for (const keyName of [
+		'id_ed25519',
+		'id_ed25519.pub',
+		'id_ecdsa',
+		'id_dsa',
+	]) {
+		const match = m.match(`${HOME}/.ssh/${keyName}`);
+		t.truthy(match, `expected ${keyName} to be denied`);
+		t.is(match?.source, 'default');
+	}
+});
+
+test('default .env rules do not deny unrelated files like .environment.md', t => {
+	const m = matcher();
+	t.is(m.match(`${PROJECT}/.environment.md`), null);
+	t.is(m.match(`${PROJECT}/.env`)?.rule, '.env');
+	t.is(m.match(`${PROJECT}/.env.local`)?.rule, '.env.*');
+});
+
+test('user negation can re-allow a doc matching a default SSH key pattern', t => {
+	const m = matcher({user: ['!docs/id_rsa_guide.md']});
+	t.is(m.match(`${PROJECT}/docs/id_rsa_guide.md`), null);
+	t.truthy(m.match(`${HOME}/.ssh/id_rsa`));
 });

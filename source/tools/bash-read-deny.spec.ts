@@ -55,7 +55,7 @@ test('resolves relative paths against the cwd', t => {
 });
 
 test('the match names the rule', t => {
-	t.deepEqual(check('cat .env')?.match, {rule: '.env*', source: 'default'});
+	t.deepEqual(check('cat .env')?.match, {rule: '.env', source: 'default'});
 });
 
 test('leaves other commands and paths alone', t => {
