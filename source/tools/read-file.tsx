@@ -30,10 +30,12 @@ import {
 	validateNotebookRange,
 } from '@/tools/file-ops/notebook';
 import {
+	clearStaleFilePath,
 	markFileSeen,
 	matchReadContent,
 	READ_STUB_MARKER,
 	recordVisibilityReceipt,
+	rememberFileSnapshot,
 	rememberReadContent,
 } from '@/tools/runtime/read-tracker';
 import type {NanocoderToolExport, VisualToolOutput} from '@/types/core';
@@ -205,8 +207,12 @@ const executeReadFile = async (
 		if (content.length === 0) {
 			// An empty file has been seen in full; allow edits/overwrites against it.
 			markFileSeen(absPath);
+			clearStaleFilePath(absPath);
+			if (!cached.derived && !cached.notUtf8) {
+				rememberFileSnapshot(absPath, content);
+			}
 			rememberReadContent(absPath, stats, 0, args.start_line, args.end_line);
-			recordVisibilityReceipt(absPath, stats, undefined, undefined);
+			recordVisibilityReceipt(absPath, stats, undefined, undefined, content);
 			return EMPTY_CONTENT_MARKER;
 		}
 
@@ -228,7 +234,7 @@ const executeReadFile = async (
 
 		const linesToReturn: string[] = [];
 		const hint = (lastLine: number) =>
-			`\n\n[Truncated at line ${lastLine} of ${totalLines}. Use read_file with start_line: ${lastLine + 1} and end_line to continue.]`;
+			`\n\n[Truncated at line ${lastLine} of ${totalLines}. Use read_file with start_line: ${lastLine + 1} and end_line: ${totalLines} to continue.]`;
 		// Reserve room for the continuation hint so the generic result cap
 		// cannot remove content after we have recorded it as read.
 		const budget = MAX_TOOL_RESULT_CHARS - hint(endLine).length;
@@ -267,6 +273,7 @@ const executeReadFile = async (
 		// Content (full file or an explicit range) has been returned to the model,
 		// so it has now "seen" this file for read-before-edit purposes.
 		markFileSeen(absPath);
+		clearStaleFilePath(absPath);
 		rememberReadContent(
 			absPath,
 			stats,
@@ -282,7 +289,19 @@ const executeReadFile = async (
 			stats,
 			fullFileReturned ? undefined : startLine,
 			fullFileReturned ? undefined : endLine,
+			content,
 		);
+		// Only a complete, editable text body proves the exact version needed by
+		// write_file. A preview or range read may still authorize bounded edits,
+		// but it cannot safely authorize a whole-file replacement.
+		if (
+			startLine === 1 &&
+			endLine === totalLines &&
+			!cached.derived &&
+			!cached.notUtf8
+		) {
+			rememberFileSnapshot(absPath, content);
+		}
 
 		// Return content without line numbers for clean content-based editing
 		return linesToReturn.join('\n') + (truncated ? hint(endLine) : '');
