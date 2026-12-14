@@ -50,6 +50,7 @@ import {
 	isVsCodeClient,
 	negotiateProtocolVersion,
 	parseDisabledTools,
+	parseStartSelection,
 } from '@/acp/acp-capabilities';
 import {acpContentToUserMessage} from '@/acp/acp-content';
 import {clearAcpReadStubs, runAcpConversation} from '@/acp/acp-conversation';
@@ -245,6 +246,7 @@ export class AcpAgent implements Agent {
 			context,
 		);
 		await this.startOnFolderDefault(session);
+		await this.applyStartSelection(session, params._meta);
 		await this.attachFolderTools(session);
 		await this.applyMcpServers(session, params.mcpServers);
 
@@ -1178,6 +1180,10 @@ export class AcpAgent implements Agent {
 			);
 		}
 
+		if (method === 'models/list') {
+			return this.listModels(params);
+		}
+
 		if (method === 'renameSession') {
 			const sessionId = params.sessionId;
 			const title = params.title;
@@ -1689,9 +1695,28 @@ export class AcpAgent implements Agent {
 	 * the same way, and when the folder's choice cannot be reached.
 	 */
 	private async startOnFolderDefault(session: AcpSession): Promise<void> {
+		const start = await this.resolveFolderStart(session.cwd);
+		if (!start) return;
+		session.provider = start.provider;
+		session.model = start.model;
+		session.client = start.client;
+		this.buildSystemPromptForSession(session);
+		logger.info(
+			`ACP session ${session.sessionId} starts on ${session.provider}/${session.model} from ${session.cwd}`,
+		);
+	}
+
+	/**
+	 * The provider, model and client a new session in `cwd` starts on when that
+	 * is not the process default, or undefined when it is. Must run in the
+	 * folder's session context.
+	 */
+	private async resolveFolderStart(
+		cwd: string,
+	): Promise<{provider: string; model: string; client: LLMClient} | undefined> {
 		const {launchDirectory} = this.initContext;
-		if (launchDirectory === undefined) return;
-		if (path.resolve(session.cwd) === path.resolve(launchDirectory)) return;
+		if (launchDirectory === undefined) return undefined;
+		if (path.resolve(cwd) === path.resolve(launchDirectory)) return undefined;
 
 		const folderProviders = getAppConfig().providers ?? [];
 		const launchProviders = runOutsideSessionContext(
@@ -1706,7 +1731,7 @@ export class AcpAgent implements Agent {
 				JSON.stringify(folder) === JSON.stringify(launch)
 			);
 		};
-		if (sameAsLaunch(session.provider)) return;
+		if (sameAsLaunch(this.initContext.provider)) return undefined;
 
 		const {provider} = resolveStartupProvider(
 			undefined,
@@ -1720,18 +1745,104 @@ export class AcpAgent implements Agent {
 			if (lastUsed && (await client.getAvailableModels()).includes(lastUsed)) {
 				client.setModel(lastUsed);
 			}
-			session.provider = actualProvider;
-			session.model = client.getCurrentModel();
-			session.client = client;
-			this.buildSystemPromptForSession(session);
-			logger.info(
-				`ACP session ${session.sessionId} starts on ${session.provider}/${session.model} from ${session.cwd}`,
-			);
+			return {
+				provider: actualProvider,
+				model: client.getCurrentModel(),
+				client,
+			};
 		} catch (error) {
 			logger.warn(
-				`ACP session ${session.sessionId} stays on ${session.provider}/${session.model}: no provider of ${session.cwd} could be used (${error instanceof Error ? error.message : String(error)})`,
+				`ACP: no provider of ${cwd} could be used, so sessions there stay on ${this.initContext.provider}/${this.initContext.model} (${error instanceof Error ? error.message : String(error)})`,
 			);
+			return undefined;
 		}
+	}
+
+	/**
+	 * Moves a new session to the provider and model its client asked for. A
+	 * choice Nanocoder does not offer is logged and skipped, never an error, so
+	 * the session still opens and the response shows what is in effect.
+	 */
+	private async applyStartSelection(
+		session: AcpSession,
+		meta: unknown,
+	): Promise<void> {
+		const {provider, model} = parseStartSelection(meta);
+		const requests: Array<[string, string]> = [];
+		if (provider && provider !== session.provider) {
+			requests.push(['provider', provider]);
+		}
+		if (model && (provider || model !== session.model)) {
+			requests.push([MODEL_CONFIG_ID, model]);
+		}
+		for (const [configId, value] of requests) {
+			try {
+				await this.applySessionConfigOption(
+					{sessionId: session.sessionId, configId, value},
+					session,
+				);
+			} catch (error) {
+				logger.warn(
+					`ACP session ${session.sessionId}: ignoring requested ${configId} "${value}" (${error instanceof Error ? error.message : String(error)})`,
+				);
+			}
+		}
+	}
+
+	/**
+	 * What a new session in `cwd` would start on, and the models on offer,
+	 * without opening a session: nothing is created, saved or started, so a
+	 * client can show the choice before the user has typed anything. Another
+	 * provider's models need a client for it, so they are read only when asked.
+	 */
+	private async listModels(
+		params: Record<string, unknown>,
+	): Promise<Record<string, unknown>> {
+		const {cwd, provider: requested} = params;
+		if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) {
+			throw new Error('models/list requires an absolute string cwd');
+		}
+		if (requested !== undefined && typeof requested !== 'string') {
+			throw new Error('models/list provider must be a string');
+		}
+		await this.assertDirectoryTrusted(cwd);
+		const context = createSessionContext(cwd);
+		return runInSessionContext(context, async () => {
+			const providers = (getAppConfig().providers ?? []).map(p => p.name);
+			const start = (await this.resolveFolderStart(cwd)) ?? {
+				provider: this.initContext.provider,
+				model: this.initContext.model,
+				client: this.initContext.client,
+			};
+			let {provider, model, client} = start;
+			if (requested !== undefined && requested !== start.provider) {
+				if (!providers.includes(requested)) {
+					throw new Error(`Unknown provider: ${requested}`);
+				}
+				({client} = await createLLMClient(requested, undefined, undefined, {
+					strictProvider: true,
+				}));
+				provider = requested;
+				const lastUsed = getLastUsedModel(requested);
+				if (
+					lastUsed &&
+					(await client.getAvailableModels()).includes(lastUsed)
+				) {
+					client.setModel(lastUsed);
+				}
+				model = client.getCurrentModel();
+			}
+			const models = [...(await client.getAvailableModels())];
+			if (model && !models.includes(model)) models.unshift(model);
+			return {
+				providers: providers.includes(provider)
+					? providers
+					: [provider, ...providers],
+				provider,
+				model,
+				models,
+			};
+		});
 	}
 
 	/**

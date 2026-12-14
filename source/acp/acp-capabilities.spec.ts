@@ -8,6 +8,7 @@ import {
 	isVsCodeClient,
 	mergeDisabledTools,
 	parseDisabledTools,
+	parseStartSelection,
 } from '@/acp/acp-capabilities';
 
 console.log('\nacp-capabilities.spec.ts');
@@ -42,6 +43,7 @@ test('getAgentCapabilities - returns session capabilities with close', t => {
 					'_nanocoder/trust/status',
 					'_nanocoder/trust/grant',
 					'_nanocoder/trust/revoke',
+					'_nanocoder/models/list',
 				],
 				extNotifications: [
 					'_nanocoder/sessionTitleChanged',
@@ -230,4 +232,24 @@ test('mergeDisabledTools - the session adds to the user\'s list and never replac
 	t.deepEqual(mergeDisabledTools(undefined, ['browser']), ['browser']);
 	t.deepEqual(mergeDisabledTools(['web_search']), ['web_search']);
 	t.deepEqual(mergeDisabledTools(), []);
+});
+
+test('parseStartSelection - reads the provider and model a client sent under _meta', t => {
+	t.deepEqual(
+		parseStartSelection({
+			'nanocoder/startWith': {provider: 'p', model: 'm'},
+		}),
+		{provider: 'p', model: 'm'},
+	);
+});
+
+test('parseStartSelection - ignores anything that is not a non-empty string', t => {
+	t.deepEqual(
+		parseStartSelection({'nanocoder/startWith': {provider: 3, model: ''}}),
+		{provider: undefined, model: undefined},
+	);
+	t.deepEqual(parseStartSelection(undefined), {
+		provider: undefined,
+		model: undefined,
+	});
 });

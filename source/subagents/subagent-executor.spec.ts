@@ -3957,3 +3957,17 @@ test.serial('a session approval from a subagent prompt skips the prompt for its 
 	t.is(prompts, 1, 'the second git_status runs without asking');
 	t.deepEqual(getSessionApprovalRules(), [{kind: 'tool', toolName: 'git_status'}]);
 });
+
+test.serial('leaves think blocks out of the answer handed to the parent', async t => {
+	const executor = new SubagentExecutor(
+		createMockToolManager(),
+		createMockClient([{content: '<think>hmm</think>Here are the results'}]),
+	);
+
+	const result = await executor.execute({
+		subagent_type: 'explore',
+		description: 'Find all test files',
+	});
+
+	t.is(result.output, 'Here are the results');
+});

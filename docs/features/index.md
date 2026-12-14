@@ -218,6 +218,10 @@ These are the kinds of members a skill can contain. Each page covers its primiti
 - **[Custom Tools](custom-tools.md)** — model-callable shell scripts with declared input schemas and approval policy.
 - **Event subscriptions** - cron, `file.changed` and `ci.job.failed` triggers that fire skill members through the per-project daemon. See [Skills → Event subscriptions](skills.md#event-subscriptions).
 
+### Examples
+
+The **[examples/](https://github.com/Nano-Collective/nanocoder/tree/main/examples)** folder in the repository has small recipes you can copy: skill bundles with cron and `file.changed` triggers, a custom tool, a hook, a plugin, a CI workflow, an `AGENTS.md` for small models, and local provider configs. CI loads every one of them with the same code Nanocoder uses, so they stay current. From a checkout, install a bundle with `nanocoder skills add ./examples/pr-reviewer`.
+
 ### Lifecycle Hooks
 
 Where skills bring an AI to something that changed, **[lifecycle hooks](hooks.md)** run your own shell command at a fixed point in the agent loop — before or after a tool, on session start/end, on prompt submit, before compaction, when a turn ends, or when a subagent finishes. No model, no tokens, and they fire every time:
@@ -267,7 +271,7 @@ Features include live diff previews of proposed changes, right-click "Ask Nanoco
 
 ### ACP (Zed and other editors)
 
-Run Nanocoder as an [Agent Client Protocol server](acp.md) so ACP-compatible editors like Zed can drive it as a native agent — with diffs, tool cards, permission prompts, and model switching rendered in the editor:
+Run Nanocoder as an [Agent Client Protocol server](acp.md) so ACP-compatible editors like Zed, JetBrains IDEs, Neovim (CodeCompanion) and Emacs (agent-shell) can drive it as a native agent — with diffs, tool cards, permission prompts, and model switching rendered in the editor:
 
 ```bash
 nanocoder --acp
