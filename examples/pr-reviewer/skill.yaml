@@ -1,0 +1,7 @@
+name: pr-reviewer
+description: Review a GitHub pull request and report findings with file and line references.
+version: 0.1.0
+tags: [github, review]
+
+# The gh_pr_diff tool is only visible to this bundle's reviewer agent.
+tools_visibility: scoped
