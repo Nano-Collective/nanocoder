@@ -15,3 +15,4 @@ Fixes found in a full smoke test:
 - The setup wizard no longer says a global config exists when there is only the empty placeholder made at startup.
 - `nanocoder run` says it is waiting when stdin is an open pipe that sends nothing, instead of hanging silently.
 - An authentication failure on a ChatGPT or Copilot provider says how to log in again.
+- `read_file` ignores range arguments that do not apply to the file, so a model that fills in every optional argument (as ChatGPT does) no longer loops on a rejected read.
