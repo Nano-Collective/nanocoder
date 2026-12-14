@@ -396,11 +396,13 @@ export class FileSnapshotService {
 			// any fs call can open, so such files were silently dropped from
 			// every checkpoint. `-z` emits raw, unquoted, NUL-separated paths -
 			// the same idiom as the other git readers in this codebase.
+			// Match ls-files' workspace-relative paths when launched below the
+			// repo root, excluding changes outside this workspace.
 			let modifiedOutput = '';
 			try {
 				modifiedOutput = execFileSync(
 					'git',
-					['diff', '--name-only', '-z', 'HEAD'],
+					['diff', '--name-only', '-z', '--relative', 'HEAD'],
 					{
 						cwd: this.workspaceRoot,
 						encoding: 'utf-8',
@@ -408,7 +410,11 @@ export class FileSnapshotService {
 						maxBuffer,
 					},
 				);
-			} catch {
+			} catch (error) {
+				// Only an unborn HEAD may fall back to the index. Any other failure
+				// (buffer overflow, a broken repo) would silently drop unstaged
+				// changes there, so it must surface instead.
+				if (this.getHeadCommit() !== null) throw error;
 				// Unborn HEAD: nothing to diff against, but the index can still be
 				// full (`git init && git add .`, or `git checkout --orphan`, which
 				// starts fully populated), and `git ls-files --others` excludes
@@ -416,7 +422,7 @@ export class FileSnapshotService {
 				// captured rather than silently skipped.
 				modifiedOutput = execFileSync(
 					'git',
-					['diff', '--name-only', '-z', '--cached'],
+					['diff', '--name-only', '-z', '--relative', '--cached'],
 					{
 						cwd: this.workspaceRoot,
 						encoding: 'utf-8',
@@ -537,15 +543,17 @@ export class FileSnapshotService {
 	}
 
 	/**
-	 * Return HEAD contents of a tracked file, or null if git is unavailable
-	 * or the path is not in HEAD (untracked / unknown).
+	 * Read a tracked file from HEAD using a path relative to the workspace
+	 * root, matching the paths returned by getModifiedFilesResult(). Return
+	 * null if Git is unavailable or HEAD does not contain the path.
 	 *
 	 * Raw bytes, like `captureFiles`: the result is written back verbatim on
 	 * revert, and decoding it would corrupt a file that is not UTF-8.
 	 */
 	getHeadContent(relativePath: string): Buffer | null {
 		try {
-			return execFileSync('git', ['show', `HEAD:${relativePath}`], {
+			// The ./ prefix makes Git resolve the path from cwd, not the repo root.
+			return execFileSync('git', ['show', `HEAD:./${relativePath}`], {
 				cwd: this.workspaceRoot,
 				stdio: ['pipe', 'pipe', 'pipe'],
 			});

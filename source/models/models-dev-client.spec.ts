@@ -4,6 +4,7 @@ import {
 	getModelAcceptsImages,
 	getModelContextLimit,
 	getModelPricing,
+	getModelSupportsReasoning,
 	getSessionContextLimit,
 	getSessionContextOverride,
 	resetSessionContextLimit,
@@ -656,4 +657,16 @@ test('getModelAcceptsImages - false for a text-only model (models.dev)', async t
 
 test('getModelAcceptsImages - null for a local model not on models.dev', async t => {
 	t.is(await getModelAcceptsImages('llama3.2:3b'), null);
+});
+
+test('getModelSupportsReasoning - true for a reasoning model (models.dev)', async t => {
+	t.true(await getModelSupportsReasoning('deepseek-reasoner'));
+});
+
+test('getModelSupportsReasoning - false for a model without reasoning (models.dev)', async t => {
+	t.false(await getModelSupportsReasoning('gpt-4o'));
+});
+
+test('getModelSupportsReasoning - null for a local model not on models.dev', async t => {
+	t.is(await getModelSupportsReasoning('llama3.2:3b'), null);
 });

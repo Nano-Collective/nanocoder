@@ -724,6 +724,77 @@ test.serial(
 
 // ---- CI trust-level (--trust) tests ----
 
+// A launcher that only takes the lock and never finishes booting: the claim
+// exists with an empty socket path, which must not be read as a started
+// daemon. `start` has to keep waiting and then report the timeout.
+test.serial(
+	'start reports the timeout when the launcher takes the lock but never opens a socket',
+	async t => {
+		const root = await tempProject();
+		try {
+			const result = await runDaemonCli('start', {
+				projectRoot: root,
+				trustDirectory: true,
+				launchDaemon: (projectRoot: string) => {
+					void writeLockfile({
+						pid: process.pid,
+						socketPath: '',
+						startedAt: Date.now(),
+						projectRoot,
+					});
+					return {} as ChildProcess;
+				},
+			});
+
+			t.is(result.exitCode, 1);
+			t.regex(result.output, /did not write a lockfile within 5s/);
+		} finally {
+			await rm(root, {recursive: true, force: true});
+		}
+	},
+);
+
+test.serial('status says the daemon is starting while the claim has no socket', async t => {
+	const root = await tempProject();
+	try {
+		await writeLockfile({
+			pid: process.pid,
+			socketPath: '',
+			startedAt: Date.now(),
+			projectRoot: root,
+		});
+
+		const result = await runDaemonCli('status', {projectRoot: root});
+
+		t.is(result.exitCode, 0);
+		t.regex(result.output, /Starting\./);
+		t.false(result.output.includes('socket ,'));
+	} finally {
+		await removeLockfile(root);
+		await rm(root, {recursive: true, force: true});
+	}
+});
+
+test.serial('stop asks the user to retry while the claim has no socket', async t => {
+	const root = await tempProject();
+	try {
+		await writeLockfile({
+			pid: process.pid,
+			socketPath: '',
+			startedAt: Date.now(),
+			projectRoot: root,
+		});
+
+		const result = await runDaemonCli('stop', {projectRoot: root});
+
+		t.is(result.exitCode, 1);
+		t.regex(result.output, /still starting up/);
+	} finally {
+		await removeLockfile(root);
+		await rm(root, {recursive: true, force: true});
+	}
+});
+
 /** A launchDaemon stub that simulates a successful boot by writing a real,
  * live lockfile (pid = this test process's own pid, so isProcessAlive sees
  * it as live) — lets `start()`'s real waitForLockfile polling succeed
