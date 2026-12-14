@@ -223,6 +223,27 @@ test('checkForUpdates: handles network errors gracefully', async t => {
 	t.is(result.latestVersion, undefined);
 });
 
+test('checkForUpdates: reports a failed registry check instead of claiming up-to-date', async t => {
+	globalThis.fetch = createMockFetch(200, {}, true);
+
+	const result = await checkForUpdates({force: true});
+
+	t.false(result.hasUpdate);
+	t.truthy(result.checkError, 'a failed check must be distinguishable from a checked no-update');
+});
+
+test('checkForUpdates: a successful check leaves checkError unset', async t => {
+	globalThis.fetch = createMockFetch(200, {
+		version: CURRENT_VERSION,
+		name: '@nanocollective/nanocoder',
+	});
+
+	const result = await checkForUpdates({force: true});
+
+	t.false(result.hasUpdate);
+	t.is(result.checkError, undefined);
+});
+
 test('checkForUpdates: keeps network failures out of the chat queue', async t => {
 	const queuedMessages: unknown[] = [];
 	setGlobalMessageQueue(component => queuedMessages.push(component));
