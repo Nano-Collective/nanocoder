@@ -2,7 +2,9 @@ import {isAbsolute, relative} from 'node:path';
 import {
 	FILE_MENTION_INLINE_MAX_LINES,
 	FILE_MENTION_PREVIEW_LINES,
+	MAX_DIRECTORY_ENTRIES,
 } from '@/constants';
+import {frameExternalText} from '@/tools/runtime/external-content';
 import type {InputState} from '../types/hooks';
 import {PlaceholderType} from '../types/hooks';
 import {findPlaceholderOccurrences} from './placeholders';
@@ -65,30 +67,52 @@ export function assemblePrompt(inputState: InputState): string {
 				break;
 			}
 			case PlaceholderType.FILE: {
-				// Format file content with header for LLM context. Large files
-				// inline only a head preview plus a read_file hint so a single
-				// @-mention can't flood the conversation; small files inline whole.
-				const fileName =
-					placeholderContent.filePath.split('/').pop() ||
-					placeholderContent.filePath;
-				const lines = placeholderContent.content.split('\n');
-				const totalLines = lines.length;
+				// Format file or directory content with header for LLM context.
+				const isDirectory = Boolean(placeholderContent.isDirectory);
+				const segments = placeholderContent.filePath
+					.split(/[/\\]/)
+					.filter(Boolean);
+				const label =
+					segments[segments.length - 1] || placeholderContent.filePath;
 
-				if (totalLines > FILE_MENTION_INLINE_MAX_LINES) {
-					const previewBody = lines
-						.slice(0, FILE_MENTION_PREVIEW_LINES)
-						.join('\n');
-					const remaining = totalLines - FILE_MENTION_PREVIEW_LINES;
-					const relPath = isAbsolute(placeholderContent.filePath)
-						? relative(process.cwd(), placeholderContent.filePath)
-						: placeholderContent.filePath;
-					const header = `=== File: ${fileName} (${totalLines} lines, showing first ${FILE_MENTION_PREVIEW_LINES}) ===`;
-					const footer = `=== ${remaining} more lines, use read_file('${relPath}') for the full file ===`;
-					replacementContent = `${header}\n${previewBody}\n${footer}`;
-				} else {
-					const header = `=== File: ${fileName} ===`;
-					const footer = '='.repeat(header.length);
+				if (isDirectory) {
+					// Directory listings are already capped at MAX_DIRECTORY_ENTRIES,
+					// so inline whole and keep the list_directory hint when capped.
+					const relPath = (
+						isAbsolute(placeholderContent.filePath)
+							? relative(process.cwd(), placeholderContent.filePath)
+							: placeholderContent.filePath
+					).replace(/[/\\]+$/, '');
+					const header = `=== Directory: ${label} ===`;
+					const footer = placeholderContent.truncated
+						? `=== Capped at ${MAX_DIRECTORY_ENTRIES} entries, use list_directory('${relPath}') for the full listing ===`
+						: '='.repeat(header.length);
 					replacementContent = `${header}\n${placeholderContent.content}\n${footer}`;
+				} else {
+					// Large files inline only a head preview plus a read_file hint so a single
+					// @-mention can't flood the conversation; small files inline whole.
+					const itemLabel = `File: ${label}`;
+					const lines = placeholderContent.content.split('\n');
+					const totalLines = lines.length;
+
+					if (totalLines > FILE_MENTION_INLINE_MAX_LINES) {
+						const previewBody = lines
+							.slice(0, FILE_MENTION_PREVIEW_LINES)
+							.join('\n');
+						const remaining = totalLines - FILE_MENTION_PREVIEW_LINES;
+						const relPath = (
+							isAbsolute(placeholderContent.filePath)
+								? relative(process.cwd(), placeholderContent.filePath)
+								: placeholderContent.filePath
+						).replace(/[/\\]+$/, '');
+						const header = `=== ${itemLabel} (${totalLines} lines, showing first ${FILE_MENTION_PREVIEW_LINES}) ===`;
+						const footer = `=== ${remaining} more lines, use read_file('${relPath}') for the full file ===`;
+						replacementContent = `${header}\n${previewBody}\n${footer}`;
+					} else {
+						const header = `=== ${itemLabel} ===`;
+						const footer = '='.repeat(header.length);
+						replacementContent = `${header}\n${placeholderContent.content}\n${footer}`;
+					}
 				}
 				break;
 			}
@@ -113,14 +137,14 @@ export function assemblePrompt(inputState: InputState): string {
 					const previewWithType = placeholderContent.mimeType
 						? `Content-Type: ${placeholderContent.mimeType}\n\n${previewBody}`
 						: previewBody;
-					replacementContent = `${header}\n${previewWithType}\n${footer}`;
+					replacementContent = `${header}\n${frameExternalText(previewWithType, {kind: 'mcp', server: placeholderContent.serverName})}\n${footer}`;
 				} else {
 					const header = `=== MCP Resource: ${resourceName} (from ${placeholderContent.serverName}) ===`;
 					const footer = '='.repeat(header.length);
 					const contentWithType = placeholderContent.mimeType
 						? `Content-Type: ${placeholderContent.mimeType}\n\n${placeholderContent.content}`
 						: placeholderContent.content;
-					replacementContent = `${header}\n${contentWithType}\n${footer}`;
+					replacementContent = `${header}\n${frameExternalText(contentWithType, {kind: 'mcp', server: placeholderContent.serverName})}\n${footer}`;
 				}
 				break;
 			}

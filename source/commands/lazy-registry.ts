@@ -92,7 +92,9 @@ export const lazyCommands: LazyCommand[] = [
 	},
 	{
 		name: 'doctor',
-		description: 'Show environment health report for bug reports',
+		description:
+			'Show environment health report; use --probe for provider checks',
+		progressLabel: 'Checking provider health',
 		load: () => import('@/commands/doctor').then(m => m.doctorCommand),
 	},
 	{
@@ -220,6 +222,12 @@ export const lazyCommands: LazyCommand[] = [
 		description:
 			'Re-run the last user turn (use --model <id> to switch models first)',
 		load: () => import('@/commands/retry').then(m => m.retryCommand),
+	},
+	{
+		name: 'rewind',
+		description:
+			'Restore files and conversation to before an earlier prompt, with the prompt back in the input',
+		load: () => import('@/commands/rewind').then(m => m.rewindCommand),
 	},
 	{
 		name: 'memory',

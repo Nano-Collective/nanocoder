@@ -29,6 +29,7 @@ const VALUED_FLAGS = [
 	'--disallowed-tools',
 	'--json-schema',
 	'--profile',
+	'--restricted-scope',
 ] as const;
 
 /** A flag standing alone. */
@@ -38,6 +39,7 @@ const BARE_FLAGS = [
 	'--trust-directory',
 	'--plain',
 	'--no-plain',
+	'--no-color',
 	'--alt-screen',
 	'--no-alt-screen',
 	// Display concerns, like the alt-screen pair above. Meaningless on a
@@ -45,6 +47,7 @@ const BARE_FLAGS = [
 	// the first two words of their prompt.
 	'--mouse',
 	'--no-mouse',
+	'--telemetry',
 	'--continue',
 	'-c',
 	'--save-session',

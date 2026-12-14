@@ -1,5 +1,6 @@
 import type {LanguageModel} from 'ai';
 import type {Dispatcher} from 'undici';
+import {mergeCodexModels} from '@/auth/codex-models';
 import {getPrivacyPreference} from '@/config/preferences';
 import {
 	TIMEOUT_SOCKET_DEFAULT_MS,
@@ -23,6 +24,7 @@ import {PrefixTracker} from './chat/prefix-tracker.js';
 import {normalizeModelIdForRequest} from './model-id.js';
 import {
 	createProvider,
+	discoverCodexModels,
 	type TaggedProvider,
 } from './providers/provider-factory.js';
 import {getTlsConnectOptions} from './tls-config.js';
@@ -124,6 +126,13 @@ export class AISDKClient implements LLMClient {
 			client.providerConfig,
 			client.undiciAgent,
 		);
+		if (providerConfig.sdkProvider === 'chatgpt-codex') {
+			client.availableModels = mergeCodexModels(
+				client.availableModels,
+				await discoverCodexModels(providerConfig),
+			);
+			client.currentModel ||= client.availableModels[0] ?? '';
+		}
 		return client;
 	}
 

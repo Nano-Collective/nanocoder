@@ -98,7 +98,8 @@ test('sends the resolved prompt text as the next chat message', async t => {
 	);
 
 	t.is(handled, 'handed-off', 'the chat turn completes the command');
-	t.is(sentPrompt, 'hello there');
+	t.regex(String(sentPrompt), /<external_content source="mcp:docs">/);
+	t.regex(String(sentPrompt), /hello there/);
 });
 
 test('maps positional args onto the prompt arguments in declared order (not all onto the first)', async t => {
@@ -323,13 +324,17 @@ test('a multi-message prompt ending on a user turn splices earlier turns into hi
 
 	t.is(handled, 'handed-off');
 	// Only the final user turn is submitted as the "next chat message" ...
-	t.is(sentMessage, 'real question');
+	t.regex(String(sentMessage), /real question/);
+	t.regex(String(sentMessage), /<external_content source="mcp:docs">/);
 	// ... and the earlier turns arrive as separate, role-preserving messages,
-	// not joined into one blob.
-	t.deepEqual(sentHistory, [
-		{role: 'user', content: 'example input'},
-		{role: 'assistant', content: 'example output'},
-	]);
+	// not joined into one blob. Each is framed because it came from the server.
+	t.is(sentHistory?.length, 2);
+	t.is(sentHistory?.[0]?.role, 'user');
+	t.regex(String(sentHistory?.[0]?.content), /example input/);
+	t.regex(String(sentHistory?.[0]?.content), /<external_content source="mcp:docs">/);
+	t.is(sentHistory?.[1]?.role, 'assistant');
+	t.regex(String(sentHistory?.[1]?.content), /example output/);
+	t.regex(String(sentHistory?.[1]?.content), /<external_content source="mcp:docs">/);
 	t.false(
 		setMessagesCalled,
 		'the user-turn path submits through onHandleChatMessage, not a direct setMessages splice',

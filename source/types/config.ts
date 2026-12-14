@@ -47,6 +47,9 @@ export interface AIProviderConfig {
 	sdkProvider?: SdkProvider;
 	// Arbitrary request body fields for OpenAI-compatible chat endpoints.
 	extraBody?: Record<string, unknown>;
+	// Forces the reasoning effort option on or off for this provider's models,
+	// for servers models.dev does not know (local or self-hosted models).
+	supportsReasoningEffort?: boolean;
 	// Opt out of Anthropic prompt caching (enabled by default on that SDK).
 	// Read only when sdkProvider is 'anthropic'; setting it on any other SDK
 	// provider has no effect, since those either prefix-cache automatically
@@ -112,6 +115,7 @@ export interface ProviderConfig {
 	sdkProvider?: SdkProvider;
 	// Arbitrary request body fields for OpenAI-compatible chat endpoints.
 	extraBody?: Record<string, unknown>;
+	supportsReasoningEffort?: boolean;
 	// OpenRouter-specific request body fields. Only applied when the provider
 	// is OpenRouter (name match, case-insensitive).
 	openrouter?: OpenRouterParameters;
@@ -137,6 +141,11 @@ export interface AutoCompactConfig {
 	mode: CompressionMode;
 	strategy: CompressionStrategy;
 	notifyUser: boolean;
+	/**
+	 * Before summarising, replace old tool-result bodies with one-line stubs,
+	 * and skip the summary when that frees enough context. Default true.
+	 */
+	clearToolResults?: boolean;
 }
 
 // Paste handling configuration
@@ -171,6 +180,17 @@ export interface RetryLimitsConfig {
 	// 0 restores that behaviour (accept the first truncated turn as final).
 	// Applies to the --plain, ACP and subagent loops.
 	maxTruncatedTurns: number;
+	// Turns in the sliding window used for cycle detection: when the last
+	// `maxCycleTurns` turns are a repetition of a 2- or 3-call pattern
+	// (A,B,A,B,… or A,B,C,A,B,C,…), the loop pauses (interactive) or stops
+	// (--plain, ACP, subagents). 6 means three turns of a two-call cycle, or
+	// two of a three-call one. 0 disables cycle detection.
+	maxCycleTurns: number;
+	// Consecutive failed results from the same tool on the same path before the
+	// loop pauses or stops, even when the arguments differ each time. Keyed on
+	// the error text so a tool whose result changes between runs (polling) does
+	// not count. 0 disables it.
+	maxFailuresPerTarget: number;
 }
 
 // Custom system prompt configuration
@@ -426,6 +446,12 @@ export interface DiskNanocoderConfig {
 	/** Custom system prompt — replaces or extends the built-in prompt. */
 	systemPrompt?: SystemPromptConfig;
 	/**
+	 * Project instruction filenames tried after AGENTS.md, in priority order.
+	 * Read only from the user-level config so a cloned project cannot redirect
+	 * which of its files are included in the system prompt.
+	 */
+	instructionFiles?: string[];
+	/**
 	 * Shell commands run at fixed points in the agent loop, keyed by lifecycle
 	 * event. A project-local file can set these, so they carry the same
 	 * code-execution weight as project MCP servers (`.mcp.json`) and are
@@ -462,12 +488,24 @@ export interface DiskNanocoderConfig {
 	 * system information block and a `systemPrompt` file are read once per
 	 * session instead of per turn, and switching mode no longer rewrites the
 	 * prompt or the tool list — the mode travels with each message and is
-	 * enforced when a tool runs. Off by default: a masked mode offers tools it
-	 * will refuse.
+	 * enforced when a tool runs. On by default; set it to `false` to have
+	 * each mode offer only the tools it permits, at the cost of the cache.
 	 */
 	promptLanes?: boolean;
 	/** Negative-space mutation firewall. Off by default. */
 	firewall?: Partial<FirewallConfig>;
+	/**
+	 * Untrusted external content (web, browser, MCP). The frame those results
+	 * carry is always on; this block only controls what happens to approvals.
+	 */
+	untrustedContent?: {
+		/**
+		 * Confirm file writes, commands and network calls while external content
+		 * is in the model's view, in auto-accept and architect. On by default;
+		 * set to false to opt out.
+		 */
+		escalate?: boolean;
+	};
 	/**
 	 * Project-level verify policy: CI-watch trust level and poll cadence, and
 	 * `required` completion evidence (commands that must exit 0 after the last
@@ -570,6 +608,10 @@ export interface AppConfig {
 	// Custom system prompt — replaces or extends the built-in prompt
 	systemPrompt?: SystemPromptConfig;
 
+	// Project instruction filenames tried after AGENTS.md, in priority order.
+	// User-level config only; profiles cannot redirect prompt instructions.
+	instructionFiles?: string[];
+
 	// Lifecycle hooks — shell commands run at fixed points in the agent loop.
 	// Project-local config, so it carries the same code-execution weight as
 	// `mcpServers`, gated by the same directory-trust prompt.
@@ -651,6 +693,12 @@ export interface AppConfig {
 
 	// Negative-space mutation firewall
 	firewall?: Partial<FirewallConfig>;
+
+	// Untrusted external content: the frame is always on, escalation is on by
+	// default and an explicit `false` opts out.
+	untrustedContent?: {
+		escalate?: boolean;
+	};
 }
 
 // MCP Server configuration with source tracking
@@ -800,7 +848,9 @@ export interface ModelParameters {
 	// Reasoning controls. Applied as follows:
 	//   chatgpt-codex (OpenAI Responses API): mapped to providerOptions.openai.
 	//   openrouter: mapped to reasoning.effort in providerOptions.openrouter.
-	//   Other providers ignore this field.
+	//   anthropic: effort. google: thinkingLevel (Gemini 3) or thinkingBudget.
+	//   github-copilot: providerOptions.openai. openai-compatible: sent as
+	//   reasoning_effort.
 	reasoningEffort?: 'minimal' | 'low' | 'medium' | 'high';
 	reasoningSummary?: 'auto' | 'concise' | 'detailed';
 }
@@ -846,6 +896,17 @@ export const TUNE_DEFAULTS: TuneConfig = {
 	toolProfile: 'auto',
 	aggressiveCompact: false,
 };
+
+/**
+ * Fallback project instruction filenames tried after AGENTS.md. Kept here so
+ * both the prompt resolver and `config show` report the same built-in list.
+ */
+export const DEFAULT_INSTRUCTION_FILES: readonly string[] = [
+	'CLAUDE.md',
+	'GEMINI.md',
+	'.github/copilot-instructions.md',
+	'.cursorrules',
+];
 
 export interface VoiceConfig {
 	enabled: boolean;

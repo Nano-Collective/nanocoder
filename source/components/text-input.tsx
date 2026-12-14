@@ -317,6 +317,11 @@ const TextInput = forwardRef<TextInputHandle, Props>(function TextInput(
 		return next === -1 ? value.length : next;
 	}
 
+	// FORCE_COLOR=0 (NO_COLOR / --no-color) makes chalk.inverse a no-op, which
+	// would hide the caret. Inverse is not a colour, so emit it directly.
+	const caret = (text: string): string =>
+		chalk.level === 0 ? `\u001B[7m${text}\u001B[27m` : chalk.inverse(text);
+
 	const cursorActualWidth = highlightPastedText ? cursorWidth : 0;
 	const value = mask ? mask.repeat(originalValue.length) : originalValue;
 	let renderedValue = value;
@@ -325,10 +330,10 @@ const TextInput = forwardRef<TextInputHandle, Props>(function TextInput(
 	if (showCursor && focus) {
 		renderedPlaceholder =
 			placeholder.length > 0
-				? chalk.inverse(placeholder[0]) + chalk.grey(placeholder.slice(1))
-				: chalk.inverse(' ');
+				? caret(placeholder[0]) + chalk.grey(placeholder.slice(1))
+				: caret(' ');
 
-		renderedValue = value.length > 0 ? '' : chalk.inverse(' ');
+		renderedValue = value.length > 0 ? '' : caret(' ');
 
 		// for...of yields code points but cursorOffset counts UTF-16 units, so
 		// advance by each character's unit length. A character is highlighted
@@ -340,8 +345,7 @@ const TextInput = forwardRef<TextInputHandle, Props>(function TextInput(
 				i + char.length > cursorOffset - cursorActualWidth &&
 				i <= cursorOffset
 			) {
-				renderedValue +=
-					char === '\n' ? chalk.inverse(' ') + '\n' : chalk.inverse(char);
+				renderedValue += char === '\n' ? caret(' ') + '\n' : caret(char);
 			} else {
 				renderedValue += char;
 			}
@@ -350,7 +354,7 @@ const TextInput = forwardRef<TextInputHandle, Props>(function TextInput(
 		}
 
 		if (value.length > 0 && cursorOffset === value.length) {
-			renderedValue += chalk.inverse(' ');
+			renderedValue += caret(' ');
 		}
 	}
 

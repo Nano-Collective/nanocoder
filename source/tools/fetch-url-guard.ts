@@ -51,7 +51,8 @@ function isNonPublicIpv4(ip: number): boolean {
 		ipv4InCidr(ip, 0xc0a80000, 16) || // 192.168.0.0/16
 		ipv4InCidr(ip, 0xc6120000, 15) || // 198.18.0.0/15 benchmarking
 		ipv4InCidr(ip, 0xe0000000, 4) || // 224.0.0.0/4 multicast
-		ipv4InCidr(ip, 0xf0000000, 4) // 240.0.0.0/4 reserved, incl. 255.255.255.255
+		ipv4InCidr(ip, 0xf0000000, 4) || // 240.0.0.0/4 reserved, incl. 255.255.255.255
+		ip === 0xa83f8110 // 168.63.129.16 Azure wire server
 	);
 }
 
@@ -98,6 +99,15 @@ function ipv4FromIpv6(groups: number[]): number | null {
 	return null;
 }
 
+/** IPv6 prefixes that are blocked outright, whatever IPv4 they embed. */
+function isReservedIpv6(groups: number[]): boolean {
+	const [a, b, c] = groups;
+	// 64:ff9b:1::/48 NAT64 local-use prefix (RFC 8215)
+	if (a === 0x64 && b === 0xff9b && c === 1) return true;
+	// 2001::/32 Teredo, narrower than 2001::/16 so 2001:db8::/32 stays usable
+	return a === 0x2001 && b === 0;
+}
+
 function isBlockedIpv6(host: string): boolean {
 	if (!host.includes(':')) return false;
 	if (host === '::1' || host === '::') return true;
@@ -126,6 +136,7 @@ export function isBlockedFetchHost(hostname: string): boolean {
 
 	const bare = host.replace(/^\[|\]$/g, '');
 	const v6 = parseIpv6(bare);
+	if (v6 && isReservedIpv6(v6)) return true;
 	const v4 = parseIpv4(bare) ?? (v6 ? ipv4FromIpv6(v6) : null);
 	if (v4 !== null) return isNonPublicIpv4(v4);
 	return isBlockedIpv6(bare);

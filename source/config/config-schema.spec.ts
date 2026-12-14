@@ -80,6 +80,18 @@ test('unknown key inside nanocoder namespace is rejected', t => {
 	assertInvalid(t, 'bogus namespace key', {nanocoder: {bogus: 1}});
 });
 
+test('instructionFiles accepts filenames and rejects other shapes', t => {
+	assertValid(t, 'instructionFiles list', {
+		nanocoder: {instructionFiles: ['CLAUDE.md', '.cursorrules']},
+	});
+	assertInvalid(t, 'instructionFiles must be an array', {
+		nanocoder: {instructionFiles: 'CLAUDE.md'},
+	});
+	assertInvalid(t, 'instructionFiles entries must be strings', {
+		nanocoder: {instructionFiles: [42]},
+	});
+});
+
 test('unknown key deep inside a sub-object is rejected (headless)', t => {
 	assertInvalid(t, 'headless bogus', {
 		nanocoder: {headless: {bogus: 1}},
@@ -546,7 +558,9 @@ test('RetryLimitsConfig requires no fields and exposes every retry cap', t => {
 	t.deepEqual(def.required, undefined);
 	t.false(Object.values(def.properties).some((p: {required?: string[]}) => p.required));
 	t.deepEqual(Object.keys(def.properties).sort(), [
+		'maxCycleTurns',
 		'maxEmptyTurns',
+		'maxFailuresPerTarget',
 		'maxMalformedRetries',
 		'maxRepeatedToolCalls',
 		'maxTruncatedTurns',

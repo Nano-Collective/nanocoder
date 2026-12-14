@@ -88,6 +88,10 @@ const FIXTURE_DATABASE: ModelsDevDatabase = {
 	]),
 	deepseek: provider('deepseek', 'DeepSeek', [
 		model('deepseek-chat', 128_000, {input: 0.28, output: 0.42}),
+		{
+			...model('deepseek-reasoner', 128_000, {input: 0.28, output: 0.42}),
+			reasoning: true,
+		},
 	]),
 	'ollama-cloud': provider('ollama-cloud', 'Ollama Cloud', [
 		model('glm-4.7', 202_752, {input: 0, output: 0}),
