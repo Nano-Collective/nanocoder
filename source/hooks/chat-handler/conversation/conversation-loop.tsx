@@ -1,6 +1,7 @@
 import React from 'react';
 import {
 	NO_RESPONSE_MESSAGE,
+	type RepeatedToolCallsInfo,
 	runTurnEngine,
 	type ToolExecutionOutcome,
 	type TurnContext,
@@ -18,11 +19,15 @@ import {displayCompactCountsSummary} from '@/components/tool-result-display';
 import {getAppConfig, getRetryLimits} from '@/config/index';
 import {getShowUsageFooter} from '@/config/preferences';
 import {COMPACTION_RETRY_NOTICE, MAX_COMPACT_RETRIES} from '@/constants';
+import {getNestedAgentsMdSection} from '@/conversation/agents-md';
 import {compressionBackup} from '@/conversation/compaction/compression-backup';
 import {compressMessages} from '@/conversation/compaction/message-compression';
 import {buildCompletionNote} from '@/conversation/completion-note';
 import {MessageBuilder} from '@/conversation/message-builder';
-import {modeTurnContext} from '@/conversation/prompt-builder';
+import {
+	modeTurnContext,
+	shouldIncludeAgentsMd,
+} from '@/conversation/prompt-builder';
 import {markRunFailed} from '@/conversation/run-outcome';
 import {planTurnContext} from '@/plans/context';
 import {
@@ -332,6 +337,8 @@ export const processAssistantResponse = async (
 
 	// Per-run state.
 	let compactRetryCount = 0;
+	// The repeat cap reports the cumulative streak, and the stop payload carries
+	// no total, so the last one seen is kept for the final message.
 	let repeatedToolCallTotal = 0;
 	let finalContent = '';
 
@@ -341,11 +348,25 @@ export const processAssistantResponse = async (
 	const turnFilesChanged = new Set<string>();
 	let turnEndRetryCount = 0;
 
-	// When the repeated-call streak hits the cap: pause and ask in an
-	// interactive session (the repetition may be legitimate, e.g. polling a
-	// long-running job, and the user is the only one who can tell). Headless
-	// and non-interactive runs have nobody to ask, so they never continue.
-	const promptContinueRepeatedCalls = async (): Promise<boolean> => {
+	// When a loop guard trips: pause and ask in an interactive session (the
+	// repetition may be legitimate, e.g. polling a long-running job, and the
+	// user is the only one who can tell). Headless and non-interactive runs
+	// have nobody to ask, so they never continue.
+	// The repeat cap reports the whole streak ("6 times in a row") because the
+	// window it grants resets only the per-window count; the two guards added for
+	// #2713 have no streak to report and carry their own sentence instead.
+	const guardQuestion = (
+		info: Pick<RepeatedToolCallsInfo, 'guard' | 'message'> & {total?: number},
+	): string => {
+		if (typeof info.total === 'number') repeatedToolCallTotal = info.total;
+		return info.guard === 'repeated-tool-calls'
+			? `The model has repeated the same tool call ${repeatedToolCallTotal} times in a row without making progress.`
+			: info.message;
+	};
+
+	const promptContinueRepeatedCalls = async (
+		info: RepeatedToolCallsInfo,
+	): Promise<boolean> => {
 		const liveMode = developmentModeRef?.current ?? developmentMode;
 		await flushAll();
 		if (nonInteractiveMode || liveMode === 'headless') {
@@ -359,7 +380,7 @@ export const processAssistantResponse = async (
 		// question nobody is left to answer.
 		const answer = await signalQuestion(
 			{
-				question: `The model has repeated the same tool call ${repeatedToolCallTotal} times in a row without making progress. It may be stuck in a loop that drains tokens. Continue anyway?`,
+				question: `${guardQuestion(info)} It may be stuck in a loop that drains tokens. Continue anyway?`,
 				options: [stopOption, continueOption],
 				allowFreeform: false,
 				questionType: 'confirmation',
@@ -375,7 +396,7 @@ export const processAssistantResponse = async (
 		addToChatQueue(
 			<InfoMessage
 				key={generateKey('tool-loop-continue')}
-				message={`Continuing — will check again after ${maxRepeatedToolCalls} more repeated calls.`}
+				message={`Continuing — the loop guards start again and will check after another ${maxRepeatedToolCalls} turns.`}
 				hideBox={true}
 			/>,
 		);
@@ -384,12 +405,16 @@ export const processAssistantResponse = async (
 
 	// Surface the loop-detected stop. Callers must have paired this turn's
 	// tool calls with results in history before stopping.
-	const stopForRepeatedCalls = () => {
-		markRunFailed('repeated-tool-calls');
+	const stopForRepeatedCalls = (
+		info: Pick<RepeatedToolCallsInfo, 'guard' | 'message'>,
+	) => {
+		// One reason per guard: a cycling run and a failing edit are not the
+		// same failure, and the run report should say which one happened.
+		markRunFailed(info.guard);
 		addToChatQueue(
 			<ErrorMessage
 				key={generateKey('tool-loop-detected')}
-				message={`Model repeated the same tool call ${repeatedToolCallTotal} times in a row without making progress — stopping to avoid a loop. Try rephrasing the request, breaking it into smaller steps, or switching models.`}
+				message={`${guardQuestion(info)} Try rephrasing the request, breaking it into smaller steps, or switching models.`}
 				hideBox={true}
 			/>,
 		);
@@ -457,6 +482,14 @@ export const processAssistantResponse = async (
 		return outcome;
 	};
 
+	// Resolving the override reads systemPrompt.file from disk, so decide once
+	// per run. Nested discovery still happens on every request below.
+	const includeAgentsMd = shouldIncludeAgentsMd(
+		tune,
+		currentModel,
+		getAppConfig().systemPrompt,
+	);
+
 	const result = await runTurnEngine<ToolTurnStop>({
 		client,
 		signal,
@@ -486,6 +519,11 @@ export const processAssistantResponse = async (
 		adapter: {
 			history: {get: () => history, set: setHistory},
 			getSystemMessage: () => systemMessage,
+			getTurnContextSections: () => {
+				if (!includeAgentsMd) return [];
+				const section = getNestedAgentsMdSection();
+				return section ? [section] : [];
+			},
 			prepareTurn: () => {
 				turnStartMessages = history;
 				hasLiveTaskUpdates = false;
@@ -762,9 +800,25 @@ export const processAssistantResponse = async (
 					);
 				}
 			},
-			onRepeatedToolCalls: async ({total}) => {
-				repeatedToolCallTotal = total;
-				return (await promptContinueRepeatedCalls()) ? 'continue' : 'stop';
+			onRepeatedToolCalls: async info =>
+				(await promptContinueRepeatedCalls(info)) ? 'continue' : 'stop',
+			// The engine already told the model, in its history, what it keeps
+			// doing; say so in the chat so the retry does not look like nothing
+			// happened.
+			onLoopNudge: guard => {
+				addToChatQueue(
+					<InfoMessage
+						key={generateKey(`tool-loop-nudge-${guard}`)}
+						message={
+							guard === 'tool-failure-cluster'
+								? 'The same edit keeps failing on the same file — telling the model to re-read it before trying again.'
+								: guard === 'tool-cycle'
+									? 'The model is going round in circles — telling it to re-read what it has before trying again.'
+									: 'The model keeps making the same tool call — telling it to change approach before trying again.'
+						}
+						hideBox={true}
+					/>,
+				);
 			},
 			// Pick a nudge that matches the failure mode. A reasoning-only turn
 			// gets a different prompt than a totally silent one — telling the
@@ -1094,7 +1148,7 @@ export const processAssistantResponse = async (
 					),
 				]);
 			}
-			stopForRepeatedCalls();
+			stopForRepeatedCalls({guard: result.guard, message: result.message});
 			return;
 		case 'adapter-stop':
 			if (result.payload === 'approval-unavailable') {
