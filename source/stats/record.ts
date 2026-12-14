@@ -229,9 +229,10 @@ async function runAsyncFlush(): Promise<void> {
 		if (!read.writable) {
 			handleBlockedLedger(read);
 			// The file was left untouched, so keep the batch alive (as the
-			// normal write-failure path does) instead of dropping it.
+			// normal write-failure path does) instead of dropping it. No
+			// reschedule: retrying every debounce would re-read and re-parse
+			// the blocked file for the rest of the session.
 			restoreBatch();
-			if (generation === resetGeneration) scheduleFlush();
 			return;
 		}
 		const merged = read.ledger;
