@@ -8,6 +8,13 @@ import {
 } from '@/constants.js';
 import {getProjectRoot} from '@/services/session-cwd';
 import {getContainingWorkingRoot} from '@/services/working-directories';
+import {
+	formatNotebookRead,
+	getNotebookRevision,
+	isNotebookPath,
+	parseNotebook,
+	readNotebookText,
+} from '@/tools/file-ops/notebook';
 import {formatError} from '@/utils/error-formatter';
 import {walkDirectory} from '@/utils/fs/directory-walker';
 import {realResolvedPrefix} from '@/utils/fs/path-validation';
@@ -86,6 +93,31 @@ export async function loadFileContent(
 					lineCount: 0,
 					lineRange,
 					tokens: estimateTokens(metadataContent),
+				},
+			};
+		}
+
+		// Render notebooks like read_file does: raw JSON would inline base64
+		// outputs, and the rendering is paged so the size cap does not apply.
+		if (isNotebookPath(absPath)) {
+			let content = `[Notebook: ${filePath}]\n\n(Line ranges do not apply to notebooks. Mention the notebook without a range, or use read_file with start_cell and end_cell)`;
+			if (!lineRange) {
+				const text = await readNotebookText(absPath);
+				content = `Path: ${filePath}\n\n${formatNotebookRead(
+					await parseNotebook(text),
+					getNotebookRevision(text),
+					{},
+				)}`;
+			}
+			return {
+				success: true,
+				content,
+				metadata: {
+					path: filePath,
+					absolutePath: absPath,
+					size: fileStats.size,
+					lineCount: content.split('\n').length,
+					tokens: estimateTokens(content),
 				},
 			};
 		}
