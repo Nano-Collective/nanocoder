@@ -48,12 +48,12 @@ export function VoiceInstallPrompt({
 
 	const items = [
 		{
-			label: 'Yes, install now',
-			value: OptionValue.Yes,
-		},
-		{
 			label: 'No, skip for this session',
 			value: OptionValue.No,
+		},
+		{
+			label: 'Yes, install now',
+			value: OptionValue.Yes,
 		},
 	];
 
