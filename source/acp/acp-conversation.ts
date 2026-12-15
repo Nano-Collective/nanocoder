@@ -447,6 +447,7 @@ async function runTurn(
 			// naming an offered tool are parsed out of text.
 			textToolCalls: 'whenever-no-native',
 			onlyOfferedTextToolCalls: true,
+			onlyStandaloneTextToolCalls: true,
 			// The TUI passes this so a provider that streams reasoning as raw
 			// <think> text does not leave it in history or in the plan fallback.
 			// Protocol reasoning never puts the tags in the message.

@@ -3853,3 +3853,48 @@ test.serial(
 		t.false(executed);
 	},
 );
+
+test.serial(
+	'does not execute a fenced offered-tool JSON example quoted inside prose',
+	async t => {
+		const client = makeFakeClient({
+			responses: [
+				{
+					choices: [
+						{
+							message: {
+								role: 'assistant',
+								content:
+									'Here is an example:\n```json\n{"name": "safe_tool", "arguments": {}}\n```\nThat is all.',
+							},
+						},
+					],
+				},
+			],
+		});
+		const toolManager = makeFakeToolManager({
+			knownTools: new Set(['safe_tool']),
+			offeredTools: new Set(['safe_tool']),
+		});
+		let executed = false;
+		setToolRegistryGetter(() => ({
+			safe_tool: (async () => {
+				executed = true;
+				return 'ok';
+			}) as ToolHandler,
+		}));
+
+		const outcome = await runPlainConversation({
+			client,
+			toolManager,
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: 'auto-accept',
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+		});
+
+		t.is(outcome.kind, 'success');
+		t.false(executed);
+	},
+);

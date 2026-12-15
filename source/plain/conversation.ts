@@ -379,6 +379,7 @@ async function runPlainConversationBody(
 			// only calls naming an offered tool are parsed out of text.
 			textToolCalls: 'whenever-no-native',
 			onlyOfferedTextToolCalls: true,
+			onlyStandaloneTextToolCalls: true,
 			// Reasoning streamed as plain text is not part of the answer.
 			stripThinkTags: true,
 			// As in the TUI: calls with no id or name never reach history, so
