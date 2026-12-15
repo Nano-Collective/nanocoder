@@ -441,10 +441,19 @@ async function runTurn(
 		// short of maxTurns instead of spending a request on every one of them.
 		retryLimits: getRetryLimits(),
 		policy: {
+			// As in the TUI: a tool-capable model that falls back to tool calls
+			// written as text gets them run, or retried when malformed. But an
+			// ACP client's answer may quote tool-call markup, so only calls
+			// naming an offered tool are parsed out of text.
+			textToolCalls: 'whenever-no-native',
+			onlyOfferedTextToolCalls: true,
 			// The TUI passes this so a provider that streams reasoning as raw
 			// <think> text does not leave it in history or in the plan fallback.
 			// Protocol reasoning never puts the tags in the message.
 			stripThinkTags: true,
+			// As in the TUI: calls with no id or name never reach history, so
+			// they are left out of the repeated-call streak.
+			repeatSignature: 'emitted',
 		},
 		adapter: {
 			// The turn writes straight to the session's history, so a throw part

@@ -889,7 +889,18 @@ export class SubagentExecutor {
 			retryLimits: getRetryLimits(),
 			sessionId: executionContext?.sessionId,
 			// Reasoning streamed as plain text is not part of the answer.
-			policy: {stripThinkTags: true},
+			policy: {
+				// As in the TUI: a tool-capable model that falls back to tool
+				// calls written as text gets them run, or retried when
+				// malformed. The task string can quote tool-call markup, so
+				// only calls naming an offered tool are parsed out of text.
+				textToolCalls: 'whenever-no-native',
+				onlyOfferedTextToolCalls: true,
+				stripThinkTags: true,
+				// As in the TUI: calls with no id or name never reach history,
+				// so they are left out of the repeated-call streak.
+				repeatSignature: 'emitted',
+			},
 			// A delegated run starts marked when the parent had read outside
 			// text: the task string it was handed was written by a model looking
 			// at that text, so delegation must not clear the escalation.
