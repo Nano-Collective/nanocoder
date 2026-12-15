@@ -14,6 +14,7 @@ import {atomicWritePrivateJson} from '@/utils/fs/atomic-write';
 import {notifyError, notifyInfo} from '@/utils/message-queue-core';
 import {stripUtf8Bom} from '@/utils/strip-utf8-bom';
 import {type ConfigLocation, LocationStep} from './steps/location-step';
+import {WizardEscapeContext} from './wizard-escape';
 
 export type BaseWizardStep =
 	| 'location'
@@ -84,6 +85,7 @@ export function BaseConfigWizard<T>({
 	const [items, setItems] = useState<T>(initialItems);
 	const [error, setError] = useState<string | null>(null);
 	const [configCorrupted, setConfigCorrupted] = useState(false);
+	const [escapeHint, setEscapeHint] = useState<string | null>(null);
 	const {boxWidth, isNarrow} = useResponsiveTerminal();
 
 	useFocus({autoFocus: true, id: focusId});
@@ -241,7 +243,7 @@ export function BaseConfigWizard<T>({
 		}
 
 		if (key.escape) {
-			onCancel?.();
+			if (escapeHint === null) onCancel?.();
 			return;
 		}
 
@@ -390,12 +392,16 @@ export function BaseConfigWizard<T>({
 				</Box>
 			)}
 
-			{renderStep()}
+			<WizardEscapeContext.Provider value={setEscapeHint}>
+				{renderStep()}
+			</WizardEscapeContext.Provider>
 
 			{(step === 'location' || step === 'configure' || step === 'summary') &&
 				(isNarrow ? (
 					<Box marginTop={1} flexDirection="column">
-						<Text color={colors.secondary}>Esc: Exit wizard</Text>
+						<Text color={colors.secondary}>
+							Esc: {escapeHint ?? 'Exit wizard'}
+						</Text>
 						<Text color={colors.secondary}>Shift+Tab: Go back</Text>
 						{configPath && (
 							<Text color={colors.secondary}>Ctrl+E: Edit manually</Text>
@@ -404,7 +410,7 @@ export function BaseConfigWizard<T>({
 				) : (
 					<Box marginTop={1}>
 						<Text color={colors.secondary}>
-							Esc: Exit wizard | Shift+Tab: Go back
+							Esc: {escapeHint ?? 'Exit wizard'} | Shift+Tab: Go back
 							{configPath && ' | Ctrl+E: Edit manually'}
 						</Text>
 					</Box>

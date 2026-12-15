@@ -29,6 +29,9 @@ const TOOL_VALIDATION_ERROR_PATTERNS = [
 	/invalid schema(?: for)?(?: a)? function\b/i,
 	/invalid function call arguments\b/i,
 	/\binvalid\b.*\bfunction\b.*\barguments\b/i,
+	// Points at one entry ("tools[0].function.parameters: additionalProperties
+	// is not supported"): that definition is at fault, not tool support.
+	/\btools\s*(?:\[\d+\]|\.\d+)/i,
 ];
 
 function messageIndicatesToolSupport(message: string): boolean {

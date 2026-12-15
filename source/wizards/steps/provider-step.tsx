@@ -14,6 +14,7 @@ import {
 	type FetchedModel,
 	fetchModels,
 } from '../utils/fetch-models';
+import {useWizardEscape} from '../wizard-escape';
 import {FieldInputView} from './field-input-view';
 import {ModelSelectionList} from './model-selection-list';
 import {useListLimit} from './use-list-limit';
@@ -557,6 +558,22 @@ export function ProviderStep({
 		setMode('field-input');
 	};
 
+	useWizardEscape(
+		mode === 'field-input' || mode === 'model-selection' ? 'Back' : null,
+	);
+
+	// Leave the form for the screen it was opened from.
+	const leaveForm = () => {
+		if (editingIndex !== null) {
+			setMode('edit-or-delete');
+		} else if (cameFromCustom) {
+			setMode('select-template-or-custom');
+		} else {
+			setMode('template-selection');
+		}
+		resetForm();
+	};
+
 	useInput((_input, key) => {
 		// Handle Shift+Tab for going back
 		if (key.shift && key.tab) {
@@ -570,18 +587,7 @@ export function ProviderStep({
 					bumpInputKey(); // Force remount to reset cursor position
 					setError(null);
 				} else {
-					// At first field, go back based on where we came from
-					if (editingIndex !== null) {
-						// Was editing, go back to edit-or-delete choice
-						setMode('edit-or-delete');
-					} else if (cameFromCustom) {
-						// Came from custom selection, go back to initial choice
-						setMode('select-template-or-custom');
-					} else {
-						// Came from template selection, go back there
-						setMode('template-selection');
-					}
-					resetForm();
+					leaveForm();
 				}
 			} else if (mode === 'template-selection') {
 				// In template selection, go back to initial choice
@@ -610,9 +616,7 @@ export function ProviderStep({
 			if (key.return && currentField?.type !== 'boolean') {
 				handleFieldSubmit();
 			} else if (key.escape) {
-				// Go back to template selection
-				setMode('template-selection');
-				resetForm();
+				leaveForm();
 			}
 		}
 	});

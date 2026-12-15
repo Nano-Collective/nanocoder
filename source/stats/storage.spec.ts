@@ -29,6 +29,7 @@ import {
 	readStatsLedger,
 	readStatsLedgerAsyncResult,
 	readStatsLedgerResult,
+	withStatsLedgerLock,
 	writeStatsLedger,
 } from './storage';
 import {STATS_LEDGER_VERSION, makePairKey} from './types';
@@ -843,4 +844,56 @@ test('a blocked ledger is reported once, not on every flush', async t => {
 	} finally {
 		setMessageQueueSink(null);
 	}
+});
+test.serial('a flush waits for another process and keeps its counts', async t => {
+	let release!: () => void;
+	const held = new Promise<void>(resolve => {
+		release = resolve;
+	});
+	let locked!: () => void;
+	const hasLock = new Promise<void>(resolve => {
+		locked = resolve;
+	});
+	const other = withStatsLedgerLock(async () => {
+		const ledger = readStatsLedger();
+		locked();
+		await held;
+		applyPromptIncrement(ledger);
+		writeStatsLedger(ledger);
+	});
+	await hasLock;
+
+	recordUserPrompt();
+	const flush = flushStatsLedgerAsync();
+	await new Promise(resolve => setTimeout(resolve, 100));
+	t.is(readStatsLedger().totalPrompts, 0);
+	release();
+	await Promise.all([other, flush]);
+
+	t.is(readStatsLedger().totalPrompts, 2);
+});
+
+test.serial('a flush that cannot get the lock keeps its counts for the next one', async t => {
+	let release!: () => void;
+	const held = new Promise<void>(resolve => {
+		release = resolve;
+	});
+	let locked!: () => void;
+	const hasLock = new Promise<void>(resolve => {
+		locked = resolve;
+	});
+	const other = withStatsLedgerLock(async () => {
+		locked();
+		await held;
+	});
+	await hasLock;
+
+	recordUserPrompt();
+	await flushStatsLedgerAsync();
+	t.is(readStatsLedger().totalPrompts, 0);
+	release();
+	await other;
+
+	await flushStatsLedgerAsync();
+	t.is(readStatsLedger().totalPrompts, 1);
 });

@@ -1,5 +1,5 @@
 import test from 'ava';
-import {Text} from 'ink';
+import {Box, Text} from 'ink';
 import React from 'react';
 import {wheelEvents} from '@/terminal/terminal-mouse';
 import {renderWithTheme} from '../../test-utils/render-with-theme';
@@ -372,3 +372,38 @@ test('inline mode is unaffected by terminal height - still keeps the flat 60-ite
 	}
 });
 
+
+test('fullscreen keeps a startup notice visible when a tall banner mounts after it', async t => {
+	const banner = [
+		<Box key="welcome" height={30} flexShrink={0}>
+			<Text>WELCOME-BANNER</Text>
+		</Box>,
+	];
+	const queuedComponents = [<Text key="notice">STARTUP-NOTICE</Text>];
+	const noBanner: React.ReactNode[] = [];
+	let mountBanner!: () => void;
+	const Harness = () => {
+		const [mounted, setMounted] = React.useState(false);
+		mountBanner = () => setMounted(true);
+		return (
+			<Box height={12} flexDirection="column">
+				<ChatHistory
+					{...createDefaultProps({
+						fullscreen: true,
+						staticComponents: mounted ? banner : noBanner,
+						queuedComponents,
+						welcomeModulesPending: !mounted,
+						hasConversationMessages: false,
+					})}
+				/>
+			</Box>
+		);
+	};
+	const {lastFrame, unmount} = renderWithTheme(<Harness />);
+	await tick();
+	mountBanner();
+	await tick();
+
+	t.regex(lastFrame() ?? '', /STARTUP-NOTICE/);
+	unmount();
+});
