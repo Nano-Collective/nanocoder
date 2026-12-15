@@ -1,5 +1,5 @@
 import test from 'ava';
-import {Text} from 'ink';
+import {Box, Text} from 'ink';
 import React from 'react';
 import {wheelEvents} from '@/terminal/terminal-mouse';
 import {renderWithTheme} from '../../test-utils/render-with-theme';
@@ -372,3 +372,213 @@ test('inline mode is unaffected by terminal height - still keeps the flat 60-ite
 	}
 });
 
+
+// ============================================================================
+// Transcript mode: jump keys, prompt jumps, search, dump and the Ctrl+/ toggle.
+// ============================================================================
+
+const manyLines = (count: number) =>
+	Array.from({length: count}, (_, i) => (
+		<Text key={`line-${i}`}>{`line-${i}`}</Text>
+	));
+
+test('fullscreen transcript mode renders the navigation hint', t => {
+	const props = createDefaultProps({
+		fullscreen: true,
+		scrollActive: true,
+		transcriptMode: true,
+		staticComponents: manyLines(3),
+	});
+	const {lastFrame, unmount} = renderWithTheme(<ChatHistory {...props} />);
+	t.regex(lastFrame() ?? '', /TRANSCRIPT · Home\/End/);
+	unmount();
+});
+
+test('inline mode never renders transcript mode UI or reacts to its keys', async t => {
+	const props = createDefaultProps({
+		fullscreen: false,
+		scrollActive: true,
+		transcriptMode: true,
+		staticComponents: manyLines(3),
+	});
+	const {stdin, lastFrame, unmount} = renderWithTheme(
+		<ChatHistory {...props} />,
+	);
+	stdin.write('g');
+	await tick();
+	t.notRegex(lastFrame() ?? '', /TRANSCRIPT/);
+	t.notRegex(lastFrame() ?? '', /── ↑ /);
+	unmount();
+});
+
+test('Ctrl+/ toggles transcript mode through the callback', async t => {
+	const changes: boolean[] = [];
+	const props = createDefaultProps({
+		fullscreen: true,
+		scrollActive: true,
+		staticComponents: manyLines(3),
+		onTranscriptModeChange: active => changes.push(active),
+	});
+	const {stdin, unmount} = renderWithTheme(<ChatHistory {...props} />);
+	stdin.write('\u001f');
+	await tick();
+	t.deepEqual(changes, [true]);
+	unmount();
+});
+
+test('transcript mode keys do nothing while transcript mode is off', async t => {
+	const props = createDefaultProps({
+		fullscreen: true,
+		scrollActive: true,
+		staticComponents: manyLines(20),
+	});
+	const {stdin, lastFrame, unmount} = renderWithTheme(
+		<ChatHistory {...props} />,
+	);
+	const before = lastFrame();
+	stdin.write('g');
+	await tick();
+	t.is(lastFrame(), before);
+	unmount();
+});
+
+test('g jumps to the oldest content and G returns to the bottom', async t => {
+	const originalRows = process.stdout.rows;
+	process.stdout.rows = 10;
+	try {
+		const props = createDefaultProps({
+			fullscreen: true,
+			scrollActive: true,
+			transcriptMode: true,
+			staticComponents: manyLines(30),
+		});
+		const {stdin, lastFrame, unmount} = renderWithTheme(
+			<Box height={8}>
+				<ChatHistory {...props} />
+			</Box>,
+		);
+		stdin.write('g');
+		await tick();
+		t.regex(lastFrame() ?? '', /── ↑ /);
+		stdin.write('G');
+		await tick();
+		t.notRegex(lastFrame() ?? '', /── ↑ /);
+		unmount();
+	} finally {
+		process.stdout.rows = originalRows;
+	}
+});
+
+test('{ and } jump between user prompts', async t => {
+	const originalRows = process.stdout.rows;
+	process.stdout.rows = 12;
+	try {
+		const props = createDefaultProps({
+			fullscreen: true,
+			scrollActive: true,
+			transcriptMode: true,
+			queuedComponents: [
+				<Text key="a-user-1">first prompt</Text>,
+				<Text key="a-assistant-2">{'reply\n'.repeat(10)}</Text>,
+				<Text key="a-user-3">second prompt</Text>,
+				<Text key="a-assistant-4">{'reply\n'.repeat(10)}</Text>,
+			],
+		});
+		const {stdin, lastFrame, unmount} = renderWithTheme(
+			<Box height={12}>
+				<ChatHistory {...props} />
+			</Box>,
+		);
+		stdin.write('{');
+		await tick();
+		t.regex(lastFrame() ?? '', /── ↑ /);
+		unmount();
+	} finally {
+		process.stdout.rows = originalRows;
+	}
+});
+
+test('search highlights the hit, n/N cycle matches and Esc restores the view', async t => {
+	const originalRows = process.stdout.rows;
+	process.stdout.rows = 12;
+	try {
+		const props = createDefaultProps({
+			fullscreen: true,
+			scrollActive: true,
+			transcriptMode: true,
+			queuedComponents: [
+				<Text key="m-1">alpha needle beta</Text>,
+				<Text key="m-2">{'padding\n'.repeat(8)}</Text>,
+				<Text key="m-3">second needle</Text>,
+			],
+		});
+		const {stdin, lastFrame, unmount} = renderWithTheme(
+			<Box height={12}>
+				<ChatHistory {...props} />
+			</Box>,
+		);
+		stdin.write('/');
+		await tick();
+		stdin.write('needle');
+		await tick();
+		t.regex(lastFrame() ?? '', /1\/2/);
+		stdin.write('\r');
+		await tick();
+		stdin.write('n');
+		await tick();
+		t.regex(lastFrame() ?? '', /2\/2/);
+		stdin.write('N');
+		await tick();
+		t.regex(lastFrame() ?? '', /1\/2/);
+		stdin.write('\u001b');
+		await tick();
+		t.notRegex(lastFrame() ?? '', /\/needle/);
+		unmount();
+	} finally {
+		process.stdout.rows = originalRows;
+	}
+});
+
+test('[ dumps the plain transcript through the callback', async t => {
+	const dumped: string[] = [];
+	const props = createDefaultProps({
+		fullscreen: true,
+		scrollActive: true,
+		transcriptMode: true,
+		staticComponents: [<Text key="a">alpha content</Text>],
+		onDumpTranscript: text => dumped.push(text),
+	});
+	const {stdin, unmount} = renderWithTheme(<ChatHistory {...props} />);
+	stdin.write('[');
+	await tick();
+	t.is(dumped.length, 1);
+	t.true(dumped[0]?.includes('alpha content'));
+	unmount();
+});
+
+test('v without an editor leaves an error notice instead of crashing', async t => {
+	const original = {...process.env};
+	process.env.VISUAL = '';
+	process.env.EDITOR = 'definitely-not-an-editor-xyz';
+	process.env.TERM_PROGRAM = '';
+	try {
+		const props = createDefaultProps({
+			fullscreen: true,
+			scrollActive: true,
+			transcriptMode: true,
+			staticComponents: [<Text key="a">alpha content</Text>],
+		});
+		const {stdin, lastFrame, unmount} = renderWithTheme(
+			<ChatHistory {...props} />,
+		);
+		stdin.write('v');
+		await tick();
+		t.regex(lastFrame() ?? '', /ENOENT|not found/i);
+		unmount();
+	} finally {
+		for (const key of ['VISUAL', 'EDITOR', 'TERM_PROGRAM'] as const) {
+			if (original[key] === undefined) delete process.env[key];
+			else process.env[key] = original[key];
+		}
+	}
+});
