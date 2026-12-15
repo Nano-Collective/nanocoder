@@ -91,7 +91,7 @@ async function applyRewind(
 		if (mode !== 'conversation' && filesRestored.length > 0) {
 			context.addToChatQueue(
 				warningMsg(
-					'Bash side effects from the undone turn are not reverted.',
+					'Bash changes outside the project root, and changes from snapshots that were skipped, are not reverted.',
 					'rewind-bash-note',
 				),
 			);
