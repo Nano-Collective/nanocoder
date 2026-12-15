@@ -48,16 +48,24 @@ const ENTRY_ID_PATTERN =
 	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * Snapshots round-trip through UTF-8, which silently corrupts binaries. A NUL
- * byte is the same heuristic git uses to call a blob binary.
- *
- * Capture hands over raw bytes, so the check runs before any decode. The
- * HEAD path is already decoded by `git show` and arrives as text.
+ * Binary files are left out of the timeline. A NUL byte is the same heuristic
+ * git uses to call a blob binary.
  */
-function isProbablyBinary(content: string | Buffer): boolean {
-	return typeof content === 'string'
-		? content.includes('\u0000')
-		: content.includes(0);
+function isProbablyBinary(content: Buffer): boolean {
+	return content.includes(0);
+}
+
+/**
+ * The before-image as text, or null when it is not valid UTF-8. Snapshots are
+ * kept as bytes, so only a reader that needs a string has to decode, and a
+ * lossy decode would hand back U+FFFD in place of the original bytes.
+ */
+function decodeUtf8(content: Buffer): string | null {
+	try {
+		return new TextDecoder('utf-8', {fatal: true}).decode(content);
+	} catch {
+		return null;
+	}
 }
 
 /**
@@ -189,7 +197,9 @@ export class TimelineManager {
 	}
 
 	/**
-	 * The before-image for a file that was clean when the tool started.
+	 * The before-image for a file that was clean when the tool started, as the
+	 * bytes HEAD holds. `text` only means "not binary": the content is never
+	 * decoded, so a file in another encoding restores byte for byte.
 	 *
 	 * `absent` means the path is not in HEAD, so the tool created it and a
 	 * revert should delete it. `binary` is distinct from `absent` on purpose:
@@ -198,7 +208,7 @@ export class TimelineManager {
 	 */
 	readHeadSnapshot(
 		relativePath: string,
-	): {kind: 'text'; content: string} | {kind: 'binary'} | {kind: 'absent'} {
+	): {kind: 'text'; content: Buffer} | {kind: 'binary'} | {kind: 'absent'} {
 		const content = this.fileSnapshotService.getHeadContent(relativePath);
 		if (content === null) {
 			return {kind: 'absent'};
@@ -218,11 +228,15 @@ export class TimelineManager {
 	 * Snapshot the given paths. Missing files are recorded as `null` so a
 	 * revert deletes them. Binary files are dropped entirely: a corrupt
 	 * before-image is worse than no undo point.
+	 *
+	 * Contents stay as bytes. Decoding them as UTF-8 replaced every invalid
+	 * sequence in a Latin-1 or other non-UTF-8 file with U+FFFD, and a revert
+	 * then wrote that back over the file (#2653).
 	 */
 	async snapshotPaths(
 		filePaths: string[],
-	): Promise<Map<string, string | null>> {
-		const result = new Map<string, string | null>();
+	): Promise<Map<string, Buffer | null>> {
+		const result = new Map<string, Buffer | null>();
 		const existing: string[] = [];
 
 		for (const filePath of filePaths) {
@@ -242,7 +256,6 @@ export class TimelineManager {
 				await this.fileSnapshotService.captureFiles(existing);
 
 			for (const [relative, snapshot] of captured) {
-				// Checked as bytes, before the decode - see isProbablyBinary.
 				if (isProbablyBinary(snapshot)) {
 					notifyWarning('Skipping binary file in action timeline', true, {
 						context: {relativePath: relative},
@@ -250,7 +263,7 @@ export class TimelineManager {
 					continue;
 				}
 
-				result.set(relative, snapshot.toString('utf-8'));
+				result.set(relative, snapshot);
 			}
 		}
 
@@ -269,6 +282,8 @@ export class TimelineManager {
 	 *
 	 * Binary files are never recorded (see `snapshotPaths`), so they come back
 	 * as `unavailable` along with any other path the checkpoint does not hold.
+	 * So does a before-image that is not valid UTF-8: the result is text, and
+	 * a client that wrote back a lossy decode would corrupt the file.
 	 */
 	async readBefore(
 		checkpointId: string,
@@ -312,19 +327,26 @@ export class TimelineManager {
 			};
 		}
 
+		let saved: Buffer;
 		try {
 			const filesDir = this.entryFilesDir(entry.id);
 			const filePathOnDisk = path.join(filesDir, relativePath); // nosemgrep
-			return {
-				kind: 'text',
-				content: await fs.readFile(filePathOnDisk, 'utf-8'),
-			};
+			saved = await fs.readFile(filePathOnDisk);
 		} catch {
 			return {
 				kind: 'unavailable',
 				reason: 'The saved before-image is missing',
 			};
 		}
+
+		const content = decodeUtf8(saved);
+		if (content === null) {
+			return {
+				kind: 'unavailable',
+				reason: 'The saved before-image is not valid UTF-8 text',
+			};
+		}
+		return {kind: 'text', content};
 	}
 
 	async capture(
@@ -341,7 +363,7 @@ export class TimelineManager {
 		const index = await this.loadIndex();
 
 		const createdFiles: string[] = [];
-		const existing = new Map<string, string>();
+		const existing = new Map<string, Buffer>();
 
 		for (const [relative, content] of input.files) {
 			const normalized = this.toRelativePath(relative);
@@ -381,7 +403,7 @@ export class TimelineManager {
 			for (const [relativePath, content] of existing) {
 				const filePath = path.join(filesDir, relativePath); // nosemgrep
 				await fs.mkdir(path.dirname(filePath), {recursive: true});
-				await fs.writeFile(filePath, content, 'utf-8');
+				await fs.writeFile(filePath, content);
 			}
 		}
 

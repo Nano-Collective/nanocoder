@@ -295,3 +295,15 @@ export function redactUrlSecrets(
 
 	return fallback;
 }
+
+/**
+ * Apply `redactUrlSecrets` to every URL inside a longer text, such as an error
+ * message that names the address it failed to reach.
+ */
+export function redactUrlsInText(text: string): string {
+	return text.replace(/\b[a-z][a-z\d+.-]*:\/\/[^\s"'`<>]+/gi, match => {
+		const trailing = /[),.;:\]}]+$/.exec(match)?.[0] ?? '';
+		const url = match.slice(0, match.length - trailing.length);
+		return (redactUrlSecrets(url) ?? url) + trailing;
+	});
+}

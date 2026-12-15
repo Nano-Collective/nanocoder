@@ -34,7 +34,9 @@ import {
 import {defaultTheme, getThemeColors} from '@/config/themes';
 import {
 	DEFAULT_SINGLE_LINE_PASTE_THRESHOLD,
+	MAX_CYCLE_TURNS,
 	MAX_EMPTY_TURNS,
+	MAX_FAILURES_PER_TARGET,
 	MAX_MALFORMED_RETRIES,
 	MAX_REPEATED_TOOL_CALLS,
 	MAX_TRUNCATED_TURNS,
@@ -181,6 +183,7 @@ export const DEFAULT_AUTO_COMPACT_CONFIG: AutoCompactConfig = {
 	mode: 'conservative',
 	strategy: 'llm',
 	notifyUser: true,
+	clearToolResults: true,
 };
 
 // Load auto-compact configuration and Returns default config if not specified
@@ -211,6 +214,10 @@ function loadAutoCompactConfig(cwd: string): AutoCompactConfig {
 							autoCompact.notifyUser !== undefined
 								? Boolean(autoCompact.notifyUser)
 								: defaults.notifyUser,
+						clearToolResults:
+							autoCompact.clearToolResults !== undefined
+								? Boolean(autoCompact.clearToolResults)
+								: defaults.clearToolResults,
 					};
 				}
 				return null;
@@ -254,12 +261,13 @@ function validateStrategy(strategy: unknown): CompressionStrategy {
 	return 'llm';
 }
 
-// Load session configuration and Returns default config if not specified
-function loadSessionConfig(cwd: string): AppConfig['sessions'] {
+// Load session configuration from the global config directory only.
+// The session store is global across all projects, so a project-level
+// nanocoder-preferences.json must not override retention or store location.
+function loadSessionConfig(): AppConfig['sessions'] {
 	return (
-		loadHierarchicalConfig(
-			cwd,
-			'nanocoder-preferences.json',
+		tryLoadConfig(
+			join(getConfigPath(), 'nanocoder-preferences.json'), // nosemgrep
 			'session',
 			config => normalizeSessionConfig(config.nanocoder?.sessions),
 		) ?? {...DEFAULT_SESSION_CONFIG}
@@ -335,6 +343,8 @@ export const DEFAULT_RETRY_LIMITS: RetryLimitsConfig = {
 	maxEmptyTurns: MAX_EMPTY_TURNS,
 	maxMalformedRetries: MAX_MALFORMED_RETRIES,
 	maxTruncatedTurns: MAX_TRUNCATED_TURNS,
+	maxCycleTurns: MAX_CYCLE_TURNS,
+	maxFailuresPerTarget: MAX_FAILURES_PER_TARGET,
 };
 
 function loadRetryLimitsConfig(cwd: string): RetryLimitsConfig {
@@ -357,6 +367,14 @@ function loadRetryLimitsConfig(cwd: string): RetryLimitsConfig {
 			return Math.max(min, Math.round(value));
 		}
 		return fallback;
+	};
+
+	// A cycle needs two rounds of a two-call pattern, so a window under 4 turns
+	// can never show one. Read 1, 2 and 3 as 0 (off) instead of as a guard that
+	// silently never fires.
+	const normalizeCycleTurns = (value: unknown, fallback: number): number => {
+		const limit = normalizeLimit(value, 0, fallback);
+		return limit > 0 && limit < 4 ? 0 : limit;
 	};
 
 	return (
@@ -383,6 +401,15 @@ function loadRetryLimitsConfig(cwd: string): RetryLimitsConfig {
 						retries.maxTruncatedTurns,
 						0,
 						defaults.maxTruncatedTurns,
+					),
+					maxCycleTurns: normalizeCycleTurns(
+						retries.maxCycleTurns,
+						defaults.maxCycleTurns,
+					),
+					maxFailuresPerTarget: normalizeLimit(
+						retries.maxFailuresPerTarget,
+						0,
+						defaults.maxFailuresPerTarget,
 					),
 				};
 			}
@@ -503,12 +530,12 @@ function loadPromptLanesConfig(cwd: string): boolean {
 			if (value === false) return false;
 			if (value !== undefined) {
 				notifyWarning(
-					`nanocoder.promptLanes must be true or false (got ${JSON.stringify(value)}); treating as off`,
+					`nanocoder.promptLanes must be true or false (got ${JSON.stringify(value)}); treating as on`,
 				);
-				return false;
+				return true;
 			}
 			return null;
-		}) ?? false
+		}) ?? true
 	);
 }
 
@@ -1095,7 +1122,7 @@ function loadAppConfig(cwd: string): AppConfig {
 	const autoCompact = loadAutoCompactConfig(cwd);
 
 	// Load session configuration
-	const sessions = loadSessionConfig(cwd);
+	const sessions = loadSessionConfig();
 
 	// Load headless conversation limits
 	const headless = loadHeadlessConfig(cwd);
@@ -1293,6 +1320,9 @@ export function getRetryLimits(): RetryLimitsConfig {
 		maxEmptyTurns: retries?.maxEmptyTurns ?? MAX_EMPTY_TURNS,
 		maxMalformedRetries: retries?.maxMalformedRetries ?? MAX_MALFORMED_RETRIES,
 		maxTruncatedTurns: retries?.maxTruncatedTurns ?? MAX_TRUNCATED_TURNS,
+		maxCycleTurns: retries?.maxCycleTurns ?? MAX_CYCLE_TURNS,
+		maxFailuresPerTarget:
+			retries?.maxFailuresPerTarget ?? MAX_FAILURES_PER_TARGET,
 	};
 }
 

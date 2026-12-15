@@ -162,6 +162,7 @@ const createLoopToolManager = (availableTools: string[]) =>
 		getToolValidator: () => undefined,
 		getToolFormatter: () => undefined,
 		getAvailableToolNames: () => availableTools,
+		getOfferedToolNames: () => availableTools,
 		getFilteredTools: (names: string[]) => {
 			const tools: Record<string, unknown> = {};
 			for (const name of names) {

@@ -396,6 +396,7 @@ for (const decision of ['deny', 'defer']) {
 			nonInteractiveAlwaysAllow: [],
 			toolManager: {
 				getAvailableToolNames: () => ['read_file'],
+				getOfferedToolNames: () => ['read_file'],
 				getFilteredTools: () => ({}),
 				hasTool: () => true,
 				getToolEntry: () => ({approval: true}),

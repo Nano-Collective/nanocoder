@@ -8,7 +8,7 @@ import fs, {type FileHandle} from 'node:fs/promises';
  * file, writing its own copy and renaming it over ours. The lock is created
  * with O_EXCL next to the file, heartbeats while held, and is reclaimed when
  * its owner is dead or has stopped heartbeating. Used by the semantic memory
- * store and the session index.
+ * store, the session index and the lifetime stats ledger.
  */
 
 /**
@@ -164,8 +164,11 @@ async function reclaimAbandonedLock(lockPath: string): Promise<boolean> {
 	}
 }
 
-async function acquireLock(lockPath: string): Promise<FileHandle> {
-	const deadline = Date.now() + LOCK_WAIT_MS;
+async function acquireLock(
+	lockPath: string,
+	waitMs: number,
+): Promise<FileHandle> {
+	const deadline = Date.now() + waitMs;
 	while (true) {
 		try {
 			return await fs.open(lockPath, 'wx', 0o600);
@@ -193,12 +196,14 @@ async function acquireLock(lockPath: string): Promise<FileHandle> {
  *
  * Only creating the lock is retried. An error thrown by `operation` itself is
  * never mistaken for contention: it releases the lock and propagates.
+ * `waitMs` bounds how long to wait for another holder before giving up.
  */
 export async function withExclusiveLock<T>(
 	lockPath: string,
 	operation: () => Promise<T>,
+	{waitMs = LOCK_WAIT_MS}: {waitMs?: number} = {},
 ): Promise<T> {
-	const handle = await acquireLock(lockPath);
+	const handle = await acquireLock(lockPath, waitMs);
 	// Keep the lock's mtime moving for as long as we hold it, so a waiter can
 	// tell "still working" from "abandoned". Unref'd: this must never be the
 	// thing keeping the process alive.

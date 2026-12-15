@@ -300,6 +300,39 @@ test('review warns when diff is empty', async t => {
 	t.true(output.includes('No changes found'));
 });
 
+test('quick review falls back to uncommitted changes when the branch has no commits', async t => {
+	const receivedMessages: Message[] = [];
+	const command = createReviewView({
+		execGit: async args => {
+			if (args[0] === 'diff' && args.at(-1) === 'HEAD') {
+				return 'diff --git a/file.ts b/file.ts\n+const uncommitted = 1;';
+			}
+			if (args[0] === 'ls-files') return 'new-file.ts\n';
+			return '';
+		},
+		getCurrentBranch: async () => 'main',
+		getDefaultBranch: async () => 'main',
+	});
+
+	const result = await command.handler([], baseMessages, {
+		...testMetadata,
+		client: {
+			...createClient('Looks fine'),
+			chat: async (messages: Message[]) => {
+				receivedMessages.push(...messages);
+				return {choices: [{message: {content: 'Looks fine'}}]};
+			},
+		},
+	});
+	const output = renderWithTheme(result as React.ReactElement).lastFrame() || '';
+
+	t.true(
+		(receivedMessages[1]?.content as string).includes('const uncommitted = 1'),
+	);
+	t.regex(output, /uncommitted changes on "main"/);
+	t.regex(output, /Untracked files are not part of a quick review/);
+});
+
 test('review warns when the model returns an empty response', async t => {
 	const command = createReviewView({
 		execGit: async args => {

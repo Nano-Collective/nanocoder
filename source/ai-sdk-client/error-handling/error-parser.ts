@@ -4,6 +4,19 @@ import {extractRootError} from './error-extractor.js';
 interface APIErrorContext {
 	providerName?: string;
 	baseUrl?: string;
+	sdkProvider?: string;
+}
+
+const LOGIN_COMMANDS: Record<string, string> = {
+	'chatgpt-codex': 'codex',
+	'github-copilot': 'copilot',
+};
+
+function withLoginHint(message: string, context?: APIErrorContext): string {
+	const command = context?.sdkProvider && LOGIN_COMMANDS[context.sdkProvider];
+	if (!command || !message.startsWith('Authentication failed')) return message;
+	const name = context.providerName ? ` "${context.providerName}"` : '';
+	return `${message}. The saved login may have been revoked: type /login ${command}${name} in the chat, or run: nanocoder ${command} login${name}`;
 }
 
 const NETWORK_ERROR_HINTS: Record<string, string> = {
@@ -111,7 +124,7 @@ export function parseAPIError(
 	error: unknown,
 	context?: APIErrorContext,
 ): string {
-	const result = parseAPIErrorInternal(error, context);
+	const result = withLoginHint(parseAPIErrorInternal(error, context), context);
 	// Final safety net: if our user-facing string still contains "[object Object]"
 	// then some upstream Error.message was already a stringified object. Replace
 	// with a structured dump so the real payload is visible.

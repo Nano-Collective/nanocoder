@@ -150,7 +150,7 @@ const mockSession = (options: {
 	}>;
 	head?: Record<string, {kind: 'text'; content: string} | {kind: 'binary'}>;
 	/** Disk contents for each snapshotPaths call, in order. */
-	disks?: Array<Record<string, string>>;
+	disks?: Array<Record<string, string | Buffer>>;
 	/**
 	 * HEAD commit for each getHeadCommit call, in order. A single value is
 	 * returned for every probe; two values model a command that moved HEAD.
@@ -160,10 +160,14 @@ const mockSession = (options: {
 	const scans = [...options.scans];
 	const disks = [...(options.disks ?? [])];
 	const headCommits = [...(options.headCommits ?? ['head-1'])];
+	/** Each capture's before-images, decoded so assertions can compare text. */
 	const captured: Array<Map<string, string | null>> = [];
+	/** The same before-images as the bytes the timeline would write. */
+	const capturedBytes: Array<Map<string, Buffer | null>> = [];
 	const inputs: Array<{turnId?: string}> = [];
 	return {
 		captured,
+		capturedBytes,
 		inputs,
 		session: {
 			timeline: {
@@ -181,25 +185,43 @@ const mockSession = (options: {
 					headCommits.length > 1
 						? (headCommits.shift() ?? null)
 						: (headCommits[0] ?? null),
-				readHeadSnapshot: (value: string) =>
-					options.head?.[value] ?? {kind: 'absent'},
+				readHeadSnapshot: (value: string) => {
+					const head = options.head?.[value];
+					return head?.kind === 'text'
+						? {kind: 'text', content: Buffer.from(head.content)}
+						: (head ?? {kind: 'absent'});
+				},
+				// Fresh Buffers on every call, as reading the disk would return, so
+				// an identity comparison cannot pass by accident.
 				snapshotPaths: async (paths: string[]) => {
 					const disk = disks.shift() ?? {};
-					const map = new Map<string, string | null>();
+					const map = new Map<string, Buffer | null>();
 					for (const relative of paths) {
-						map.set(relative, disk[relative] ?? null);
+						const content = disk[relative];
+						map.set(
+							relative,
+							content === undefined ? null : Buffer.from(content),
+						);
 					}
 					return map;
 				},
 				capture: async (input: {
-					files: Map<string, string | null>;
+					files: Map<string, Buffer | null>;
 					turnId?: string;
 				}) => {
 					// Matches TimelineManager.capture: an empty checkpoint is a no-op.
 					if (input.files.size === 0) {
 						return null;
 					}
-					captured.push(input.files);
+					capturedBytes.push(input.files);
+					captured.push(
+						new Map(
+							[...input.files].map(([relative, content]) => [
+								relative,
+								content === null ? null : content.toString('utf-8'),
+							]),
+						),
+					);
 					inputs.push({turnId: input.turnId});
 					return metaFor();
 				},
@@ -427,4 +449,52 @@ test('capture - the turn id reaches the checkpoint, for direct and opaque tools'
 	);
 	await finishTimelineCapture(opaque.session, context);
 	t.deepEqual(opaque.inputs, [{turnId: 'turn-2'}]);
+});
+
+// #2653: the comparison has to be on bytes. Comparing decoded text would call
+// two different non-UTF-8 files equal once both decode to U+FFFD.
+test('opaque capture - an unchanged non-UTF-8 dirty file is not checkpointed', async t => {
+	const latin1 = [0x63, 0x61, 0x66, 0xe9, 0x0a];
+	const {session, captured} = mockSession({
+		scans: [{files: ['legacy.txt']}, {files: ['legacy.txt']}],
+		disks: [
+			{'legacy.txt': Buffer.from(latin1)},
+			{'legacy.txt': Buffer.from(latin1)},
+		],
+	});
+
+	const context = await beginTimelineCapture(
+		session,
+		mockToolManager(),
+		toolCall('execute_bash', {command: 'ls'}),
+		[{role: 'assistant', content: ''}],
+		'execute_bash',
+	);
+	await finishTimelineCapture(session, context);
+
+	t.is(captured.length, 0);
+});
+
+test('opaque capture - a changed non-UTF-8 dirty file keeps its exact bytes', async t => {
+	const before = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]);
+	const {session, capturedBytes} = mockSession({
+		scans: [{files: ['legacy.txt']}, {files: ['legacy.txt']}],
+		// Decodes to the same text as `before` (both bytes become U+FFFD).
+		disks: [
+			{'legacy.txt': before},
+			{'legacy.txt': Buffer.from([0x63, 0x61, 0x66, 0xe8, 0x0a])},
+		],
+	});
+
+	const context = await beginTimelineCapture(
+		session,
+		mockToolManager(),
+		toolCall('execute_bash', {command: 'iconv'}),
+		[{role: 'assistant', content: ''}],
+		'execute_bash',
+	);
+	await finishTimelineCapture(session, context);
+
+	t.is(capturedBytes.length, 1);
+	t.is(capturedBytes[0].get('legacy.txt')?.toString('hex'), before.toString('hex'));
 });

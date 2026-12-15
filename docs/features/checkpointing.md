@@ -66,7 +66,7 @@ When you load a checkpoint through the interactive selector (`/checkpoint load` 
 ## Storage
 
 Checkpoints are stored in .nanocoder/checkpoints/ in your project directory. Each project has its own checkpoints.
-Nanocoder automatically creates and maintains .nanocoder/.gitignore to exclude runtime files such as checkpoints/, timeline/, and daemon.* from Git, while keeping user configuration directories trackable.
+Nanocoder automatically creates and maintains .nanocoder/.gitignore to exclude runtime files such as checkpoints/, timeline/, and daemon.* from Git, while keeping user configuration directories trackable. The file also ignores itself, so using Nanocoder does not leave your working tree dirty. To share rules of your own through it, add it with `git add -f`; Nanocoder does not hide a file you already committed or wrote yourself.
 
 If the ignore file cannot be updated, Nanocoder logs a warning and continues operating. In that case, verify your Git ignore rules manually before committing.
 
@@ -79,3 +79,7 @@ Snapshots skip anything matched by `.gitignore`, but deliberately ignore [`.nano
 ## Architect Mode Checkpoints
 
 [Architect mode](development-modes.md#architect-mode) uses the same mechanism automatically. The first file-changing tool call in a turn creates an `architect-<timestamp>` checkpoint. Files that later calls in the same turn touch are added to that checkpoint before they change, so one checkpoint covers the whole turn. It is deleted once you resolve the review bar.
+
+## Daemon Checkpoints
+
+The [daemon](skills.md#the-daemon) saves a `trigger-<timestamp>` checkpoint before each triggered run, under the provider name `trigger`. It keeps the newest 20: after each save it deletes older checkpoints that have both that name prefix and that provider. Checkpoints you save yourself are never deleted, even if your provider is called `trigger`.

@@ -39,7 +39,10 @@ console.log('\nprompt-lanes.spec.ts');
  */
 
 /** A project folder with `agents.config.json` written for `promptLanes`. */
-function project(t: {teardown: (fn: () => void) => void}, lanes: boolean) {
+function project(
+	t: {teardown: (fn: () => void) => void},
+	lanes: boolean | undefined,
+) {
 	const root = mkdtempSync(join(tmpdir(), 'nanocoder-prompt-lanes-'));
 	t.teardown(() => rmSync(root, {recursive: true, force: true}));
 	writeFileSync(
@@ -57,7 +60,7 @@ function project(t: {teardown: (fn: () => void) => void}, lanes: boolean) {
 }
 
 
-/** Pin the wall clock, since the prompt reads `new Date()`. */
+/** Pin the wall clock, since the prompt reads `new Date()`. Times are local (no `Z`), as the prompt shows the local date. */
 function pinClock(t: {teardown: (fn: () => void) => void}) {
 	const RealDate = globalThis.Date;
 	t.teardown(() => {
@@ -197,6 +200,17 @@ test('promptLanes makes the system prompt identical in every mode', t => {
 	// `modeTurnContext` to its turn block, or the model loses the guidance
 	// entirely — the pairing these two assertions exist to pin.
 	t.true(planBlock.includes('TASK APPROACH'));
+});
+
+test('promptLanes is on when the config does not set it', t => {
+	const p = project(t, undefined);
+	const tools = ['read_file', 'write_file', 'execute_bash', 'git_commit'];
+
+	const prompts = p.session(() =>
+		MODES.map(mode => buildSystemPrompt(mode, TUNE_DEFAULTS, tools)),
+	);
+
+	t.is(new Set(prompts).size, 1);
 });
 
 test('without promptLanes the system prompt still differs per mode', t => {
@@ -435,7 +449,7 @@ test('compaction strips the mode block, which is why it has to be restated', t =
 		// Which is what the engine's `postCompactionContext` hook is for: the
 		// write tools stay offered all turn, so the model has to keep being told
 		// they are refused.
-		const restated = restateTurnContext(compressedMessages, block)
+		const restated = restateTurnContext(compressedMessages, [block])
 			.map(m => m.content)
 			.join('\n');
 		t.true(restated.includes('CURRENT MODE: plan'), 'mode restated');
@@ -454,7 +468,7 @@ test('restateTurnContext puts the mode on the last user message, once', t => {
 			{role: 'tool', content: 'a file'} as Message,
 		];
 
-		const restated = restateTurnContext(compacted, block);
+		const restated = restateTurnContext(compacted, [block]);
 		// On the user message, not appended as a new row: a row between the
 		// assistant's tool_calls and its results would break that pairing.
 		t.is(restated.length, compacted.length);
@@ -482,7 +496,7 @@ test('restateTurnContext leaves a message that still carries its own block', t =
 			{role: 'assistant', content: 'still working'},
 		];
 
-		const restated = restateTurnContext(kept, block);
+		const restated = restateTurnContext(kept, [block]);
 		t.deepEqual(restated, kept, 'untouched');
 		t.is(
 			restated[0].content.match(/CURRENT MODE/g)?.length,
@@ -491,7 +505,7 @@ test('restateTurnContext leaves a message that still carries its own block', t =
 		);
 		// And again on a second compaction in the same turn: still once.
 		t.is(
-			restateTurnContext(restated, block)[0].content.match(/CURRENT MODE/g)
+			restateTurnContext(restated, [block])[0].content.match(/CURRENT MODE/g)
 				?.length,
 			1,
 		);
@@ -506,11 +520,12 @@ test('restateTurnContext is a no-op without the flag, and with nothing to say', 
 		// `modeTurnContext` returns '' with the flag off, so the hook feeds the
 		// helper nothing and history is left exactly as it was.
 		t.deepEqual(
-			restateTurnContext(messages, modeTurnContext('plan', TUNE_DEFAULTS, [])),
+			restateTurnContext(messages, [modeTurnContext('plan', TUNE_DEFAULTS, [])]),
 			messages,
 		);
-		t.deepEqual(restateTurnContext(messages, undefined), messages);
-		t.deepEqual(restateTurnContext(messages, '   '), messages);
+		t.deepEqual(restateTurnContext(messages, [undefined]), messages);
+		t.deepEqual(restateTurnContext(messages, ['   ']), messages);
+		t.deepEqual(restateTurnContext(messages, []), messages);
 	});
 
 	// Nothing to attach it to: an assistant-only tail is returned unchanged
@@ -519,7 +534,7 @@ test('restateTurnContext is a no-op without the flag, and with nothing to say', 
 	on.session(() => {
 		const block = modeTurnContext('plan', TUNE_DEFAULTS, ['read_file']);
 		const noUser: Message[] = [{role: 'assistant', content: 'thinking'}];
-		t.deepEqual(restateTurnContext(noUser, block), noUser);
+		t.deepEqual(restateTurnContext(noUser, [block]), noUser);
 	});
 });
 
@@ -527,18 +542,18 @@ test('restateTurnContext is a no-op without the flag, and with nothing to say', 
 // The date, and the two points that are allowed to unfreeze
 // ============================================================================
 
-test('promptLanes freezes the date, which a session crossing UTC midnight needs', t => {
+test('promptLanes freezes the date, which a session crossing midnight needs', t => {
 	const p = project(t, true);
 	const setClock = pinClock(t);
 
-	setClock('2026-03-10T23:59:00.000Z');
+	setClock('2026-03-10T23:59:00');
 	p.session(() => {
 		const before = buildSystemPrompt('normal', TUNE_DEFAULTS, ['read_file']);
 		t.true(before.includes('2026-03-10'), 'the day the session started');
 
-		// A long session crossing UTC midnight would otherwise rewrite the
+		// A long session crossing midnight would otherwise rewrite the
 		// system block for a fact the model has no use for mid-conversation.
-		setClock('2026-03-11T00:01:00.000Z');
+		setClock('2026-03-11T00:01:00');
 		const after = buildSystemPrompt('normal', TUNE_DEFAULTS, ['read_file']);
 		t.is(after, before);
 		t.false(after.includes('2026-03-11'));
@@ -559,13 +574,13 @@ test('without promptLanes the date rolls over mid-session', t => {
 	const setClock = pinClock(t);
 
 	p.session(() => {
-		setClock('2026-03-10T23:59:00.000Z');
+		setClock('2026-03-10T23:59:00');
 		t.true(
 			buildSystemPrompt('normal', TUNE_DEFAULTS, ['read_file']).includes(
 				'2026-03-10',
 			),
 		);
-		setClock('2026-03-11T00:01:00.000Z');
+		setClock('2026-03-11T00:01:00');
 		t.true(
 			buildSystemPrompt('normal', TUNE_DEFAULTS, ['read_file']).includes(
 				'2026-03-11',

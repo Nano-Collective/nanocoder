@@ -38,6 +38,11 @@ import {
 } from '@/models/models-dev-client.js';
 import {setGlobalQuestionHandler} from '@/tools/runtime/question-queue.js';
 import {setGlobalToolConfirmHandler} from '@/tools/runtime/tool-confirm-queue.js';
+import {
+	noteAgentsMdAccess,
+	resetAgentsMdIgnoreCache,
+	resetAgentsMdTracker,
+} from '@/conversation/agents-md.js';
 
 // The ShutdownManager singleton is created as a side effect of transitive
 // imports (via @/utils/logging). Its uncaughtException/unhandledRejection
@@ -108,6 +113,7 @@ const createMockToolManager = (config: {
 	},
 	getAvailableToolNames: (_tune: unknown, _mode: string) =>
 		config.tools ?? ['some_tool', 'read_file'],
+	getOfferedToolNames: () => config.tools ?? ['some_tool', 'read_file'],
 	getFilteredTools: (names: string[]) => {
 		const tools: Record<string, unknown> = {};
 		for (const name of names) {
@@ -2032,6 +2038,39 @@ test.serial('processAssistantResponse - shows XML fallback notice when toolsDisa
 	);
 	t.truthy(fallbackNotice, 'Should queue XML fallback notice');
 });
+
+for (const toolMode of ['json', 'xml'] as const) {
+	test.serial(`processAssistantResponse - says ${toolMode} tool calls were chosen in /tune`, async t => {
+		resetFallbackNotice();
+
+		const messages: string[] = [];
+		await processAssistantResponse(
+			createDefaultParams({
+				client: createMockClient({
+					content: 'Here is my response!',
+					toolCalls: undefined,
+					toolsDisabled: true,
+				}),
+				tune: {
+					enabled: true,
+					toolProfile: 'full',
+					aggressiveCompact: false,
+					toolMode,
+				},
+				addToChatQueue: (component: any) => {
+					messages.push(String(component.props?.message));
+				},
+			}),
+		);
+
+		t.true(
+			messages.includes(
+				`Native tool calling is off in /tune. Using ${toolMode.toUpperCase()} tool calls.`,
+			),
+		);
+		t.false(messages.some(message => message.includes('does not support')));
+	});
+}
 
 test.serial('processAssistantResponse - shows XML fallback notice only once across calls', async t => {
 	resetFallbackNotice();
@@ -4358,6 +4397,38 @@ test.serial('processAssistantResponse - nanocoder.verify also counts tools the u
 	t.is(calls, 4);
 	t.true(seen[2]?.includes('`pnpm test` (not run)'));
 	t.true(notes.includes('Verification: ✓ pnpm test (exit 0)'));
+});
+
+test.serial('processAssistantResponse - nested AGENTS.md reaches the model as turn context', async t => {
+	const root = mkdtempSync(join(tmpdir(), 'nc-tui-agents-'));
+	try {
+		writeFileSync(join(root, 'AGENTS.md'), 'ROOT RULES');
+		mkdirSync(join(root, 'packages', 'api'), {recursive: true});
+		writeFileSync(
+			join(root, 'packages', 'api', 'AGENTS.md'),
+			'NESTED TUI RULES',
+		);
+		setProjectRoot(root);
+		setSessionCwd(root);
+		noteAgentsMdAccess('packages/api/src/handler.ts');
+
+		const {client, requests} = scriptedClient([{content: 'Done.'}]);
+		await processAssistantResponse(
+			createDefaultParams({client, systemMessage: {role: 'system', content: 'You are a helpful assistant'}}),
+		);
+
+		const request = requests[0] ?? [];
+		const systemPrompt = String(request[0]?.content ?? '');
+		const lastMessage = String(request.at(-1)?.content ?? '');
+		t.false(systemPrompt.includes('NESTED TUI RULES'));
+		t.true(lastMessage.includes('<turn-context>'));
+		t.true(lastMessage.includes('NESTED TUI RULES'));
+	} finally {
+		resetSessionCwd();
+		resetAgentsMdTracker();
+		resetAgentsMdIgnoreCache();
+		rmSync(root, {recursive: true, force: true});
+	}
 });
 
 test.serial('processAssistantResponse - records api call usage for malformed tool-call retries', async t => {

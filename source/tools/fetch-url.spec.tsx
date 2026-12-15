@@ -1336,3 +1336,57 @@ test.serial('the cache belongs to the address the redirects reached', async t =>
 		globalThis.fetch = originalFetch;
 	}
 });
+
+let fileCount = 0;
+const fetchBody = async (
+	body: string | Uint8Array,
+	contentType: string | null,
+): Promise<string> => {
+	// Pages are cached by URL.
+	const url = `https://pages.example.test/file-${fileCount++}`;
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = async (_input, init) => {
+		if (init?.method === 'HEAD') return new Response(null, {status: 200});
+		const response = new Response(body as BodyInit, {status: 200});
+		response.headers.delete('content-type');
+		if (contentType) response.headers.set('content-type', contentType);
+		return response;
+	};
+	try {
+		return await callFetchUrl({url});
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+};
+
+test.serial('fetch_url returns text that is not HTML unchanged', async t => {
+	const source = 'const a: Array<string> = [];\n\n\tif (a < b) {}\n# not a heading\n';
+	const json = '{\n  "html": "<b>bold</b>"\n}';
+	t.is(await fetchBody(source, 'text/plain; charset=utf-8'), source);
+	t.is(await fetchBody(json, 'application/json'), json);
+	t.is(await fetchBody(source, null), source);
+});
+
+test.serial('fetch_url converts HTML, declared or recognised by its content', async t => {
+	const html =
+		'<!doctype html><html><body><h1>Title</h1><p>Some <b>bold</b> text.</p></body></html>';
+	for (const type of ['text/html', 'application/xhtml+xml', null]) {
+		const result = await fetchBody(html, type);
+		t.regex(result, /Title/, String(type));
+		t.regex(result, /\*\*bold\*\*/, String(type));
+		t.notRegex(result, /<h1>/, String(type));
+	}
+});
+
+test.serial('fetch_url decodes text with the charset the server declares', async t => {
+	const latin1 = new Uint8Array([0x63, 0x61, 0x66, 0xe9]);
+	t.is(await fetchBody(latin1, 'text/plain; charset=iso-8859-1'), 'caf\u00e9');
+	t.is(await fetchBody('plain', 'text/plain; charset=no-such-charset'), 'plain');
+});
+
+test.serial('fetch_url refuses binary data', async t => {
+	await t.throwsAsync(
+		fetchBody(new Uint8Array([0x89, 0x50, 0, 0, 1]), 'image/png'),
+		{message: /binary data \(image\/png\), not text/},
+	);
+});

@@ -37,8 +37,9 @@ nanocoder verify --pr 861 --post-review    # also post it as a PR comment
 4. Formats the subagent's narrative plus the semgrep findings into one
    review body, masks anything that looks like a secret (common token
    formats, private keys, and the values of environment variables whose
-   names contain TOKEN, KEY, SECRET or PASSWORD), and either prints it (the
-   default) or posts it via `gh pr review --comment` with `--post-review`.
+   names contain TOKEN, KEY, SECRET or PASSWORD), makes mentions, images
+   and media tags written by the model inert so a comment cannot notify anyone
+   or load anything, and either prints it (the default) or posts it via `gh pr review --comment` with `--post-review`.
 
 ## Advisory only
 

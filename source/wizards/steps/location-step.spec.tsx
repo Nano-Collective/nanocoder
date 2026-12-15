@@ -1,4 +1,6 @@
-import {resolve} from 'node:path';
+import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join, resolve} from 'node:path';
 import test from 'ava';
 import stripAnsi from 'strip-ansi';
 import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
@@ -256,4 +258,33 @@ test('LocationStep shows config path information', t => {
 	t.truthy(output);
 	// Should contain information about where configs will be created
 	t.regex(output!, /Current project directory|Global user config/);
+});
+
+function withGlobalConfig(contents: string, run: (frame: string) => void) {
+	const dir = mkdtempSync(join(tmpdir(), 'nanocoder-location-'));
+	const previous = process.env.NANOCODER_CONFIG_DIR;
+	process.env.NANOCODER_CONFIG_DIR = dir;
+	try {
+		writeFileSync(join(dir, 'agents.config.json'), contents);
+		const {lastFrame} = render(
+			<LocationStep onComplete={() => {}} projectDir={join(dir, 'project')} />,
+		);
+		run(stripAnsi(lastFrame() ?? ''));
+	} finally {
+		if (previous === undefined) delete process.env.NANOCODER_CONFIG_DIR;
+		else process.env.NANOCODER_CONFIG_DIR = previous;
+		rmSync(dir, {recursive: true, force: true});
+	}
+}
+
+test('LocationStep does not report the empty startup placeholder as a global config', t => {
+	withGlobalConfig('{}', frame => {
+		t.notRegex(frame, /Global config exists/);
+	});
+});
+
+test('LocationStep notes a global config that has settings', t => {
+	withGlobalConfig('{"nanocoder":{"providers":[]}}', frame => {
+		t.regex(frame, /Global config exists/);
+	});
 });

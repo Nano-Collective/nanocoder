@@ -311,3 +311,37 @@ test('Include AGENTS.md respects explicit override (false beats nano default-on)
 	const output = lastFrame()!;
 	t.regex(output, /Include AGENTS\.md.*OFF/);
 });
+
+const press = async (
+	stdin: {write: (data: string) => void},
+	...keys: string[]
+) => {
+	for (const key of keys) {
+		stdin.write(key);
+		await new Promise(resolve => setTimeout(resolve, 80));
+	}
+};
+
+for (const [label, downs] of [
+	['Load Preset', 1],
+	['Tool Profile', 2],
+] as const) {
+	test(`Esc in ${label} goes back instead of closing the dialog`, async t => {
+		let cancelled = 0;
+		const {stdin, lastFrame, unmount} = renderTuneSelector(
+			ENABLED_CONFIG,
+			() => {},
+			() => {
+				cancelled++;
+			},
+		);
+		await press(stdin, ...Array<string>(downs).fill('\u001B[B'), '\r');
+		t.false(lastFrame()!.includes('Apply & Close'));
+		await press(stdin, '\u001B');
+		t.is(cancelled, 0);
+		t.true(lastFrame()!.includes('Apply & Close'));
+		await press(stdin, '\u001B');
+		t.is(cancelled, 1);
+		unmount();
+	});
+}

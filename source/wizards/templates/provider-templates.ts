@@ -598,7 +598,7 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 		name: 'Together AI',
 		baseUrl: 'https://api.together.ai/v1',
 		apiKeyPrompt: 'API Key (from api.together.ai/settings/api-keys)',
-		modelDefault: 'deepseek-ai/DeepSeek-V4-Pro-0813',
+		modelDefault: 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
 	}),
 	{
 		id: 'custom',

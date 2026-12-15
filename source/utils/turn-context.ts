@@ -140,10 +140,11 @@ export function stripHookContext(content: string): string {
  * Compaction strips these blocks from the stretch it rewrites, which is right
  * for per-request context — the skills and memories were chosen for a request
  * the model has already acted on. It is wrong for anything that is *live
- * state*, such as the active mode: under `nanocoder.promptLanes` the mode and
- * its guidance live here instead of in the system prompt, so stripping them
- * mid-turn leaves the model with no statement of the mode it is in while the
- * tools it may not use are still offered.
+ * state*, such as the active mode and the active plan: under
+ * `nanocoder.promptLanes` both live here instead of in the system prompt, so
+ * stripping them mid-turn leaves the model with no statement of the mode it is
+ * in while the tools it may not use are still offered, and no plan to work
+ * from.
  *
  * The section is re-attached to the last user message rather than preserved
  * where it was, because the mode is only true *now*: an old block names
@@ -152,16 +153,16 @@ export function stripHookContext(content: string): string {
  * assistant/tool-result pairing intact, and costs nothing — compaction has
  * already broken the prefix over this range.
  *
- * Returns `messages` untouched when there is no section, when no user message
+ * Returns `messages` untouched when there is no section to state, when no user message
  * is there to carry it, or when the last one still has its own block — the
  * mode is already stated in that case, and a second copy would only repeat it.
  */
 export function restateTurnContext(
 	messages: readonly Message[],
-	section: string | undefined | null,
+	sections: readonly (string | undefined | null)[],
 ): Message[] {
 	const list = [...messages];
-	if (!section?.trim()) {
+	if (!sections.some(section => section?.trim())) {
 		return list;
 	}
 	for (let i = list.length - 1; i >= 0; i--) {
@@ -177,7 +178,7 @@ export function restateTurnContext(
 		}
 		list[i] = {
 			...msg,
-			content: appendTurnContext(content, [section]),
+			content: appendTurnContext(content, sections),
 		};
 		return list;
 	}

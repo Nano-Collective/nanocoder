@@ -1499,6 +1499,51 @@ const httpServer = {
 	url: 'http://localhost:1/mcp',
 };
 
+test('MCPClient.connectToServers: remembers a failed server without its URL secrets', async t => {
+	let failing = true;
+	const client = new SeamMCPClient({
+		async connect() {
+			if (failing) {
+				throw new Error(
+					'request to http://user:pw@localhost:1/mcp?api_key=SECRET failed',
+				);
+			}
+		},
+		async listTools() {
+			return {tools: []};
+		},
+		getServerCapabilities: () => ({}),
+		async close() {},
+	});
+
+	const [result] = await client.connectToServers([httpServer]);
+	const error = 'request to http://localhost:1/mcp failed';
+	t.is(result?.error, error);
+	t.deepEqual(client.getFailedServers(), [
+		{name: 'seam-server', transport: 'http', error},
+	]);
+
+	failing = false;
+	await client.connectToServer(httpServer);
+	t.deepEqual(client.getFailedServers(), []);
+	await client.disconnect();
+});
+
+test('MCPClient.connectToServers: shortens a long failure to one line', async t => {
+	const client = new SeamMCPClient({
+		async connect() {
+			throw new Error('unexpected reply\n  '.repeat(100));
+		},
+		async close() {},
+	});
+
+	await client.connectToServers([httpServer]);
+	const error = client.getFailedServers()[0]?.error ?? '';
+	t.true(error.startsWith('unexpected reply unexpected reply'));
+	t.false(error.includes('\n'));
+	t.true(error.length <= 200);
+});
+
 test('MCPClient.connectToServer: does not leave the server registered when listTools fails', async t => {
 	let closed = false;
 	const failingClient = {

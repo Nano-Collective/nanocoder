@@ -90,6 +90,7 @@ function makeClient(replies: Reply[], observation: Observation): LLMClient {
 function makeToolManager(): ToolManager {
 	return {
 		getAvailableToolNames: () => [...TOOLS],
+		getOfferedToolNames: () => [...TOOLS],
 		getFilteredTools: (names: string[]) =>
 			Object.fromEntries(names.map(name => [name, {} as AISDKCoreTool])),
 		hasTool: (name: string) => TOOLS.includes(name),

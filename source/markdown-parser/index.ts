@@ -3,7 +3,7 @@ import {getSyntaxTheme} from '@/config/themes';
 import {highlight} from '@/terminal/highlighter';
 import type {Colors} from '../types/markdown-parser.js';
 import {decodeHtmlEntities} from './html-entities.js';
-import {parseMarkdownTable} from './table-parser.js';
+import {renderMarkdownTables} from './table-parser.js';
 
 // Helper function to get compatible color from theme (handles both old and new naming)
 function _getColor(themeColors: Colors, colorProperty: keyof Colors): string {
@@ -21,6 +21,7 @@ export type MarkdownPart =
 function _getPlaceholderPrefixes(text: string): {
 	codePrefix: string;
 	inlinePrefix: string;
+	entityPipePrefix: string;
 } {
 	let namespace = 0;
 	let namespacePrefix = `__NANOCODER_MD_${namespace}__`;
@@ -31,6 +32,7 @@ function _getPlaceholderPrefixes(text: string): {
 	return {
 		codePrefix: `${namespacePrefix}CODE_BLOCK_`,
 		inlinePrefix: `${namespacePrefix}INLINE_CODE_`,
+		entityPipePrefix: `${namespacePrefix}ENTITY_PIPE_`,
 	};
 }
 
@@ -50,7 +52,8 @@ function _parseMarkdownCore(
 	// Pick markers against decoded input while keeping fenced code untouched
 	// until after its placeholders have been inserted.
 	const decodedSource = decodeHtmlEntities(text);
-	const {codePrefix, inlinePrefix} = _getPlaceholderPrefixes(decodedSource);
+	const {codePrefix, inlinePrefix, entityPipePrefix} =
+		_getPlaceholderPrefixes(decodedSource);
 
 	// Initialize markdown processing
 	let result = text;
@@ -97,16 +100,26 @@ function _parseMarkdownCore(
 		},
 	);
 
+	// Entity-encoded pipes decode into structural pipes before the table
+	// scan; hold them as placeholders so they stay cell content.
+	result = result.replace(/&#0*124;|&#[xX]0*7[cC];/g, entityPipePrefix);
+
 	// Decode HTML entities AFTER code blocks are protected
 	result = decodeHtmlEntities(result);
 
-	// Parse tables
-	result = result.replace(
-		/(?:^|\n)((?:\|.+\|[ \t]*(?:\n|(?![\s\S])))+)/gm,
-		(_match, tableText: string) => {
-			return '\n' + parseMarkdownTable(tableText, themeColors, width) + '\n';
-		},
+	// Parse tables (line-scanned: GFM allows rows without outer pipes and
+	// tables indented under list items; fenced code is already placeholder-
+	// protected above)
+	result = renderMarkdownTables(
+		result,
+		themeColors,
+		width,
+		codePrefix,
+		entityPipePrefix,
 	);
+
+	// Restore the entity-encoded pipes still held in non-table regions
+	result = result.split(entityPipePrefix).join('|');
 
 	// Convert <br> and <br/> tags to newlines (AFTER table parsing)
 	result = result.replace(/<br\s*\/?>/gi, '\n');

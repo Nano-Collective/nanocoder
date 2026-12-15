@@ -2,6 +2,7 @@
 import {Box, Text, useInput} from 'ink';
 import {useMemo, useState} from 'react';
 import type {ItemSelectorOption} from '@/components/item-selector';
+import {usePaste} from '@/hooks/usePaste';
 import {useTerminalRows} from '@/hooks/useTerminalWidth';
 import {useTheme} from '@/hooks/useTheme';
 import {fuzzyScore} from '@/utils/fuzzy-matching';
@@ -80,6 +81,11 @@ export function FilterableSelectList<TValue extends string = string>({
 		scrollStart,
 		scrollStart + effectiveVisibleCount,
 	);
+
+	usePaste(text => {
+		setQuery(prev => prev + text.replace(/\s+/g, ' ').trim());
+		setHighlightedIndex(0);
+	});
 
 	useInput((input, key) => {
 		if (key.escape) {

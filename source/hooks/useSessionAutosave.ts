@@ -4,6 +4,7 @@ import {isApprovedPlanMessage} from '@/artifacts/approved-plan';
 import {isInternalWalkthroughMessage} from '@/artifacts/walkthrough-lifecycle';
 import {getAppConfig} from '@/config/index';
 import {BASH_OUTPUT_PREFIX} from '@/constants';
+import {isCompactionSummary} from '@/conversation/compaction/llm-summariser';
 import {
 	formatCorruptSessionMessage,
 	type Session,
@@ -21,6 +22,7 @@ interface UseSessionAutosaveProps {
 	currentModel: string;
 	currentSessionId: string | null;
 	setCurrentSessionId: (id: string | null) => void;
+	isTrusted?: boolean;
 }
 
 const SHUTDOWN_HANDLER_NAME = 'session-autosave-flush';
@@ -59,7 +61,8 @@ export function deriveSessionTitle(messages: Message[]): string {
 			message?.role !== 'user' ||
 			isApprovedPlanMessage(message) ||
 			isInternalWalkthroughMessage(message) ||
-			isBashOutputMessage(message)
+			isBashOutputMessage(message) ||
+			isCompactionSummary(message)
 		) {
 			continue;
 		}
@@ -101,6 +104,7 @@ export function useSessionAutosave({
 	currentModel,
 	currentSessionId,
 	setCurrentSessionId,
+	isTrusted = true,
 }: UseSessionAutosaveProps) {
 	const [isSaving, setIsSaving] = useState<boolean>(false);
 	const initPromiseRef = useRef<Promise<boolean> | null>(null);
@@ -171,10 +175,14 @@ export function useSessionAutosave({
 		}
 	}, [messages.length, currentSessionId, setCurrentSessionId]);
 
-	// Initialize session manager only when autosave is enabled (avoids creating
-	// sessions dir/index and running retention when user has autosave off).
+	// Initialize session manager only when the directory is trusted and autosave
+	// is enabled (avoids creating sessions dir/index and running retention
+	// before the trust prompt is answered or when user has autosave off).
 	// /resume initializes the manager when the user explicitly runs it.
 	useEffect(() => {
+		if (!isTrusted) {
+			return;
+		}
 		const config = getAppConfig();
 		const autoSave = config.sessions?.autoSave ?? true;
 		if (!autoSave) {
@@ -201,7 +209,7 @@ export function useSessionAutosave({
 				clearTimeout(hideTimerRef.current);
 			}
 		};
-	}, []);
+	}, [isTrusted]);
 
 	// Core save routine, shared by the debounced auto-save effect and flush().
 	const runSave = useCallback(
@@ -280,7 +288,12 @@ export function useSessionAutosave({
 						if (pendingTitle !== null) {
 							session.title = pendingTitle;
 							session.titleManuallySet = true;
-						} else if (!session.titleManuallySet && !session.titleGenerated) {
+						} else if (
+							!session.titleManuallySet &&
+							!session.titleGenerated &&
+							// Compaction removed the message the title came from.
+							!(session.title && persistedMessages.some(isCompactionSummary))
+						) {
 							session.title = title;
 						}
 						session.provider = capturedProvider;
@@ -495,5 +508,5 @@ export function useSessionAutosave({
 		[runSave],
 	);
 
-	return {isSaving, renameSession, cancelPending};
+	return {isSaving, renameSession, cancelPending, flush};
 }
