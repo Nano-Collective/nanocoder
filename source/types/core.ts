@@ -51,6 +51,8 @@ export interface Message {
 	 */
 	externalFrameClose?: string;
 	durationMs?: number;
+	/** When the message was sent or finished, in epoch milliseconds. */
+	sentAt?: number;
 	outcome?: 'completed' | 'cancelled' | 'failed';
 	/** A harness-authored user-role message that still goes to the model. */
 	synthetic?: boolean;
@@ -143,6 +145,11 @@ export interface ExternalToolSource {
 	urlArg?: string;
 	/** MCP server owning the tool. */
 	server?: string;
+	/**
+	 * The text is tool metadata the model gets from any connected server, not
+	 * something a call read. It is framed, but does not escalate approvals.
+	 */
+	catalog?: boolean;
 }
 
 /**
@@ -154,6 +161,7 @@ export interface ExternalContentSource {
 	kind: ExternalContentKind;
 	url?: string;
 	server?: string;
+	catalog?: boolean;
 }
 
 export interface ToolResult {

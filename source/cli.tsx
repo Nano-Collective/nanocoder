@@ -22,6 +22,7 @@ import {
 	wantsHelp,
 	wantsVersion,
 } from './run-prompt-args.js';
+import {isCiEnvironment} from './utils/ci-environment.js';
 
 // Must run before chalk/Ink load (all heavy imports below are dynamic). chalk
 // ignores NO_COLOR, so translate it, and --no-color, to FORCE_COLOR=0.
@@ -1042,15 +1043,7 @@ async function main(): Promise<void> {
 		process.exit(1);
 	}
 
-	const ciDetected =
-		process.env.CI === 'true' ||
-		Boolean(
-			process.env.GITHUB_ACTIONS ||
-				process.env.GITLAB_CI ||
-				process.env.BUILDKITE ||
-				process.env.CIRCLECI ||
-				process.env.JENKINS_URL,
-		);
+	const ciDetected = isCiEnvironment();
 	const plainAuto =
 		isRunCommand &&
 		!noPlainRequested &&
@@ -1434,6 +1427,16 @@ async function main(): Promise<void> {
 				},
 				ref: () => process.stdin.ref(),
 				unref: () => process.stdin.unref(),
+			}) as unknown as NodeJS.ReadStream;
+		} else if (nonInteractiveMode && !process.stdin.isTTY) {
+			// `--no-plain` on a pipe: Ink throws when it cannot set raw mode, so
+			// it gets a stdin that accepts raw mode and never sends a key.
+			const {PassThrough} = await import('node:stream');
+			inkStdin = Object.assign(new PassThrough(), {
+				isTTY: true,
+				setRawMode: () => inkStdin,
+				ref: () => inkStdin,
+				unref: () => inkStdin,
 			}) as unknown as NodeJS.ReadStream;
 		}
 
