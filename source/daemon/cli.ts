@@ -483,8 +483,8 @@ async function waitForDaemonExit(
 	const forwardTerminate = () => {
 		child.kill('SIGTERM');
 	};
-	// A terminal sends these to the daemon as well, and a second SIGINT would
-	// force it to quit, so only keep this process alive until it has stopped.
+	// A terminal sends these to the daemon as well, so only keep this process
+	// alive until the daemon has stopped.
 	const ignore = () => {};
 	// The logger's shutdown manager would end this process on the first signal,
 	// before the daemon has finished its own cleanup.

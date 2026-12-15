@@ -27,6 +27,7 @@ import {
 	readStatsLedgerResult,
 	STATS_FILE_NAME,
 	type StatsLedgerReadResult,
+	withStatsLedgerLock,
 	writeStatsLedger,
 	writeStatsLedgerAsync,
 } from './storage';
@@ -192,7 +193,8 @@ export function flushStatsLedgerSync(): void {
 
 /**
  * Debounced flush: same read-merge-write as the sync version, but the file I/O
- * is async. Calls while a flush is running join it instead of starting another.
+ * is async and holds the ledger lock against other processes. Calls while a
+ * flush is running join it instead of starting another.
  */
 export function flushStatsLedgerAsync(): Promise<void> {
 	if (!inFlight) {
@@ -224,33 +226,37 @@ async function runAsyncFlush(): Promise<void> {
 	};
 
 	try {
-		const read = await readStatsLedgerAsyncResult();
-		if (generation !== resetGeneration) return;
-		if (!read.writable) {
-			handleBlockedLedger(read);
-			// The file was left untouched, so keep the batch alive (as the
-			// normal write-failure path does) instead of dropping it. No
-			// reschedule: retrying every debounce would re-read and re-parse
-			// the blocked file for the rest of the session.
-			restoreBatch();
-			return;
-		}
-		const merged = read.ledger;
-		applyBatch(merged, batch);
-		const written = await writeStatsLedgerAsync(
-			merged,
-			() => generation === resetGeneration,
-		);
-		if (generation !== resetGeneration) return;
-		if (!written) {
-			restoreBatch();
-			return;
-		}
+		const flushed = await withStatsLedgerLock(async () => {
+			const read = await readStatsLedgerAsyncResult();
+			if (generation !== resetGeneration) return false;
+			if (!read.writable) {
+				handleBlockedLedger(read);
+				// The file was left untouched, so keep the batch alive (as the
+				// normal write-failure path does) instead of dropping it. No
+				// reschedule: retrying every debounce would re-read and re-parse
+				// the blocked file for the rest of the session.
+				restoreBatch();
+				return false;
+			}
+			const merged = read.ledger;
+			applyBatch(merged, batch);
+			const written = await writeStatsLedgerAsync(
+				merged,
+				() => generation === resetGeneration,
+			);
+			if (generation !== resetGeneration) return false;
+			if (!written) {
+				restoreBatch();
+				return false;
+			}
 
-		cached = merged;
-		if (pending) {
-			applyBatch(cached, pending);
-		}
+			cached = merged;
+			if (pending) {
+				applyBatch(cached, pending);
+			}
+			return true;
+		});
+		if (!flushed) return;
 	} catch {
 		restoreBatch();
 		return;
@@ -271,6 +277,8 @@ export async function finalizeStatsForExit(): Promise<void> {
 	if (inFlight) {
 		await inFlight;
 	}
+	await flushStatsLedgerAsync();
+	// Last resort when the lock could not be taken in time.
 	flushStatsLedgerSync();
 }
 

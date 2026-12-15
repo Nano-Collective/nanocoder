@@ -77,6 +77,8 @@ export interface DoctorMcpServer {
 	resourceCount: number;
 	promptCount: number;
 	url?: string;
+	/** Set when the server is configured but not connected. */
+	error?: string;
 }
 
 export interface DoctorHook {
@@ -372,7 +374,7 @@ function collectMcp(toolManager: ToolManager | null): DoctorMcpServer[] {
 	const serverNames =
 		toolManager?.getServerNames?.() ?? toolManager?.getConnectedServers() ?? [];
 
-	return serverNames.map(serverName => {
+	const connected = serverNames.map(serverName => {
 		const serverInfo = toolManager?.getServerInfo(serverName);
 		const serverTools = toolManager?.getServerTools(serverName) ?? [];
 		return {
@@ -384,6 +386,24 @@ function collectMcp(toolManager: ToolManager | null): DoctorMcpServer[] {
 			url: redactUrlSecrets(serverInfo?.url),
 		};
 	});
+
+	const counts = {toolCount: 0, resourceCount: 0, promptCount: 0};
+	const authRequired = (toolManager?.getAuthRequiredMCPServers?.() ?? []).map(
+		name => ({
+			name,
+			transport: 'http',
+			...counts,
+			error: `sign in with /mcp login ${name}`,
+		}),
+	);
+	const failed = (toolManager?.getFailedMCPServers?.() ?? []).map(server => ({
+		name: server.name,
+		transport: server.transport,
+		...counts,
+		error: `failed to connect: ${server.error}`,
+	}));
+
+	return [...connected, ...authRequired, ...failed];
 }
 
 /**
@@ -632,19 +652,25 @@ export function Doctor({report}: {report: DoctorReport}) {
 			) : report.mcp.data.length === 0 ? (
 				<Text color={colors.secondary}>• No MCP servers connected</Text>
 			) : (
-				report.mcp.data.map(server => (
-					<Text key={server.name} color={colors.text}>
-						• {server.name}: {server.transport} • {server.toolCount} tool
-						{server.toolCount === 1 ? '' : 's'}
-						{server.resourceCount > 0
-							? ` • ${server.resourceCount} resource${server.resourceCount === 1 ? '' : 's'}`
-							: ''}
-						{server.promptCount > 0
-							? ` • ${server.promptCount} prompt${server.promptCount === 1 ? '' : 's'}`
-							: ''}
-						{server.url ? ` • ${server.url}` : ''}
-					</Text>
-				))
+				report.mcp.data.map(server =>
+					server.error ? (
+						<Text key={server.name} color={colors.warning}>
+							• {server.name}: {server.transport} • {server.error}
+						</Text>
+					) : (
+						<Text key={server.name} color={colors.text}>
+							• {server.name}: {server.transport} • {server.toolCount} tool
+							{server.toolCount === 1 ? '' : 's'}
+							{server.resourceCount > 0
+								? ` • ${server.resourceCount} resource${server.resourceCount === 1 ? '' : 's'}`
+								: ''}
+							{server.promptCount > 0
+								? ` • ${server.promptCount} prompt${server.promptCount === 1 ? '' : 's'}`
+								: ''}
+							{server.url ? ` • ${server.url}` : ''}
+						</Text>
+					),
+				)
 			)}
 
 			<SectionTitle>Hooks</SectionTitle>

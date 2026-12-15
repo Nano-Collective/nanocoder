@@ -10,7 +10,7 @@ import React from 'react';
 import {errorMsg, infoMsg} from '@/components/message-factory';
 import {StatsDisplay} from '@/components/stats/stats-display';
 import {
-	flushStatsLedgerSync,
+	flushStatsLedgerAsync,
 	getStatsLedgerCached,
 	resetStatsLedger,
 } from '@/stats/record';
@@ -38,6 +38,7 @@ export const statsCommand: StatefulCommand = {
 			return 'done';
 		}
 
+		await flushStatsLedgerAsync();
 		context.setLiveComponentCapturesInput(true);
 
 		const until = new Promise<void>(resolve => {
@@ -75,7 +76,6 @@ export function createStatsDisplayElement(options: {
 	interactive?: boolean;
 	onClose?: () => void;
 }): React.ReactElement {
-	flushStatsLedgerSync();
 	const ledger = getStatsLedgerCached();
 	const initialRange = parseStatsRangeArg(options.args ?? []);
 	const range = STATS_RANGES.includes(initialRange) ? initialRange : '7d';

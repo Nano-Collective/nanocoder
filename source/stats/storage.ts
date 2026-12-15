@@ -10,6 +10,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {getAppDataPath} from '@/config/paths';
 import {formatError} from '@/utils/error-formatter';
+import {withExclusiveLock} from '@/utils/fs/exclusive-file-lock';
 import {notifyInfo, notifyWarning} from '@/utils/message-queue-core';
 import {isObject} from '@/utils/type-helpers';
 import {toLocalDateKey, toMonthKey} from './date-utils';
@@ -73,6 +74,22 @@ function getLegacyStatsFilePath(): string {
 function ensureAppDataDir(): void {
 	const dir = getAppDataPath();
 	fs.mkdirSync(dir, {recursive: true});
+}
+
+/** Well inside the shutdown timeout, since the exit flush waits on it too. */
+const STATS_LOCK_WAIT_MS = 2_000;
+
+/**
+ * Run a read-merge-write of the ledger while no other Nanocoder process is
+ * doing the same, so neither overwrites the other's counts.
+ */
+export async function withStatsLedgerLock<T>(
+	operation: () => Promise<T>,
+): Promise<T> {
+	ensureAppDataDir();
+	return withExclusiveLock(`${getStatsFilePath()}.lock`, operation, {
+		waitMs: STATS_LOCK_WAIT_MS,
+	});
 }
 
 export function createEmptyLedger(now = Date.now()): StatsLedger {

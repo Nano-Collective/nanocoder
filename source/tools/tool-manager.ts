@@ -22,6 +22,7 @@ import type {CustomToolApprovalPolicy} from '@/types/custom-tools';
 import type {
 	AISDKCoreTool,
 	DevelopmentMode,
+	MCPFailedServer,
 	MCPInitResult,
 	MCPServer,
 	MCPTool,
@@ -1150,6 +1151,11 @@ export class ToolManager {
 	/** HTTP servers that need `/mcp login <name>` before they can connect. */
 	getAuthRequiredMCPServers(): string[] {
 		return this.mcpClient?.getAuthRequiredServers() || [];
+	}
+
+	/** Configured MCP servers that could not connect, with the reason. */
+	getFailedMCPServers(): MCPFailedServer[] {
+		return this.mcpClient?.getFailedServers() || [];
 	}
 
 	/**

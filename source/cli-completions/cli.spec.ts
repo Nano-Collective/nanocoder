@@ -201,3 +201,10 @@ test.serial('subcommand flags are offered after their subcommand only', t => {
 		/__fish_seen_subcommand_from trust' -l grant -r/,
 	);
 });
+
+test('zsh offers the global flags again after a subcommand', t => {
+	const script = scriptFor('zsh');
+	const args = script.slice(script.indexOf('args)'));
+	t.regex(args, /\*\)\s+_arguments [^\n]*--mode[^\n]*--plain/);
+	t.true(args.search(/trust\)\s+_arguments/) < args.search(/\*\)\s+_arguments/));
+});

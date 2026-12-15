@@ -327,3 +327,15 @@ test('isToolSupportError keeps a prefixed rejection of one tool entry as a schem
 		isToolSupportError(new Error('Invalid parameter: tools must be an array')),
 	);
 });
+
+test('isToolSupportError treats an unsupported keyword in one tool schema as a schema error', t => {
+	for (const message of [
+		'tools[0].function.parameters: additionalProperties is not supported',
+		'tools.0.custom.input_schema: oneOf is not supported',
+		'Invalid value for tools[12].function: format is unsupported',
+	]) {
+		t.false(isToolSupportError(new Error(message)), message);
+	}
+
+	t.true(isToolSupportError(new Error('tools is not supported by this model')));
+});

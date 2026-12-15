@@ -435,6 +435,27 @@ test('Doctor handles no LSP MCP or daemon data', async t => {
 	t.regex(output, /not running/);
 });
 
+test('Doctor lists MCP servers that are configured but not connected', async t => {
+	const report = await collectDoctorReport(
+		createDependencies({
+			getToolManager: () =>
+				({
+					getServerNames: () => [],
+					getAuthRequiredMCPServers: () => ['notion'],
+					getFailedMCPServers: () => [
+						{name: 'broken', transport: 'stdio', error: 'spawn nope ENOENT'},
+					],
+				}) as unknown as ToolManager,
+		}),
+	);
+
+	const {lastFrame} = renderWithTheme(<Doctor report={report} />);
+	const output = lastFrame()!;
+	t.regex(output, /notion: http • sign in with \/mcp login notion/);
+	t.regex(output, /broken: stdio • failed to connect: spawn nope ENOENT/);
+	t.notRegex(output, /No MCP servers connected/);
+});
+
 test('collectDoctorReport keeps other sections when one source fails', async t => {
 	const report = await collectDoctorReport(
 		createDependencies({
