@@ -1346,6 +1346,12 @@ export class SubagentExecutor {
 			}
 		}
 
+		// Cancellation can race with a successful approval or an async hook.
+		// A handler that ignores the signal must not start in that case.
+		if (signal?.aborted) {
+			return finish({content: 'Error: Execution was cancelled'}, true);
+		}
+
 		const declaredSource = externalSourceFor(
 			this.toolManager?.getToolEntry?.(toolName)?.externalSource,
 			parsedArgs,
