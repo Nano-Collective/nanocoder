@@ -104,20 +104,18 @@ export function extractImageReferences(
 	text: string;
 	paths: string[];
 } {
-	const paths: string[] = [];
+	const found: string[] = [];
 	const imageExt = '(?:png|jpe?g|gif|webp)';
-	const placeholder = () => `[Image #${startIndex + paths.length}]`;
+	// The quoted pass runs over the whole text before the unquoted one, so the
+	// numbers are only given out at the end, in reading order.
+	const mark = (path: string) => `\u0000${found.push(path) - 1}\u0000`;
 
 	// Quoted tokens first — the terminal wraps paths containing spaces in quotes.
 	let result = text.replace(
 		new RegExp(`(['"])(.*?\\.${imageExt})\\1`, 'gi'),
 		(match, _quote, inner) => {
 			const resolved = resolveImagePath(inner);
-			if (resolved) {
-				paths.push(resolved);
-				return placeholder();
-			}
-			return match;
+			return resolved ? mark(resolved) : match;
 		},
 	);
 
@@ -131,13 +129,15 @@ export function extractImageReferences(
 		),
 		(match, lead, token) => {
 			const resolved = resolveImagePath(token);
-			if (resolved) {
-				paths.push(resolved);
-				return lead + placeholder();
-			}
-			return match;
+			return resolved ? lead + mark(resolved) : match;
 		},
 	);
+
+	const paths: string[] = [];
+	result = result.replace(/\u0000(\d+)\u0000/g, (_match, index) => {
+		paths.push(found[Number(index)]);
+		return `[Image #${startIndex + paths.length}]`;
+	});
 
 	// Collapse whitespace left behind by removed tokens.
 	const cleaned = result.replace(/[ \t]{2,}/g, ' ').trim();

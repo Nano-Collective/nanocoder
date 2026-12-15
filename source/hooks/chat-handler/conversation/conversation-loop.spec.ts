@@ -2039,6 +2039,39 @@ test.serial('processAssistantResponse - shows XML fallback notice when toolsDisa
 	t.truthy(fallbackNotice, 'Should queue XML fallback notice');
 });
 
+for (const toolMode of ['json', 'xml'] as const) {
+	test.serial(`processAssistantResponse - says ${toolMode} tool calls were chosen in /tune`, async t => {
+		resetFallbackNotice();
+
+		const messages: string[] = [];
+		await processAssistantResponse(
+			createDefaultParams({
+				client: createMockClient({
+					content: 'Here is my response!',
+					toolCalls: undefined,
+					toolsDisabled: true,
+				}),
+				tune: {
+					enabled: true,
+					toolProfile: 'full',
+					aggressiveCompact: false,
+					toolMode,
+				},
+				addToChatQueue: (component: any) => {
+					messages.push(String(component.props?.message));
+				},
+			}),
+		);
+
+		t.true(
+			messages.includes(
+				`Native tool calling is off in /tune. Using ${toolMode.toUpperCase()} tool calls.`,
+			),
+		);
+		t.false(messages.some(message => message.includes('does not support')));
+	});
+}
+
 test.serial('processAssistantResponse - shows XML fallback notice only once across calls', async t => {
 	resetFallbackNotice();
 

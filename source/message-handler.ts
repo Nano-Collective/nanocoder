@@ -18,6 +18,7 @@ import {
 	boundedToolResult,
 	externalSourceFor,
 	markSessionExternalContent,
+	marksExternalContent,
 } from '@/tools/runtime/external-content';
 import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
 import {createCancellationResults} from '@/tools/runtime/tool-cancellation';
@@ -249,7 +250,7 @@ export async function processToolUse(
 					options?.client,
 				);
 
-		if (externalSource) {
+		if (marksExternalContent(externalSource)) {
 			markSessionExternalContent(options?.sessionId);
 		}
 		return {
@@ -289,7 +290,7 @@ export async function processToolUse(
 		// A thrown failure from an external tool is framed like its output: the
 		// message usually carries the server's or the page's own words.
 		const externalSource = externalSourceFor(declaredSource, failedArgs);
-		if (externalSource) {
+		if (marksExternalContent(externalSource)) {
 			markSessionExternalContent(options?.sessionId);
 		}
 		return {

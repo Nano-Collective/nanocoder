@@ -437,6 +437,7 @@ export class AcpAgent implements Agent {
 									role: 'user',
 									content: contextualUserText,
 									displayOnly: true,
+									sentAt: turnStart,
 								},
 								{role: 'assistant', content: msg, displayOnly: true},
 							];
@@ -498,7 +499,12 @@ export class AcpAgent implements Agent {
 					// Neither the prompt nor the reason ever reaches the model.
 					session.messages = [
 						...session.messages,
-						{role: 'user', content: userText, displayOnly: true},
+						{
+							role: 'user',
+							content: userText,
+							displayOnly: true,
+							sentAt: turnStart,
+						},
 						{role: 'assistant', content: reason, displayOnly: true},
 					];
 					this.conn.sessionUpdate({
@@ -562,6 +568,7 @@ export class AcpAgent implements Agent {
 				{
 					role: 'user',
 					content: contextualUserText,
+					sentAt: turnStart,
 					...(images.length > 0 ? {images} : {}),
 				},
 			];
@@ -601,15 +608,20 @@ export class AcpAgent implements Agent {
 				nonInteractiveAlwaysAllow,
 			});
 			const turnDurationMs = Date.now() - turnStart;
+			const cancelled = response.stopReason === 'cancelled';
 			this.attachResponseUsage(
 				session,
 				response,
 				previousAssistant,
-				turnDurationMs,
+				// The notice below carries a cancelled turn's duration and outcome.
+				cancelled ? undefined : turnDurationMs,
 			);
+			if (cancelled) {
+				this.addCancelNotice(session, turnDurationMs);
+			}
 			// A turn cancelled part way through returns rather than throws. It is
 			// still not a clean turn, so it must not be titled from.
-			turnSucceeded = response.stopReason !== 'cancelled';
+			turnSucceeded = !cancelled;
 			return response;
 		} catch (error) {
 			const errorMsg = error instanceof Error ? error.message : String(error);
@@ -628,21 +640,7 @@ export class AcpAgent implements Agent {
 			// the cancellation, and a timeout that happens to say "cancelled"
 			// is not.
 			if (session.abortController.signal.aborted) {
-				const cancelNotice = '\n\n_Cancelled by user._\n';
-				this.conn.sessionUpdate({
-					sessionId: params.sessionId,
-					update: {
-						sessionUpdate: 'agent_message_chunk',
-						content: {type: 'text', text: cancelNotice},
-					},
-				});
-				session.messages.push({
-					role: 'assistant',
-					content: cancelNotice,
-					displayOnly: true,
-					durationMs: Date.now() - turnStart,
-					outcome: 'cancelled',
-				});
+				this.addCancelNotice(session, Date.now() - turnStart);
 				return {stopReason: 'cancelled'};
 			}
 
@@ -669,6 +667,7 @@ export class AcpAgent implements Agent {
 
 			throw error;
 		} finally {
+			stampTurnReplies(session, turnStart);
 			await this.saveAcpSessionToDisk(session).catch(err => {
 				logger.error(`Failed to save ACP session ${session.sessionId}: ${err}`);
 			});
@@ -860,6 +859,7 @@ export class AcpAgent implements Agent {
 	private async applySessionConfigOption(
 		params: SetSessionConfigOptionRequest,
 		session: AcpSession,
+		{sessionOnly = false}: {sessionOnly?: boolean} = {},
 	): Promise<SetSessionConfigOptionResponse> {
 		if (params.configId === 'provider') {
 			const providerId = params.value;
@@ -894,7 +894,7 @@ export class AcpAgent implements Agent {
 				// valid.
 				model = newClient.getCurrentModel();
 			}
-			this.selectModel(session, providerId, model, newClient);
+			this.selectModel(session, providerId, model, newClient, sessionOnly);
 			session.reasoningEffort = undefined;
 
 			logger.info(
@@ -940,7 +940,7 @@ export class AcpAgent implements Agent {
 			{strictProvider: true},
 		);
 		client.setModel(modelId);
-		this.selectModel(session, session.provider, modelId, client);
+		this.selectModel(session, session.provider, modelId, client, sessionOnly);
 		session.reasoningEffort = undefined;
 		logger.info(
 			`ACP setSessionConfigOption: session=${params.sessionId} configId=${params.configId} value=${modelId}`,
@@ -952,7 +952,8 @@ export class AcpAgent implements Agent {
 	/**
 	 * Moves one session to a provider, model and client of its own. The choice
 	 * also becomes what sessions created from now on start with, and the user's
-	 * last-used selection. Auto-commit in this session writes its messages with
+	 * last-used selection, unless `sessionOnly` (a choice the client made for
+	 * one new session). Auto-commit in this session writes its messages with
 	 * the session's client, which each turn passes to its tool calls, so it no
 	 * longer follows whichever session picked a model last.
 	 */
@@ -961,16 +962,19 @@ export class AcpAgent implements Agent {
 		provider: string,
 		model: string,
 		client: LLMClient,
+		sessionOnly: boolean,
 	): void {
 		session.provider = provider;
 		session.model = model;
 		session.client = client;
-		this.initContext.provider = provider;
-		this.initContext.model = model;
-		this.initContext.client = client;
-		// A provider with no model is not a selection worth remembering.
-		if (model) {
-			updateLastUsed(provider, model);
+		if (!sessionOnly) {
+			this.initContext.provider = provider;
+			this.initContext.model = model;
+			this.initContext.client = client;
+			// A provider with no model is not a selection worth remembering.
+			if (model) {
+				updateLastUsed(provider, model);
+			}
 		}
 
 		// A running turn keeps the prompt and client it started with.
@@ -1271,6 +1275,7 @@ export class AcpAgent implements Agent {
 				role: 'assistant',
 				content: `Reverted to before step ${result.revertedTo.seq} (${result.revertedTo.toolName}). How should we proceed instead?`,
 				displayOnly: true,
+				sentAt: Date.now(),
 			});
 			await this.saveAcpSessionToDisk(session);
 			await this.replaySessionHistory(session);
@@ -1780,6 +1785,7 @@ export class AcpAgent implements Agent {
 				await this.applySessionConfigOption(
 					{sessionId: session.sessionId, configId, value},
 					session,
+					{sessionOnly: true},
 				);
 			} catch (error) {
 				logger.warn(
@@ -1889,6 +1895,9 @@ export class AcpAgent implements Agent {
 	private async replaySessionHistory(session: AcpSession): Promise<void> {
 		for (const message of session.messages) {
 			if (isInternalWalkthroughMessage(message)) continue;
+			// null when the session was saved without times, so a client does not
+			// mistake the moment of the replay for them.
+			const _meta = {'nanocoder/sentAt': message.sentAt ?? null};
 			if (message.role === 'user') {
 				if (typeof message.content === 'string' && message.content.length > 0) {
 					await this.conn.sessionUpdate({
@@ -1902,6 +1911,7 @@ export class AcpAgent implements Agent {
 								type: 'text',
 								text: stripTurnContext(message.content),
 							},
+							_meta,
 						},
 					});
 				}
@@ -1924,6 +1934,7 @@ export class AcpAgent implements Agent {
 						update: {
 							sessionUpdate: 'agent_message_chunk',
 							content: {type: 'text', text: message.content},
+							_meta,
 						},
 					});
 				}
@@ -1964,6 +1975,24 @@ export class AcpAgent implements Agent {
 				}
 			}
 		}
+	}
+
+	private addCancelNotice(session: AcpSession, durationMs: number): void {
+		const text = '\n\n_Cancelled by user._\n';
+		this.conn.sessionUpdate({
+			sessionId: session.sessionId,
+			update: {
+				sessionUpdate: 'agent_message_chunk',
+				content: {type: 'text', text},
+			},
+		});
+		session.messages.push({
+			role: 'assistant',
+			content: text,
+			displayOnly: true,
+			durationMs,
+			outcome: 'cancelled',
+		});
 	}
 
 	private attachResponseUsage(
@@ -2255,6 +2284,17 @@ export class AcpAgent implements Agent {
 		} catch (error) {
 			logger.error(`Failed to save session to disk: ${error}`);
 		}
+	}
+}
+
+function stampTurnReplies(session: AcpSession, turnStart: number): void {
+	const start = session.messages.findIndex(
+		message => message.sentAt === turnStart,
+	);
+	if (start === -1) return;
+	const now = Date.now();
+	for (const message of session.messages.slice(start)) {
+		if (message.role === 'assistant') message.sentAt ??= now;
 	}
 }
 

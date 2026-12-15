@@ -625,10 +625,15 @@ export const processAssistantResponse = async (
 				// active
 				if (response.toolsDisabled && !hasShownFallbackNotice) {
 					hasShownFallbackNotice = true;
+					const toolMode = getTuneToolMode(tune);
 					addToChatQueue(
 						<InfoMessage
 							key={generateKey('xml-fallback-notice')}
-							message="Model does not support native tool calling. Using XML fallback."
+							message={
+								toolMode === 'native'
+									? 'Model does not support native tool calling. Using XML fallback.'
+									: `Native tool calling is off in /tune. Using ${toolMode.toUpperCase()} tool calls.`
+							}
 							hideBox={true}
 						/>,
 					);

@@ -30,3 +30,9 @@ test('parseInitArguments rejects --preset without a value', t => {
 	t.true(error instanceof InitArgumentError);
 	t.regex(error.message, /Supported presets: react, nextjs, rust/);
 });
+
+test('parseInitArguments rejects an unknown flag', t => {
+	const error = t.throws(() => parseInitArguments(['--lean', '--bogus']));
+	t.true(error instanceof InitArgumentError);
+	t.regex(error.message, /Unknown option: --bogus/);
+});

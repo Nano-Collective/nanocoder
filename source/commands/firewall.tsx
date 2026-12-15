@@ -12,6 +12,12 @@ import type {Colors, Command} from '@/types/index';
 const FIREWALL_SUBCOMMANDS =
 	'status, enable, disable, mode, toggle, protect, unprotect, reset';
 
+// Arguments arrive split on whitespace with their quotes still on.
+function parsePattern(args: string[]): string {
+	const raw = args.slice(1).join(' ').trim();
+	return /^(["']).+\1$/.test(raw) ? raw.slice(1, -1) : raw;
+}
+
 export const firewallCommand: Command = {
 	name: 'firewall',
 	description:
@@ -83,7 +89,7 @@ export const firewallCommand: Command = {
 		}
 
 		if (subCommand === 'protect') {
-			const pattern = args[1];
+			const pattern = parsePattern(args);
 			if (!pattern) {
 				return errorMsg('Usage: /firewall protect <glob-pattern>', 'firewall');
 			}
@@ -100,7 +106,7 @@ export const firewallCommand: Command = {
 		}
 
 		if (subCommand === 'unprotect') {
-			const pattern = args[1];
+			const pattern = parsePattern(args);
 			if (!pattern) {
 				return errorMsg(
 					'Usage: /firewall unprotect <glob-pattern>',
@@ -108,6 +114,12 @@ export const firewallCommand: Command = {
 				);
 			}
 			const config = getFirewallConfig();
+			if (!config.protectedPatterns.includes(pattern)) {
+				return errorMsg(
+					`'${pattern}' is not a protected pattern. See /firewall status for the list.`,
+					'firewall',
+				);
+			}
 			setFirewallConfig({
 				protectedPatterns: config.protectedPatterns.filter(p => p !== pattern),
 			});

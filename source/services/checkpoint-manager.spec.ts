@@ -1183,10 +1183,9 @@ test.serial(
 				'Custom commands should remain trackable',
 			);
 
-			// The generated gitignore must be staged.
-			t.true(
+			t.false(
 				staged.includes('.nanocoder/.gitignore'),
-				'Generated .gitignore should be trackable',
+				'Generated .gitignore should ignore itself',
 			);
 
 			// Verify Git's ignore rules directly.

@@ -586,7 +586,7 @@
 
 		const timeEl = document.createElement('span');
 		timeEl.className = 'timestamp leading-none';
-		timeEl.textContent = sentAt.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+		timeEl.textContent = sentAt ? sentAt.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'}) : '';
 
 		if (role === 'user') {
 			footer.className = 'message-footer flex h-5 items-center mt-2.5 text-xs text-vscode-fg opacity-60 self-end';
@@ -1980,7 +1980,7 @@
 			.join('\n\n');
 	}
 
-	function appendMessage(content, role, images = undefined, id = undefined) {
+	function appendMessage(content, role, images = undefined, id = undefined, sentAt = new Date()) {
 		const welcome = document.querySelector('.welcome-message');
 		if (welcome) welcome.remove();
 		const loader = document.getElementById('session-loader');
@@ -2123,7 +2123,7 @@
 		wrapper.appendChild(createMessageFooter(
 			() => content,
 			role,
-			new Date(),
+			sentAt,
 			role === 'user' ? '' : lastUserPromptText,
 			role === 'user' ? undefined : lastUserPromptImages
 		));
@@ -2175,7 +2175,7 @@
 		}
 	}
 
-	function appendChunk(textChunk) {
+	function appendChunk(textChunk, sentAt = new Date()) {
 		if (!currentTurnEl || !currentTextEl) {
 			// First chunk for this turn
 			const wrapper = document.createElement('div');
@@ -2207,7 +2207,7 @@
 				const footer = createMessageFooter(
 					() => footer.dataset.rawText || '',
 					'agent',
-					new Date(),
+					sentAt,
 					lastUserPromptText,
 					lastUserPromptImages
 				);
@@ -2803,6 +2803,12 @@
 		syncLastAgentRawText();
 	}
 
+	/** A replayed message says when it was sent: null when that was never saved, undefined for a live one. */
+	function replayedSentAt(update) {
+		const value = update._meta?.['nanocoder/sentAt'];
+		return typeof value === 'number' ? new Date(value) : value;
+	}
+
 	function handleAcpUpdate(payload) {
 		if (!payload) return;
 		const update = payload.update ? payload.update : payload;
@@ -2812,7 +2818,7 @@
 				endCurrentTextBlock();
 				if (update.content.text) {
 					if (!consumePendingUserText(update.content.text)) {
-						appendMessage(update.content.text, 'user');
+						appendMessage(update.content.text, 'user', undefined, undefined, replayedSentAt(update));
 					}
 				}
 			}
@@ -2823,7 +2829,7 @@
 			currentWorkSummary?.endActivityGroup();
 			if (update.content && update.content.text) {
 				stopVisualLoader();
-				appendChunk(update.content.text);
+				appendChunk(update.content.text, replayedSentAt(update));
 			}
 			const replayedUsage = update._meta && update._meta['nanocoder/response-usage'];
 			if (replayedUsage) {

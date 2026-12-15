@@ -45,6 +45,7 @@ import {
 	resolveToolApproval,
 } from '@/tools/approval-policy';
 import {fileMutationPaths} from '@/tools/file-ops/file-mutating-tools';
+import {marksExternalContent} from '@/tools/runtime/external-content';
 import type {JsonSchemaDocument} from '@/tools/runtime/schema-validate';
 import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
 import type {ToolManager} from '@/tools/tool-manager';
@@ -717,7 +718,9 @@ async function runPlainConversationBody(
 						...externalContent,
 						inContext:
 							externalContent.inContext ||
-							toolResults.some(result => result.externalSource !== undefined),
+							toolResults.some(result =>
+								marksExternalContent(result.externalSource),
+							),
 					};
 					if (
 						index > 0 &&
