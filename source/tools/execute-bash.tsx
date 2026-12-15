@@ -669,17 +669,16 @@ const executeBashValidator = (args: {
 	// actually constrain execute_bash.
 	const dangerousPatterns = [
 		/\bmkfs\b/i, // Format filesystem
-		/\bdd\s+if=/i, // Direct disk write
 		// Fork bomb: a function that pipes itself into itself in the background,
 		// then is called, e.g. `:(){ :|:& };:` (any name, any spacing).
 		/([^\s(){};|&]+)\s*\(\)\s*\{\s*\1\s*\|\s*\1\s*&\s*\}\s*;\s*\1/,
 		// Writing to a raw disk device. Redirects to pseudo-devices such as
 		// /dev/null, /dev/stdout and /dev/zero stay allowed.
-		/>[>|]?\s*\/dev\/(?:sd[a-z]|hd[a-z]|vd[a-z]|xvd[a-z]|nvme\d|mmcblk\d)/i,
+		/>[>|]?\s*\/dev\/(?:sd[a-z]|hd[a-z]|vd[a-z]|xvd[a-z]|nvme\d|mmcblk\d|r?disk\d)/i,
 		// `dd` writing to a raw disk, whether or not it is behind a pipe and
 		// whatever the argument order. `if=` is not required: `echo hi | dd
 		// of=/dev/sda` destroys the disk just the same.
-		/\bdd\b[^;&|\n]*\bof=\/dev\/(?:sd[a-z]|hd[a-z]|vd[a-z]|xvd[a-z]|nvme\d|mmcblk\d)/i,
+		/\bdd\b[^;&|\n]*\bof=\/dev\/(?:sd[a-z]|hd[a-z]|vd[a-z]|xvd[a-z]|nvme\d|mmcblk\d|r?disk\d)/i,
 		/chmod\s+-R\s+000/i, // Remove all permissions recursively
 		// Recursive `chmod` of the filesystem root or the home directory,
 		// however the recursive flag is spelled (`-R`, `-Rf`, `-fR`,

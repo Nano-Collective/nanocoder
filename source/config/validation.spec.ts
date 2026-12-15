@@ -312,6 +312,40 @@ test('collectMCPSecurityFindings - warns when credential headers go over clearte
 	t.true(findings[1].includes('"remote-ws"'));
 });
 
+test.serial('validateProjectConfigSecurity - warns about cleartext credential headers from any source', t => {
+	const server = (
+		name: string,
+		url: string,
+		source: MCPServerConfig['source'],
+	): MCPServerConfig => ({
+		name,
+		transport: 'http',
+		url,
+		headers: {Authorization: 'Bearer hardcoded-literal'},
+		source,
+	});
+
+	const warnings: string[] = [];
+	setGlobalMessageQueue(component => {
+		warnings.push((component as {props: {message: string}}).props.message);
+	});
+	try {
+		validateProjectConfigSecurity([
+			server('global-cleartext', 'http://mcp.example.com/mcp', 'global'),
+			server('env-cleartext', 'http://mcp.example.com/mcp', 'env'),
+			server('global-https', 'https://mcp.example.com/mcp', 'global'),
+		]);
+	} finally {
+		setGlobalMessageQueue(() => {});
+	}
+
+	t.is(warnings.length, 2, warnings.join(' | '));
+	t.true(warnings[0].includes('"global-cleartext"'));
+	t.true(warnings[0].includes('unencrypted'));
+	t.true(warnings[1].includes('"env-cleartext"'));
+	t.false(warnings.some(w => w.includes('Hardcoded')));
+});
+
 test('validateMCPConfigSecurity - handles empty server list', t => {
 	t.deepEqual(collectMCPSecurityFindings([]), []);
 	t.notThrows(() => {

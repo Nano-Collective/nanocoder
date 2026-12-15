@@ -66,12 +66,13 @@ function cleartextRemoteOrigin(url: string | undefined): string | undefined {
  */
 export function collectMCPSecurityFindings(
 	mcpServers: MCPServerConfig[],
+	{transportOnly = false}: {transportOnly?: boolean} = {},
 ): string[] {
 	const findings: string[] = [];
 
 	for (const server of mcpServers) {
 		const env = server.rawEnv ?? server.env;
-		if (env) {
+		if (env && !transportOnly) {
 			for (const [key, value] of Object.entries(env)) {
 				if (
 					typeof value === 'string' &&
@@ -94,7 +95,7 @@ export function collectMCPSecurityFindings(
 					continue;
 				}
 				credentialHeaders.push(key);
-				if (isHardcodedValue(value)) {
+				if (!transportOnly && isHardcodedValue(value)) {
 					findings.push(
 						`Security warning: Hardcoded header value detected in MCP server "${server.name}" for header "${key}". ` +
 							'Consider using environment variable references (e.g., "$HEADER_VALUE") instead of hardcoded values.',
@@ -126,18 +127,20 @@ export function validateMCPConfigSecurity(mcpServers: MCPServerConfig[]): void {
 }
 
 /**
- * Validate that project-level config files don't contain sensitive data
+ * Hardcoded credentials are only reported for project-level servers, since
+ * those files are the ones that get committed. Credential headers sent over
+ * cleartext leak on the wire wherever the server was configured, so that
+ * check covers every source.
  */
 export function validateProjectConfigSecurity(
 	mcpServers: MCPServerConfig[],
 ): void {
-	// Only run security validation for project-level configs
-	const projectServers = mcpServers.filter(server => {
-		// Check if the server has a project-level source
-		return server.source === 'project';
-	});
-
-	if (projectServers.length > 0) {
-		validateMCPConfigSecurity(projectServers);
+	for (const server of mcpServers) {
+		const findings = collectMCPSecurityFindings([server], {
+			transportOnly: server.source !== 'project',
+		});
+		for (const finding of findings) {
+			notifyWarning(finding);
+		}
 	}
 }
