@@ -2352,6 +2352,66 @@ test.serial('Enter right after typing a command fragment never submits the fragm
 	}
 });
 
+// The kitty keyboard protocol (negotiated in 'auto' mode with kitty,
+// WezTerm, Ghostty, foot and recent VS Code terminals) encodes bare Enter as
+// CSI-u `\x1b[13u` instead of CR. The fragment-completion gate must treat it
+// exactly like CR — otherwise `/ex` + Enter neither completes nor submits and
+// the prompt looks frozen. ESC+CR is deliberately absent: `isNewlineKey`
+// classifies it as Shift+Enter (Option+Enter on macOS), so it inserts a line.
+for (const [label, enterSequence] of [
+	['kitty CSI-u', '\u001b[13u'],
+	['kitty CSI-u with modifier field', '\u001b[13;1u'],
+] as const) {
+	test(`Enter on a command fragment (${label}) completes it instead of vanishing`, async t => {
+		const submitted: string[] = [];
+		const {stdin, lastFrame, unmount} = render(
+			<TestWrapper>
+				<UserInput
+					forceFocus={true}
+					customCommands={TEST_COMMANDS}
+					onSubmit={message => {
+						submitted.push(message);
+					}}
+				/>
+			</TestWrapper>,
+		);
+
+		stdin.write('/test-h');
+		await waitForFrame(lastFrame, /test-help/);
+		stdin.write(enterSequence);
+		await wait();
+
+		t.deepEqual(submitted, [], 'a fragment must never be submitted');
+		t.true(
+			(lastFrame() ?? '').includes('/test-help'),
+			`the fragment must complete to the highlighted command (${label})`,
+		);
+		unmount();
+	});
+}
+
+test('kitty-encoded Enter submits a fully typed command', async t => {
+	const submitted: string[] = [];
+	const {stdin, unmount} = render(
+		<TestWrapper>
+			<UserInput
+				forceFocus={true}
+				customCommands={TEST_COMMANDS}
+				onSubmit={message => {
+					submitted.push(message);
+				}}
+			/>
+		</TestWrapper>,
+	);
+
+	stdin.write('/test-help');
+	await wait();
+	stdin.write('\u001b[13u');
+	await waitForCondition(() => submitted.length > 0);
+	t.deepEqual(submitted, ['/test-help']);
+	unmount();
+});
+
 test('Enter submits a command once its completion has been selected', async t => {
 	const submitted: string[] = [];
 	const {stdin, lastFrame, unmount} = render(

@@ -213,6 +213,20 @@ test.serial('Enter completes a fragment but lets a fully typed command submit', 
 	t.is(s.replaced.length, 1);
 });
 
+test.serial('a dismissed menu with a highlighted entry submits the fragment, never completes blind', async t => {
+	const s = setup('');
+	t.teardown(s.unmount);
+	await s.update({input: '/zz'});
+
+	// The user pressed Escape (menu shut, input remembered), then Enter. The
+	// menu is suppressed for this exact input, so completion must not fire —
+	// submitting the fragment is the only honest outcome.
+	await s.act(c => c.dismiss());
+	t.false(s.commands.isOpen);
+	t.false(await s.act(c => c.completeOnEnter()));
+	t.is(s.replaced.length, 0, 'a dismissed menu must never complete');
+});
+
 test.serial('Enter decides on the latest input when it arrives ahead of a render', async t => {
 	const s = setup('');
 	t.teardown(s.unmount);
