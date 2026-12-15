@@ -214,7 +214,7 @@ export class FileSnapshotService {
 					reason: 'Outside the workspace',
 				});
 				notifyWarning(
-					'Refusing to capture a file outside the workspace',
+					`Refusing to capture a file outside the workspace: ${filePath}`,
 					true,
 					{
 						context: {filePath},
@@ -244,7 +244,7 @@ export class FileSnapshotService {
 						path: normalizedPath,
 						reason,
 					});
-					notifyWarning('Could not capture file', true, {
+					notifyWarning(`Could not capture file: ${normalizedPath}`, true, {
 						context: {
 							filePath,
 							error: reason,

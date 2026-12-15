@@ -312,6 +312,7 @@ Commands:
                                   comment-only. full-commit prompts a one-time confirmation.
                                   start refuses to run in an untrusted directory; pass
                                   --trust-directory to bypass the check for this run only.
+                                  --foreground stays attached until the daemon stops.
   verify --pr <n> [--post-review] [--trust-directory] [--provider <name>] [--model <name>]
                                   Headless, read-only PR review: runs the verify-pr-review
                                   subagent plus a semgrep pass. Prints the review to stdout

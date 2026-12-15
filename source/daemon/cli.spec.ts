@@ -1,4 +1,4 @@
-import type {ChildProcess} from 'node:child_process';
+import {type ChildProcess, spawn} from 'node:child_process';
 import {existsSync} from 'node:fs';
 import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -887,6 +887,60 @@ test.serial('--help prints usage, exits 0 and never runs the subcommand', async 
 		});
 		t.is(install.exitCode, 0);
 		t.is(install.output, 'Usage: nanocoder daemon install');
+	} finally {
+		await rm(root, {recursive: true, force: true});
+	}
+});
+
+for (const [name, script, exitCode, output] of [
+	['a clean daemon exit', 'process.exit(0)', 0, /Daemon stopped/],
+	['a daemon crash', 'process.exit(3)', 1, /exited unexpectedly \(code 3\)/],
+] as const) {
+	test.serial(`--foreground waits for the daemon and reports ${name}`, async t => {
+		const root = await tempProject();
+		let foreground: boolean | undefined;
+		try {
+			const result = await runDaemonCli('start', {
+				projectRoot: root,
+				trustDirectory: true,
+				args: ['--foreground'],
+				launchDaemon: (_root, _trustLevel, isForeground) => {
+					foreground = isForeground;
+					return spawn(process.execPath, ['-e', script], {stdio: 'ignore'});
+				},
+			});
+			t.true(foreground);
+			t.is(result.exitCode, exitCode);
+			t.regex(result.output, output);
+		} finally {
+			await rm(root, {recursive: true, force: true});
+		}
+	});
+}
+
+const onPosix = process.platform === 'win32' ? test.serial.skip : test.serial;
+
+onPosix('--foreground passes SIGTERM on and lets the daemon shut down cleanly', async t => {
+	const root = await tempProject();
+	try {
+		const result = await runDaemonCli('start', {
+			projectRoot: root,
+			trustDirectory: true,
+			args: ['--foreground'],
+			launchDaemon: () => {
+				const child = spawn(
+					process.execPath,
+					[
+						'-e',
+						"process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000); console.log('ready')",
+					],
+					{stdio: ['ignore', 'pipe', 'ignore']},
+				);
+				child.stdout.once('data', () => process.emit('SIGTERM', 'SIGTERM'));
+				return child;
+			},
+		});
+		t.is(result.exitCode, 0);
 	} finally {
 		await rm(root, {recursive: true, force: true});
 	}

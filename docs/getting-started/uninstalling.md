@@ -23,7 +23,7 @@ A path under `/opt/homebrew/bin/` on its own does not mean Homebrew installed Na
 
 ## Before You Uninstall: Stop the Daemon
 
-If you installed the [skill daemon](../features/skills.md#the-daemon) as a login service, remove it first in each project where you ran `nanocoder daemon install`. Otherwise the LaunchAgent (macOS) or systemd user unit (Linux) is left behind, pointing at a binary that no longer exists:
+If you installed the [skill daemon](../features/skills.md#the-daemon) as a login service, remove it first in each project where you ran `nanocoder daemon install`. Otherwise the LaunchAgent (macOS), systemd user unit (Linux) or scheduled task (Windows) is left behind, pointing at a binary that no longer exists:
 
 ```bash
 nanocoder daemon stop
