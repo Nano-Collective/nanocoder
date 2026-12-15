@@ -22,7 +22,7 @@ You don't need to explicitly ask for a subagent — the main agent decides when 
 
 ### Parallel Execution
 
-The main agent can call the `agent` tool multiple times in a single response. All agent calls execute in parallel for maximum efficiency. This is useful for independent research tasks — for example, exploring different parts of the codebase simultaneously.
+The main agent can call the `agent` tool multiple times in a single response. In an interactive chat all agent calls execute in parallel for maximum efficiency. Plain runs (`--plain`, or `nanocoder run` without a terminal) and ACP editors execute them one after another. This is useful for independent research tasks, for example exploring different parts of the codebase simultaneously.
 
 A maximum of 5 agents can run concurrently. Excess calls receive an error and can be retried.
 

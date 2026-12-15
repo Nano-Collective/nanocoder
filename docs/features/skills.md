@@ -214,6 +214,7 @@ the daemon's job.
 
 ```
 nanocoder daemon start      # spawn the per-project daemon detached
+                            # (--foreground: stay attached until it stops)
 nanocoder daemon stop       # SIGTERM the daemon, wait for lockfile cleanup
 nanocoder daemon status     # running / not running, PID, uptime, socket, CI trust level
 nanocoder daemon logs       # tail .nanocoder/daemon.log (last 64KB)
@@ -233,6 +234,20 @@ trust the directory. That refusal comes from `daemon start` itself, before
 the daemon child that owns `daemon.log` is spawned, so it goes to the
 `daemon start` command's own output — under an autostart service, wherever
 the service manager sends it — not to `daemon.log`.
+
+On macOS and Linux the service runs `daemon start --foreground`, so the
+service manager supervises the daemon itself: it starts at login, is restarted
+about 30 seconds after a crash or a refused start, and stays down after
+`nanocoder daemon stop` until the next login. `daemon uninstall` also stops a
+daemon that the service started. One that you started by hand keeps running
+until `daemon stop`. On Windows the task starts a detached daemon, so run
+`daemon stop` as well when you uninstall.
+
+A service does not read your shell profile. `daemon install` saves the absolute
+path of the command, your current `PATH`, and `NANOCODER_CONFIG_DIR`,
+`NANOCODER_DATA_DIR` and `NANOCODER_LOG_DIR` when they are set. It never saves
+API keys, so a key that your config reads as `$VAR` must come from the project's
+`.env` file. Run `daemon install` again after you move Node or Nanocoder.
 
 The daemon writes a JSON lockfile at `.nanocoder/daemon.json` (PID,
 socket path, start time) and an append-only log at
