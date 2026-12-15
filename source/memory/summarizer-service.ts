@@ -498,6 +498,7 @@ export function inferMemoryCategory(content: string): string {
 export function toCamelCaseCategory(value: string): string {
 	const parts = value
 		.trim()
+		.replace(/([a-z0-9])([A-Z])/gu, '$1 $2')
 		.toLowerCase()
 		.split(/[^a-z0-9]+/u)
 		.filter(Boolean);

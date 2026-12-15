@@ -1,4 +1,4 @@
-import {Readable} from 'node:stream';
+import {PassThrough, Readable} from 'node:stream';
 import test from 'ava';
 import {
 	argsBeforeRun,
@@ -131,6 +131,30 @@ test('readStdinText stops once past the cap instead of buffering everything', as
 
 test('readStdinText returns an empty string for an empty stream', async t => {
 	t.is(await readStdinText(Readable.from([]), MAX), '');
+});
+
+test('readStdinText says it is waiting when an open pipe stays silent', async t => {
+	const stream = new PassThrough();
+	let idleCalls = 0;
+	const reading = readStdinText(stream, MAX, {
+		afterMs: 20,
+		onIdle: () => idleCalls++,
+	});
+	await new Promise(resolve => setTimeout(resolve, 60));
+	t.is(idleCalls, 1);
+	stream.end('late input');
+	t.is(await reading, 'late input');
+});
+
+test('readStdinText stays quiet when input arrives in time', async t => {
+	let idleCalls = 0;
+	const text = await readStdinText(Readable.from(['abc']), MAX, {
+		afterMs: 20,
+		onIdle: () => idleCalls++,
+	});
+	await new Promise(resolve => setTimeout(resolve, 40));
+	t.is(text, 'abc');
+	t.is(idleCalls, 0);
 });
 
 test('argsBeforeRun keeps only the words before `run`', t => {

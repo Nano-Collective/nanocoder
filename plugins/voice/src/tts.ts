@@ -1,18 +1,7 @@
 import {existsSync} from 'node:fs';
 import {join} from 'node:path';
-import {platform} from 'node:process';
 import crossSpawn from 'cross-spawn';
-import {getVoiceBinDir} from './dependencies.js';
-
-function resolvePiperCommand(): string {
-	if (process.env.PIPER_CMD) return process.env.PIPER_CMD;
-	const localBin = join(
-		getVoiceBinDir(),
-		platform === 'win32' ? 'piper.exe' : 'piper',
-	);
-	if (existsSync(localBin)) return localBin;
-	return 'piper';
-}
+import {getVoiceBinDir, resolveCommand} from './dependencies.js';
 
 function resolvePiperModel(): string {
 	if (process.env.PIPER_MODEL) return process.env.PIPER_MODEL;
@@ -35,12 +24,12 @@ export async function synthesizeSpeech(
 	timeoutMs = 30000,
 	signal?: AbortSignal,
 ): Promise<void> {
+	const command = process.env.PIPER_CMD || (await resolveCommand('piper'));
 	return new Promise((resolve, reject) => {
 		if (signal?.aborted) {
 			return reject(new Error('AbortError: Synthesis aborted'));
 		}
 
-		const command = resolvePiperCommand();
 		const modelPath = resolvePiperModel();
 
 		const args = ['--model', modelPath, '--output_file', outputPath];

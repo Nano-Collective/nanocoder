@@ -635,8 +635,8 @@ test('findEntries accepts exact keys, blocks, and the bare suffix', t => {
 
 		t.is(findEntries(config, 'nanocoder.autoCompact.threshold').length, 1);
 		t.is(findEntries(config, 'autoCompact.threshold').length, 1);
-		t.is(findEntries(config, 'nanocoder.autoCompact').length, 5);
-		t.is(findEntries(config, 'autoCompact').length, 5);
+		t.is(findEntries(config, 'nanocoder.autoCompact').length, 6);
+		t.is(findEntries(config, 'autoCompact').length, 6);
 		t.is(findEntries(config, 'no-such-key').length, 0);
 	});
 });
@@ -1099,6 +1099,26 @@ test('config show does not let a project instructionFiles list become effective'
 			t.is(files?.origin, 'built-in');
 			t.is(files?.shadowed.length, 1);
 			t.is(files?.shadowed[0]?.layer, 'project');
+		},
+	);
+});
+
+test('config list reports an invalid provider entry instead of dropping it silently', t => {
+	withFixture(
+		{
+			projectAgents: {
+				nanocoder: {providers: [{models: ['m']}, {name: 'ok', models: ['m']}]},
+			},
+		},
+		() => {
+			const list = runConfigCli('list');
+			t.is(list.exitCode, 0);
+			t.true(
+				list.warnings?.some(warning =>
+					/providers\[0\] in .*agents\.config\.json has no "name"/.test(warning),
+				),
+				JSON.stringify(list.warnings),
+			);
 		},
 	);
 });

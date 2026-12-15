@@ -64,6 +64,10 @@ the user: while external content is in the model's view, a call that can change
 files or reach the network asks for confirmation even where the mode would
 otherwise have waived it, and the prompt names what was read.
 
+Loading an on-demand MCP tool's schema is not counted as reading external
+content. The schema is still framed, but it is the same description the model
+gets for every tool a connected server offers up front.
+
 This is on by default. The users it protects are the ones who never edit
 configuration, so an opt-in would leave them unprotected. To accept the risk
 and keep the mode's waivers, opt out in `agents.config.json`:

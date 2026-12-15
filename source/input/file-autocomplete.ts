@@ -169,6 +169,11 @@ export function getCurrentFileMention(
 
 	// Extract mention text (without the @)
 	const fullText = input.substring(startIndex, endIndex);
+
+	// An attached file's `[@path]` placeholder is not a mention being typed.
+	if (input[startIndex - 1] === '[' && fullText.endsWith(']')) {
+		return null;
+	}
 	const mention = fullText.substring(1); // Remove @ prefix
 
 	// Remove line range suffix if present (e.g., ":10-20")

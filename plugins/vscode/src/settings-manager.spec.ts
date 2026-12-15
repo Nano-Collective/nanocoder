@@ -324,3 +324,45 @@ test.serial('SettingsManager - addProvider bails if agents.config.json is invali
 	fs.rmSync(tempDir, { recursive: true, force: true });
 });
 
+test.serial('SettingsManager - layers the project agents.config.json over the global one', (t) => {
+	withoutMcpEnv(() => {
+		const globalDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nanocoder-global-'));
+		const project = fs.mkdtempSync(path.join(os.tmpdir(), 'nanocoder-project-'));
+		const manager = makeManager(globalDir);
+		const write = (dir: string, nanocoder: unknown) =>
+			fs.writeFileSync(path.join(dir, 'agents.config.json'), JSON.stringify({ nanocoder }));
+
+		write(globalDir, {
+			providers: [
+				{ name: 'shared', baseUrl: 'https://global.example', models: ['g'], apiKey: 'k' },
+				{ name: 'global-only', models: ['x'] },
+			],
+			defaultMode: 'plan',
+			autoCompact: { enabled: false, threshold: 80 },
+		});
+		write(project, { alwaysAllow: ['read_file'] });
+
+		let settings = manager.readSettings(project);
+		t.deepEqual(settings.providers.map(p => p.name), ['shared', 'global-only']);
+		t.deepEqual(settings.alwaysAllow, ['read_file']);
+		t.is(settings.defaultMode, 'plan');
+		t.false(settings.autoCompact.enabled);
+
+		write(project, {
+			providers: [{ name: 'shared', baseUrl: 'https://project.example', models: ['p'] }],
+		});
+		settings = manager.readSettings(project);
+		t.deepEqual(settings.providers, [
+			{ name: 'shared', baseUrl: 'https://project.example', models: ['p'], apiKeySet: false },
+			{ name: 'global-only', baseUrl: undefined, models: ['x'], apiKeySet: false },
+		]);
+
+		t.true(manager.updateSetting(project, 'autoCompact.threshold', 70).success);
+		settings = manager.readSettings(project);
+		t.is(settings.autoCompact.threshold, 70);
+		t.false(settings.autoCompact.enabled, 'the rest of the global block still applies');
+
+		fs.rmSync(globalDir, { recursive: true, force: true });
+		fs.rmSync(project, { recursive: true, force: true });
+	});
+});

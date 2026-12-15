@@ -4,6 +4,7 @@ import {useEffect, useState} from 'react';
 import TextInput from '@/components/text-input';
 import {StyledSelectInput} from '@/components/ui/styled-select-input';
 import {getColors} from '@/config/index';
+import {usePaste} from '@/hooks/usePaste';
 import {useResponsiveTerminal} from '@/hooks/useTerminalWidth';
 import {
 	MCP_TEMPLATES,
@@ -11,6 +12,7 @@ import {
 	type McpTemplate,
 	resolveMcpTemplateId,
 } from '../templates/mcp-templates';
+import {useWizardEscape} from '../wizard-escape';
 import {useListLimit} from './use-list-limit';
 import {useWizardForm} from './use-wizard-form';
 
@@ -118,6 +120,15 @@ export function McpStep({
 	const [editingServerName, setEditingServerName] = useState<string | null>(
 		() => findServerName(existingServers, initialEditName),
 	);
+	const activeField =
+		mode === 'field-input'
+			? selectedTemplate?.fields[currentFieldIndex]
+			: undefined;
+	const isMultilineActive = MULTILINE_FIELDS.has(activeField?.name ?? '');
+	useWizardEscape(
+		activeField ? (isMultilineActive ? 'Submit field' : 'Back') : null,
+	);
+	usePaste(text => setMultilineBuffer(prev => prev + text), isMultilineActive);
 	const [activeTab, setActiveTab] = useState<'local' | 'remote'>('local');
 
 	const serverCount = Object.keys(servers).length;

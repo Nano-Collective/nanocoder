@@ -35,7 +35,7 @@ import {
 	isTrustLevel,
 } from '@/verify/trust-level';
 import {startDaemon} from './daemon';
-import {prepareDaemonSession} from './entry-setup';
+import {logQueuedProblems, prepareDaemonSession} from './entry-setup';
 
 // The daemon saves its per-run checkpoints as `trigger-<timestamp>` under the
 // provider name `trigger`. Pruning matches both, since a user's own provider
@@ -64,6 +64,8 @@ const ciInvestigatorOverride = {
 };
 
 async function main(): Promise<void> {
+	logQueuedProblems();
+
 	// The project .env, read from the directory the daemon was spawned in and
 	// before the chdir below, as importing config used to.
 	bootstrapProjectDotenv();

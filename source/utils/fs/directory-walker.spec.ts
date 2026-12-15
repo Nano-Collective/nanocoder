@@ -1,4 +1,11 @@
-import {mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
+import {
+	mkdirSync,
+	mkdtempSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
@@ -245,7 +252,9 @@ test('walkDirectory sets isIgnored when target directory itself is ignored', asy
 });
 
 test('walkDirectory switches root and ignore rules via getContainingRoot', async t => {
-	const dir = mkdtempSync(join(tmpdir(), 'nanocoder-walker-multiroot-'));
+	const dir = realpathSync(
+		mkdtempSync(join(tmpdir(), 'nanocoder-walker-multiroot-')),
+	);
 	t.teardown(() => {
 		rmSync(dir, {recursive: true, force: true});
 	});

@@ -32,6 +32,56 @@ async function cleanupTempDir(dir: string): Promise<void> {
 	}
 }
 
+test.serial(
+	'CheckpointManager restores uncommitted edits from a repository subfolder',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			execFileSync('git', ['init', '-q'], {cwd: tempDir});
+			const workspace = path.join(tempDir, 'packages/app');
+			await fs.mkdir(workspace, {recursive: true});
+			const file = path.join(workspace, 'index.ts');
+			await fs.writeFile(file, 'original');
+			execFileSync('git', ['add', '.'], {cwd: tempDir});
+			execFileSync(
+				'git',
+				[
+					'-c',
+					'user.name=Test',
+					'-c',
+					'user.email=test@example.com',
+					'-c',
+					'core.hooksPath=',
+					'commit',
+					'--no-gpg-sign',
+					'-qm',
+					'initial',
+				],
+				{cwd: tempDir},
+			);
+			await fs.writeFile(file, 'user work in progress');
+			const manager = new CheckpointManager(workspace);
+			const metadata = await manager.saveCheckpoint(
+				'before-agent',
+				[],
+				'provider',
+				'model',
+			);
+			t.true(metadata.filesChanged.includes('index.ts'));
+			t.false(
+				metadata.filesMissing?.includes('packages/app/index.ts') ?? false,
+			);
+			await fs.writeFile(file, 'agent broke it');
+			const checkpoint = await manager.loadCheckpoint('before-agent');
+			t.deepEqual(await manager.restoreFiles(checkpoint), []);
+			t.is(await fs.readFile(file, 'utf-8'), 'user work in progress');
+			t.false(existsSync(path.join(workspace, 'packages')));
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
 // Helper to create mock messages
 function createMockMessages(count: number): Message[] {
 	const messages: Message[] = [];
@@ -1133,10 +1183,9 @@ test.serial(
 				'Custom commands should remain trackable',
 			);
 
-			// The generated gitignore must be staged.
-			t.true(
+			t.false(
 				staged.includes('.nanocoder/.gitignore'),
-				'Generated .gitignore should be trackable',
+				'Generated .gitignore should ignore itself',
 			);
 
 			// Verify Git's ignore rules directly.
