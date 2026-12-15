@@ -19,6 +19,7 @@ import {
 	open as openFile,
 	readFile,
 	rename,
+	stat,
 	unlink,
 	writeFile,
 } from 'node:fs/promises';
@@ -26,6 +27,8 @@ import {createConnection} from 'node:net';
 import {tmpdir} from 'node:os';
 import {dirname, join, posix} from 'node:path';
 import {ensureNanocoderGitignore} from '@/utils/fs/ensure-nanocoder-gitignore';
+
+const UNREADABLE_LOCKFILE_GRACE_MS = 2000;
 
 export interface DaemonLock {
 	pid: number;
@@ -195,7 +198,10 @@ export async function claimLockfileIfLive(
 	projectRoot: string,
 ): Promise<DaemonLock | null> {
 	const lock = await readLockfile(projectRoot);
-	if (!lock) return null;
+	if (!lock) {
+		await reapUnreadableLockfileIfStale(projectRoot);
+		return null;
+	}
 	// A claim with no socket path yet is live as long as its process is.
 	const startingUp = lock.socketPath === '';
 	if (
@@ -280,6 +286,34 @@ function isIpcEndpointGone(
 }
 
 /**
+ * Remove a lockfile that exists but cannot be parsed as a valid lock.
+ * A grace period avoids deleting a file that is being written by a legacy
+ * or in-progress non-atomic claim. Current writes are atomic (tmp+rename),
+ * so an unreadable final-path lockfile is normally stale or manual debris.
+ */
+async function reapUnreadableLockfileIfStale(
+	projectRoot: string,
+	graceMs = UNREADABLE_LOCKFILE_GRACE_MS,
+): Promise<void> {
+	const path = getLockfilePath(projectRoot);
+	let fileStat;
+	try {
+		fileStat = await stat(path);
+	} catch {
+		return;
+	}
+	if (Date.now() - fileStat.mtimeMs < graceMs) {
+		return;
+	}
+	try {
+		await unlink(path);
+	} catch {
+		// Best-effort: leave the file for the next attempt rather than
+		// turning stale-lock cleanup into a hard start failure.
+	}
+}
+
+/**
  * Read the lockfile and verify the daemon is actually running. Removes
  * stale lockfiles as a side effect so subsequent `daemon start` calls
  * have a clean slate.
@@ -294,7 +328,10 @@ export async function readLiveLockfile(
 	{verifyIpc = true}: {verifyIpc?: boolean} = {},
 ): Promise<DaemonLock | null> {
 	const lock = await readLockfile(projectRoot);
-	if (!lock) return null;
+	if (!lock) {
+		await reapUnreadableLockfileIfStale(projectRoot);
+		return null;
+	}
 	// A claim with no socket path yet is a start that has not reached its IPC
 	// listen; its endpoint does not exist and must not be read as "gone".
 	// Reaping it here would delete the claim of a daemon that is starting.
