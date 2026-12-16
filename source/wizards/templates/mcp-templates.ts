@@ -357,6 +357,49 @@ export const MCP_TEMPLATES: McpTemplate[] = [
 		transportType: 'http',
 	},
 	{
+		id: 'parallel-search',
+		name: 'Parallel Search',
+		description:
+			'Web search and page fetching from Parallel, keyless in Fast mode (leave the API key empty)',
+		command: '',
+		fields: [
+			{
+				name: 'serverName',
+				prompt: 'Server name',
+				required: true,
+				default: 'parallel-search',
+			},
+			{
+				name: 'apiKey',
+				prompt:
+					'Parallel API key (optional — leave empty to search anonymously in Fast mode)',
+				required: false,
+				sensitive: true,
+			},
+		],
+		buildConfig: answers => {
+			const apiKey = answers.apiKey?.trim();
+			const config: McpServerConfig = {
+				name: answers.serverName || 'parallel-search',
+				transport: 'http' as McpTransportType,
+				url: 'https://search.parallel.ai/mcp',
+				description:
+					'Parallel web search and page fetching MCP server (keyless Fast mode without an API key)',
+				tags: ['parallel', 'search', 'web', 'research', 'http'],
+				timeout: TIMEOUT_MCP_DEFAULT_MS,
+				// Stamp the origin template so the edit flow can resolve this
+				// server back to `parallel-search` even under a custom name.
+				templateId: 'parallel-search',
+			};
+			if (apiKey) {
+				config.headers = {Authorization: `Bearer ${apiKey}`};
+			}
+			return config;
+		},
+		category: 'remote',
+		transportType: 'http',
+	},
+	{
 		id: 'gitlab',
 		name: 'GitLab',
 		description: 'GitLab MCP server for repository management and operations',
