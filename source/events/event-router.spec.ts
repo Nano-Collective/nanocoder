@@ -224,6 +224,17 @@ test('matchGlob: unbalanced braces stay literal instead of throwing', t => {
 	t.true(matchGlob('a}b', 'a}b'));
 });
 
+test('matchGlob: character classes', t => {
+	t.true(matchGlob('src/**/*.[jt]s', 'src/a/b.ts'));
+	t.true(matchGlob('src/**/*.[jt]s', 'src/a/b.js'));
+	t.false(matchGlob('src/**/*.[jt]s', 'src/a/b.cs'));
+	t.true(matchGlob('logs/day[0-9].log', 'logs/day7.log'));
+	t.false(matchGlob('logs/day[!0-9].log', 'logs/day7.log'));
+	// A literal `[` is written `[[]`, e.g. for Next.js route folders.
+	t.true(matchGlob('app/[[]id]/**', 'app/[id]/page.tsx'));
+	t.false(matchGlob('app/[id]/**', 'app/[id]/page.tsx'));
+});
+
 test('matchGlob: a comma outside braces is literal', t => {
 	t.true(matchGlob('a,b.md', 'a,b.md'));
 	t.false(matchGlob('a,b.md', 'a.md'));
