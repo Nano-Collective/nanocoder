@@ -27,6 +27,7 @@ type CommandHelpOverrides = Omit<CommandHelpDetails, 'category' | 'usage'> & {
 
 const CATEGORY_COMMANDS: Record<HelpCategory, readonly string[]> = {
 	'Session & Workflow': [
+		'approvals',
 		'btw',
 		'checkpoint',
 		'clear',
@@ -207,6 +208,11 @@ const COMMAND_HELP_OVERRIDES: Record<string, CommandHelpOverrides> = {
 			'/export --json',
 			'/export run.json',
 		],
+	},
+	approvals: {
+		usage: '/approvals [revoke <number>|revoke all]',
+		options: ['revoke <number>', 'revoke all'],
+		examples: ['/approvals', '/approvals revoke 2', '/approvals revoke all'],
 	},
 	fork: {
 		usage: '/fork [title]',

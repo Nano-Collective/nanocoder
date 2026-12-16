@@ -45,6 +45,30 @@ export function createApprovalUnavailableResults(
 	);
 }
 
+/**
+ * What the model reads when the user declines a call and says what to do
+ * instead. Shared by the main loop and subagents so both word it the same.
+ */
+export function declinedWithNoteText(note: string): string {
+	return `The user declined this tool call and said: "${note}". Do what they asked instead of retrying the same call.`;
+}
+
+/**
+ * The result for a call the user declined with a note. Unlike a cancellation
+ * it does not end the turn: the model reads the note and carries on.
+ */
+export function createDeclinedWithNoteResult(
+	toolCall: ToolCall,
+	note: string,
+): ToolResult {
+	return {
+		tool_call_id: toolCall.id,
+		role: 'tool' as const,
+		name: toolCall.function.name,
+		content: declinedWithNoteText(note),
+	};
+}
+
 function createUnexecutedResults(
 	toolCalls: ToolCall[],
 	content: string,

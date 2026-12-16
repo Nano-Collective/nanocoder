@@ -3,7 +3,12 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
 import {reloadAppConfig} from '@/config/index';
-import {createFileToolApproval, isFileMutationTool} from './tool-approval';
+import {
+	createFileToolApproval,
+	hasIrreversibleCalls,
+	isFileMutationTool,
+	isIrreversibleToolCall,
+} from './tool-approval';
 
 console.log('\ntool-approval.spec.ts');
 
@@ -146,4 +151,38 @@ test('covers the built-in file mutators once their modules are loaded', async t 
 	]) {
 		t.true(isFileMutationTool(name), `${name} should be a file mutation tool`);
 	}
+});
+
+test('isIrreversibleToolCall asks the tool its own isIrreversible check', t => {
+	createFileToolApproval<{operation?: string}>('test_irreversible_tool', {
+		isIrreversible: args => args.operation === 'delete',
+	});
+	t.true(hasIrreversibleCalls('test_irreversible_tool'));
+	t.true(
+		isIrreversibleToolCall('test_irreversible_tool', {operation: 'delete'}),
+	);
+	t.true(
+		isIrreversibleToolCall(
+			'test_irreversible_tool',
+			JSON.stringify({operation: 'delete'}),
+		),
+	);
+	t.false(
+		isIrreversibleToolCall('test_irreversible_tool', {operation: 'mkdir'}),
+	);
+});
+
+test('isIrreversibleToolCall fails safe on arguments it cannot read', t => {
+	createFileToolApproval<{operation: string}>('test_irreversible_strict', {
+		isIrreversible: args => args.operation.startsWith('del'),
+	});
+	t.true(isIrreversibleToolCall('test_irreversible_strict', 'not json'));
+	t.true(isIrreversibleToolCall('test_irreversible_strict', undefined));
+});
+
+test('a tool without an isIrreversible check has no irreversible calls', t => {
+	createFileToolApproval('test_reversible_tool');
+	t.false(hasIrreversibleCalls('test_reversible_tool'));
+	t.false(isIrreversibleToolCall('test_reversible_tool', {path: 'a'}));
+	t.false(isIrreversibleToolCall('never_registered_tool', {}));
 });

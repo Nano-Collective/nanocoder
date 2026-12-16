@@ -27,6 +27,7 @@ import type {useUserMessageQueue} from '@/hooks/useUserMessageQueue';
 import {useVoice} from '@/hooks/useVoice';
 import type {useVSCodeServer} from '@/hooks/useVSCodeServer';
 import {hasStagedChanges} from '@/tools/git/utils';
+import type {ToolApprovalAnswer} from '@/tools/runtime/tool-approval-decision';
 import type {PendingToolApproval} from '@/tools/runtime/tool-approval-queue';
 import type {PendingToolConfirmation} from '@/tools/runtime/tool-confirm-queue';
 import type {ImageAttachment} from '@/types/core';
@@ -55,13 +56,13 @@ interface InteractiveAppProps {
 	hasConversationMessages?: boolean;
 	liveComponent: React.ReactNode;
 	pendingSubagentApproval: PendingToolApproval | null;
-	handleSubagentToolApproval: (confirmed: boolean) => void;
+	handleSubagentToolApproval: (answer: ToolApprovalAnswer) => void;
 	pendingToolConfirmation: PendingToolConfirmation | null;
 	pendingVoiceInstall?:
 		| import('@/utils/voice-install-queue').PendingVoiceInstall
 		| null;
 	onVoiceInstallConfirm?: (confirmed: boolean) => void;
-	handleToolConfirmation: (confirmed: boolean) => void;
+	handleToolConfirmation: (answer: ToolApprovalAnswer) => void;
 	handleQuestionAnswer: (answer: string) => void;
 	handleUserSubmit: (
 		message: string,

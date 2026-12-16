@@ -240,6 +240,12 @@ export const lazyCommands: LazyCommand[] = [
 		load: () => import('@/commands/tasks').then(m => m.tasksCommand),
 	},
 	{
+		name: 'approvals',
+		description:
+			'List or revoke this session\'s "don\'t ask again" approvals (/approvals, /approvals revoke <n>|all)',
+		load: () => import('@/commands/approvals').then(m => m.approvalsCommand),
+	},
+	{
 		name: 'jobs',
 		description:
 			'List background bash jobs, read their output, or stop them (/jobs, /jobs <id>, /jobs kill <id>|all)',

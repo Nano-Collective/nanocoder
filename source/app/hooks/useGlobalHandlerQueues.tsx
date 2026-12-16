@@ -3,6 +3,7 @@ import {
 	type PendingQuestion,
 	setGlobalQuestionHandler,
 } from '@/tools/runtime/question-queue';
+import type {ToolApprovalAnswer} from '@/tools/runtime/tool-approval-decision';
 import {
 	type PendingToolApproval,
 	setGlobalToolApprovalHandler,
@@ -24,9 +25,9 @@ interface UseGlobalHandlerQueuesProps {
 interface GlobalHandlerQueues {
 	handleQuestionAnswer: (answer: string) => void;
 	pendingSubagentApproval: PendingToolApproval | null;
-	handleSubagentToolApproval: (confirmed: boolean) => void;
+	handleSubagentToolApproval: (answer: ToolApprovalAnswer) => void;
 	pendingToolConfirmation: PendingToolConfirmation | null;
-	handleToolConfirmation: (confirmed: boolean) => void;
+	handleToolConfirmation: (answer: ToolApprovalAnswer) => void;
 	pendingVoiceInstall: PendingVoiceInstall | null;
 	handleVoiceInstallConfirm: (confirmed: boolean) => void;
 }
@@ -39,7 +40,8 @@ interface GlobalHandlerQueues {
  * uses when no handler is installed, and cancelling a turn must never be a
  * way to approve a tool nobody looked at.
  */
-const ABANDONED_APPROVAL = (): boolean => false;
+const ABANDONED_APPROVAL = (): ToolApprovalAnswer => false;
+const ABANDONED_CONFIRM = (): boolean => false;
 const ABANDONED_QUESTION = (): string =>
 	'Error: The question was cancelled before it was answered.';
 
@@ -184,7 +186,7 @@ export function useGlobalHandlerQueues({
 	const handleVoiceInstallConfirm = useHandlerQueue(
 		setGlobalVoiceInstallHandler,
 		setPendingVoiceInstall,
-		ABANDONED_APPROVAL,
+		ABANDONED_CONFIRM,
 	);
 
 	return {

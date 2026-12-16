@@ -16,6 +16,7 @@ import type {
 	UserMessageQueueDraft,
 } from '@/hooks/useUserMessageQueue';
 import type {PendingQuestion} from '@/tools/runtime/question-queue';
+import type {ToolApprovalAnswer} from '@/tools/runtime/tool-approval-decision';
 import type {PendingToolApproval} from '@/tools/runtime/tool-approval-queue';
 import type {PendingToolConfirmation} from '@/tools/runtime/tool-confirm-queue';
 import type {Task} from '@/tools/tasks/types';
@@ -47,13 +48,13 @@ export interface ChatInputProps {
 
 	// Subagent tool approval
 	pendingSubagentApproval: PendingToolApproval | null;
-	onSubagentToolApproval: (confirmed: boolean) => void;
+	onSubagentToolApproval: (answer: ToolApprovalAnswer) => void;
 
 	// Main agent tool confirmation (the unified inline approval gate)
 	pendingToolConfirmation: PendingToolConfirmation | null;
 	pendingVoiceInstall?: PendingVoiceInstall | null;
 	onVoiceInstallConfirm?: (confirmed: boolean) => void;
-	onToolConfirmation: (confirmed: boolean) => void;
+	onToolConfirmation: (answer: ToolApprovalAnswer) => void;
 
 	// Client state
 	mcpInitialized: boolean;

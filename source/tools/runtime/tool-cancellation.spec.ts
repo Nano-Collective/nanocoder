@@ -3,6 +3,7 @@ import test from 'ava';
 import {
 	createApprovalUnavailableResults,
 	createCancellationResults,
+	createDeclinedWithNoteResult,
 } from './tool-cancellation';
 
 console.log(`\ntool-cancellation.spec.ts`);
@@ -257,4 +258,18 @@ test('createApprovalUnavailableResults - never claims the user cancelled', t => 
 	]);
 
 	t.false(results[0].content.includes('cancelled by the user'));
+});
+
+test('createDeclinedWithNoteResult pairs the call with the note for the model', t => {
+	const result = createDeclinedWithNoteResult(
+		createMockToolCall('call-7', 'execute_bash', {command: 'npm i'}),
+		'use pnpm',
+	);
+	t.deepEqual(result, {
+		tool_call_id: 'call-7',
+		role: 'tool',
+		name: 'execute_bash',
+		content:
+			'The user declined this tool call and said: "use pnpm". Do what they asked instead of retrying the same call.',
+	});
 });
