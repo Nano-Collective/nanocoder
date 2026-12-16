@@ -13,6 +13,8 @@ export interface VoiceInstallPromptProps {
 	onDecline: () => void;
 }
 
+const INSTALL_SIZE_MB = {sox: 5, whisper: 150, piper: 215};
+
 enum OptionValue {
 	Yes = 'yes',
 	No = 'no',
@@ -48,12 +50,12 @@ export function VoiceInstallPrompt({
 
 	const items = [
 		{
-			label: 'Yes, install now',
-			value: OptionValue.Yes,
-		},
-		{
 			label: 'No, skip for this session',
 			value: OptionValue.No,
+		},
+		{
+			label: 'Yes, install now',
+			value: OptionValue.Yes,
 		},
 	];
 
@@ -86,6 +88,13 @@ export function VoiceInstallPrompt({
 
 	const missingList =
 		missing.length > 0 ? missing.join(', ') : 'sox, whisper.cpp, piper';
+
+	const tools: VoiceInstallPromptProps['missing'] =
+		missing.length > 0 ? missing : ['sox', 'whisper', 'piper'];
+	const downloadSize = tools.reduce(
+		(total, tool) => total + INSTALL_SIZE_MB[tool],
+		0,
+	);
 
 	return (
 		<Box
@@ -132,7 +141,8 @@ export function VoiceInstallPrompt({
 			) : (
 				<Box flexDirection="column">
 					<Text color={colors.text}>
-						Voice mode requires {missingList} (~150 MB total). Install now?
+						Voice mode requires {missingList} (up to ~{downloadSize} MB).
+						Install now?
 					</Text>
 					<Box marginTop={1}>
 						<StyledSelectInput items={items} onSelect={handleSelect} />

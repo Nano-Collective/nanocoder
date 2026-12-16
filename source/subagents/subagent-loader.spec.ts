@@ -212,3 +212,27 @@ Body.`,
 		rmSync(tempDir, {recursive: true, force: true});
 	}
 });
+
+test.serial('concurrent callers share one load', async t => {
+	const root = join(tmpdir(), `nanocoder-loader-race-${Date.now()}`);
+	const agentsDir = join(root, '.nanocoder', 'agents');
+	mkdirSync(agentsDir, {recursive: true});
+	writeFileSync(
+		join(agentsDir, 'broken.md'),
+		'---\nname: broken\n---\nno description',
+	);
+	try {
+		const loader = new SubagentLoader(root);
+		await Promise.all([
+			loader.initialize(),
+			loader.listSubagents(),
+			loader.getSubagent('explore'),
+		]);
+		t.is(loader.drainLoadErrors().length, 1);
+
+		await Promise.all([loader.reload(), loader.listSubagents()]);
+		t.is(loader.drainLoadErrors().length, 1);
+	} finally {
+		rmSync(root, {recursive: true, force: true});
+	}
+});

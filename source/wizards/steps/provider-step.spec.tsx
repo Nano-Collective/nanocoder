@@ -1019,3 +1019,24 @@ test('ProviderStep hides the mode entry until a provider exists', t => {
 	// Nothing to assign a mode to yet.
 	t.notRegex(lastFrame()!, /Configure mode-specific providers/);
 });
+
+test.serial('ProviderStep Esc in a field returns to the screen it was opened from', async t => {
+	const {lastFrame, stdin, unmount} = render(
+		<ProviderStep
+			onComplete={() => {}}
+			existingProviders={[
+				{name: 'mine', baseUrl: 'http://localhost:1/v1', models: ['m']},
+			]}
+			initialEditName="mine"
+		/>,
+	);
+	await waitForText(lastFrame, /Edit this provider/);
+	await wait(50);
+	stdin.write('\r');
+	await waitForText(lastFrame, /Provider name/i);
+	await wait(50);
+	stdin.write('\u001B');
+	const output = await waitForText(lastFrame, /Edit this provider/);
+	t.notRegex(output, /Choose a provider template/);
+	unmount();
+});

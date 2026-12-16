@@ -1,4 +1,3 @@
-import {existsSync} from 'node:fs';
 import {join} from 'node:path';
 import {Box, Text, useInput} from 'ink';
 import {useState} from 'react';
@@ -8,6 +7,7 @@ import {getConfigPath} from '@/config/paths';
 import {MIN_PATH_BUDGET_CHARS, WIZARD_ROW_CHROME_CHARS} from '@/constants';
 import {useResponsiveTerminal} from '@/hooks/useTerminalWidth';
 import {homeRelative, truncateMiddle} from '@/utils/fs/path';
+import {hasSavedConfig} from '@/wizards/first-run-providers';
 
 export type ConfigLocation = 'project' | 'global';
 
@@ -35,8 +35,9 @@ export function LocationStep({
 	const projectPath = join(projectDir, configFileName);
 	const globalPath = join(getConfigPath(), configFileName);
 
-	const projectExists = existsSync(projectPath);
-	const globalExists = existsSync(globalPath);
+	// Startup leaves an empty `{}` global placeholder, which is not a config.
+	const projectExists = hasSavedConfig(projectPath);
+	const globalExists = hasSavedConfig(globalPath);
 
 	const [mode, setMode] = useState<
 		'select-location' | 'existing-config' | null

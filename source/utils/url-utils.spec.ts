@@ -1,5 +1,5 @@
 import test from 'ava';
-import {isLocalURL, redactUrlSecrets} from './url-utils';
+import {isLocalURL, redactUrlSecrets, redactUrlsInText} from './url-utils';
 
 // ============================================================================
 // isLocalURL - localhost
@@ -257,3 +257,23 @@ test('redactUrlSecrets masks tokens and strips credentials on schemeless URLs', 
 	t.is(redactUrlSecrets(schemelessQuery), 'proxy.example.com/v1/models');
 });
 
+
+test('redactUrlsInText strips credentials and query strings from URLs in a message', t => {
+	t.is(
+		redactUrlsInText(
+			'request to https://user:pw@mcp.example.com/api?api_key=SECRET failed, reason: connect ECONNREFUSED',
+		),
+		'request to https://mcp.example.com/api failed, reason: connect ECONNREFUSED',
+	);
+	t.is(
+		redactUrlsInText(
+			'Error POSTing to endpoint (wss://a.example.com/mcp?token=ONE), then "http://b.example.com/x#TWO".',
+		),
+		'Error POSTing to endpoint (wss://a.example.com/mcp), then "http://b.example.com/x".',
+	);
+});
+
+test('redactUrlsInText leaves text without URLs unchanged', t => {
+	const text = 'spawn npx ENOENT: check "command" in .mcp.json (a/b?c=d)';
+	t.is(redactUrlsInText(text), text);
+});

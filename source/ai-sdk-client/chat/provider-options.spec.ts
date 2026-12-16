@@ -595,3 +595,22 @@ test('forwardsRequestBodyExtras is on only for openai-compatible SDKs', t => {
 		forwardsRequestBodyExtras(makeProvider({sdkProvider: 'github-copilot'})),
 	);
 });
+
+test('topK reaches OpenAI-compatible providers as top_k', t => {
+	const local = makeProvider({name: 'llama-cpp', extraBody: {top_k: 5, seed: 1}});
+	t.deepEqual(buildProviderOptions(local, '', {topK: 40}), {
+		'llama-cpp': {top_k: 40, seed: 1},
+	});
+	t.deepEqual(buildProviderOptions(local, '', undefined), {
+		'llama-cpp': {top_k: 5, seed: 1},
+	});
+	t.deepEqual(buildProviderOptions(makeProvider(), '', {topK: 40}), {
+		openrouter: {top_k: 40},
+	});
+	t.is(
+		buildProviderOptions(makeProvider({sdkProvider: 'anthropic'}), '', {
+			topK: 40,
+		}),
+		undefined,
+	);
+});

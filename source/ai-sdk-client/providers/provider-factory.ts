@@ -41,7 +41,9 @@ const CODEX_DEFAULT_BASE_URL = 'https://chatgpt.com/backend-api/codex';
  * back to the configured models.
  */
 export async function discoverCodexModels(
-	providerConfig: AIProviderConfig,
+	providerConfig: Pick<AIProviderConfig, 'name'> & {
+		config: {baseURL?: string};
+	},
 ): Promise<string[]> {
 	const credential = loadCodexCredential(providerConfig.name);
 	if (!credential) return [];

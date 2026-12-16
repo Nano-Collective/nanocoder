@@ -2362,6 +2362,48 @@ test.serial(
 );
 
 test.serial(
+	"malformed tool-call text from a tool-capable model is retried",
+	async (t) => {
+		const client = makeFakeClient({
+			responses: [
+				{
+					choices: [
+						{
+							message: {
+								role: "assistant",
+								content: "Calling [tool_use: safe_tool] now",
+							},
+						},
+					],
+				},
+				{
+					choices: [{ message: { role: "assistant", content: "recovered" } }],
+				},
+			],
+		});
+		const toolManager = makeFakeToolManager({
+			knownTools: new Set(["safe_tool"]),
+		});
+
+		const outcome = await runPlainConversation({
+			client,
+			toolManager,
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "auto-accept",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+		});
+
+		t.is(outcome.kind, "success");
+		t.is(outcome.steps, 2, "the malformed reply is retried, not returned");
+		if (outcome.kind === "success") {
+			t.false(outcome.finalText.includes("[tool_use:"));
+		}
+	},
+);
+
+test.serial(
 	"malformed tool call recovers when the model self-corrects",
 	async (t) => {
 		const client = makeFakeClient({
@@ -3667,4 +3709,56 @@ test.serial("a scoped run refuses unapproved calls and carries on", async (t) =>
 		{ type: "tool", name: "safe_tool" },
 		{ type: "model", step: 2 },
 	]);
+});
+
+// --- <think> blocks streamed as plain text ---
+
+function makeThinkingClient(content: string): LLMClient {
+	return {
+		...makeFakeClient({ responses: [] }),
+		chat: async (
+			_messages: Message[],
+			_tools: Record<string, AISDKCoreTool>,
+			callbacks: { onToken?: (token: string) => void },
+		) => {
+			callbacks.onToken?.(content);
+			return {
+				choices: [{ message: { role: "assistant", content } }],
+			} as LLMChatResponse;
+		},
+	} as unknown as LLMClient;
+}
+
+test.serial("think blocks are left out of the final text and history", async (t) => {
+	const outcome = await runPlainConversation({
+		client: makeThinkingClient("<think>hmm</think>All done."),
+		toolManager: makeFakeToolManager(),
+		systemMessage: SYSTEM,
+		initialMessages: [USER],
+		developmentMode: "auto-accept",
+		nonInteractiveAlwaysAllow: [],
+		abortSignal: new AbortController().signal,
+		outputFormat: "json",
+	});
+
+	t.is(outcome.kind, "success");
+	t.is(outcome.finalText, "All done.");
+	t.is(outcome.messages?.at(-1)?.content, "All done.");
+});
+
+test.serial("json-schema: validates an answer that follows a think block", async (t) => {
+	const outcome = await runPlainConversation({
+		client: makeThinkingClient(
+			'<think>x</think>{"verdict":"pass","issues":[]}',
+		),
+		toolManager: makeFakeToolManager(),
+		systemMessage: SYSTEM,
+		initialMessages: [USER],
+		developmentMode: "auto-accept",
+		nonInteractiveAlwaysAllow: [],
+		abortSignal: new AbortController().signal,
+		jsonSchema: reviewSchema,
+	});
+
+	t.is(outcome.kind, "success");
 });

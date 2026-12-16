@@ -66,6 +66,7 @@
 	},
 	"files": [
 		"dist",
+		"!dist/test-utils",
 		"schemas",
 		"source/app/prompts/sections",
 		"source/subagents/built-in",

@@ -4,6 +4,7 @@ import {useUIStateContext} from '@/hooks/useUIState';
 import {getToolManager} from '@/message-handler';
 import type {InputState} from '@/types/hooks';
 import type {Completion} from '@/types/index';
+import {fuzzyScore} from '@/utils/fuzzy-matching';
 
 interface UseCommandCompletionsOptions {
 	/** The composer's text as of this render. */
@@ -93,10 +94,22 @@ export function useCommandCompletions({
 				})
 				.sort((a, b) => a.localeCompare(b));
 
-			return [
+			const merged: Completion[] = [
 				...builtInCompletions.map(cmd => ({name: cmd, isCustom: false})),
 				...customCompletions.map(cmd => ({name: cmd, isCustom: true})),
-			] as Completion[];
+			];
+			if (!commandPrefix) return merged;
+
+			// Rank custom commands alongside built-ins, so a prefix match such as
+			// a custom `/hi` for `/h` is not listed below fuzzy built-in matches.
+			// The sort is stable: equal scores keep built-ins first.
+			return merged
+				.map(completion => ({
+					completion,
+					score: fuzzyScore(completion.name, commandPrefix),
+				}))
+				.sort((a, b) => b.score - a.score)
+				.map(entry => entry.completion);
 		},
 		[isMentionActive, customCommands],
 	);

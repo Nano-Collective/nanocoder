@@ -18,7 +18,7 @@ sidebar_order: 23
 | `/review last 3 commits` | Recent commits on the current branch (`last 3 commits on branch <name>` for another branch) |
 | `/review working tree` | Uncommitted changes, including untracked files |
 | `/review deep [target]` | The same review with three specialist finders (bugs, standards and API misuse, intent and spec), then one shared verification pass |
-| `/review quick [<branch or PR>]` | The one-shot diff review |
+| `/review quick [<branch or PR>]` | The one-shot diff review. With no target: the current branch, or its uncommitted changes when it has no commits of its own |
 | `/review activity` | The detailed activity trace of the latest review in this session |
 
 When a target is ambiguous (for example a local and a remote branch with the same name) the review stops and lists the choices instead of guessing. Working-tree reviews read your changes through a scratch Git index, so staged changes and files are never modified.
@@ -73,6 +73,8 @@ The report and a bounded, sanitized activity summary are saved with the session,
 ## Quick review
 
 `/review quick [<branch or PR>]` sends one diff to the active model with a review prompt and shows the reply. The model does not read other files or run tools.
+
+With no target and no commits to review on the current branch, it reviews your staged and unstaged changes instead. Untracked files are left out, with a notice: add them with `git add`, or use `/review working tree`.
 
 A quick branch review diffs the branch against the branch it would merge into:
 

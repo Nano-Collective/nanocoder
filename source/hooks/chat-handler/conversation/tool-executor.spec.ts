@@ -11,18 +11,36 @@ import {ToolValidationError} from '@/tools/runtime/tool-validation';
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Counts overlapping slow tools, so concurrency is checked without timing.
+const overlap = {running: 0, peak: 0, runningWhenTool1Ran: [] as number[]};
+const resetOverlap = () => {
+  overlap.running = 0;
+  overlap.peak = 0;
+  overlap.runningWhenTool1Ran = [];
+};
+const slowTool = (label: string) => async () => {
+  overlap.running++;
+  overlap.peak = Math.max(overlap.peak, overlap.running);
+  await delay(50);
+  overlap.running--;
+  return label;
+};
+
 // Mock tool registry for tests
 const mockToolHandler: ToolCall['function']['name'] extends infer T
   ? Record<string, (args: Record<string, unknown>) => Promise<string>>
   : Record<string, any> = {
   test_tool: async () => 'Tool executed',
-  tool1: async () => 'Tool 1 executed',
+  tool1: async () => {
+    overlap.runningWhenTool1Ran.push(overlap.running);
+    return 'Tool 1 executed';
+  },
   tool2: async () => 'Tool 2 executed',
   tool3: async () => 'Tool 3 executed',
   write_tasks: async () => 'Tasks updated',
-  slow_tool1: async () => { await delay(50); return 'Slow tool 1 done'; },
-  slow_tool2: async () => { await delay(50); return 'Slow tool 2 done'; },
-  slow_tool3: async () => { await delay(50); return 'Slow tool 3 done'; },
+  slow_tool1: slowTool('Slow tool 1 done'),
+  slow_tool2: slowTool('Slow tool 2 done'),
+  slow_tool3: slowTool('Slow tool 3 done'),
   failing_tool: async () => {
     throw new Error('Tool execution failed');
   },
@@ -288,19 +306,16 @@ test('executeToolsDirectly - runs read-only tools concurrently (timing)', async 
 		readOnlyTools: ['slow_tool1', 'slow_tool2', 'slow_tool3'],
 	});
 
-	const start = Date.now();
+	resetOverlap();
 	const results = await executeToolsDirectly(
 		toolCalls,
 		toolManager,
 		conversationStateManager as any,
 		addToChatQueue,
 	);
-	const elapsed = Date.now() - start;
 
 	t.is(results.length, 3);
-	// 3 tools x 50ms each: sequential would take ~150ms, parallel should take ~50ms
-	// Use 120ms threshold to account for overhead while catching sequential execution
-	t.true(elapsed < 120, `Expected parallel execution (<120ms) but took ${elapsed}ms`);
+	t.is(overlap.peak, 3, 'all three read-only tools should run at once');
 });
 
 test('executeToolsDirectly - preserves result order matching input order', async t => {
@@ -347,18 +362,16 @@ test('executeToolsDirectly - runs non-read-only tools sequentially (timing)', as
 		readOnlyTools: [],
 	});
 
-	const start = Date.now();
+	resetOverlap();
 	const results = await executeToolsDirectly(
 		toolCalls,
 		toolManager,
 		conversationStateManager as any,
 		addToChatQueue,
 	);
-	const elapsed = Date.now() - start;
 
 	t.is(results.length, 3);
-	// 3 tools x 50ms each: sequential should take ~150ms
-	t.true(elapsed >= 120, `Expected sequential execution (>=120ms) but took ${elapsed}ms`);
+	t.is(overlap.peak, 1, 'non-read-only tools should never overlap');
 });
 
 // ============================================================================
@@ -677,19 +690,21 @@ test('executeToolsDirectly - groupByReadOnly groups consecutive read-only tools'
 		readOnlyTools: ['slow_tool1', 'slow_tool2', 'slow_tool3'],
 	});
 
-	const start = Date.now();
+	resetOverlap();
 	const results = await executeToolsDirectly(
 		toolCalls,
 		toolManager,
 		conversationStateManager as any,
 		addToChatQueue,
 	);
-	const elapsed = Date.now() - start;
 
 	t.is(results.length, 5);
-	// If grouped correctly: group1 (2 parallel ~50ms) + group2 (1 sequential) + group3 (2 parallel ~50ms)
-	// Total ~100ms + overhead, NOT 250ms (5 * 50ms sequential)
-	t.true(elapsed < 200, `Should be faster than sequential (took ${elapsed}ms)`);
+	t.is(overlap.peak, 2, 'each read-only pair should run together');
+	t.deepEqual(
+		overlap.runningWhenTool1Ran,
+		[0],
+		'the write tool should run alone',
+	);
 });
 
 test('executeToolsDirectly - onCompactToolCount receives correct tool names', async t => {

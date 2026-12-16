@@ -134,6 +134,13 @@ export function InteractiveApp({
 		React.useState<SubmittedInputDraft | null>(null);
 	const [restoredDraft, setRestoredDraft] =
 		React.useState<RestoredInputDraft | null>(null);
+	// The input box unmounts behind tool confirmations and pickers, so once it
+	// has applied a restored draft the draft is dropped here; otherwise every
+	// remount would put a long-cancelled prompt back into the input.
+	const clearRestoredDraft = React.useCallback(
+		() => setRestoredDraft(null),
+		[],
+	);
 	const drainInProgressRef = React.useRef(false);
 	const lastFailedDrainIdRef = React.useRef<string | null>(null);
 	const [drainAttempt, setDrainAttempt] = React.useState(0);
@@ -722,6 +729,7 @@ export function InteractiveApp({
 							inputDisabled={false}
 							onSubmittedDraft={handleSubmittedDraft}
 							restoreSubmittedDraft={restoredDraft}
+							onRestoreSubmittedDraftApplied={clearRestoredDraft}
 							composerRef={composerRef}
 							queuedMessages={userMessageQueue.queuedMessages}
 							onQueueMessage={userMessageQueue.enqueueMessage}

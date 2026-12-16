@@ -421,3 +421,28 @@ test('model-selector does not preselect when current model is missing', t => {
 	// Still renders the searchable list normally.
 	t.regex(out, /Type to filter/);
 });
+
+test('model-selector adds models a signed-in account offers', async t => {
+	setProviders([
+		{name: 'codex', models: ['model1']},
+		{name: 'offline', models: ['model2']},
+	]);
+	const {lastFrame, unmount} = renderWithTheme(
+		<ModelSelector
+			currentProvider="codex"
+			currentModel="model1"
+			onModelSelect={() => {}}
+			onCancel={() => {}}
+			discoverModels={async provider => {
+				if (provider.name === 'offline') throw new Error('offline');
+				return ['model1', 'account-model'];
+			}}
+		/>,
+	);
+	await new Promise(resolve => setTimeout(resolve, 50));
+	const output = lastFrame()!;
+	t.regex(output, /account-model \(codex\)/);
+	t.regex(output, /model2 \(offline\)/);
+	t.is(output.match(/model1 \(codex\)/g)?.length, 1);
+	unmount();
+});

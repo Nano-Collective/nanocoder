@@ -122,6 +122,11 @@ export function buildProviderOptions(
 		return {openai: {reasoningEffort: effort}};
 	}
 
+	// The OpenAI-compatible SDK drops its own `topK` setting, so it travels in the
+	// request body instead.
+	const topK =
+		modelParameters?.topK === undefined ? {} : {top_k: modelParameters.topK};
+
 	const usesOpenAICompatible = forwardsRequestBodyExtras(providerConfig);
 
 	if (isOpenRouterProvider(providerConfig.name)) {
@@ -133,6 +138,7 @@ export function buildProviderOptions(
 				usesOpenAICompatible ? providerConfig.extraBody : undefined,
 			),
 			...safeExtraBody(openrouter?.extraBody),
+			...(usesOpenAICompatible ? topK : {}),
 			...(structuredOutputSchema
 				? {response_format: toResponseFormat(structuredOutputSchema)}
 				: {}),
@@ -168,6 +174,7 @@ export function buildProviderOptions(
 	if (usesOpenAICompatible) {
 		const payload: Record<string, unknown> = {
 			...safeExtraBody(providerConfig.extraBody),
+			...topK,
 			...(structuredOutputSchema
 				? {response_format: toResponseFormat(structuredOutputSchema)}
 				: {}),

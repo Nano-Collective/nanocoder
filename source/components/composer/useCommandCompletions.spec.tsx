@@ -1,6 +1,8 @@
 import test from 'ava';
 import {render} from 'ink-testing-library';
 import React from 'react';
+import {commandRegistry} from '../../commands';
+import {lazyCommands} from '../../commands/lazy-registry';
 import {UIStateProvider} from '../../hooks/useUIState';
 import type {InputState} from '../../types/hooks';
 import {useCommandCompletions} from './useCommandCompletions.js';
@@ -24,6 +26,7 @@ interface ProbeProps {
 	setInputState: (s: InputState) => void;
 	onInputReplaced: () => void;
 	capture: (c: Commands) => void;
+	customCommands?: string[];
 }
 
 function Probe(props: ProbeProps) {
@@ -34,7 +37,7 @@ function Probe(props: ProbeProps) {
 			input: props.input,
 			currentState: state(props.input),
 			latestStateRef: props.latestStateRef,
-			customCommands: COMMANDS,
+			customCommands: props.customCommands ?? COMMANDS,
 			isMentionActive: props.isMentionActive,
 			inputFromHistoryRef: historyRef,
 			setInputState: props.setInputState,
@@ -44,7 +47,10 @@ function Probe(props: ProbeProps) {
 	return null;
 }
 
-function setup(initial: string, opts: {fromHistory?: boolean} = {}) {
+function setup(
+	initial: string,
+	opts: {fromHistory?: boolean; customCommands?: string[]} = {},
+) {
 	const replaced: InputState[] = [];
 	let remounts = 0;
 	let commands!: Commands;
@@ -65,6 +71,7 @@ function setup(initial: string, opts: {fromHistory?: boolean} = {}) {
 			<Probe
 				{...current}
 				latestStateRef={latestStateRef}
+				customCommands={opts.customCommands}
 				setInputState={setInputState}
 				onInputReplaced={onInputReplaced}
 				capture={c => {
@@ -228,4 +235,15 @@ test.serial('suppressNextAutoShow keeps the menu shut for the next input change'
 
 	await s.update({input: '/zza'});
 	t.true(s.commands.isOpen);
+});
+
+test.serial('a custom command that prefix-matches ranks above fuzzy built-in matches', async t => {
+	commandRegistry.registerLazy(lazyCommands);
+	const s = setup('', {customCommands: ['hi']});
+	t.teardown(s.unmount);
+	await s.update({input: '/h'});
+
+	const list = names(s.commands);
+	t.is(list[0], 'help');
+	t.true(list.indexOf('hi') < list.indexOf('checkpoint'));
 });

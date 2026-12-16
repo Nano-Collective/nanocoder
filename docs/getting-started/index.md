@@ -57,7 +57,7 @@ nanocoder -h
 | `--wait-for-trust` | | With `--acp`, keep running in an untrusted folder instead of exiting with code 3, and load nothing from it until it is trusted. See [Waiting for trust](../features/acp.md#waiting-for-trust) |
 | `--provider` | | Specify AI provider by its configured name (must be configured in agents.config.json). Quote names with spaces, e.g. `--provider "GitHub Copilot"` |
 | `--model` | | Specify AI model (must be available for the provider) |
-| `--plain` | | Use the lightweight, Ink-free runtime for non-interactive runs. Requires `run`; auto-enables in CI and non-TTY environments |
+| `--plain` | | Use the lightweight, Ink-free runtime for non-interactive runs. Requires `run`; auto-enables in CI (a `CI` variable set to anything but `false` or `0`) and non-TTY environments |
 | `--no-plain` | | Force the Ink runtime even in CI and non-TTY environments |
 | `--json` | | Emit a single structured JSON object to `stdout` on completion instead of streamed text. Supported by `run` and `review`, even in a terminal: `run` uses the plain runtime and `review` runs headless. Incompatible with `--acp` and `--vscode`; `run --json` is also incompatible with `--no-plain` |
 | `--output-format` | | Set the `stdout` format, `text` or `json`. Synonym for `--json` |

@@ -14,7 +14,7 @@ Settings are persisted to `nanocoder-preferences.json` and restored on next laun
 
 ## Opening Tune
 
-Type `/tune` in the chat input. Use arrow keys to navigate, **Enter** to select, and **Esc** to cancel.
+Type `/tune` in the chat input. Use arrow keys to navigate, **Enter** to select, and **Esc** to cancel. Inside a sub-menu, **Esc** goes back to the main menu and keeps what you changed.
 
 ## Settings
 
@@ -129,7 +129,7 @@ Fine-tune the model's generation parameters:
 |-----------|-------|-------------|
 | **Temperature** | 0.1 - 2.0 | Controls randomness. Lower = more focused, higher = more creative |
 | **Top P** | 0 - 1.0 | Nucleus sampling. Lower = fewer token choices considered |
-| **Top K** | 1 - 200 | Limits token choices to top K candidates |
+| **Top K** | 1 - 200 | Limits token choices to top K candidates. Sent as `top_k`, which some hosted OpenAI-compatible endpoints reject; leave it on default there |
 | **Max Tokens** | 64 - 32768 | Maximum response length |
 | **Frequency Penalty** | -2.0 - 2.0 | Penalises repeated tokens. Higher = less repetition |
 | **Presence Penalty** | -2.0 - 2.0 | Penalises tokens already used. Higher = more topic diversity |

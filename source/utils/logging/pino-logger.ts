@@ -6,6 +6,7 @@ import {existsSync, mkdirSync, openSync} from 'fs';
 import {join} from 'path';
 import pino, {type Logger as PinoLogger} from 'pino';
 import {getLogPath} from '@/config/platform-dirs';
+import {getPackageVersion} from '@/utils/package-version';
 import {createConfig} from './config.js';
 import {createLogMethods} from './log-method-factory.js';
 import {createRedactionRules, redactLogEntry} from './redaction.js';
@@ -17,6 +18,45 @@ import type {
 	PiiRedactionRules,
 	PinoTransportOptions,
 } from './types.js';
+
+const LEVELS = ['fatal', 'error', 'warn', 'info', 'http', 'debug', 'trace'];
+
+/**
+ * Callers log `(message, fields)`, but pino reads a second argument as a
+ * printf value and drops it, so the fields never reach the log file. This
+ * hands pino `(fields, message)` instead, redacting the fields first.
+ */
+function pinoCallShape(
+	logger: PinoLogger,
+	redactionRules?: PiiRedactionRules,
+): Record<string, (...args: unknown[]) => unknown> {
+	const target = logger as unknown as Record<
+		string,
+		(...args: unknown[]) => unknown
+	>;
+	const methods: Record<string, (...args: unknown[]) => unknown> = {};
+	for (const level of LEVELS) {
+		if (typeof target[level] !== 'function') continue;
+		methods[level] = (...args: unknown[]) => {
+			const [message, fields] = args;
+			if (
+				args.length === 2 &&
+				typeof message === 'string' &&
+				typeof fields === 'object' &&
+				fields !== null &&
+				!Array.isArray(fields)
+			) {
+				const entry =
+					redactionRules && !(fields instanceof Error)
+						? redactLogEntry(fields as Record<string, unknown>, redactionRules)
+						: fields;
+				return target[level].call(logger, entry, message);
+			}
+			return target[level].apply(logger, args);
+		};
+	}
+	return methods;
+}
 
 /**
  * Type guard to check if a value is a Promise
@@ -144,29 +184,9 @@ function createEnhancedLogger(
 	destination?: pino.DestinationStream,
 	redactionRules?: PiiRedactionRules,
 ): Logger {
-	// Create a transformer for Pino logger with redaction rules
-	const createPinoTransformer = (_level: string) => {
-		return (args: unknown[], _msg?: string) => {
-			// Apply redaction to object arguments
-			if (
-				args.length > 0 &&
-				typeof args[0] === 'object' &&
-				args[0] !== null &&
-				redactionRules
-			) {
-				args[0] = redactLogEntry(
-					args[0] as Record<string, unknown>,
-					redactionRules,
-				);
-			}
-			return args;
-		};
-	};
-
-	// Use the factory to create all log methods
-	const logMethods = createLogMethods(pinoLogger, {
-		transformArgs: createPinoTransformer(''),
-	});
+	const logMethods = createLogMethods(
+		pinoCallShape(pinoLogger, redactionRules),
+	);
 
 	return {
 		...logMethods,
@@ -242,29 +262,7 @@ function createEnhancedChild(
 ): Logger {
 	const child = parent.child(bindings);
 
-	// Create a transformer for Pino logger with redaction rules
-	const createPinoTransformer = (_level: string) => {
-		return (args: unknown[], _msg?: string) => {
-			// Apply redaction to object arguments
-			if (
-				args.length > 0 &&
-				typeof args[0] === 'object' &&
-				args[0] !== null &&
-				redactionRules
-			) {
-				args[0] = redactLogEntry(
-					args[0] as Record<string, unknown>,
-					redactionRules,
-				);
-			}
-			return args;
-		};
-	};
-
-	// Use the factory to create all log methods
-	const logMethods = createLogMethods(child, {
-		transformArgs: createPinoTransformer(''),
-	});
+	const logMethods = createLogMethods(pinoCallShape(child, redactionRules));
 
 	return {
 		...logMethods,
@@ -316,7 +314,7 @@ export function createPinoLogger(config?: Partial<LoggerConfig>): Logger {
 			platform: process.platform,
 			arch: process.arch,
 			service: 'nanocoder',
-			version: process.env.npm_package_version || 'unknown',
+			version: getPackageVersion(),
 			environment: process.env.NODE_ENV || 'production',
 			nodeVersion: process.version,
 		},
@@ -357,7 +355,7 @@ export function createLoggerWithTransport(
 			platform: process.platform,
 			arch: process.arch,
 			service: 'nanocoder',
-			version: process.env.npm_package_version || 'unknown',
+			version: getPackageVersion(),
 			environment: process.env.NODE_ENV || 'production',
 			nodeVersion: process.version,
 		},

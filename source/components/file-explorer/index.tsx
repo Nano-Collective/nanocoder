@@ -340,15 +340,17 @@ export function FileExplorer({onClose}: FileExplorerProps) {
 					return newQuery;
 				});
 				setSelectedIndex(0);
-			} else if (input && input.length === 1 && !key.ctrl && !key.meta) {
-				setSearchQuery(prev => prev + input);
-				setSelectedIndex(0);
 			} else if (key.upArrow) {
 				setSelectedIndex(prev => Math.max(0, prev - 1));
 			} else if (key.downArrow) {
 				setSelectedIndex(prev => Math.min(filteredList.length - 1, prev + 1));
 			} else if (key.return) {
+				// Ink also passes Enter as the input "\r", so it must be handled
+				// before typed characters.
 				handleSelect();
+			} else if (input && input.length === 1 && !key.ctrl && !key.meta) {
+				setSearchQuery(prev => prev + input);
+				setSelectedIndex(0);
 			}
 			return;
 		}
