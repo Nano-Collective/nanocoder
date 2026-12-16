@@ -471,3 +471,25 @@ for (const profile of [false, true]) {
 		t.not(describeProjectTrust(root).fingerprint, moved.fingerprint);
 	});
 }
+
+test('project permissions.denyRead is a fingerprinted permission setting', t => {
+	const root = tempRoot();
+	const write = (permissions: object) =>
+		writeFileSync(
+			join(root, 'agents.config.json'),
+			JSON.stringify({nanocoder: {permissions}}),
+		);
+	try {
+		const empty = describeProjectTrust(root);
+		write({denyRead: ['secrets/']});
+		const surface = describeProjectTrust(root);
+		t.is(surface.permissionSettings, 1);
+		t.not(surface.fingerprint, empty.fingerprint);
+
+		// A negation in the project is visible as a change on approval.
+		write({denyRead: ['secrets/', '!.env']});
+		t.not(describeProjectTrust(root).fingerprint, surface.fingerprint);
+	} finally {
+		rmSync(root, {recursive: true, force: true});
+	}
+});

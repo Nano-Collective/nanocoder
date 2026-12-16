@@ -307,6 +307,15 @@ function listPermissionSettings(
 			['mode', obj.mode],
 			['sandbox', obj.sandbox],
 			['firewall', obj.firewall],
+			// Project denyRead can only add rules (a negation there never undoes
+			// a default or user entry), but it is still fingerprinted so an edit
+			// to what the project hides or re-exposes is visible on approval.
+			[
+				'permissions.denyRead',
+				obj.permissions && typeof obj.permissions === 'object'
+					? (obj.permissions as {denyRead?: unknown}).denyRead
+					: undefined,
+			],
 			[
 				'verify.trustLevel',
 				obj.verify && typeof obj.verify === 'object'
@@ -664,6 +673,7 @@ interface ProjectConfig {
 		mode?: unknown;
 		sandbox?: unknown;
 		firewall?: unknown;
+		permissions?: unknown;
 		verify?: unknown;
 		providers?: unknown;
 	};
