@@ -26,7 +26,7 @@ See the [LocalAI quickstart guide](https://localai.io/basics/getting_started/) f
 
 ## Structured Tool Output
 
-LocalAI accepts `response_format` with a JSON Schema on its OpenAI-compatible endpoint. Enable it on the provider and select the JSON tool fallback in [`/tune`](../../features/tune.md#structured-tool-output):
+**Untested:** this server has not been run with Nanocoder's structured tool output yet. LocalAI documents acceptance of `response_format` with a JSON Schema on its OpenAI-compatible endpoint, but that is not verified here. Enable it on the provider and select the JSON tool fallback in [`/tune`](../../features/tune.md#structured-tool-output):
 
 ```json
 {

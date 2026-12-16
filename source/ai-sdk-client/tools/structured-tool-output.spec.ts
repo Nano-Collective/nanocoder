@@ -3,6 +3,7 @@ import {jsonSchema, tool} from 'ai';
 import type {AISDKCoreTool} from '@/types/index';
 import {
 	buildStructuredToolOutputSchema,
+	createStructuredFinalAnswerStreamFilter,
 	FINAL_ANSWER_FIELD,
 	TOOL_CALL_SCHEMA_NAME,
 	toResponseFormat,
@@ -114,4 +115,53 @@ test('leaves tool envelopes, other JSON and plain text alone', t => {
 	t.is(unwrapStructuredFinalAnswer(envelope), envelope);
 	t.is(unwrapStructuredFinalAnswer('{"other": 1}'), '{"other": 1}');
 	t.is(unwrapStructuredFinalAnswer('Done.'), 'Done.');
+});
+
+function streamThrough(chunks: string[]): string {
+	const filter = createStructuredFinalAnswerStreamFilter();
+	let shown = '';
+	for (const chunk of chunks) shown += filter.push(chunk);
+	return shown + filter.flush();
+}
+
+test('streams a final answer without its JSON wrapper', t => {
+	t.is(
+		streamThrough(['{"res', 'ponse": "All ', 'done.', '"}']),
+		'All done.',
+	);
+});
+
+test('decodes escapes in a streamed final answer', t => {
+	t.is(
+		streamThrough([
+			'{"response": "Line 1\\n',
+			'Line \\u0032 \\"quoted\\""}',
+		]),
+		'Line 1\nLine 2 "quoted"',
+	);
+});
+
+test('passes a tool envelope through as soon as it cannot be a final answer', t => {
+	const filter = createStructuredFinalAnswerStreamFilter();
+	t.is(filter.push('{"na'), '{"na');
+	const rest = 'me": "read_file", "arguments": {"path": "a.ts"}}';
+	t.is(filter.push(rest), rest);
+	t.is(filter.flush(), '');
+});
+
+test('releases held text when the key stops matching mid-stream', t => {
+	const filter = createStructuredFinalAnswerStreamFilter();
+	t.is(filter.push('{"res'), '');
+	t.is(filter.push('x": 1}'), '{"resx": 1}');
+});
+
+test('passes plain text and other JSON through unchanged', t => {
+	t.is(streamThrough(['Done']), 'Done');
+	t.is(streamThrough(['{"other": 1}']), '{"other": 1}');
+});
+
+test('releases a held prefix when the stream ends before a decision', t => {
+	const filter = createStructuredFinalAnswerStreamFilter();
+	t.is(filter.push('{"respon'), '');
+	t.is(filter.flush(), '{"respon');
 });

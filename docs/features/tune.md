@@ -113,11 +113,13 @@ The JSON fallback normally describes the tool envelope in the prompt and parses 
 
 With the flag on and **Native Tool Calling** set to **OFF (JSON fallback)**, Nanocoder builds one JSON Schema for the `{"name": ..., "arguments": ...}` envelope, with a `oneOf` branch per offered tool, and sends it as `response_format`. That branch keeps the tool name and its arguments correlated, and it respects the active tune profile and mode tool exclusions because it is built from the tools actually offered to the model.
 
-The schema also carries a final-answer branch, `{"response": "..."}`, and the system prompt tells the model to use it when it needs no more tools. Without that branch, constrained decoding could only emit tool calls and every conversation would end on its turn cap. The trade-off is one call per reply: a constrained model cannot batch several tool calls in one message.
+The schema also carries a final-answer branch, `{"response": "..."}`, and the system prompt tells the model to use it when it needs no more tools. Without that branch, constrained decoding could only emit tool calls and every conversation would end on its turn cap. Nanocoder unwraps that reply before it reaches the screen, so neither the TUI nor `--plain` shows the raw JSON wrapper. The trade-off is one call per reply: a constrained model cannot batch several tool calls in one message.
+
+This setting applies to JSON mode only: XML mode is unchanged, and a constrained reply allows a single tool call per turn.
 
 The flag is per provider and **off by default**. It does nothing in native or XML mode. If the server rejects `response_format`, Nanocoder logs one warning, retries the turn with the prompt-only parser, and stops sending the parameter for that provider and model for the rest of the session.
 
-Servers documented to accept `response_format` with `type: "json_schema"` include [llama.cpp](../configuration/providers/llama-cpp.md#structured-tool-output), [Ollama](../configuration/providers/ollama.md#structured-tool-output), [vLLM](../configuration/providers/vllm.md#structured-tool-output), [LM Studio](../configuration/providers/lm-studio.md#structured-tool-output), and [LocalAI](../configuration/providers/localai.md#structured-tool-output). Support varies by server version; the automatic retry covers older builds.
+Tested against [Ollama](../configuration/providers/ollama.md#structured-tool-output) 0.17.1. [llama.cpp](../configuration/providers/llama-cpp.md#structured-tool-output), [vLLM](../configuration/providers/vllm.md#structured-tool-output), [LM Studio](../configuration/providers/lm-studio.md#structured-tool-output) and [LocalAI](../configuration/providers/localai.md#structured-tool-output) are untested. Support varies by server version; the automatic retry covers builds that reject the parameter.
 
 ### Model Parameters
 

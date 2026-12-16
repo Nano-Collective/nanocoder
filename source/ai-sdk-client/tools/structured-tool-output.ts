@@ -100,6 +100,174 @@ export function unwrapStructuredFinalAnswer(content: string): string {
 	}
 }
 
+/** Name of the envelope key the schema's final-answer branch uses. */
+const RESPONSE_KEY = '"response"';
+
+type Decision =
+	| {kind: 'wait'}
+	| {kind: 'pass'}
+	| {kind: 'answer'; start: number};
+
+/**
+ * Decides whether the stream so far is still a prefix of a final-answer
+ * envelope. Leading whitespace is allowed before `{`, as is whitespace around
+ * the key, colon and opening quote.
+ */
+function classify(buffer: string): Decision {
+	const length = buffer.length;
+	let index = 0;
+	const skipWhitespace = () => {
+		while (index < length && /\s/.test(buffer[index] ?? '')) index++;
+	};
+
+	skipWhitespace();
+	if (index >= length) return {kind: 'wait'};
+	if (buffer[index] !== '{') return {kind: 'pass'};
+	index++;
+
+	skipWhitespace();
+	if (index >= length) return {kind: 'wait'};
+	const rest = buffer.slice(index);
+	const available = Math.min(rest.length, RESPONSE_KEY.length);
+	if (rest.slice(0, available) !== RESPONSE_KEY.slice(0, available)) {
+		return {kind: 'pass'};
+	}
+	if (rest.length < RESPONSE_KEY.length) return {kind: 'wait'};
+	index += RESPONSE_KEY.length;
+
+	skipWhitespace();
+	if (index >= length) return {kind: 'wait'};
+	if (buffer[index] !== ':') return {kind: 'pass'};
+	index++;
+
+	skipWhitespace();
+	if (index >= length) return {kind: 'wait'};
+	if (buffer[index] !== '"') return {kind: 'pass'};
+	index++;
+
+	return {kind: 'answer', start: index};
+}
+
+/**
+ * Incremental display filter for a streaming reply. While the text is still
+ * a final-answer envelope (`{"response": "..."}`), only the decoded string
+ * is emitted, so neither the TUI nor `--plain` shows the raw JSON wrapper.
+ * Anything else (a tool envelope, prose, other JSON) passes through
+ * unchanged as soon as the text can no longer be the envelope. Text stays
+ * buffered only until that decision is certain.
+ */
+export function createStructuredFinalAnswerStreamFilter() {
+	let state: 'deciding' | 'answer' | 'pass' | 'done' = 'deciding';
+	let held = '';
+
+	// JSON string decoder state, used only in `answer` mode.
+	let escaping: 'none' | 'escape' | 'unicode' = 'none';
+	let unicodeHex = '';
+
+	const decode = (input: string): string => {
+		let output = '';
+		for (const char of input) {
+			if (state !== 'answer') break;
+			if (escaping === 'unicode') {
+				if (/[0-9a-fA-F]/.test(char) && unicodeHex.length < 4) {
+					unicodeHex += char;
+					if (unicodeHex.length === 4) {
+						output += String.fromCharCode(Number.parseInt(unicodeHex, 16));
+						escaping = 'none';
+						unicodeHex = '';
+					}
+				} else {
+					// Not a valid \u escape: show what arrived rather than drop it.
+					output += `\\u${unicodeHex}${char}`;
+					escaping = 'none';
+					unicodeHex = '';
+				}
+				continue;
+			}
+			if (escaping === 'escape') {
+				escaping = 'none';
+				switch (char) {
+					case 'n':
+						output += '\n';
+						break;
+					case 't':
+						output += '\t';
+						break;
+					case 'r':
+						output += '\r';
+						break;
+					case 'b':
+						output += '\b';
+						break;
+					case 'f':
+						output += '\f';
+						break;
+					case 'u':
+						escaping = 'unicode';
+						unicodeHex = '';
+						break;
+					case '"':
+					case '\\':
+					case '/':
+						output += char;
+						break;
+					default:
+						output += char;
+				}
+				continue;
+			}
+			if (char === '\\') {
+				escaping = 'escape';
+				continue;
+			}
+			if (char === '"') {
+				state = 'done';
+				break;
+			}
+			output += char;
+		}
+		return output;
+	};
+
+	return {
+		/** Feed the next streamed chunk. Returns the text safe to display now. */
+		push(text: string): string {
+			if (state === 'pass') return text;
+			if (state === 'done') return '';
+			if (state === 'answer') return decode(text);
+
+			held += text;
+			const decision = classify(held);
+			if (decision.kind === 'wait') return '';
+			if (decision.kind === 'pass') {
+				state = 'pass';
+				const output = held;
+				held = '';
+				return output;
+			}
+			state = 'answer';
+			const content = held.slice(decision.start);
+			held = '';
+			return decode(content);
+		},
+		/** Release anything still buffered when the stream ends. */
+		flush(): string {
+			if (state === 'deciding') {
+				state = 'pass';
+				const output = held;
+				held = '';
+				return output;
+			}
+			if (state !== 'answer') return '';
+			let output = '';
+			if (escaping === 'escape') output = '\\';
+			if (escaping === 'unicode') output = `\\u${unicodeHex}`;
+			state = 'done';
+			return output;
+		},
+	};
+}
+
 /**
  * The request body field servers such as llama.cpp, vLLM, LM Studio and
  * LocalAI read for schema-constrained JSON output.

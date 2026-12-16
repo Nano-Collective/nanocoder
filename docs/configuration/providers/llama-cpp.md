@@ -38,7 +38,7 @@ llama-server -m model.gguf --ctx-size 32768
 
 ## Structured Tool Output
 
-llama.cpp converts a `response_format` JSON Schema into a GBNF grammar, so the model cannot emit a tool call that breaks the envelope. Enable it on the provider and select the JSON tool fallback in [`/tune`](../../features/tune.md#structured-tool-output):
+**Untested:** this server has not been run with Nanocoder's structured tool output yet. llama.cpp documents that it converts a `response_format` JSON Schema into a GBNF grammar, but that is not verified here. Enable it on the provider and select the JSON tool fallback in [`/tune`](../../features/tune.md#structured-tool-output):
 
 ```json
 {

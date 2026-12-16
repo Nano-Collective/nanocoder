@@ -52,7 +52,7 @@ The `/settings providers` wizard can automatically fetch your installed Ollama m
 
 ## Structured Tool Output
 
-Current Ollama versions accept `response_format` with `type: "json_schema"` on the OpenAI-compatible `/v1` endpoint. Enable it on the provider and select the JSON tool fallback in [`/tune`](../../features/tune.md#structured-tool-output):
+Tested with Ollama 0.17.1 on the OpenAI-compatible `/v1` endpoint. Ollama accepted `response_format` with `type: "json_schema"`, made tool calls in JSON mode, and finished with a `{"response": "..."}` reply (model `qwen2.5-coder:1.5b`, context 8192 tokens). Enable it on the provider and select the JSON tool fallback in [`/tune`](../../features/tune.md#structured-tool-output):
 
 ```json
 {

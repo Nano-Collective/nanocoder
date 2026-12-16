@@ -1720,6 +1720,7 @@ async function chatWithStructuredOutputServer(
 	modelId: string,
 	providerExtra: Partial<AIProviderConfig>,
 	respond: (body: Record<string, unknown>) => Response,
+	callbacks: {onToken?: (token: string) => void} = {},
 ) {
 	const {createOpenAICompatible} = await import('@ai-sdk/openai-compatible');
 	const bodies: Record<string, unknown>[] = [];
@@ -1773,7 +1774,7 @@ async function chatWithStructuredOutputServer(
 					}),
 				}),
 			},
-			callbacks: {},
+			callbacks,
 			maxRetries: 0,
 		});
 	return {bodies, run};
@@ -1823,6 +1824,33 @@ test.serial('a constrained final-answer reply is unwrapped to plain text', async
 	const result = await run();
 	t.is(result.choices[0]?.message.content, 'All done.');
 	t.is(bodies.length, 1);
+});
+
+test.serial('a streamed constrained final answer never shows the JSON wrapper', async t => {
+	const chunks = ['{"res', 'ponse": "All ', 'done."}'];
+	const sse = new Response(
+		[
+			...chunks.map(
+				content =>
+					`data: ${JSON.stringify({id: '1', choices: [{index: 0, delta: {role: 'assistant', content}}]})}`,
+			),
+			`data: ${JSON.stringify({id: '1', choices: [{index: 0, delta: {}, finish_reason: 'stop'}]})}`,
+			'data: [DONE]',
+			'',
+		].join('\n\n'),
+		{status: 200, headers: {'content-type': 'text/event-stream'}},
+	);
+	const tokens: string[] = [];
+	const {run} = await chatWithStructuredOutputServer(
+		'json-schema-streamed-final-answer',
+		{structuredToolOutput: 'json_schema'},
+		() => sse,
+		{onToken: token => tokens.push(token)},
+	);
+
+	const result = await run();
+	t.is(tokens.join(''), 'All done.');
+	t.is(result.choices[0]?.message.content, 'All done.');
 });
 
 test.serial('JSON fallback leaves response_format out without the opt-in', async t => {

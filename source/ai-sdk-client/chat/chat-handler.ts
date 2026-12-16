@@ -60,6 +60,7 @@ import {isStructuredOutputRejection} from '../error-handling/structured-output-e
 import {isToolSupportError} from '../error-handling/tool-error-detector.js';
 import {
 	buildStructuredToolOutputSchema,
+	createStructuredFinalAnswerStreamFilter,
 	STRUCTURED_FINAL_ANSWER_GUIDANCE,
 	unwrapStructuredFinalAnswer,
 } from '../tools/structured-tool-output.js';
@@ -451,8 +452,17 @@ export async function handleChat(
 			// Tokens reach the UI in frames rather than one render per token, and
 			// the loop reading the stream is time-sliced, so neither rendering
 			// nor a backlog of buffered chunks starves input and paints.
+			// A `{"response": "..."}` reply is the schema's tool-free branch, not
+			// text to show. Unwrap it as it streams so the raw JSON wrapper
+			// never reaches the TUI or `--plain`; tool envelopes pass through.
+			const answerStream = structuredOutputSchema
+				? createStructuredFinalAnswerStreamFilter()
+				: null;
 			const frames = new StreamFramer({
-				onText: text => callbacks.onToken?.(text),
+				onText: text => {
+					const shown = answerStream ? answerStream.push(text) : text;
+					if (shown) callbacks.onToken?.(shown);
+				},
 				onReasoning: text => callbacks.onReasoningToken?.(text),
 			});
 			const yieldIfDue = createStreamYielder();
@@ -489,6 +499,8 @@ export async function handleChat(
 				// has already seen the failure, and the interrupted text it
 				// keeps would be missing that last frame.
 				frames.flush();
+				const tail = answerStream?.flush();
+				if (tail) callbacks.onToken?.(tail);
 			}
 
 			// After streaming completes, collect final results.
@@ -797,7 +809,9 @@ export async function handleChat(
 							{
 								message: {
 									role: 'assistant',
-									content: accumulatedText,
+									content: structuredOutputSchema
+										? unwrapStructuredFinalAnswer(accumulatedText)
+										: accumulatedText,
 									reasoning: accumulatedReasoning || undefined,
 								},
 							},

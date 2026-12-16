@@ -37,7 +37,7 @@ vllm serve model-name --max-model-len 32768
 
 ## Structured Tool Output
 
-vLLM accepts `response_format` with `type: "json_schema"` and applies guided decoding. Enable it on the provider and select the JSON tool fallback in [`/tune`](../../features/tune.md#structured-tool-output):
+**Untested:** this server has not been run with Nanocoder's structured tool output yet. vLLM documents that it accepts `response_format` with `type: "json_schema"` and applies guided decoding, but that is not verified here. Enable it on the provider and select the JSON tool fallback in [`/tune`](../../features/tune.md#structured-tool-output):
 
 ```json
 {
