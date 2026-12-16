@@ -1,5 +1,5 @@
 import test from 'ava';
-import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, readlinkSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
@@ -22,6 +22,7 @@ import {
 	tailOutput,
 	getWhisperModelPath,
 	explainBrewFailure,
+	resolveCommand,
 } from './dependencies.js';
 
 function writeWhisperModel(): string {
@@ -73,8 +74,6 @@ test('getVoiceBinDir respects NANOCODER_CONFIG_DIR environment variable', (t) =>
 
 test('ASSET_CHECKSUMS contains non-empty valid sha256 hashes for all required assets', (t) => {
 	const requiredAssets = [
-		'piper_macos_aarch64.tar.gz',
-		'piper_macos_x64.tar.gz',
 		'piper_linux_x86_64.tar.gz',
 		'piper_linux_aarch64.tar.gz',
 		'piper_windows_amd64.zip',
@@ -112,6 +111,7 @@ test('installDependencies exercises real URL construction and SHA256 verificatio
 		},
 		downloadFn: mockDownloadFn,
 		execRunner: mockExecRunner,
+		commandChecker: async () => true,
 	});
 
 	// Verify progress was logged and reached 100%
@@ -190,6 +190,7 @@ test.serial('installDependencies downloads the checksummed whisper model on ever
 	const downloaded: {url: string; destPath: string; expectedSha256?: string}[] = [];
 	await installDependencies({
 		execRunner: async () => {},
+		commandChecker: async () => true,
 		downloadFn: async (url, destPath, expectedSha256) => {
 			downloaded.push({url, destPath, expectedSha256});
 		},
@@ -200,7 +201,7 @@ test.serial('installDependencies downloads the checksummed whisper model on ever
 	t.is(model?.expectedSha256, ASSET_CHECKSUMS['ggml-base.en.bin']);
 });
 
-test.serial('macOS: a failed Piper download still fetches the whisper model, with monotonic progress', async (t) => {
+test.serial('macOS: a failed Piper install still fetches the whisper model, with monotonic progress', async (t) => {
 	if (process.platform !== 'darwin') {
 		t.pass('darwin-only install branch');
 		return;
@@ -211,18 +212,18 @@ test.serial('macOS: a failed Piper download still fetches the whisper model, wit
 	const progress: number[] = [];
 	await t.throwsAsync(
 		installDependencies({
-			execRunner: async () => {},
+			execRunner: async (command, args) => {
+				if (args.includes('pip')) throw new Error('piper install failed');
+			},
+			commandChecker: async cmd => cmd === 'rec' || cmd === 'whisper-cli',
 			onProgress: (_message, percent) => {
 				progress.push(percent);
 			},
 			downloadFn: async url => {
 				downloaded.push(url);
-				if (url.includes('/rhasspy/piper/releases/')) {
-					throw new Error('piper download failed');
-				}
 			},
 		}),
-		{message: /piper download failed/},
+		{message: /piper install failed[\s\S]*PIPER_CMD/},
 	);
 	t.true(downloaded.some(url => url.endsWith('/ggml-base.en.bin')));
 	t.deepEqual(progress, [...progress].sort((a, b) => a - b));
@@ -308,7 +309,7 @@ test.serial('macOS: Homebrew installs only the missing formulae, under their cur
 		},
 		downloadFn: async () => {},
 		// sox's `rec` is already installed, whisper-cli is not.
-		commandChecker: async cmd => cmd === 'rec',
+		commandChecker: async cmd => cmd === 'rec' || cmd.includes('piper'),
 		brewEnvironment: {brewPath: '/opt/homebrew/bin/brew', appleSilicon: true},
 	});
 	const brewCalls = calls.filter(call => call[0].endsWith('brew'));
@@ -326,10 +327,11 @@ test.serial('macOS: nothing is asked of Homebrew when sox and whisper-cli are pr
 			calls.push([command, ...args]);
 		},
 		downloadFn: async () => {},
-		commandChecker: async cmd => cmd === 'rec' || cmd === 'whisper-cli',
+		commandChecker: async cmd =>
+			cmd === 'rec' || cmd === 'whisper-cli' || cmd === 'piper',
 		brewEnvironment: {brewPath: '/opt/homebrew/bin/brew', appleSilicon: true},
 	});
-	t.false(calls.some(call => call[0].endsWith('brew')));
+	t.deepEqual(calls, []);
 });
 
 test.serial('macOS: a failed Homebrew install throws the short explanation', async t => {
@@ -350,4 +352,53 @@ test.serial('macOS: a failed Homebrew install throws the short explanation', asy
 	t.regex(error?.message ?? '', /running under Rosetta/);
 	t.regex(error?.message ?? '', /brew install sox whisper\.cpp/);
 	t.notRegex(error?.message ?? '', /Read the above document/);
+});
+
+test.serial('macOS: a Piper that does not run is replaced by the native build', async t => {
+	if (process.platform !== 'darwin') {
+		t.pass('darwin-only install branch');
+		return;
+	}
+	const piperBin = join(getVoiceBinDir(), 'piper');
+	mkdirSync(getVoiceBinDir(), {recursive: true});
+	writeFileSync(piperBin, 'broken');
+	t.teardown(() => rmSync(piperBin, {force: true}));
+	const venvPiper = join(getVoiceBinDir(), 'piper-venv', 'bin', 'piper');
+	const calls: string[][] = [];
+	await installDependencies({
+		execRunner: async (command, args) => {
+			calls.push([command, ...args]);
+		},
+		downloadFn: async () => {},
+		commandChecker: async cmd =>
+			cmd === 'rec' || cmd === 'whisper-cli' || cmd === venvPiper,
+	});
+	t.true(calls.some(call => call.includes('piper-tts==1.4.2')));
+	t.is(readlinkSync(piperBin), venvPiper);
+});
+
+test.serial('resolveCommand prefers the copy that runs', async t => {
+	if (process.platform === 'win32') {
+		t.pass('uses POSIX scripts');
+		return;
+	}
+	const pathDir = mkdtempSync(join(tmpdir(), 'nanocoder-voice-path-'));
+	const originalPath = process.env.PATH;
+	process.env.PATH = `${pathDir}:${originalPath}`;
+	mkdirSync(getVoiceBinDir(), {recursive: true});
+	const script = (path: string, code: number) =>
+		writeFileSync(path, `#!/bin/sh\nexit ${code}\n`, {mode: 0o755});
+	const local = (name: string) => join(getVoiceBinDir(), name);
+	t.teardown(() => {
+		process.env.PATH = originalPath;
+		rmSync(pathDir, {recursive: true, force: true});
+		rmSync(local('tool-a'), {force: true});
+		rmSync(local('tool-b'), {force: true});
+	});
+	script(local('tool-a'), 1);
+	script(join(pathDir, 'tool-a'), 0);
+	script(local('tool-b'), 0);
+	script(join(pathDir, 'tool-b'), 1);
+	t.is(await resolveCommand('tool-a'), 'tool-a');
+	t.is(await resolveCommand('tool-b'), local('tool-b'));
 });

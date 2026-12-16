@@ -2,6 +2,7 @@
 import test from 'ava';
 import {render} from 'ink-testing-library';
 import React from 'react';
+import {pasteEvents} from '@/terminal/terminal-paste';
 import {FilterableSelectList} from './filterable-select-list.js';
 import {renderWithTheme} from '../test-utils/render-with-theme.js';
 
@@ -375,4 +376,18 @@ test.serial('Ctrl+P acts on the highlighted row after navigation', async t => {
 	await new Promise(resolve => setTimeout(resolve, 50));
 	t.deepEqual(pinned, [['1', true]]);
 	unmount();
+});
+
+test.serial('pasted text filters the list', async t => {
+	const {lastFrame, unmount} = renderWithTheme(
+		<FilterableSelectList items={items} onSelect={() => {}} />,
+	);
+	await new Promise(resolve => setTimeout(resolve, 50));
+	pasteEvents.emit('paste', 'gamma\r\n');
+	await new Promise(resolve => setTimeout(resolve, 50));
+	const out = lastFrame()!;
+	t.regex(out, /gamma \(openrouter\)/);
+	t.notRegex(out, /alpha \(openai\)/);
+	unmount();
+	t.is(pasteEvents.listenerCount('paste'), 0);
 });

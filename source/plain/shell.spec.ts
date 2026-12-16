@@ -172,6 +172,39 @@ test.serial("plain shell creates a session for artifact tools", async (t) => {
 	t.is(workingDirectory, process.cwd());
 });
 
+test.serial("plain shell asks initialization to start language servers", async (t) => {
+	const shutdown: CapturedShutdown = {code: null};
+	const stdout = capturingStdout();
+	let startLanguageServers: boolean | undefined;
+	const fakeInit = makeFakeInitializePlain();
+	try {
+		await runPlainShell({
+			prompt: "do the thing",
+			developmentMode: "yolo",
+			trustDirectory: true,
+			outputFormat: "json",
+			deps: baseDeps({
+				initializePlain: async options => {
+					startLanguageServers = options?.startLanguageServers;
+					return fakeInit();
+				},
+				runPlainConversation: makeFakeRunPlainConversation({
+					kind: "success",
+					finalText: "done",
+					reasoning: null,
+					steps: 1,
+					toolCalls: [],
+				}),
+				getShutdownManager: makeFakeShutdownManager(shutdown),
+			}),
+		});
+	} finally {
+		stdout.restore();
+	}
+
+	t.true(startLanguageServers);
+});
+
 test.serial("a run aborted by a signal still reports and exits with its own code", async (t) => {
 	// A real ShutdownManager, driven the way SIGTERM drives it: the signal
 	// starts a clean shutdown (code 0) while the conversation is in flight, and

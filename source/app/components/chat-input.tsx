@@ -64,6 +64,7 @@ export interface ChatInputProps {
 	inputDisabled: boolean;
 	onSubmittedDraft?: (draft: SubmittedInputDraft) => void;
 	restoreSubmittedDraft?: RestoredInputDraft | null;
+	onRestoreSubmittedDraftApplied?: () => void;
 	// Set while UserInput is mounted, so Ctrl+C can clear the prompt.
 	composerRef?: React.Ref<ComposerHandle>;
 	queuedMessages?: QueuedUserMessage[];
@@ -152,6 +153,7 @@ export function ChatInput({
 	inputDisabled,
 	onSubmittedDraft,
 	restoreSubmittedDraft,
+	onRestoreSubmittedDraftApplied,
 	composerRef,
 	queuedMessages = [],
 	onQueueMessage,
@@ -304,6 +306,7 @@ export function ChatInput({
 					}
 					onSubmittedDraft={onSubmittedDraft}
 					restoreSubmittedDraft={restoreSubmittedDraft}
+					onRestoreSubmittedDraftApplied={onRestoreSubmittedDraftApplied}
 					onQueueMessage={onQueueMessage}
 					queuedMessages={queuedMessages}
 					onRemoveQueuedMessage={onRemoveQueuedMessage}

@@ -1,6 +1,7 @@
 import {Box, Text, useInput} from 'ink';
 import {useMemo, useState} from 'react';
 import {getColors} from '@/config/index';
+import {usePaste} from '@/hooks/usePaste';
 import type {FetchedModel} from '../utils/fetch-models';
 
 const MODEL_SELECTION_VISIBLE_ITEMS = 12;
@@ -70,6 +71,11 @@ export function ModelSelectionList({
 			onToggle(highlightedModel.id);
 		}
 	};
+
+	usePaste(text => {
+		setSearchQuery(prev => prev + text.replace(/\s+/g, ' ').trim());
+		setSelectedIndex(0);
+	}, searchMode);
 
 	useInput((input, key) => {
 		if (key.escape) {

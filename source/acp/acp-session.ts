@@ -3,6 +3,7 @@ import type {
 	ClientCapabilities,
 } from '@agentclientprotocol/sdk';
 import {mergeDisabledTools} from '@/acp/acp-capabilities';
+import type {ReasoningEffort} from '@/acp/acp-reasoning';
 import {getAppConfig} from '@/config/index';
 import {SemanticMemoryManager} from '@/memory/semantic-memory-manager';
 import {
@@ -29,6 +30,8 @@ export class AcpSession {
 	messages: Message[] = [];
 	systemMessage?: Message;
 	baseSystemMessage?: Message;
+	/** Whether the base prompt carries AGENTS.md; gates the nested layer too. */
+	includeAgentsMd = true;
 	abortController = new AbortController();
 	developmentMode: DevelopmentMode;
 	/** Tools the client turned off for this session. Not persisted: the client sends them on every new, load and resume. */
@@ -62,6 +65,8 @@ export class AcpSession {
 	 * send native tools too.
 	 */
 	nativeToolsDisabled = false;
+	/** Reasoning effort the client chose for this session; unset means the provider default. */
+	reasoningEffort?: ReasoningEffort;
 	/**
 	 * Output of this session's `session-start` hooks, until the first prompt
 	 * that goes to the model takes it. Kept per session, not in the hook

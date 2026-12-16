@@ -11,9 +11,17 @@ import {
 } from '@/config/index';
 import {isUntrustedContentEscalationEnabled} from '@/config/untrusted-content';
 import {TOOL_APPROVAL_REQUIRED_KIND} from '@/constants';
-import {modeTurnContext} from '@/conversation/prompt-builder';
+import {
+	getNestedAgentsMdSection,
+	resetAgentsMdTracker,
+} from '@/conversation/agents-md';
+import {
+	modeTurnContext,
+	shouldIncludeAgentsMd,
+} from '@/conversation/prompt-builder';
 import {partitionUnknownToolCalls} from '@/hooks/chat-handler/utils/tool-filters';
 import {processToolUse} from '@/message-handler';
+import {createPlainStreamFilter} from '@/plain/stream-filter';
 import {
 	describeStructuredOutputFailure,
 	schemaCorrectionMessage,
@@ -30,12 +38,14 @@ import {
 	buildTurnEndFeedback,
 	runLifecycleHooks,
 } from '@/services/lifecycle-hooks';
+import {stripThinkTags} from '@/tool-calling/index';
 import {
 	type ExternalContentApproval,
 	getFileMutationCheckpointWarning,
 	resolveToolApproval,
 } from '@/tools/approval-policy';
 import {fileMutationPaths} from '@/tools/file-ops/file-mutating-tools';
+import {marksExternalContent} from '@/tools/runtime/external-content';
 import type {JsonSchemaDocument} from '@/tools/runtime/schema-validate';
 import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
 import type {ToolManager} from '@/tools/tool-manager';
@@ -222,6 +232,10 @@ async function runPlainConversationBody(
 	// still go to stderr, but streamed tokens and reasoning must not.
 	const streamToStdout = !isJson && jsonSchema === undefined;
 
+	// Each plain run is its own conversation; don't carry nested rules found by
+	// a previous run in the same process.
+	resetAgentsMdTracker();
+
 	let messages = initialMessages;
 	const walkthroughLifecycle = createWalkthroughLifecycle(initialMessages);
 	let accumulatedFinalText = '';
@@ -335,6 +349,14 @@ async function runPlainConversationBody(
 	let reasoningBeforeTurn = '';
 	let modelStep = 0;
 
+	// The system-prompt override can name a file on disk; resolve the gate once
+	// per run instead of on every request.
+	const includeAgentsMd = shouldIncludeAgentsMd(
+		tune,
+		model,
+		getAppConfig().systemPrompt,
+	);
+
 	// `turn-end` scope is one prompt: files from every tool round-trip count,
 	// and the retry counter bounds how often a failing hook can reopen it.
 	const turnFilesChanged = new Set<string>();
@@ -342,6 +364,7 @@ async function runPlainConversationBody(
 	// `onFinalAnswer` cannot return an error outcome, so a hook that exhausts
 	// the cap records its message here for the result switch below.
 	let turnEndGiveUpMessage: string | undefined;
+	let offeredToolNames: string[] = [];
 
 	const result = await runTurnEngine<ApprovalRequired>({
 		client,
@@ -349,6 +372,13 @@ async function runPlainConversationBody(
 		maxTurns,
 		retryLimits,
 		sessionId,
+		policy: {
+			// As in the TUI: a tool-capable model that falls back to tool calls
+			// written as text gets them run, or retried when malformed.
+			textToolCalls: 'whenever-no-native',
+			// Reasoning streamed as plain text is not part of the answer.
+			stripThinkTags: true,
+		},
 		adapter: {
 			history: {
 				get: () => messages,
@@ -357,6 +387,11 @@ async function runPlainConversationBody(
 				},
 			},
 			getSystemMessage: () => systemMessage,
+			getTurnContextSections: () => {
+				if (!includeAgentsMd) return [];
+				const section = getNestedAgentsMdSection();
+				return section ? [section] : [];
+			},
 			prepareTurn: () => {
 				const availableNames = toolManager.getAvailableToolNames(
 					tune,
@@ -364,6 +399,7 @@ async function runPlainConversationBody(
 					undefined,
 					model,
 				);
+				offeredToolNames = availableNames;
 				return {
 					tools: toolManager.getFilteredTools(availableNames),
 					availableNames,
@@ -381,6 +417,15 @@ async function runPlainConversationBody(
 				let streamedReasoning = '';
 				let reasoningPrinted = false;
 				let contentStarted = false;
+				const visible = createPlainStreamFilter(offeredToolNames);
+				const printContent = (text: string) => {
+					if (!streamToStdout || text === '') return;
+					if (reasoningPrinted && !contentStarted) {
+						writeLine();
+					}
+					contentStarted = true;
+					write(text);
+				};
 				finalTextBeforeTurn = accumulatedFinalText;
 				reasoningBeforeTurn = accumulatedReasoning;
 				return {
@@ -398,19 +443,18 @@ async function runPlainConversationBody(
 						},
 						onToken: (token: string) => {
 							accumulatedFinalText += token;
-							if (streamToStdout) {
-								if (reasoningPrinted && !contentStarted) {
-									writeLine();
-								}
-								if (!contentStarted) {
-									contentStarted = true;
-								}
-								write(token);
-							}
+							printContent(visible.push(token));
 						},
 					},
 					reasoning: () => streamedReasoning || undefined,
 					end: () => {
+						printContent(visible.flush());
+						// Per turn, so an unclosed tag cannot swallow a later answer.
+						accumulatedFinalText =
+							finalTextBeforeTurn +
+							stripThinkTags(
+								accumulatedFinalText.slice(finalTextBeforeTurn.length),
+							);
 						if (streamToStdout && (reasoningPrinted || contentStarted)) {
 							writeLine();
 						}
@@ -674,7 +718,9 @@ async function runPlainConversationBody(
 						...externalContent,
 						inContext:
 							externalContent.inContext ||
-							toolResults.some(result => result.externalSource !== undefined),
+							toolResults.some(result =>
+								marksExternalContent(result.externalSource),
+							),
 					};
 					if (
 						index > 0 &&

@@ -32,6 +32,8 @@ const MENTION_ALWAYS_EXCLUDE = [
 	'**/build/**',
 	'**/.next/**',
 	'**/coverage/**',
+	'**/.nanocoder/timeline/**',
+	'**/.nanocoder/checkpoints/**',
 ];
 
 /**

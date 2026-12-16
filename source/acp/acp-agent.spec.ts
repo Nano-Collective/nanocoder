@@ -1890,6 +1890,87 @@ test.serial(
 	},
 );
 
+test.serial(
+	'AcpAgent.extMethod - models/list answers without opening a session',
+	async t => {
+		await withProviders(async () => {
+			const {agent} = createAgent();
+			const before = (await sessionManager.listSessions()).length;
+			const result = (await agent.extMethod('_nanocoder/models/list', {
+				cwd: testConfigDir,
+			})) as any;
+			t.is(result.provider, 'test-provider');
+			t.is(result.model, 'test-model');
+			t.deepEqual(result.providers, ['test-provider', 'second-provider']);
+			t.deepEqual(result.models, ['test-model', 'other-model']);
+			t.is((await sessionManager.listSessions()).length, before);
+			t.is(mockCurrentModel, 'test-model');
+		});
+	},
+);
+
+test.serial(
+	'AcpAgent.extMethod - models/list for another provider leaves the current one alone',
+	async t => {
+		await withProviders(async () => {
+			const {agent} = createAgent();
+			const error = await t.throwsAsync(
+				agent.extMethod('_nanocoder/models/list', {
+					cwd: testConfigDir,
+					provider: 'no-such-provider',
+				}),
+			);
+			t.regex(error?.message ?? '', /Unknown provider/);
+			const next = await agent.newSession({cwd: testConfigDir});
+			t.is(optionValue(next.configOptions, 'provider'), 'test-provider');
+		});
+	},
+);
+
+test('AcpAgent.extMethod - models/list needs an absolute cwd', async t => {
+	const {agent} = createAgent();
+	for (const params of [{}, {cwd: 'relative/dir'}, {cwd: 3}]) {
+		await t.throwsAsync(agent.extMethod('_nanocoder/models/list', params));
+	}
+});
+
+test.serial(
+	'AcpAgent.newSession - starts on the provider and model the client asked for',
+	async t => {
+		await withProviders(async () => {
+			const {agent} = createAgent();
+			const created = await agent.newSession({
+				cwd: testConfigDir,
+				_meta: {
+					'nanocoder/startWith': {
+						provider: 'second-provider',
+						model: 'other-model',
+					},
+				},
+			});
+			t.is(optionValue(created.configOptions, 'provider'), 'second-provider');
+			t.is(optionValue(created.configOptions, 'model'), 'other-model');
+		});
+	},
+);
+
+test.serial(
+	'AcpAgent.newSession - a starting choice it cannot use is skipped, not an error',
+	async t => {
+		await withProviders(async () => {
+			const {agent} = createAgent();
+			const created = await agent.newSession({
+				cwd: testConfigDir,
+				_meta: {
+					'nanocoder/startWith': {provider: 'nope', model: 'also-nope'},
+				},
+			});
+			t.is(optionValue(created.configOptions, 'provider'), 'test-provider');
+			t.is(optionValue(created.configOptions, 'model'), 'test-model');
+		});
+	},
+);
+
 test('AcpAgent.extMethod - an unknown method is "Method not found"', async t => {
 	const {agent} = createAgent();
 	for (const method of ['bogus', '_nanocoder/bogus', '_other/renameSession']) {
@@ -4334,3 +4415,80 @@ for (const source of ['config', 'cli'] as const) {
 		);
 	}
 }
+
+test('AcpAgent.prompt - a turn that returns cancelled says so once', async t => {
+	const conn = createMockConn();
+	const notices: string[] = [];
+	conn.sessionUpdate = async (u: any) => {
+		const text = u.update?.content?.text;
+		if (typeof text === 'string' && text.includes('Cancelled by user')) {
+			notices.push(text);
+		}
+	};
+	const agent = new AcpAgent(createMockInitContext(), conn);
+	const {sessionId} = await agent.newSession({cwd: '/tmp'});
+	agent['initContext'].client.chat = async () => {
+		await agent.cancel({sessionId});
+		return {choices: [{message: {content: 'Half an answer'}}]} as any;
+	};
+
+	const result = await agent.prompt({
+		sessionId,
+		prompt: [{type: 'text', text: 'stop please'}],
+	});
+
+	t.is(result.stopReason, 'cancelled');
+	t.is(notices.length, 1);
+	const last = agent['sessions'].get(sessionId)!.messages.at(-1)!;
+	t.true(last.displayOnly);
+	t.is(last.outcome, 'cancelled');
+});
+
+test('AcpAgent.loadSession - replays when each message was sent', async t => {
+	const conn = createMockConn();
+	const updates: any[] = [];
+	conn.sessionUpdate = async (u: any) => {
+		updates.push(u.update);
+	};
+	const agent = new AcpAgent(createMockInitContext(), conn);
+	const {sessionId} = await agent.newSession({cwd: '/tmp'});
+	const session = agent['sessions'].get(sessionId)!;
+	session.messages = [
+		{role: 'user', content: 'before times were saved'},
+		{role: 'assistant', content: 'old answer'},
+	];
+	const before = Date.now();
+	await agent.prompt({sessionId, prompt: [{type: 'text', text: 'hello'}]});
+	const after = Date.now();
+
+	updates.length = 0;
+	await agent.loadSession({sessionId, cwd: '/tmp', mcpServers: []});
+	const times = updates
+		.filter(
+			u =>
+				['user_message_chunk', 'agent_message_chunk'].includes(
+					u.sessionUpdate,
+				) && u.content.text,
+		)
+		.map(u => u._meta['nanocoder/sentAt']);
+
+	t.is(times.length, 4);
+	t.deepEqual(times.slice(0, 2), [null, null]);
+	for (const time of times.slice(2)) {
+		t.true(time >= before && time <= after);
+	}
+});
+
+test.serial('AcpAgent.newSession - startWith applies to that session only', async t => {
+	await withProviders(async () => {
+		const {agent} = createAgent();
+		const started = await agent.newSession({
+			cwd: testConfigDir,
+			_meta: {'nanocoder/startWith': {model: 'other-model'}},
+		} as any);
+		t.is(optionValue(started.configOptions, 'model'), 'other-model');
+
+		const next = await agent.newSession({cwd: testConfigDir} as any);
+		t.is(optionValue(next.configOptions, 'model'), 'test-model');
+	});
+});

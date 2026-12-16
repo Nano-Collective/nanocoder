@@ -22,6 +22,7 @@ import {
 	wantsHelp,
 	wantsVersion,
 } from './run-prompt-args.js';
+import {isCiEnvironment} from './utils/ci-environment.js';
 
 // Must run before chalk/Ink load (all heavy imports below are dynamic). chalk
 // ignores NO_COLOR, so translate it, and --no-color, to FORCE_COLOR=0.
@@ -162,6 +163,9 @@ if (args[0] === 'config') {
 	await loadProjectEnv();
 	const {runConfigCli} = await import('@/config/config-cli');
 	const result = runConfigCli(args[1], args.slice(2));
+	for (const warning of result.warnings ?? []) {
+		console.error(`Warning: ${warning}`);
+	}
 	if (result.exitCode === 0) {
 		console.log(result.output);
 	} else {
@@ -309,6 +313,7 @@ Commands:
                                   comment-only. full-commit prompts a one-time confirmation.
                                   start refuses to run in an untrusted directory; pass
                                   --trust-directory to bypass the check for this run only.
+                                  --foreground stays attached until the daemon stops.
   verify --pr <n> [--post-review] [--trust-directory] [--provider <name>] [--model <name>]
                                   Headless, read-only PR review: runs the verify-pr-review
                                   subagent plus a semgrep pass. Prints the review to stdout
@@ -883,7 +888,13 @@ async function main(): Promise<void> {
 	if (isRunCommand && !process.stdin.isTTY) {
 		const {MAX_STDIN_PROMPT_CHARS} = await import('./constants.js');
 		try {
-			const piped = await readStdinText(process.stdin, MAX_STDIN_PROMPT_CHARS);
+			const piped = await readStdinText(process.stdin, MAX_STDIN_PROMPT_CHARS, {
+				afterMs: 3000,
+				onIdle: () =>
+					console.error(
+						'Waiting for input on stdin. If nothing is piped in, run with stdin from /dev/null (`< /dev/null`).',
+					),
+			});
 			stdinPiped = piped.trim().length > 0;
 			nonInteractivePrompt = composePromptWithStdin(
 				promptFromStdin ? undefined : nonInteractivePrompt,
@@ -1032,15 +1043,7 @@ async function main(): Promise<void> {
 		process.exit(1);
 	}
 
-	const ciDetected =
-		process.env.CI === 'true' ||
-		Boolean(
-			process.env.GITHUB_ACTIONS ||
-				process.env.GITLAB_CI ||
-				process.env.BUILDKITE ||
-				process.env.CIRCLECI ||
-				process.env.JENKINS_URL,
-		);
+	const ciDetected = isCiEnvironment();
 	const plainAuto =
 		isRunCommand &&
 		!noPlainRequested &&
@@ -1424,6 +1427,16 @@ async function main(): Promise<void> {
 				},
 				ref: () => process.stdin.ref(),
 				unref: () => process.stdin.unref(),
+			}) as unknown as NodeJS.ReadStream;
+		} else if (nonInteractiveMode && !process.stdin.isTTY) {
+			// `--no-plain` on a pipe: Ink throws when it cannot set raw mode, so
+			// it gets a stdin that accepts raw mode and never sends a key.
+			const {PassThrough} = await import('node:stream');
+			inkStdin = Object.assign(new PassThrough(), {
+				isTTY: true,
+				setRawMode: () => inkStdin,
+				ref: () => inkStdin,
+				unref: () => inkStdin,
 			}) as unknown as NodeJS.ReadStream;
 		}
 

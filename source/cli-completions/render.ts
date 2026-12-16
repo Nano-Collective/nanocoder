@@ -164,6 +164,9 @@ export function renderZshCompletion(): string {
 			zshChildrenCase(s.name, `${s.name} argument`, s.children),
 		),
 		...subcommandsWithFlags().map(s => zshFlagsCase(s.name, s.flags)),
+		// zsh hands everything after the subcommand to this state, so the global
+		// flags have to be offered here again.
+		zshFlagsCase('*', COMPLETION_FLAGS),
 	].join('\n');
 	return `#compdef nanocoder
 # zsh completion for nanocoder

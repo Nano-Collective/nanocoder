@@ -1,4 +1,3 @@
-import {pathToFileURL} from 'node:url';
 import React, {useEffect, useRef} from 'react';
 import {ConfigurationError, createLLMClient} from '@/client-factory';
 import {commandRegistry} from '@/commands';
@@ -25,7 +24,8 @@ import {CustomCommandExecutor} from '@/custom-commands/executor';
 import {CustomCommandLoader} from '@/custom-commands/loader';
 import {resolveStartupProvider} from '@/hooks/startup-provider';
 import {setAvailableSubagents} from '@/input/prompt-processor';
-import {getLSPManager, type LSPInitResult} from '@/lsp/index';
+import type {LSPInitResult} from '@/lsp/index';
+import {startConfiguredLSPServers} from '@/lsp/start-configured';
 import {
 	setCommandLoaderGetter,
 	setToolManagerGetter,
@@ -320,19 +320,6 @@ export function useAppInitialization({
 	// Initialize LSP servers with auto-discovery
 	const initializeLSPServers = async () => {
 		const lspConfig = getAppConfig();
-		const autoDiscover = lspConfig.lsp?.autoDiscover !== false;
-		const lspManager = await getLSPManager({
-			rootUri: pathToFileURL(process.cwd()).href,
-			autoDiscover,
-			// Use custom servers from config if provided
-			servers: lspConfig.lspServers?.map(server => ({
-				name: server.name,
-				command: server.command,
-				args: server.args,
-				languages: server.languages,
-				env: server.env,
-			})),
-		});
 
 		// Initialize status array for configured servers
 		const lspStatus: LSPConnectionStatus[] = [];
@@ -380,17 +367,7 @@ export function useAppInitialization({
 		};
 
 		try {
-			await lspManager.initialize({
-				autoDiscover,
-				servers: lspConfig.lspServers?.map(server => ({
-					name: server.name,
-					command: server.command,
-					args: server.args,
-					languages: server.languages,
-					env: server.env,
-				})),
-				onProgress,
-			});
+			await startConfiguredLSPServers(onProgress);
 
 			// Mark any remaining pending servers as failed
 			lspStatus.forEach((status, index) => {

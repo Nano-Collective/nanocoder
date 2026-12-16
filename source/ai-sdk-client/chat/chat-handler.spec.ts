@@ -926,6 +926,55 @@ test('a stream that fails mid-reply hands over its buffered text before the erro
 	t.deepEqual(events, ['token:partial answer', 'failed']);
 });
 
+test('an interrupted stream keeps buffered text at abort but sends no later callbacks', async t => {
+	const controller = new AbortController();
+	const events: string[] = [];
+	const model = {
+		specificationVersion: 'v3',
+		provider: 'test-provider',
+		modelId: 'test-model',
+		doStream: async () => ({
+			stream: new ReadableStream({
+				start(streamController) {
+					streamController.enqueue({type: 'stream-start', warnings: []});
+					streamController.enqueue({type: 'text-start', id: '0'});
+					streamController.enqueue({type: 'text-delta', id: '0', delta: 'partial'});
+					controller.signal.addEventListener(
+						'abort',
+						() => streamController.error(new Error('stream aborted')),
+						{once: true},
+					);
+				},
+			}),
+		}),
+	} as unknown as LanguageModel;
+
+	const pending = handleChat({
+		model,
+		currentModel: 'test-model',
+		providerConfig: {
+			name: 'TestProvider',
+			type: 'openai',
+			models: ['test-model'],
+			config: {baseURL: 'https://api.test.com'},
+		},
+		messages: [{role: 'user', content: 'test'}],
+		tools: {},
+		callbacks: {onToken: token => events.push(token)},
+		signal: controller.signal,
+		maxRetries: 0,
+	});
+
+	// The first delta is buffered, but its 50ms frame has not fired yet.
+	await new Promise(resolve => setTimeout(resolve, 10));
+	controller.abort();
+	t.deepEqual(events, ['partial'], 'the buffered frame reaches the caller during abort');
+	await t.throwsAsync(pending);
+	await new Promise(resolve => setTimeout(resolve, 60));
+
+	t.deepEqual(events, ['partial']);
+});
+
 test('streams reasoning and text to their own callbacks', async t => {
 	const routed = await streamRouting([
 		{type: 'reasoning-start', id: 'r0'},
@@ -1674,6 +1723,34 @@ test.serial('a model that rejects native tools is retried with XML tool definiti
 	t.is(bodies.length, 3);
 	t.falsy(bodies[2]?.tools);
 	t.true(systemPrompt(bodies[2]).includes('## AVAILABLE TOOLS'));
+});
+
+test.serial('an invalid tool schema is surfaced without fallback or model caching', async t => {
+	const {bodies, run, systemPrompt} = await chatWithToolRejectingServer(
+		'local-model-invalid-tool-schema',
+		() =>
+			badRequest(
+				"Invalid schema for function 'mcp_broken': 'additionalProperties' is required",
+			),
+	);
+
+	const firstError = await t.throwsAsync(run());
+	t.regex(
+		firstError?.message ?? '',
+		/Invalid schema for function 'mcp_broken': 'additionalProperties' is required/,
+	);
+	t.is(bodies.length, 1);
+	t.truthy(bodies[0]?.tools);
+	t.false(systemPrompt(bodies[0]).includes('## AVAILABLE TOOLS'));
+
+	const secondError = await t.throwsAsync(run());
+	t.regex(
+		secondError?.message ?? '',
+		/Invalid schema for function 'mcp_broken': 'additionalProperties' is required/,
+	);
+	t.is(bodies.length, 2);
+	t.truthy(bodies[1]?.tools);
+	t.false(systemPrompt(bodies[1]).includes('## AVAILABLE TOOLS'));
 });
 
 test.serial("tune's XML/JSON tool mode keeps native tools off the request", async t => {

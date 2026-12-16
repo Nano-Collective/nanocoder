@@ -136,6 +136,16 @@ test('extractImageReferences returns multiple resolved paths', t => {
 	t.is(text, '[Image #1] and [Image #2]');
 });
 
+test('extractImageReferences numbers mixed quoted and unquoted paths in reading order', t => {
+	const a = join(dir, 'first.png');
+	const b = join(dir, 'second one.png');
+	const c = join(dir, 'third.png');
+	for (const file of [a, b, c]) writeFileSync(file, PNG_BYTES);
+	const {text, paths} = extractImageReferences(`${a} then "${b}" then ${c}`, 1);
+	t.is(text, '[Image #2] then [Image #3] then [Image #4]');
+	t.deepEqual(paths, [a, b, c]);
+});
+
 test('extractImageReferences numbers placeholders from startIndex', t => {
 	const file = join(dir, 'offset.png');
 	writeFileSync(file, PNG_BYTES);
