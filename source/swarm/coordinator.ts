@@ -51,7 +51,10 @@ async function ensureRepositoryRoot(cwd: string): Promise<string> {
 	} catch {
 		throw new Error('Swarm needs to run inside a Git repository.');
 	}
-	if (realpathSync(root) !== realpathSync(cwd)) {
+	// The native realpath canonicalises Windows 8.3 short names (SAMUEL~1) and
+	// letter case (`cd c:\repo` keeps the typed case), which the JS one keeps,
+	// so the same folder spelled two ways no longer reads as two folders.
+	if (realpathSync.native(root) !== realpathSync.native(cwd)) {
 		throw new Error(`Run swarm from the repository root: ${root}`);
 	}
 	try {
