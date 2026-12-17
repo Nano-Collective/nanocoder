@@ -1,11 +1,37 @@
+import {basename} from 'node:path';
 import {parseCustomCommandArgs} from '@/custom-commands/args';
 import {
 	parseCommandParameterSpec,
 	substituteTemplateVariables,
 } from '@/custom-commands/parser';
-import {getSafeSessionCwd} from '@/services/session-cwd';
+import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
+import {toLocalDateKey} from '@/stats/date-utils';
+import {getCurrentBranchSync} from '@/tools/git/utils';
 import type {CustomCommand} from '@/types/index';
 import {expandSections} from '@/utils/template-sections';
+
+interface ExpansionContext {
+	/** The session's working directory. */
+	cwd: string;
+	projectRoot: string;
+	now: Date;
+}
+
+/**
+ * Built-in variables a declared parameter of the same name overrides, so a
+ * command that already declares `branch` or `date` keeps its own value.
+ */
+const CONTEXT_VARIABLES: Record<string, (context: ExpansionContext) => string> =
+	{
+		date: ({now}) => toLocalDateKey(now),
+		// Empty on a detached HEAD as well as outside a repo, so a
+		// `{{# branch }}` section drops instead of printing a short SHA.
+		branch: ({cwd}) => {
+			const current = getCurrentBranchSync(cwd);
+			return current && !current.detached ? current.branch : '';
+		},
+		project: ({projectRoot}) => basename(projectRoot),
+	};
 
 /**
  * Render declared parameters in conventional usage notation: `<name>` for
@@ -32,8 +58,15 @@ export class CustomCommandExecutor {
 	 * quotes and eats apostrophes ("don't" parses as an opening quote).
 	 */
 	execute(command: CustomCommand, args: string[], rawArgs?: string): string {
-		// Build template variables from parameters and arguments
+		const context: ExpansionContext = {
+			cwd: getSafeSessionCwd(),
+			projectRoot: getProjectRoot(),
+			now: new Date(),
+		};
 		const variables: Record<string, string> = {};
+		for (const [name, resolveVariable] of Object.entries(CONTEXT_VARIABLES)) {
+			variables[name] = resolveVariable(context);
+		}
 
 		if (command.metadata.parameters && command.metadata.parameters.length > 0) {
 			// Map arguments to parameters positionally. A missing (or empty)
@@ -54,7 +87,7 @@ export class CustomCommandExecutor {
 		// serves sessions for whichever folder the client opened, and a bash
 		// `cd` moves a single session's cwd. Same getter the bash and file tools
 		// use, so a command points at the files the session is actually editing.
-		variables['cwd'] = getSafeSessionCwd();
+		variables['cwd'] = context.cwd;
 		variables['command'] = command.fullName;
 
 		// Expand optional sections first so the body can drop clauses tied to an
