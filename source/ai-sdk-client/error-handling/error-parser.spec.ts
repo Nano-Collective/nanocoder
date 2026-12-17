@@ -40,6 +40,46 @@ test('parseAPIError handles APICallError with 401 status', t => {
 	t.is(result, 'Authentication failed: Invalid API key or credentials');
 });
 
+function unauthorized() {
+	return new APICallError({
+		message: 'Your authentication token has expired.',
+		url: 'https://chatgpt.com/backend-api/codex/responses',
+		requestBodyValues: {},
+		statusCode: 401,
+		responseBody: '{}',
+		responseHeaders: {},
+		isRetryable: false,
+	});
+}
+
+test('parseAPIError tells a ChatGPT login provider how to log in again', t => {
+	const result = parseAPIError(unauthorized(), {
+		providerName: 'ChatGPT',
+		sdkProvider: 'chatgpt-codex',
+	});
+	t.true(result.startsWith('Authentication failed'));
+	t.true(result.includes('/login codex "ChatGPT"'));
+	t.true(result.includes('nanocoder codex login "ChatGPT"'));
+});
+
+test('parseAPIError tells a Copilot provider how to log in again', t => {
+	const result = parseAPIError(unauthorized(), {
+		providerName: 'GitHub Copilot',
+		sdkProvider: 'github-copilot',
+	});
+	t.true(result.includes('nanocoder copilot login "GitHub Copilot"'));
+});
+
+test('parseAPIError adds no login hint for API-key providers', t => {
+	t.is(
+		parseAPIError(unauthorized(), {
+			providerName: 'OpenRouter',
+			sdkProvider: 'openai-compatible',
+		}),
+		'Authentication failed: Invalid API key or credentials',
+	);
+});
+
 test('parseAPIError handles APICallError with 404 status', t => {
 	const error = new APICallError({
 		message: 'Not found',

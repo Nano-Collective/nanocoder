@@ -4,7 +4,7 @@ import {
 	isModelFacing,
 } from '@/conversation/message-visibility';
 import {getLastBuiltPrompt} from '@/conversation/prompt-builder';
-import {getModelContextLimit} from '@/models/index';
+import {getModelContextLimit, getSessionContextLimit} from '@/models/index';
 import type {ToolManager} from '@/tools/tool-manager';
 import type {AIProviderConfig, TuneConfig} from '@/types/config';
 import {getTuneToolMode} from '@/types/config';
@@ -57,6 +57,12 @@ export function useContextPercentage({
 	tune,
 }: UseContextPercentageProps): void {
 	const lastResolvedKeyRef = useRef<string>('');
+	// Read on every render so `/context-max` mid-session re-resolves the limit;
+	// the override lives outside React state.
+	const sessionLimit = getSessionContextLimit({
+		provider: currentProvider,
+		model: currentModel,
+	});
 
 	// Effect 1: Resolve context limit when model or provider changes. The
 	// resolved limit is published to `contextLimit` (state), which Effect 2
@@ -71,7 +77,7 @@ export function useContextPercentage({
 			return;
 		}
 
-		const resolutionKey = `${currentProvider}:${currentModel}`;
+		const resolutionKey = `${currentProvider}:${currentModel}:${sessionLimit ?? ''}`;
 		if (resolutionKey === lastResolvedKeyRef.current) return;
 		lastResolvedKeyRef.current = resolutionKey;
 
@@ -95,6 +101,7 @@ export function useContextPercentage({
 		currentModel,
 		currentProvider,
 		currentProviderConfig,
+		sessionLimit,
 		setContextLimit,
 		setContextPercentUsed,
 		setContextSource,

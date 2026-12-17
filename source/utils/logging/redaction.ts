@@ -92,6 +92,18 @@ function redactString(str: string): string {
 }
 
 /**
+ * A generated correlation ID looks like a hex key, but it is random per request
+ * and is only useful in a log when it can be read.
+ */
+function isCorrelationId(key: string, value: unknown): value is string {
+	return (
+		key.toLowerCase() === 'correlationid' &&
+		typeof value === 'string' &&
+		/^[0-9a-f]{32}$/.test(value)
+	);
+}
+
+/**
  * Redact sensitive data in objects
  */
 function redactObject(obj: Record<string, unknown>): Record<string, unknown> {
@@ -100,6 +112,8 @@ function redactObject(obj: Record<string, unknown>): Record<string, unknown> {
 	for (const [key, value] of Object.entries(obj)) {
 		if (shouldRedactKey(key)) {
 			redacted[key] = '[REDACTED]';
+		} else if (isCorrelationId(key, value)) {
+			redacted[key] = value;
 		} else if (
 			typeof value === 'string' &&
 			shouldRedactKey(key.toLowerCase())
@@ -239,7 +253,7 @@ export function redactLogEntry(
 		}
 
 		// Apply general redaction
-		redacted[key] = redactValue(value);
+		redacted[key] = isCorrelationId(key, value) ? value : redactValue(value);
 	}
 
 	return redacted;

@@ -645,6 +645,14 @@ export function createReviewView(
 					baseNotices = base.notices;
 					diff = await getBranchDiff(dependencies, currentBranch, base.ref);
 					targetDescription = `current branch "${currentBranch}" against ${base.description}`;
+					if (!diff.trim()) {
+						const worktree = await getUncommittedDiff(dependencies);
+						baseNotices = [...baseNotices, ...worktree.notices];
+						if (worktree.diff.trim()) {
+							diff = worktree.diff;
+							targetDescription = `uncommitted changes on "${currentBranch}"`;
+						}
+					}
 				} else if (parsed.target.kind === 'branch') {
 					const currentBranch = await dependencies.getCurrentBranch();
 					const target = parsed.target.branch;
@@ -892,6 +900,33 @@ async function getBranchDiff(
 		'--no-color',
 		`${defaultBranch}...${branch}`,
 	]);
+}
+
+async function getUncommittedDiff(
+	dependencies: ReviewDependencies,
+): Promise<{diff: string; notices: string[]}> {
+	const diff = await dependencies.execGit([
+		'diff',
+		'--no-ext-diff',
+		'--no-color',
+		'HEAD',
+	]);
+	const untracked = (
+		await dependencies.execGit([
+			'ls-files',
+			'--others',
+			'--exclude-standard',
+			'--directory',
+		])
+	).trim();
+	return {
+		diff,
+		notices: untracked
+			? [
+					'Untracked files are not part of a quick review. Add them with `git add`, or use `/review working tree`.',
+				]
+			: [],
+	};
 }
 
 export const reviewCommand = createReviewCommand();

@@ -11,6 +11,7 @@ interface MockConfig {
 	ownerSkills?: Record<string, string>;
 	mcpTools?: Record<string, string>;
 	unavailableMcpTools?: string[];
+	catalogUnloaded?: Array<{name: string; serverName: string}>;
 }
 
 function createMockToolManager(config: MockConfig): ToolManager {
@@ -29,6 +30,9 @@ function createMockToolManager(config: MockConfig): ToolManager {
 				: {isMCPTool: false},
 		isUnavailableMcpTool: (name: string) =>
 			config.unavailableMcpTools?.includes(name) ?? false,
+		getMcpCatalog: () => ({
+			getVisibleUnloaded: () => config.catalogUnloaded ?? [],
+		}),
 	} as unknown as ToolManager;
 }
 
@@ -176,5 +180,32 @@ test.serial(
 		t.true(r.custom.some(x => x.name === 'k8s_pods' && x.ownerSkill === 'k8s'));
 		t.is(r.mcp.length, 1);
 		t.is(r.mcp[0].server, 'docs');
+	},
+);
+
+test.serial(
+	'groupTools - MCP tools waiting in the on-demand catalog are listed',
+	t => {
+		const tm = createMockToolManager({
+			toolNames: ['read_file', 'loaded_tool'],
+			mcpTools: {loaded_tool: 'srv'},
+			catalogUnloaded: [
+				{name: 'lazy_tool', serverName: 'srv'},
+				{name: 'loaded_tool', serverName: 'srv'},
+			],
+			unavailableMcpTools: ['lazy_tool'],
+		});
+		const r = groupTools(tm);
+
+		t.deepEqual(r.builtin, ['read_file']);
+		t.deepEqual(r.mcp, [
+			{
+				name: 'lazy_tool',
+				server: 'srv',
+				unavailable: true,
+				onDemand: true,
+			},
+			{name: 'loaded_tool', server: 'srv', unavailable: false},
+		]);
 	},
 );

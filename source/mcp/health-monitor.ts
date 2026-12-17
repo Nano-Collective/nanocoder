@@ -2,6 +2,7 @@ import type {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import type {MCPHealthChange, MCPHealthStatus, MCPServer} from '@/types/index';
 import {formatError} from '@/utils/error-formatter';
 import {getLogger} from '@/utils/logging';
+import {redactUrlsInText} from '@/utils/url-utils';
 
 /** The transport callbacks the monitor chains onto. */
 export type LifecycleTransport = {
@@ -138,7 +139,9 @@ export class MCPHealthMonitor {
 		status: MCPHealthStatus,
 		error?: unknown,
 	): void {
-		const errorMessage = error ? formatError(error) : undefined;
+		const errorMessage = error
+			? redactUrlsInText(formatError(error))
+			: undefined;
 		const previousStatus = this.health.get(serverName);
 		const previousError = this.healthErrors.get(serverName);
 		this.health.set(serverName, status);
@@ -246,7 +249,7 @@ export class MCPHealthMonitor {
 				`Failed to rediscover tools for recovered MCP server "${serverName}"`,
 				{
 					serverName,
-					error: formatError(error),
+					error: redactUrlsInText(formatError(error)),
 				},
 			);
 		}
@@ -338,7 +341,7 @@ export class MCPHealthMonitor {
 			this.logger.warn(`MCP server "${serverName}" reconnect failed`, {
 				serverName,
 				attempt: this.reconnectAttempts.get(serverName),
-				error: formatError(error),
+				error: redactUrlsInText(formatError(error)),
 			});
 			this.scheduleReconnect(serverName);
 			return;
@@ -359,7 +362,7 @@ export class MCPHealthMonitor {
 			previousClient.close().catch(error => {
 				this.logger.debug('Error closing replaced MCP client', {
 					serverName,
-					error: formatError(error),
+					error: redactUrlsInText(formatError(error)),
 				});
 			});
 		}

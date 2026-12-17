@@ -1,3 +1,4 @@
+import {neutralizeMarkdown} from './neutralize-markdown';
 import {redactSecrets} from './redact-secrets';
 
 export interface FormatCiReportInput {
@@ -37,5 +38,5 @@ export function formatCiReport(input: FormatCiReportInput): string {
 		'---',
 		footer,
 	].join('\n');
-	return redactSecrets(body);
+	return neutralizeMarkdown(redactSecrets(body));
 }

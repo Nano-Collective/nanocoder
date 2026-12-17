@@ -1,6 +1,6 @@
-import {mkdtemp, readFile, rm} from 'node:fs/promises';
+import {chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {delimiter, isAbsolute, join} from 'node:path';
 import test from 'ava';
 import {
 	resetPreferencesCache,
@@ -19,6 +19,7 @@ import {
 	launchAgentPath,
 	projectHash,
 	readUnitOrPlist,
+	resolveDaemonCommand,
 	scheduledTaskName,
 	scheduledTaskXmlPath,
 	systemdUnitPath,
@@ -69,37 +70,45 @@ test('projectHash is stable and short', t => {
 });
 
 test('buildLaunchAgentPlist contains required keys', t => {
-	const plist = buildLaunchAgentPlist('/some/project', 'abcd1234ef', 'nanocoder');
+	const plist = buildLaunchAgentPlist('/some/project', 'abcd1234ef', ['nanocoder']);
 	t.regex(plist, /<key>Label<\/key>\s*<string>com\.nanocoder\.daemon\.abcd1234ef<\/string>/);
 	t.regex(plist, /<key>WorkingDirectory<\/key>\s*<string>\/some\/project<\/string>/);
 	t.regex(plist, /<key>RunAtLoad<\/key>\s*<true\/>/);
-	t.regex(plist, /<key>KeepAlive<\/key>\s*<true\/>/);
+	t.regex(
+		plist,
+		/<string>daemon<\/string>\s*<string>start<\/string>\s*<string>--foreground<\/string>/,
+	);
+	t.regex(
+		plist,
+		/<key>KeepAlive<\/key>\s*<dict>\s*<key>SuccessfulExit<\/key>\s*<false\/>\s*<\/dict>/,
+	);
 });
 
 test('buildLaunchAgentPlist escapes ampersands and angle brackets', t => {
-	const plist = buildLaunchAgentPlist('/Users/me/R&D <x>', 'abcd1234ef', 'a&b');
+	const plist = buildLaunchAgentPlist('/Users/me/R&D <x>', 'abcd1234ef', ['a&b']);
 	t.regex(plist, /<string>\/Users\/me\/R&amp;D &lt;x&gt;<\/string>/);
 	t.regex(plist, /<string>a&amp;b<\/string>/);
 	t.notRegex(plist, /R&D|<x>|a&b/);
 });
 
 test('buildSystemdUnit escapes % and quotes the Environment= value', t => {
-	const unit = buildSystemdUnit('/home/me/my proj/100%', 'abcd1234ef', 'nanocoder');
+	const unit = buildSystemdUnit('/home/me/my proj/100%', 'abcd1234ef', ['nanocoder']);
 	t.regex(unit, /Description=nanocoder daemon for \/home\/me\/my proj\/100%%\n/);
 	t.regex(unit, /WorkingDirectory=\/home\/me\/my proj\/100%%\n/);
 	t.regex(unit, /Environment="NANOCODER_PROJECT_ROOT=\/home\/me\/my proj\/100%%"\n/);
 });
 
 test('buildSystemdUnit escapes quotes and backslashes inside the Environment= value', t => {
-	const unit = buildSystemdUnit('/home/me/a"b\\c', 'abcd1234ef', 'nanocoder');
+	const unit = buildSystemdUnit('/home/me/a"b\\c', 'abcd1234ef', ['nanocoder']);
 	t.true(unit.includes('Environment="NANOCODER_PROJECT_ROOT=/home/me/a\\"b\\\\c"\n'));
 });
 
 test('buildSystemdUnit contains required keys', t => {
-	const unit = buildSystemdUnit('/some/project', 'abcd1234ef', 'nanocoder');
+	const unit = buildSystemdUnit('/some/project', 'abcd1234ef', ['nanocoder']);
 	t.regex(unit, /Description=nanocoder daemon for \/some\/project/);
 	t.regex(unit, /WorkingDirectory=\/some\/project/);
-	t.regex(unit, /ExecStart="nanocoder" daemon start/);
+	t.regex(unit, /ExecStart="nanocoder" daemon start --foreground\n/);
+	t.regex(unit, /KillMode=mixed/);
 	t.regex(unit, /Restart=on-failure/);
 });
 
@@ -116,7 +125,7 @@ for (const field of ['projectRoot', 'daemonCommand'] as const) {
 				field === 'projectRoot' ? `/home/me/a${control}b` : '/home/me/project';
 			const command =
 				field === 'daemonCommand' ? `/opt/a${control}b/nanocoder` : 'nanocoder';
-			t.throws(() => buildSystemdUnit(projectRoot, 'abcd1234ef', command), {
+			t.throws(() => buildSystemdUnit(projectRoot, 'abcd1234ef', [command]), {
 				message: /control characters/,
 			});
 		}
@@ -125,7 +134,7 @@ for (const field of ['projectRoot', 'daemonCommand'] as const) {
 
 test('buildSystemdUnit keeps a trailing path backslash off the end of raw directives', t => {
 	const root = '/home/me/trail\\';
-	const unit = buildSystemdUnit(root, 'abcd1234ef', 'nanocoder');
+	const unit = buildSystemdUnit(root, 'abcd1234ef', ['nanocoder']);
 
 	// Description= and WorkingDirectory= do not decode C-style escapes.
 	// A directory separator preserves the path while avoiding a continuation.
@@ -138,12 +147,12 @@ test('buildSystemdUnit quotes and escapes the executable as one argument', t => 
 	const unit = buildSystemdUnit(
 		'/home/me/project',
 		'abcd1234ef',
-		'/opt/工具 100%/nano coder',
+		['/opt/工具 100%/nano coder'],
 	);
 
 	t.true(
 		unit.includes(
-			String.raw`ExecStart="/opt/工具 100%%/nano coder" daemon start` + '\n',
+			String.raw`ExecStart="/opt/工具 100%%/nano coder" daemon start --foreground` + '\n',
 		),
 	);
 });
@@ -159,11 +168,94 @@ test.serial('installAutoStart rejects an injected command before replacing a sys
 			await t.throwsAsync(
 				installAutoStart({
 					...options,
-					daemonCommand: 'nanocoder\nExecStartPre=/bin/true',
+					daemonCommand: ['nanocoder\nExecStartPre=/bin/true'],
 				}),
 				{message: /control characters/},
 			);
 			t.deepEqual(await readFile(target), before);
+		});
+	});
+});
+
+async function withFakeInstall(
+	cliSegments: string[],
+	fn: (cliPath: string, binDirectory: string) => Promise<void> | void,
+): Promise<void> {
+	const dir = await mkdtemp(join(tmpdir(), 'nanocoder-command-'));
+	const cliPath = join(dir, ...cliSegments);
+	const binDirectory = join(dir, 'bin');
+	try {
+		await mkdir(join(cliPath, '..'), {recursive: true});
+		await mkdir(binDirectory);
+		await writeFile(cliPath, '');
+		await fn(cliPath, binDirectory);
+	} finally {
+		await rm(dir, {recursive: true, force: true});
+	}
+}
+
+const onPosix = process.platform === 'win32' ? test.skip : test;
+
+onPosix('resolveDaemonCommand uses the absolute command a package manager put on PATH', async t => {
+	await withFakeInstall(['node_modules', 'nanocoder', 'dist', 'cli.js'], async (cliPath, bin) => {
+		const command = join(bin, 'nanocoder');
+		await writeFile(command, '#!/bin/sh\n');
+		await chmod(command, 0o755);
+		t.deepEqual(
+			resolveDaemonCommand({
+				cliPath,
+				pathVariable: ['/nonexistent', bin].join(delimiter),
+				platform: 'darwin',
+			}),
+			[command],
+		);
+	});
+});
+
+onPosix('resolveDaemonCommand keeps a source checkout apart from another install on PATH', async t => {
+	await withFakeInstall(['checkout', 'dist', 'cli.js'], async (cliPath, bin) => {
+		const command = join(bin, 'nanocoder');
+		await writeFile(command, '');
+		const options = {cliPath, pathVariable: bin, platform: 'linux' as const};
+		t.deepEqual(resolveDaemonCommand(options), [process.execPath, cliPath]);
+
+		await rm(command);
+		await symlink(cliPath, command);
+		t.deepEqual(resolveDaemonCommand(options), [command]);
+	});
+});
+
+test('resolveDaemonCommand never returns a bare command name', t => {
+	for (const platform of ['darwin', 'linux', 'win32'] as const) {
+		const command = resolveDaemonCommand({pathVariable: '', platform});
+		t.is(command.length, 2);
+		t.true(command.every(word => isAbsolute(word)));
+	}
+});
+
+test.serial('installAutoStart writes absolute commands and the directories the daemon must share', async t => {
+	await withIsolatedPreferences(async () => {
+		await withTempHome(async (home, project) => {
+			const previousKey = process.env.OPENAI_API_KEY;
+			process.env.OPENAI_API_KEY = 'must-not-be-written';
+			try {
+				for (const platform of ['darwin', 'linux'] as const) {
+					const {written} = await installAutoStart({
+						projectRoot: project,
+						platform,
+						home,
+						loadService: false,
+					});
+					const contents = await readFile(written ?? '', 'utf-8');
+					t.notRegex(contents, /(<string>|ExecStart=")nanocoder/);
+					t.true(contents.includes(process.env.NANOCODER_CONFIG_DIR ?? 'unset'));
+					t.regex(contents, /\bPATH\b/);
+					t.notRegex(contents, /must-not-be-written/);
+				}
+			} finally {
+				if (previousKey === undefined) delete process.env.OPENAI_API_KEY;
+				else process.env.OPENAI_API_KEY = previousKey;
+			}
 		});
 	});
 });
@@ -319,7 +411,7 @@ test('buildScheduledTaskXml contains required pieces', t => {
 	const xml = buildScheduledTaskXml(
 		'C:\\path\\to\\project',
 		'abcd1234ef',
-		'nanocoder',
+		['nanocoder'],
 	);
 	// Must declare the schema and a LogonTrigger
 	t.regex(xml, /<\?xml version="1\.0" encoding="UTF-16"\?>/);
@@ -333,11 +425,26 @@ test('buildScheduledTaskXml contains required pieces', t => {
 	t.regex(xml, /<RestartOnFailure>/);
 });
 
+test('buildScheduledTaskXml passes a script path as a quoted argument', t => {
+	const xml = buildScheduledTaskXml('C:\\project', 'abcd1234ef', [
+		'C:\\Program Files\\nodejs\\node.exe',
+		'C:\\Users\\me\\App Data\\cli.js',
+	]);
+	t.true(
+		xml.includes('<Command>C:\\Program Files\\nodejs\\node.exe</Command>'),
+	);
+	t.true(
+		xml.includes(
+			'<Arguments>&quot;C:\\Users\\me\\App Data\\cli.js&quot; daemon start</Arguments>',
+		),
+	);
+});
+
 test('buildScheduledTaskXml escapes ampersands and angle brackets', t => {
 	const xml = buildScheduledTaskXml(
 		'C:\\R&D\\<staging>\\proj',
 		'abcd1234ef',
-		'nanocoder',
+		['nanocoder'],
 	);
 	t.regex(xml, /C:\\R&amp;D\\&lt;staging&gt;\\proj/);
 	t.notRegex(xml, /<staging>/);
@@ -370,7 +477,7 @@ test.serial(
 			});
 			t.truthy(xml);
 			t.regex(xml ?? '', /<LogonTrigger>/);
-			t.regex(xml ?? '', /<Command>nanocoder<\/Command>/);
+			t.true(xml?.includes(`<Command>${process.execPath}</Command>`));
 
 			t.true(
 				await isAutoStartInstalled({

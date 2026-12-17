@@ -3,6 +3,7 @@ import {
 	finishTimelineCapture,
 	type TimelineCaptureContext,
 } from '@/acp/acp-timeline';
+import {noteAgentsMdAccessForTool} from '@/conversation/agents-md';
 import type {CustomCommandLoader} from '@/custom-commands/loader';
 import {invalidArgumentsResult} from '@/hooks/chat-handler/utils/tool-filters';
 import {maybeAutoCommit} from '@/services/auto-commit';
@@ -17,6 +18,7 @@ import {
 	boundedToolResult,
 	externalSourceFor,
 	markSessionExternalContent,
+	marksExternalContent,
 } from '@/tools/runtime/external-content';
 import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
 import {createCancellationResults} from '@/tools/runtime/tool-cancellation';
@@ -215,6 +217,11 @@ export async function processToolUse(
 			result !== null &&
 			'isError' in result &&
 			result.isError === true;
+		// A successful read/edit means the agent now works in that directory:
+		// remember any AGENTS.md above it for the next model request.
+		if (!failed) {
+			noteAgentsMdAccessForTool(toolCall.function.name, parsedArgs);
+		}
 		// Formatters run on a successful write only, and before post-tool-use
 		// so its hooks see the formatted file.
 		const content =
@@ -243,7 +250,7 @@ export async function processToolUse(
 					options?.client,
 				);
 
-		if (externalSource) {
+		if (marksExternalContent(externalSource)) {
 			markSessionExternalContent(options?.sessionId);
 		}
 		return {
@@ -283,7 +290,7 @@ export async function processToolUse(
 		// A thrown failure from an external tool is framed like its output: the
 		// message usually carries the server's or the page's own words.
 		const externalSource = externalSourceFor(declaredSource, failedArgs);
-		if (externalSource) {
+		if (marksExternalContent(externalSource)) {
 			markSessionExternalContent(options?.sessionId);
 		}
 		return {

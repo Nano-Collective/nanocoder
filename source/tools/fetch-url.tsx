@@ -200,10 +200,65 @@ const readPageResponse = async (response: Response): Promise<Buffer> => {
 	return Buffer.concat(chunks);
 };
 
+interface PageResponse {
+	body: Buffer;
+	contentType: string;
+}
+
+const HTML_CONTENT_TYPES = new Set(['text/html', 'application/xhtml+xml']);
+
+const decodeText = ({body, contentType}: PageResponse): string => {
+	const charset = /charset\s*=\s*["']?([^\s;"']+)/i.exec(contentType)?.[1];
+	try {
+		return new TextDecoder(charset ?? 'utf-8').decode(body);
+	} catch {
+		// A charset label the runtime does not know.
+		return new TextDecoder().decode(body);
+	}
+};
+
+/**
+ * HTML and PDF pages become markdown. Anything else that is text (source code,
+ * JSON, markdown, CSV) is returned unchanged: run through the HTML converter it
+ * would lose its line breaks and everything that looks like a tag.
+ */
+const pageToText = async (page: PageResponse, url: string): Promise<string> => {
+	const type = page.contentType.split(';')[0]?.trim().toLowerCase() ?? '';
+	const isPdf =
+		type === 'application/pdf' ||
+		(!HTML_CONTENT_TYPES.has(type) &&
+			new URL(url).pathname.toLowerCase().endsWith('.pdf'));
+
+	if (!isPdf) {
+		const text = decodeText(page);
+		const isHtml =
+			HTML_CONTENT_TYPES.has(type) ||
+			(type === '' &&
+				/^\uFEFF?\s*<(?:!doctype|!--|html|head|body)/i.test(text));
+		if (!isHtml) {
+			if (text.slice(0, 8192).includes('\0')) {
+				throw new Error(
+					`the response is binary data (${type || 'unknown type'}), not text`,
+				);
+			}
+			return text;
+		}
+	}
+
+	const {convertToMarkdown} = await import('@nanocollective/get-md');
+	// Guarded to protect `globalThis.process` from happy-dom overwrites.
+	const result = await withPreservedProcess(() =>
+		isPdf
+			? convertToMarkdown(page.body, {baseUrl: url})
+			: convertToMarkdown(decodeText(page), {inputType: 'html', baseUrl: url}),
+	);
+	return result.markdown;
+};
+
 const fetchPageResponse = async (
 	url: string,
 	abortSignal?: AbortSignal,
-): Promise<Buffer> => {
+): Promise<PageResponse> => {
 	for (let attempt = 0; attempt < MAX_FETCH_ATTEMPTS; attempt++) {
 		let response: Response;
 		try {
@@ -251,7 +306,10 @@ const fetchPageResponse = async (
 			continue;
 		}
 
-		return await readPageResponse(response);
+		return {
+			body: await readPageResponse(response),
+			contentType: response.headers.get('content-type') ?? '',
+		};
 	}
 	throw new Error('Failed to fetch URL');
 };
@@ -387,22 +445,11 @@ const executeFetchUrl = async (
 
 		// get-md's URL fetcher does not accept AbortSignal; fetch the bounded
 		// response here so cancelling the turn also closes its network request.
-		const {convertToMarkdown} = await import('@nanocollective/get-md');
 		// The redirect chain was validated hop by hop above. Keep redirects off
 		// for the conversion fetch as well, so a changed response cannot escape
-		// validation between the probe and conversion requests. The conversion
-		// runs guarded to protect `globalThis.process` from happy-dom overwrites.
-		const body = await fetchPageResponse(safeUrl, abortSignal);
-		const result = await withPreservedProcess(() =>
-			new URL(safeUrl).pathname.toLowerCase().endsWith('.pdf')
-				? convertToMarkdown(body, {baseUrl: safeUrl})
-				: convertToMarkdown(new TextDecoder().decode(body), {
-						inputType: 'html',
-						baseUrl: safeUrl,
-					}),
-		);
-
-		const content = result.markdown;
+		// validation between the probe and conversion requests.
+		const page = await fetchPageResponse(safeUrl, abortSignal);
+		const content = await pageToText(page, safeUrl);
 
 		if (!content || content.length === 0) {
 			throw new Error('No content returned from URL');
@@ -424,7 +471,7 @@ const executeFetchUrl = async (
 
 const fetchUrlCoreTool = tool({
 	description:
-		'Fetch a URL and return its content as cleaned markdown. HTML is converted to readable text. Use for reading documentation pages, blog posts, or any web content. Long pages are returned in parts: when the result ends with a "[Content truncated ...]" note, call fetch_url again with the start_index it gives to read the next part.',
+		'Fetch a URL and return its content. HTML and PDF pages are converted to cleaned markdown; other text (source code, JSON, plain text) is returned as is. Use for reading documentation pages, blog posts, or any web content. Long pages are returned in parts: when the result ends with a "[Content truncated ...]" note, call fetch_url again with the start_index it gives to read the next part.',
 	inputSchema: jsonSchema<FetchArgs>({
 		type: 'object',
 		properties: {
@@ -435,7 +482,7 @@ const fetchUrlCoreTool = tool({
 			start_index: {
 				type: 'number',
 				description:
-					'Optional: Character offset into the converted markdown to start from (default 0). Use the start_index from a previous truncation note to continue reading a long page.',
+					'Optional: Character offset into the returned content to start from (default 0). Use the start_index from a previous truncation note to continue reading a long page.',
 			},
 			max_length: {
 				type: 'number',

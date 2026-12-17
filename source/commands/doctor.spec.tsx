@@ -1,10 +1,18 @@
 import test from 'ava';
+import {mkdtempSync, rmSync} from 'node:fs';
+import {createServer} from 'node:http';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import React from 'react';
+import {reloadAppConfig} from '@/config/index';
+import {fetchModels} from '@/wizards/utils/fetch-models';
 import {renderWithTheme} from '../test-utils/render-with-theme.js';
 import {
 	collectDoctorReport,
+	createDoctorCommand,
 	Doctor,
 	doctorCommand,
+	probeExecutable,
 	type DoctorDependencies,
 } from './doctor';
 
@@ -34,7 +42,8 @@ function createDependencies(
 				type: 'openai',
 				models: ['anthropic/claude-sonnet-4'],
 				config: {
-					baseURL: 'https://openrouter.ai/api/v1',
+					baseURL:
+						'https://user:secret@openrouter.ai/api/v1?token=url-secret',
 					apiKey: 'secret-hosted-key',
 				},
 			},
@@ -61,6 +70,7 @@ function createDependencies(
 					transport: 'stdio',
 					connected: true,
 					description: 'Project filesystem',
+					url: 'https://user:mcp-secret@mcp.example/server?token=mcp-token',
 				}),
 			}) as never,
 		getDaemonLock: async () => ({
@@ -70,6 +80,15 @@ function createDependencies(
 			projectRoot: '/tmp/project',
 		}),
 		probeLocalProvider: async () => 'reachable',
+		getProviderModels: async () => ({
+			success: true,
+			statusCode: 200,
+			models: [
+				{id: 'llama3', name: 'llama3'},
+				{id: 'anthropic/claude-sonnet-4', name: 'Claude'},
+			],
+		}),
+		probeExecutable: async () => true,
 		...overrides,
 	};
 }
@@ -120,10 +139,24 @@ test('Doctor lists configured lifecycle hooks', async t => {
 });
 
 test('Doctor reports when no lifecycle hooks are configured', async t => {
+	// Hooks come from the global config, so point it at an empty directory
+	// rather than whatever the machine running the suite has configured.
+	const emptyConfigDir = mkdtempSync(join(tmpdir(), 'nanocoder-doctor-'));
+	const originalConfigDir = process.env.NANOCODER_CONFIG_DIR;
+	process.env.NANOCODER_CONFIG_DIR = emptyConfigDir;
+	reloadAppConfig();
+	t.teardown(() => {
+		if (originalConfigDir === undefined) {
+			delete process.env.NANOCODER_CONFIG_DIR;
+		} else {
+			process.env.NANOCODER_CONFIG_DIR = originalConfigDir;
+		}
+		reloadAppConfig();
+		rmSync(emptyConfigDir, {recursive: true, force: true});
+	});
+
 	const report = await collectDoctorReport(createDependencies());
 
-	// The test config directory has no hooks, so this is the real collector's
-	// empty result, not a stub.
 	t.is(report.hooks.status, 'ok');
 
 	const {lastFrame} = renderWithTheme(<Doctor report={report} />);
@@ -173,9 +206,125 @@ test('Doctor reports providers without leaking api keys', async t => {
 	t.regex(output, /OpenRouter/);
 	t.regex(output, /hosted/);
 	t.regex(output, /https:\/\/openrouter\.ai\/api\/v1/);
+	t.regex(output, /https:\/\/mcp\.example\/server/);
 	t.notRegex(output, /secret-local-key/);
 	t.notRegex(output, /secret-hosted-key/);
+	t.notRegex(output, /url-secret|mcp-secret|mcp-token/);
 	t.notRegex(output, /apiKey/);
+});
+
+test('deep provider and tool checks run only on request and report safe outcomes', async t => {
+	let providerCalls = 0;
+	const providerDispatchers: unknown[] = [];
+	const probedTools: string[] = [];
+	const dependencies = createDependencies({
+		getProviderModels: async (baseURL, _compatibility, _apiKey, options) => {
+			providerCalls++;
+			providerDispatchers.push(options?.dispatcher);
+			if (baseURL.includes('openrouter'))
+				return {
+					success: false,
+					statusCode: 401,
+					models: [],
+					error: 'secret-hosted-key must never be rendered',
+				};
+			return {
+				success: true,
+				statusCode: 200,
+				models: [{id: 'llama3', name: 'llama3'}],
+			};
+		},
+		probeExecutable: async command => {
+			probedTools.push(command);
+			return command === 'git';
+		},
+	});
+
+	const fast = await collectDoctorReport(dependencies);
+	t.is(fast.deepChecks, undefined);
+	t.is(providerCalls, 0);
+	t.deepEqual(probedTools, []);
+
+	const report = await collectDoctorReport(dependencies, {probe: true});
+	t.is(report.providers.status, 'ok');
+	if (report.providers.status !== 'ok') return;
+	t.deepEqual(report.deepChecks?.tools, [
+		{name: 'rg', available: false},
+		{name: 'git', available: true},
+	]);
+	t.is(report.deepChecks?.nodeSupported, true);
+	t.deepEqual(report.providers.data[0]?.apiProbe, {
+		status: 'response',
+		httpStatus: 200,
+		models: [
+			{id: 'llama3', status: 'available'},
+			{id: 'qwen', status: 'not-listed'},
+		],
+	});
+	t.deepEqual(report.providers.data[1]?.apiProbe, {
+		status: 'http-error',
+		httpStatus: 401,
+		hint: 'Authentication rejected',
+		models: [{id: 'anthropic/claude-sonnet-4', status: 'unknown'}],
+	});
+	t.is(providerCalls, 2);
+	t.is(providerDispatchers.length, 2);
+	t.truthy(providerDispatchers[0]);
+	t.truthy(providerDispatchers[1]);
+	t.not(providerDispatchers[0], providerDispatchers[1]);
+	t.deepEqual(probedTools, ['rg', 'git']);
+	t.is(report.deepChecks?.minimumNodeMajor, 22);
+	const {lastFrame} = renderWithTheme(<Doctor report={report} />);
+	const output = lastFrame()!;
+	t.regex(output, /Deep checks/);
+	t.regex(output, /API/);
+	t.regex(output, /HTTP 200/);
+	t.regex(output, /Authentication rejected/);
+	t.regex(output, /llama3: available/);
+	t.regex(output, /qwen: not-listed/);
+	t.notRegex(output, /secret-hosted-key|path-secret|url-secret/);
+});
+
+test('Doctor probes a provider through undici with a real dispatcher', async t => {
+	const server = createServer((_request, response) => {
+		response.writeHead(200, {'content-type': 'application/json'});
+		response.end(JSON.stringify({data: [{id: 'local-model'}]}));
+	});
+	await new Promise<void>((resolve, reject) => {
+		server.once('error', reject);
+		server.listen(0, '127.0.0.1', resolve);
+	});
+	t.teardown(() => {
+		server.closeAllConnections();
+		server.close();
+	});
+	const address = server.address();
+	if (!address || typeof address === 'string')
+		throw new Error('Expected a TCP server');
+
+	const report = await collectDoctorReport(
+		createDependencies({
+			getProviders: () => [
+				{
+					name: 'Local test provider',
+					type: 'openai',
+					models: ['local-model'],
+					sdkProvider: 'openai-compatible',
+					config: {baseURL: `http://127.0.0.1:${address.port}/v1`},
+				},
+			],
+			getProviderModels: fetchModels,
+		}),
+		{probe: true},
+	);
+
+	t.is(report.providers.status, 'ok');
+	if (report.providers.status !== 'ok') return;
+	t.deepEqual(report.providers.data[0]?.apiProbe, {
+		status: 'response',
+		httpStatus: 200,
+		models: [{id: 'local-model', status: 'available'}],
+	});
 });
 
 test('Doctor redacts credentials and tokens embedded in provider and MCP URLs', async t => {
@@ -286,6 +435,27 @@ test('Doctor handles no LSP MCP or daemon data', async t => {
 	t.regex(output, /not running/);
 });
 
+test('Doctor lists MCP servers that are configured but not connected', async t => {
+	const report = await collectDoctorReport(
+		createDependencies({
+			getToolManager: () =>
+				({
+					getServerNames: () => [],
+					getAuthRequiredMCPServers: () => ['notion'],
+					getFailedMCPServers: () => [
+						{name: 'broken', transport: 'stdio', error: 'spawn nope ENOENT'},
+					],
+				}) as unknown as ToolManager,
+		}),
+	);
+
+	const {lastFrame} = renderWithTheme(<Doctor report={report} />);
+	const output = lastFrame()!;
+	t.regex(output, /notion: http • sign in with \/mcp login notion/);
+	t.regex(output, /broken: stdio • failed to connect: spawn nope ENOENT/);
+	t.notRegex(output, /No MCP servers connected/);
+});
+
 test('collectDoctorReport keeps other sections when one source fails', async t => {
 	const report = await collectDoctorReport(
 		createDependencies({
@@ -327,9 +497,35 @@ test('doctorCommand has expected shape', async t => {
 	t.is(doctorCommand.name, 'doctor');
 	t.is(
 		doctorCommand.description,
-		'Show environment health report for bug reports',
+		'Show environment health report; use --probe for provider checks',
 	);
+	t.is(doctorCommand.progressLabel, 'Checking provider health');
 
 	const element = await doctorCommand.handler([], [], {});
 	t.true(React.isValidElement(element));
+});
+
+test('doctor command passes --probe to report collection', async t => {
+	const report = await collectDoctorReport(createDependencies());
+	let receivedOptions: unknown;
+	const command = createDoctorCommand(async (_dependencies, options) => {
+		receivedOptions = options;
+		return report;
+	});
+
+	const element = await command.handler(['--probe'], [], {});
+	t.true(React.isValidElement(element));
+	t.deepEqual(receivedOptions, {probe: true});
+});
+
+test('Doctor resolves bundled ripgrep without relying on PATH', async t => {
+	const originalPath = process.env.PATH;
+	process.env.PATH = '';
+
+	try {
+		t.true(await probeExecutable('rg'));
+	} finally {
+		if (originalPath === undefined) delete process.env.PATH;
+		else process.env.PATH = originalPath;
+	}
 });

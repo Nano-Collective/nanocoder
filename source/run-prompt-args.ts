@@ -160,17 +160,29 @@ function sliceWholeCharacters(text: string, max: number): string {
  * the input was longer than the cap, without buffering a pipe of unbounded
  * size just to measure it. Stopping early destroys the stream, which hands the
  * writer a closed pipe instead of making it wait on a reader that has gone.
+ *
+ * `idle.onIdle` runs once if nothing has arrived after `idle.afterMs`: an open
+ * pipe that never sends anything or closes otherwise blocks with no output.
  */
 export async function readStdinText(
 	stream: AsyncIterable<string | Uint8Array>,
 	max: number,
+	idle?: {afterMs: number; onIdle: () => void},
 ): Promise<string> {
 	const decoder = new TextDecoder('utf-8');
 	let text = '';
-	for await (const chunk of stream) {
-		text +=
-			typeof chunk === 'string' ? chunk : decoder.decode(chunk, {stream: true});
-		if (text.length > max) break;
+	const timer = idle ? setTimeout(idle.onIdle, idle.afterMs) : undefined;
+	try {
+		for await (const chunk of stream) {
+			clearTimeout(timer);
+			text +=
+				typeof chunk === 'string'
+					? chunk
+					: decoder.decode(chunk, {stream: true});
+			if (text.length > max) break;
+		}
+	} finally {
+		clearTimeout(timer);
 	}
 	return text;
 }

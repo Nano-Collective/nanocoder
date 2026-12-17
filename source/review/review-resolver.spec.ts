@@ -196,6 +196,42 @@ test('default scope asks when dirty worktree changes and upstream-ahead commits 
 	t.deepEqual(listReviewRefs(fixture), []);
 });
 
+test('default scope reviews the worktree when a branch without an upstream has no commits of its own', async t => {
+	const fixture = createReviewGitFixture();
+	t.teardown(fixture.cleanup);
+	fixture.runGit(['checkout', '--no-track', '-b', 'feature/no-upstream']);
+	fixture.write('src/file.ts', 'export const value = 4;\n');
+	const result = await resolveReviewScope('/review', {
+		tools: createReviewFixtureTools(fixture),
+	});
+
+	t.is(result.status, 'ready');
+	if (result.status !== 'ready') return;
+	t.is(result.snapshot.scope.kind, 'working-tree');
+	t.is(result.snapshot.files[0]?.headContent, 'export const value = 4;\n');
+	t.deepEqual(listReviewRefs(fixture), []);
+});
+
+test('default scope asks when a branch without an upstream has commits and worktree changes', async t => {
+	const fixture = createReviewGitFixture();
+	t.teardown(fixture.cleanup);
+	fixture.runGit(['checkout', '--no-track', '-b', 'feature/no-upstream']);
+	commitFile(fixture, 'export const value = 2;\n', 'local feature');
+	fixture.write('src/file.ts', 'export const value = 4;\n');
+	const result = await resolveReviewScope('/review', {
+		tools: createReviewFixtureTools(fixture),
+	});
+
+	t.is(result.status, 'clarification');
+	if (result.status !== 'clarification') return;
+	t.true(result.choices.some(choice => choice.includes('/review working tree')));
+	t.true(
+		result.choices.some(choice =>
+			choice.includes('/review branch feature/no-upstream'),
+		),
+	);
+});
+
 test('default scope fails when Git returns an invalid ahead count', async t => {
 	const fixture = createReviewGitFixture();
 	t.teardown(fixture.cleanup);
