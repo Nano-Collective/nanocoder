@@ -313,6 +313,7 @@ A client that stays connected can do the same without starting a CLI process, wi
 
 A client can show the model picker on an empty thread without opening a session, which would otherwise create one per click.
 
+- `_nanocoder/providers/add` takes `{cwd, preset, model}` and returns `{added}`. Ask the user before changing their global settings. The folder must be trusted. Ollama and LM Studio use their local endpoints. Google, Anthropic, OpenAI and OpenRouter require the corresponding environment variable (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OPENROUTER_API_KEY`). Only the variable reference is saved. Duplicate names and custom URLs are refused. Refresh the provider list before starting a session.
 - `_nanocoder/models/list` takes `{cwd, provider?}` and returns `{providers, provider, model, models}`: the providers configured for the folder, what a new session there would start on, and the models of that provider. With `provider` it returns that provider's models instead, which may ask the provider over the network. It opens no session, saves nothing and does not change the last used provider or model. It needs the folder to be trusted, like `session/new`.
 - `session/new` reads `_meta["nanocoder/startWith"]` as `{provider?, model?}` and starts the session on that choice. It applies to that session only: later sessions still start on the last used model. A choice Nanocoder cannot use is logged and skipped, and the response's config options show what is in effect.
 

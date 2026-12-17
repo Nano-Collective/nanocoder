@@ -68,6 +68,7 @@ import {
 import {AcpSession} from '@/acp/acp-session';
 import {resolveTruncationPoint} from '@/acp/acp-timeline';
 import type {AcpInitContext, AcpPendingStart} from '@/acp/acp-types';
+import {appendProvider} from '@/acp/add-provider';
 import {appendToolDefinitionsToPrompt} from '@/ai-sdk-client/tools/system-prompt-assembler';
 import {artifactManager} from '@/artifacts/artifact-manager';
 import {isInternalWalkthroughMessage} from '@/artifacts/walkthrough-lifecycle';
@@ -76,7 +77,9 @@ import {
 	getAppConfig,
 	loadAdditionalDirectoriesConfig,
 	loadDefaultMode,
+	reloadAppConfig,
 } from '@/config/index';
+import {getConfigPath} from '@/config/paths';
 import {
 	getLastUsedModel,
 	getProjectContextPreferences,
@@ -1184,6 +1187,19 @@ export class AcpAgent implements Agent {
 			);
 		}
 
+		if (method === 'providers/add') {
+			const {cwd, ...entry} = params;
+			if (typeof cwd !== 'string' || !path.isAbsolute(cwd))
+				throw new Error('Invalid folder');
+			await this.assertDirectoryTrusted(cwd);
+			return runInSessionContext(createSessionContext(cwd), async () => {
+				if (getAppConfig().providers?.some(p => p.name === entry.preset))
+					throw new Error('Provider already configured');
+				appendProvider(path.join(getConfigPath(), 'agents.config.json'), entry);
+				reloadAppConfig();
+				return {added: entry.preset};
+			});
+		}
 		if (method === 'models/list') {
 			return this.listModels(params);
 		}
