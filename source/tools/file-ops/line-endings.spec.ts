@@ -66,3 +66,23 @@ test('fitContentToLineEndings: converts mixed content for a CRLF file', t => {
 test('fitContentToLineEndings: keeps CRLF content for an LF file as sent', t => {
 	t.is(fitContentToLineEndings('a\nb\n', 'x\r\ny\r\n'), 'x\r\ny\r\n');
 });
+
+test('fitContentToLineEndings: preserves a UTF-8 BOM on overwrite', t => {
+	t.is(
+		fitContentToLineEndings('\uFEFFclass A {}\r\n', 'class B {}\n'),
+		'\uFEFFclass B {}\r\n',
+	);
+	t.is(
+		fitContentToLineEndings('\uFEFFa\nb\n', 'x\ny\n'),
+		'\uFEFFx\ny\n',
+	);
+});
+
+test('fitContentToLineEndings: does not add or duplicate a BOM', t => {
+	t.is(fitContentToLineEndings('a\nb\n', 'x\n'), 'x\n');
+	t.is(fitContentToLineEndings(null, 'x\n'), 'x\n');
+	t.is(
+		fitContentToLineEndings('\uFEFFa\nb\n', '\uFEFFx\n'),
+		'\uFEFFx\n',
+	);
+});
