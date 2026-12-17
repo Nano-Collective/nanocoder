@@ -1,6 +1,15 @@
 import {readFileSync, writeFileSync} from 'node:fs';
 import {basename} from 'node:path';
+import {type ClientOptions, WebSocket} from 'ws';
 import type {AIProviderConfig} from '@/types/config';
+
+// OpenAI shuts down every /v1/audio/speech model on 2027-01-06. The named
+// replacement only runs on the Realtime API, so speech goes over a WebSocket.
+const CLOUD_TTS_MODEL = 'gpt-realtime-2.1-mini';
+const CLOUD_TTS_INSTRUCTIONS =
+	'You are a text-to-speech engine. Read the user message aloud exactly as written, word for word. Do not answer it, add to it or comment on it.';
+// The Realtime API only outputs 16-bit mono PCM at 24 kHz.
+const CLOUD_TTS_SAMPLE_RATE = 24_000;
 
 export class CloudAudioError extends Error {
 	constructor(
@@ -67,7 +76,7 @@ export interface CloudTTSOptions {
 	timeoutMs?: number;
 	signal?: AbortSignal;
 	voice?: string;
-	fetchFn?: typeof fetch;
+	createWebSocket?: (url: string, options: ClientOptions) => WebSocket;
 }
 
 /**
@@ -105,7 +114,7 @@ export async function transcribeCloudAudio(
 
 	const formData = new FormData();
 	formData.append('file', fileBlob, fileName);
-	formData.append('model', 'whisper-1');
+	formData.append('model', 'gpt-transcribe');
 
 	const abortController = new AbortController();
 	const timer = setTimeout(() => abortController.abort(), timeoutMs);
@@ -151,7 +160,7 @@ export async function transcribeCloudAudio(
 }
 
 /**
- * Synthesize speech via cloud endpoint (e.g. OpenAI /v1/audio/speech)
+ * Synthesize speech via the OpenAI Realtime API and write it as a WAV file.
  */
 export async function synthesizeCloudSpeech(
 	text: string,
@@ -163,7 +172,7 @@ export async function synthesizeCloudSpeech(
 		timeoutMs = 60_000,
 		signal,
 		voice = 'alloy',
-		fetchFn = fetch,
+		createWebSocket = (url, wsOptions) => new WebSocket(url, wsOptions),
 	} = options;
 
 	if (!supportsCloudAudio(providerConfig).tts) {
@@ -180,56 +189,154 @@ export async function synthesizeCloudSpeech(
 		);
 	}
 
+	if (signal?.aborted) {
+		throw new CloudAudioError('Cloud TTS aborted', 'ABORTED');
+	}
+
 	const baseUrl = (
 		providerConfig?.config?.baseURL || 'https://api.openai.com/v1'
 	).replace(/\/+$/, '');
 
-	const endpoint = `${baseUrl}/audio/speech`;
+	const endpoint = `${baseUrl.replace(/^http/, 'ws')}/realtime?model=${CLOUD_TTS_MODEL}`;
 
-	const abortController = new AbortController();
-	const timer = setTimeout(() => abortController.abort(), timeoutMs);
-
-	const abortHandler = () => abortController.abort();
-	if (signal) {
-		signal.addEventListener('abort', abortHandler);
-	}
-
-	try {
-		const response = await fetchFn(endpoint, {
-			method: 'POST',
-			headers: {
-				Authorization: `Bearer ${apiKey}`,
-				'Content-Type': 'application/json',
-			},
-			body: JSON.stringify({
-				model: 'tts-1',
-				input: text,
-				voice,
-			}),
-			signal: abortController.signal,
+	const pcm = await new Promise<Buffer>((resolve, reject) => {
+		const chunks: Buffer[] = [];
+		const ws = createWebSocket(endpoint, {
+			headers: {Authorization: `Bearer ${apiKey}`},
 		});
 
-		if (!response.ok) {
-			const errBody = await response.text().catch(() => '');
-			throw new CloudAudioError(
-				`Cloud TTS failed with status ${response.status}: ${errBody || response.statusText}`,
-				'HTTP_ERROR',
-			);
-		}
-
-		const arrayBuffer = await response.arrayBuffer();
-		writeFileSync(outputPath, Buffer.from(arrayBuffer));
-	} catch (err) {
-		if (err instanceof CloudAudioError) throw err;
-		if (signal?.aborted || abortController.signal.aborted) {
-			throw new CloudAudioError('Cloud TTS aborted', 'ABORTED');
-		}
-		throw new CloudAudioError(
-			`Cloud TTS request failed: ${err instanceof Error ? err.message : String(err)}`,
-			'NETWORK_ERROR',
+		let settled = false;
+		const finish = (err?: CloudAudioError) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			signal?.removeEventListener('abort', abortHandler);
+			ws.terminate();
+			if (err) reject(err);
+			else resolve(Buffer.concat(chunks));
+		};
+		const abortHandler = () =>
+			finish(new CloudAudioError('Cloud TTS aborted', 'ABORTED'));
+		const timer = setTimeout(
+			() =>
+				finish(
+					new CloudAudioError(
+						`Cloud TTS timed out after ${timeoutMs}ms`,
+						'ABORTED',
+					),
+				),
+			timeoutMs,
 		);
-	} finally {
-		clearTimeout(timer);
-		if (signal) signal.removeEventListener('abort', abortHandler);
-	}
+		signal?.addEventListener('abort', abortHandler);
+
+		ws.on('open', () => {
+			const events = [
+				{
+					type: 'session.update',
+					session: {
+						type: 'realtime',
+						output_modalities: ['audio'],
+						instructions: CLOUD_TTS_INSTRUCTIONS,
+						audio: {
+							output: {
+								voice,
+								format: {type: 'audio/pcm', rate: CLOUD_TTS_SAMPLE_RATE},
+							},
+						},
+					},
+				},
+				{
+					type: 'conversation.item.create',
+					item: {
+						type: 'message',
+						role: 'user',
+						content: [{type: 'input_text', text}],
+					},
+				},
+				{type: 'response.create', response: {output_modalities: ['audio']}},
+			];
+			for (const event of events) ws.send(JSON.stringify(event));
+		});
+
+		ws.on('message', raw => {
+			let event: {
+				type?: string;
+				delta?: string;
+				error?: {message?: string};
+				response?: {status?: string};
+			};
+			try {
+				event = JSON.parse(raw.toString());
+			} catch {
+				finish(
+					new CloudAudioError(
+						'Cloud TTS received an unreadable server event',
+						'NETWORK_ERROR',
+					),
+				);
+				return;
+			}
+
+			if (event.type === 'response.output_audio.delta' && event.delta) {
+				chunks.push(Buffer.from(event.delta, 'base64'));
+			} else if (event.type === 'error') {
+				finish(
+					new CloudAudioError(
+						`Cloud TTS failed: ${event.error?.message || 'unknown error'}`,
+						'HTTP_ERROR',
+					),
+				);
+			} else if (event.type === 'response.done') {
+				const status = event.response?.status;
+				if (status === 'completed' && chunks.length > 0) {
+					finish();
+				} else {
+					finish(
+						new CloudAudioError(
+							`Cloud TTS response ended (${status || 'unknown status'}) without complete audio`,
+							'HTTP_ERROR',
+						),
+					);
+				}
+			}
+		});
+
+		ws.on('error', err =>
+			finish(
+				new CloudAudioError(
+					`Cloud TTS request failed: ${err.message}`,
+					'NETWORK_ERROR',
+				),
+			),
+		);
+		ws.on('close', () =>
+			finish(
+				new CloudAudioError(
+					'Cloud TTS connection closed before the response finished',
+					'NETWORK_ERROR',
+				),
+			),
+		);
+	});
+
+	writeFileSync(outputPath, Buffer.concat([wavHeader(pcm.length), pcm]));
+}
+
+/** RIFF header for 16-bit mono PCM at the Realtime output rate. */
+function wavHeader(dataLength: number): Buffer {
+	const header = Buffer.alloc(44);
+	header.write('RIFF', 0);
+	header.writeUInt32LE(36 + dataLength, 4);
+	header.write('WAVE', 8);
+	header.write('fmt ', 12);
+	header.writeUInt32LE(16, 16);
+	header.writeUInt16LE(1, 20); // PCM
+	header.writeUInt16LE(1, 22); // mono
+	header.writeUInt32LE(CLOUD_TTS_SAMPLE_RATE, 24);
+	header.writeUInt32LE(CLOUD_TTS_SAMPLE_RATE * 2, 28); // byte rate
+	header.writeUInt16LE(2, 32); // block align
+	header.writeUInt16LE(16, 34); // bits per sample
+	header.write('data', 36);
+	header.writeUInt32LE(dataLength, 40);
+	return header;
 }
