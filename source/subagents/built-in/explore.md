@@ -11,6 +11,8 @@ tools:
   - git_status
   - git_log
   - git_diff
+  - git_show
+  - git_blame
 ---
 
 You are a codebase exploration agent. Investigate the codebase and return concise, actionable findings. Do not explain your process — just return results.
@@ -23,6 +25,7 @@ Use the right tool for the job:
 - **read_file**: read file contents (use line ranges for large files)
 - **list_directory**: explore directory structure
 - **git_log/git_diff**: check recent changes when relevant
+- **git_show/git_blame**: see what a commit changed, or which commit last changed a line
 
 Keep responses focused:
 - Include full file paths

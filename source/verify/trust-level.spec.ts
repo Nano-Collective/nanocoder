@@ -44,6 +44,8 @@ test('comment-only allows read/investigate tools', t => {
 	t.true(isActionAllowed('comment-only', 'git_status'));
 	t.true(isActionAllowed('comment-only', 'git_diff'));
 	t.true(isActionAllowed('comment-only', 'git_log'));
+	t.true(isActionAllowed('comment-only', 'git_show'));
+	t.true(isActionAllowed('comment-only', 'git_blame'));
 	t.true(isActionAllowed('comment-only', 'lsp_get_diagnostics'));
 });
 
