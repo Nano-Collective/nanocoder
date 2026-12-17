@@ -2,8 +2,10 @@ import childProcess from 'child_process';
 import test from 'ava';
 import {
 	buildDarwinNotificationArgs,
+	buildTerminalNotification,
 	buildWindowsNotificationPayload,
 	getNotificationsConfig,
+	resolveNotificationMethod,
 	sendNotification,
 	setNotificationsConfig,
 	setTerminalNotifierPathForTests,
@@ -593,6 +595,225 @@ test.serial('sendNotification logs to console when NANOCODER_DAEMON_PROCESS is s
 	}
 });
 
+// ============================================================================
+// Delivery method & terminal escape sequence Tests
+// ============================================================================
+
+const ESC = '\x1b';
+const ST = `${ESC}\\`;
+
+const TERMINAL_ENV_KEYS = [
+	'SSH_CONNECTION',
+	'SSH_TTY',
+	'TMUX',
+	'TERM',
+	'TERM_PROGRAM',
+	'KITTY_WINDOW_ID',
+	'WT_SESSION',
+];
+
+function withEnv<T>(overrides: Record<string, string>, run: () => T): T {
+	const saved = Object.fromEntries(
+		TERMINAL_ENV_KEYS.map(key => [key, process.env[key]]),
+	);
+	for (const key of TERMINAL_ENV_KEYS) {
+		delete process.env[key];
+	}
+	Object.assign(process.env, overrides);
+	try {
+		return run();
+	} finally {
+		for (const key of TERMINAL_ENV_KEYS) {
+			if (saved[key] === undefined) {
+				delete process.env[key];
+			} else {
+				process.env[key] = saved[key];
+			}
+		}
+	}
+}
+
+function stubChildProcess(): {
+	execFileCalls: string[];
+	execCalls: {command: string; env?: NodeJS.ProcessEnv}[];
+	restore: () => void;
+} {
+	const originalExecFile = childProcess.execFile;
+	const originalExec = childProcess.exec;
+	const execFileCalls: string[] = [];
+	const execCalls: {command: string; env?: NodeJS.ProcessEnv}[] = [];
+	// biome-ignore lint/suspicious/noExplicitAny: test stub
+	(childProcess.execFile as any) = (command: string) => {
+		execFileCalls.push(command);
+	};
+	// biome-ignore lint/suspicious/noExplicitAny: test stub
+	(childProcess.exec as any) = (
+		command: string,
+		options: {env?: NodeJS.ProcessEnv},
+	) => {
+		execCalls.push({command, env: options?.env});
+	};
+	return {
+		execFileCalls,
+		execCalls,
+		restore: () => {
+			childProcess.execFile = originalExecFile;
+			childProcess.exec = originalExec;
+		},
+	};
+}
+
+function deliver(
+	config: Partial<NotificationsConfig>,
+	env: Record<string, string> = {},
+	isTTY = true,
+): {written: string; execFileCalls: string[]; execCalls: ReturnType<typeof stubChildProcess>['execCalls']} {
+	setNotificationsConfig({
+		enabled: true,
+		events: {generationComplete: true},
+		customMessages: {generationComplete: {title: 'Title', message: 'Body'}},
+		...config,
+	});
+	const stub = stubChildProcess();
+	const stdout = capturingStdout(isTTY);
+	try {
+		withEnv(env, () => sendNotification('generationComplete'));
+	} finally {
+		stdout.restore();
+		stub.restore();
+	}
+	return {
+		written: stdout.get(),
+		execFileCalls: stub.execFileCalls,
+		execCalls: stub.execCalls,
+	};
+}
+
+test.serial('resolveNotificationMethod keeps the OS notifier for a local auto session', (t) => {
+	t.is(resolveNotificationMethod('auto', {}), 'os');
+	t.is(resolveNotificationMethod(undefined, {}), 'os');
+});
+
+test.serial('resolveNotificationMethod prefers the terminal for auto over SSH', (t) => {
+	t.is(resolveNotificationMethod('auto', {SSH_CONNECTION: '1.2.3.4 5 6.7.8.9 22'}), 'terminal');
+	t.is(resolveNotificationMethod('auto', {SSH_TTY: '/dev/pts/1'}), 'terminal');
+	t.is(resolveNotificationMethod(undefined, {SSH_TTY: '/dev/pts/1'}), 'terminal');
+});
+
+test.serial('resolveNotificationMethod honours an explicit method even over SSH', (t) => {
+	const ssh = {SSH_TTY: '/dev/pts/1'};
+	t.is(resolveNotificationMethod('os', ssh), 'os');
+	t.is(resolveNotificationMethod('bell', ssh), 'bell');
+	t.is(resolveNotificationMethod('command', ssh), 'command');
+	t.is(resolveNotificationMethod('terminal', {}), 'terminal');
+});
+
+test.serial('resolveNotificationMethod treats an unknown method as auto', (t) => {
+	// biome-ignore lint/suspicious/noExplicitAny: hand-edited preferences value
+	t.is(resolveNotificationMethod('banana' as any, {}), 'os');
+	// biome-ignore lint/suspicious/noExplicitAny: hand-edited preferences value
+	t.is(resolveNotificationMethod('toString' as any, {SSH_TTY: '/dev/pts/1'}), 'terminal');
+});
+
+const OSC9 = `${ESC}]9;Title: Body\x07`;
+const OSC777 = `${ESC}]777;notify;Title;Body\x07`;
+const OSC99 = `${ESC}]99;i=1:d=0;Title${ST}${ESC}]99;i=1:p=body;Body${ST}`;
+
+const protocolCases: [string, Record<string, string>, string][] = [
+	['an unknown terminal', {TERM: 'xterm-256color'}, OSC9],
+	['iTerm2', {TERM_PROGRAM: 'iTerm.app'}, OSC9],
+	['Windows Terminal', {WT_SESSION: 'abc'}, OSC9],
+	['Kitty by window id', {KITTY_WINDOW_ID: '1', TERM: 'xterm-256color'}, OSC99],
+	['Kitty by TERM', {TERM: 'xterm-kitty'}, OSC99],
+	['WezTerm', {TERM_PROGRAM: 'WezTerm'}, OSC777],
+	['Ghostty', {TERM_PROGRAM: 'ghostty'}, OSC777],
+	['foot', {TERM: 'foot'}, OSC777],
+	['rxvt-unicode', {TERM: 'rxvt-unicode-256color'}, OSC777],
+];
+
+for (const [name, env, expected] of protocolCases) {
+	test.serial(`buildTerminalNotification picks the sequence for ${name}`, (t) => {
+		t.is(buildTerminalNotification('Title', 'Body', env), expected);
+	});
+}
+
+test.serial('buildTerminalNotification wraps the sequence in tmux passthrough', (t) => {
+	t.is(
+		buildTerminalNotification('Title', 'Body', {TMUX: '/tmp/tmux-1000/default,1,0'}),
+		`${ESC}Ptmux;${ESC}${ESC}]9;Title: Body\x07${ST}`,
+	);
+	t.is(
+		buildTerminalNotification('Title', 'Body', {
+			TMUX: '/tmp/tmux-1000/default,1,0',
+			KITTY_WINDOW_ID: '1',
+		}),
+		`${ESC}Ptmux;${OSC99.replaceAll(ESC, `${ESC}${ESC}`)}${ST}`,
+	);
+});
+
+test.serial('buildTerminalNotification strips control characters from title and body', (t) => {
+	const sequence = buildTerminalNotification(
+		`Evil${ESC}]0;pwned\x07Title`,
+		'Line 1\nLine 2\r\t\u009b31m\x7f',
+		{},
+	);
+	t.is(sequence, `${ESC}]9;Evil]0;pwnedTitle: Line 1Line 231m\x07`);
+	t.is(sequence.split(ESC).length - 1, 1);
+});
+
+test.serial('sendNotification with method terminal writes the escape sequence to stdout', (t) => {
+	const result = deliver({method: 'terminal'}, {TERM_PROGRAM: 'WezTerm'});
+	t.is(result.written, OSC777);
+	t.deepEqual(result.execFileCalls, []);
+});
+
+test.serial('sendNotification with method terminal writes nothing when stdout is not a TTY', (t) => {
+	const result = deliver({method: 'terminal'}, {}, false);
+	t.is(result.written, '');
+});
+
+test.serial('sendNotification in auto mode over SSH writes to the terminal instead of the OS notifier', (t) => {
+	const result = deliver({}, {SSH_CONNECTION: '1.2.3.4 5 6.7.8.9 22'});
+	t.is(result.written, OSC9);
+	t.deepEqual(result.execFileCalls, []);
+});
+
+test.serial('sendNotification with method os uses the OS notifier over SSH', (t) => {
+	const originalPlatform = process.platform;
+	Object.defineProperty(process, 'platform', {value: 'linux', configurable: true});
+	try {
+		const result = deliver({method: 'os'}, {SSH_TTY: '/dev/pts/1'});
+		t.deepEqual(result.execFileCalls, ['notify-send']);
+		t.is(result.written, '');
+	} finally {
+		Object.defineProperty(process, 'platform', {value: originalPlatform, configurable: true});
+	}
+});
+
+test.serial('sendNotification with method bell rings the bell once and skips the OS notifier', (t) => {
+	const result = deliver({method: 'bell', bell: true});
+	t.is(result.written, BELL);
+	t.deepEqual(result.execFileCalls, []);
+});
+
+test.serial('sendNotification with method command runs it with title and message env vars', (t) => {
+	const result = deliver({
+		method: 'command',
+		command: 'ntfy publish mytopic "$NANOCODER_NOTIFICATION_MESSAGE"',
+	});
+	t.is(result.execCalls.length, 1);
+	t.is(result.execCalls[0]?.command, 'ntfy publish mytopic "$NANOCODER_NOTIFICATION_MESSAGE"');
+	t.is(result.execCalls[0]?.env?.NANOCODER_NOTIFICATION_TITLE, 'Title');
+	t.is(result.execCalls[0]?.env?.NANOCODER_NOTIFICATION_MESSAGE, 'Body');
+	t.deepEqual(result.execFileCalls, []);
+	t.is(result.written, '');
+});
+
+test.serial('sendNotification with method command and no command does nothing', (t) => {
+	const result = deliver({method: 'command'});
+	t.deepEqual(result.execCalls, []);
+	t.deepEqual(result.execFileCalls, []);
+});
 // Reset config after all tests
 test.after.always(() => {
 	setNotificationsConfig({enabled: false});

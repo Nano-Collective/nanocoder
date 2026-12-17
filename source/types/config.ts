@@ -205,9 +205,22 @@ export interface SystemPromptConfig {
 	file?: string;
 }
 
+// How a notification is delivered. `auto` uses the OS notifier locally and
+// the terminal escape sequence over SSH.
+export type NotificationMethod =
+	| 'auto'
+	| 'os'
+	| 'terminal'
+	| 'bell'
+	| 'command';
+
 // Desktop notification configuration
 export interface NotificationsConfig {
 	enabled: boolean;
+	method?: NotificationMethod;
+	// Shell command run by the `command` method, with the title and message in
+	// NANOCODER_NOTIFICATION_TITLE and NANOCODER_NOTIFICATION_MESSAGE.
+	command?: string;
 	sound?: boolean;
 	// Emit a terminal bell (BEL) alongside the desktop notification. Unlike the
 	// native notifiers it reaches the terminal itself, so it still lands over SSH
