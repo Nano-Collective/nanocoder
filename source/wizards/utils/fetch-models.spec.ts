@@ -234,3 +234,33 @@ test('follows Google nextPageToken pagination', async t => {
 	t.is(urls.length, 2);
 	t.true(urls[1].includes('pageToken=tok'));
 });
+
+test('fetchModels keeps only chat-mode catalogue entries and drops OCR models', async t => {
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = async () =>
+		new Response(
+			JSON.stringify({
+				data: [
+					{id: 'DeepSeek-V4.1-Flash-1214', mode: 'chat'},
+					{id: 'Qwen3-Embedding-8B', mode: 'embedding'},
+					{id: 'GLM-OCR', mode: 'chat'},
+					{id: 'gpt-oss-120b', mode: 'chat'},
+					{id: 'untagged-model'},
+				],
+			}),
+			{status: 200, headers: {'content-type': 'application/json'}},
+		);
+	try {
+		const result = await fetchModels(
+			'https://llm.aihosting.mittwald.de/v1',
+			'openai-compatible',
+			'test-key',
+		);
+		t.deepEqual(
+			result.models.map(m => m.id),
+			['DeepSeek-V4.1-Flash-1214', 'gpt-oss-120b', 'untagged-model'],
+		);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
