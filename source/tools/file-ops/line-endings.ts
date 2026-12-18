@@ -30,10 +30,19 @@ export function fitContentToLineEndings(
 	existing: string | null,
 	content: string,
 ): string {
+	// Keep a UTF-8 BOM the existing file starts with: dropping it changes the
+	// first bytes of every rewrite, and for Windows PowerShell 5.1 and Excel
+	// it changes how non-ASCII text is decoded.
+	const fitted =
+		existing !== null &&
+		existing.startsWith('\uFEFF') &&
+		!content.startsWith('\uFEFF')
+			? `\uFEFF${content}`
+			: content;
 	if (existing === null || detectLineEnding(existing) === '\n') {
-		return content;
+		return fitted;
 	}
-	return toLineEnding(content, '\r\n');
+	return toLineEnding(fitted, '\r\n');
 }
 
 /**
