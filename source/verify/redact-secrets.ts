@@ -86,10 +86,19 @@ const SECRET_PATTERNS: readonly RedactionRule[] = [
 // which the longer words alone miss. They must be a whole part of the name so
 // `BYPASS_CACHE` is left alone. `PWD` and `AUTH` are deliberately absent: `PWD`
 // is the working directory, so masking it would hide every absolute path in a
-// report, and `AUTH` matches `GIT_AUTHOR_NAME`.
+// report, and `AUTH` matches `GIT_AUTHOR_NAME`. `KEY` only counts as the last
+// part of the name, so `KEYBOARD_LAYOUT`, `MONKEY_COUNT` and `SSH_KEY_PATH`
+// stay visible while `OPENAI_API_KEY` is masked; `PASSWORD` stays a substring
+// so `PGPASSWORD` is masked too.
 const SECRET_ENV_NAME =
-	/TOKEN|KEY|SECRET|PASSWORD|(?:^|_)(?:PASS|PASSWD|CREDENTIALS?)(?:_|$)/i;
+	/(?:^|_)(?:TOKEN|SECRET|PASS|PASSWD|CREDENTIALS?)(?:_|$)|PASSWORD|(?:^|_)KEY$/i;
 const MIN_ENV_SECRET_LENGTH = 8;
+
+function isPathOrNumber(value: string): boolean {
+	if (/^\d+$/.test(value)) return true;
+	if (/^(?:~?\/|\.\.?\/|[A-Za-z]:[\\/]|\\\\)/.test(value)) return true;
+	return false;
+}
 
 /**
  * Values of env vars whose names look secret, plus any extra literal values
@@ -104,6 +113,7 @@ function secretLiteralValues(
 	for (const [name, value] of Object.entries(env)) {
 		if (!value || value.length < MIN_ENV_SECRET_LENGTH) continue;
 		if (!SECRET_ENV_NAME.test(name)) continue;
+		if (isPathOrNumber(value)) continue;
 		values.add(value);
 	}
 	for (const value of extraValues) {
