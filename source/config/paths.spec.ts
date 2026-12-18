@@ -1,5 +1,5 @@
 import {existsSync, mkdtempSync, rmSync, statSync} from 'fs';
-import {tmpdir} from 'os';
+import {homedir, tmpdir} from 'os';
 import * as path from 'path';
 import test from 'ava';
 import {getAppDataPath, getClosestConfigFile, getConfigPath} from './paths';
@@ -59,7 +59,7 @@ function testPathGetter(
 
 // getAppDataPath
 
-test.serial('getAppDataPath uses NANOCODER_DATA_DIR override verbatim', t => {
+test.serial('getAppDataPath resolves the NANOCODER_DATA_DIR override to an absolute path', t => {
 	testPathGetter(
 		t,
 		'linux',
@@ -69,7 +69,7 @@ test.serial('getAppDataPath uses NANOCODER_DATA_DIR override verbatim', t => {
 			XDG_DATA_HOME: '/ignored',
 		},
 		getAppDataPath,
-		'/custom/data',
+		path.resolve('/custom/data'),
 	);
 });
 
@@ -144,7 +144,7 @@ test.serial(
 
 // getConfigPath
 
-test.serial('getConfigPath uses NANOCODER_CONFIG_DIR override verbatim', t => {
+test.serial('getConfigPath resolves the NANOCODER_CONFIG_DIR override to an absolute path', t => {
 	testPathGetter(
 		t,
 		'linux',
@@ -154,7 +154,48 @@ test.serial('getConfigPath uses NANOCODER_CONFIG_DIR override verbatim', t => {
 			APPDATA: 'C:/Ignored',
 		},
 		getConfigPath,
-		'/custom/config',
+		path.resolve('/custom/config'),
+	);
+});
+
+test.serial('getConfigPath resolves a relative NANOCODER_CONFIG_DIR override', t => {
+	const relative = path.join('rel', 'cfg');
+	testPathGetter(
+		t,
+		'linux',
+		{NANOCODER_CONFIG_DIR: relative},
+		getConfigPath,
+		path.resolve(relative),
+	);
+});
+
+test.serial('getConfigPath win32 falls back when APPDATA is empty', t => {
+	testPathGetter(
+		t,
+		'win32',
+		{APPDATA: ''},
+		getConfigPath,
+		path.join(homedir(), 'AppData', 'Roaming', 'nanocoder'),
+	);
+});
+
+test.serial('getConfigPath linux falls back when XDG_CONFIG_HOME is empty', t => {
+	testPathGetter(
+		t,
+		'linux',
+		{XDG_CONFIG_HOME: ''},
+		getConfigPath,
+		path.join(homedir(), '.config', 'nanocoder'),
+	);
+});
+
+test.serial('getAppDataPath win32 falls back when APPDATA is empty', t => {
+	testPathGetter(
+		t,
+		'win32',
+		{APPDATA: ''},
+		getAppDataPath,
+		path.join(homedir(), 'AppData', 'Roaming', 'nanocoder'),
 	);
 });
 

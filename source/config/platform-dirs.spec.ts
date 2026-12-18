@@ -49,10 +49,10 @@ function withEnvironment(
 
 const home = homedir();
 
-test.serial('getLogPath honours NANOCODER_LOG_DIR on every platform', t => {
+test.serial('getLogPath resolves NANOCODER_LOG_DIR to an absolute path on every platform', t => {
 	for (const platform of ['darwin', 'linux', 'win32'] as const) {
 		withEnvironment(platform, {NANOCODER_LOG_DIR: '/custom/logs'}, () => {
-			t.is(getLogPath(), '/custom/logs');
+			t.is(getLogPath(), path.resolve('/custom/logs'));
 		});
 	}
 });
@@ -104,5 +104,38 @@ test.serial('getCachePath uses each platform cache directory by default', t => {
 			getCachePath(),
 			path.join(home, 'AppData', 'Local', 'nanocoder', 'cache'),
 		);
+	});
+});
+
+test.serial('getCachePath ignores an empty base directory and falls back to the default', t => {
+	withEnvironment('linux', {XDG_CACHE_HOME: ''}, () => {
+		t.is(getCachePath(), path.join(home, '.cache', 'nanocoder'));
+	});
+	withEnvironment('win32', {LOCALAPPDATA: ''}, () => {
+		t.is(
+			getCachePath(),
+			path.join(home, 'AppData', 'Local', 'nanocoder', 'cache'),
+		);
+	});
+});
+
+test.serial('getLogPath ignores an empty base directory and falls back to the default', t => {
+	withEnvironment('win32', {LOCALAPPDATA: ''}, () => {
+		t.is(
+			getLogPath(),
+			path.join(home, 'AppData', 'Local', 'nanocoder', 'logs'),
+		);
+	});
+	withEnvironment('linux', {XDG_STATE_HOME: ''}, () => {
+		t.is(
+			getLogPath(),
+			path.join(home, '.local', 'state', 'nanocoder', 'logs'),
+		);
+	});
+});
+
+test.serial('getLogPath resolves a relative NANOCODER_LOG_DIR to an absolute path', t => {
+	withEnvironment('linux', {NANOCODER_LOG_DIR: path.join('rel', 'logs')}, () => {
+		t.is(getLogPath(), path.resolve(path.join('rel', 'logs')));
 	});
 });
