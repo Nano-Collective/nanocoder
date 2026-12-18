@@ -1,9 +1,10 @@
-import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, rm, utimes, writeFile} from 'node:fs/promises';
 import {createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join, posix} from 'node:path';
 import test from 'ava';
 import {
+	claimLockfileIfLive,
 	getLockfilePath,
 	getSocketPath,
 	isProcessAlive,
@@ -176,6 +177,72 @@ test.serial('readLiveLockfile reaps stale lockfiles', async t => {
 			);
 			t.is(back, null);
 		});
+	} finally {
+		await rm(root, {recursive: true, force: true});
+	}
+});
+
+test.serial('readLiveLockfile reaps an unreadable lockfile older than the grace period', async t => {
+	const root = await tempProject();
+	try {
+		const path = getLockfilePath(root);
+		await writeFile(path, '', 'utf-8');
+		const old = new Date(Date.now() - 10_000);
+		await utimes(path, old, old);
+
+		const live = await readLiveLockfile(root);
+		t.is(live, null);
+		const back = await readFile(path, 'utf-8').catch(() => null);
+		t.is(back, null);
+	} finally {
+		await rm(root, {recursive: true, force: true});
+	}
+});
+
+test.serial('readLiveLockfile reaps invalid JSON lockfile older than the grace period', async t => {
+	const root = await tempProject();
+	try {
+		const path = getLockfilePath(root);
+		await writeFile(path, '{ not: json', 'utf-8');
+		const old = new Date(Date.now() - 10_000);
+		await utimes(path, old, old);
+
+		const live = await readLiveLockfile(root);
+		t.is(live, null);
+		const back = await readFile(path, 'utf-8').catch(() => null);
+		t.is(back, null);
+	} finally {
+		await rm(root, {recursive: true, force: true});
+	}
+});
+
+test.serial('readLiveLockfile leaves a fresh unreadable lockfile during the grace period', async t => {
+	const root = await tempProject();
+	try {
+		const path = getLockfilePath(root);
+		await writeFile(path, '', 'utf-8');
+
+		const live = await readLiveLockfile(root);
+		t.is(live, null);
+		const back = await readFile(path, 'utf-8').catch(() => null);
+		t.is(back, '');
+	} finally {
+		await rm(root, {recursive: true, force: true});
+	}
+});
+
+test.serial('claimLockfileIfLive reaps an unreadable lockfile older than the grace period', async t => {
+	const root = await tempProject();
+	try {
+		const path = getLockfilePath(root);
+		await writeFile(path, '', 'utf-8');
+		const old = new Date(Date.now() - 10_000);
+		await utimes(path, old, old);
+
+		const live = await claimLockfileIfLive(root);
+		t.is(live, null);
+		const back = await readFile(path, 'utf-8').catch(() => null);
+		t.is(back, null);
 	} finally {
 		await rm(root, {recursive: true, force: true});
 	}
