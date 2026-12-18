@@ -242,6 +242,8 @@ export function useCommandCompletions({
 	const completeOnEnter = (): boolean => {
 		const latestInput = latestStateRef.current.displayValue;
 		const isStale = latestInput !== input;
+		const isFreshFragment =
+			latestInput.trim().startsWith('/') && !latestInput.slice(1).includes(' ');
 		const menuItems =
 			!isStale &&
 			showCompletions &&
@@ -253,6 +255,23 @@ export function useCommandCompletions({
 					: isStale
 						? getCommandCompletions(latestInput)
 						: commandCompletions;
+		// The menu was visibly open with an entry highlighted, yet the
+		// completion list came back empty: the highlighted name cannot be
+		// found from the typed fragment (a custom or MCP-prompt entry whose
+		// display name diverges from what the fragment resolves to). Completing
+		// would replace the fragment with text Enter was never highlighting —
+		// submit the fragment instead, which is what the user saw highlighted
+		// and expected to send.
+		if (
+			menuItems.length === 0 &&
+			isFreshFragment &&
+			!isStale &&
+			showCompletions &&
+			selectedCompletionIndex >= 0 &&
+			isMenuSuppressedFor(latestInput)
+		) {
+			return false;
+		}
 		if (menuItems.length === 0) return false;
 
 		const selected =
