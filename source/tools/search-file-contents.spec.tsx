@@ -2354,3 +2354,69 @@ test.serial('search_file_contents handles negative and fractional maxResults saf
 		rmSync(testDir, {recursive: true, force: true});
 	}
 });
+
+test.serial('search_file_contents supports literal fixed-string search', async t => {
+	const testDir = join(
+		tmpdir(),
+		`nanocoder-literal-search-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+	);
+	mkdirSync(testDir, {recursive: true});
+	try {
+		writeFileSync(
+			join(testDir, 'code.ts'),
+			[
+				'const [count, setCount] = useState(0);',
+				'const first = items[0];',
+				'const plain = items0;',
+				'const foo = a.b;',
+				'const bar = a_b_c;',
+			].join('\n'),
+		);
+		const originalCwd = process.cwd();
+		process.chdir(testDir);
+		try {
+			// biome-ignore lint/suspicious/noExplicitAny: Test calling tool execute directly
+			const execute = (searchFileContentsTool.tool as any).execute;
+
+			// Unclosed paren fails as regex and hints at literal: true
+			await t.throwsAsync(
+				() =>
+					execute(
+						{query: 'useState('},
+						{toolCallId: 'test', messages: []},
+					),
+				{message: /literal:\s*true/},
+			);
+
+			// With literal: true, useState( matches verbatim
+			const hookResult = await execute(
+				{query: 'useState(', literal: true},
+				{toolCallId: 'test', messages: []},
+			);
+			t.true(hookResult.includes('Found 1 match'));
+			t.true(hookResult.includes('useState(0)'));
+
+			// items[0] with literal: true matches only items[0], not items0
+			const bracketResult = await execute(
+				{query: 'items[0]', literal: true},
+				{toolCallId: 'test', messages: []},
+			);
+			t.true(bracketResult.includes('Found 1 match'));
+			t.true(bracketResult.includes('items[0]'));
+			t.false(bracketResult.includes('items0'));
+
+			// literal: true combined with wholeWord: true
+			const wordResult = await execute(
+				{query: 'a.b', literal: true, wholeWord: true},
+				{toolCallId: 'test', messages: []},
+			);
+			t.true(wordResult.includes('Found 1 match'));
+			t.true(wordResult.includes('a.b'));
+			t.false(wordResult.includes('a_b_c'));
+		} finally {
+			process.chdir(originalCwd);
+		}
+	} finally {
+		rmSync(testDir, {recursive: true, force: true});
+	}
+});
