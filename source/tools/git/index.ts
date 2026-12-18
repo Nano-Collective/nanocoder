@@ -4,19 +4,22 @@
  * Provides git operations for the coding agent.
  * Tools are conditionally registered based on git/gh availability.
  *
- * Scope is intentionally narrow: the read-only inspectors (status/diff/log)
- * plus the staging/commit/PR flow that benefits from structured output and
- * approval gating. Rarer operations (push, pull, branch, stash, reset) are
- * left to execute_bash to keep the tool surface small.
+ * Scope is intentionally narrow: the read-only inspectors
+ * (status/diff/log/show/blame) plus the staging/commit/PR flow that benefits
+ * from structured output and approval gating. Rarer operations (push, pull,
+ * branch, stash, reset) are left to execute_bash to keep the tool surface
+ * small.
  */
 
 import type {NanocoderToolExport} from '@/types/core';
 
 import {gitAddTool} from './git-add';
+import {gitBlameTool} from './git-blame';
 import {gitCommitTool} from './git-commit';
 import {gitDiffTool} from './git-diff';
 import {gitLogTool} from './git-log';
 import {gitPrTool} from './git-pr';
+import {gitShowTool} from './git-show';
 import {gitStatusTool} from './git-status';
 import {isGhAvailable, isGitAvailable, isInsideGitRepo} from './utils';
 
@@ -35,6 +38,8 @@ export function getGitTools(): NanocoderToolExport[] {
 		gitStatusTool,
 		gitDiffTool,
 		gitLogTool,
+		gitShowTool,
+		gitBlameTool,
 		gitAddTool,
 		gitCommitTool,
 	];
