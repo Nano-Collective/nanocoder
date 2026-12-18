@@ -49,7 +49,8 @@ import {stripThinkTags} from '@/tool-calling/index';
 import {
 	type ExternalContentApproval,
 	escalationExplainsApproval,
-	resolveToolApproval,
+	resolveToolPermission,
+	type ToolPermissionResult,
 } from '@/tools/approval-policy';
 import {
 	EXTERNAL_CONTENT_REASON,
@@ -746,10 +747,10 @@ async function runTurn(
 						continue;
 					}
 
-					// Check if approval is needed. resolveToolApproval is the single
+					// Check if approval is needed. resolveToolPermission is the single
 					// authority shared with the interactive loop and plain shell - it
-					// applies yolo and the alwaysAllow list internally.
-					const needsApproval = await evaluateNeedsApproval(
+					// applies command permissions, yolo, and the alwaysAllow list.
+					const permission = await evaluateToolPermission(
 						toolCall,
 						toolManager,
 						nonInteractiveAlwaysAllow,
@@ -757,7 +758,22 @@ async function runTurn(
 						externalContent,
 					);
 
-					if (needsApproval) {
+					// A deny rule is a hard refusal: it is checked before the
+					// prompt, yolo, and alwaysAllow, and cannot be approved by hand.
+					if (permission.decision === 'deny') {
+						const reason =
+							permission.reason ?? 'Denied by nanocoder.permissions.';
+						await emitToolCallUpdate(session, conn, toolCall, 'failed', reason);
+						toolResults.push({
+							tool_call_id: toolCall.id,
+							role: 'tool',
+							name: toolCall.function.name,
+							content: `Error: ${reason}`,
+						});
+						continue;
+					}
+
+					if (permission.decision === 'ask') {
 						const vote = await consultPluginPermission(
 							toolCall.function.name,
 							toolCall.function.arguments,
@@ -779,7 +795,7 @@ async function runTurn(
 							continue;
 						}
 
-						const permission = await requestToolPermission(
+						const approval = await requestToolPermission(
 							session,
 							toolCall,
 							conn,
@@ -800,7 +816,7 @@ async function runTurn(
 								: undefined,
 						);
 
-						if (permission === 'cancelled') {
+						if (approval === 'cancelled') {
 							await emitToolCallUpdate(
 								session,
 								conn,
@@ -825,7 +841,7 @@ async function runTurn(
 							return {kind: 'stop', payload: 'cancelled', results: toolResults};
 						}
 
-						if (permission === 'denied') {
+						if (approval === 'denied') {
 							await emitToolCallUpdate(
 								session,
 								conn,
@@ -1150,18 +1166,23 @@ function normalizeQuestionOptions(raw: unknown): string[] {
 	return raw.map(toOptionString).filter(option => option.length > 0);
 }
 
-async function evaluateNeedsApproval(
+async function evaluateToolPermission(
 	toolCall: ToolCall,
 	toolManager: ToolManager,
 	nonInteractiveAlwaysAllow: string[],
 	mode: DevelopmentMode,
 	externalContent?: ExternalContentApproval,
-): Promise<boolean> {
+): Promise<ToolPermissionResult> {
 	const toolEntry = toolManager.getToolEntry(toolCall.function.name);
-	return resolveToolApproval(
+	return resolveToolPermission(
 		toolCall.function.name,
 		toolEntry,
 		toolCall.function.arguments,
-		{mode, alwaysAllow: nonInteractiveAlwaysAllow, externalContent},
+		{
+			mode,
+			alwaysAllow: nonInteractiveAlwaysAllow,
+			permissions: getAppConfig().permissions,
+			externalContent,
+		},
 	);
 }

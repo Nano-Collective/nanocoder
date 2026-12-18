@@ -3,10 +3,13 @@ import React from 'react';
 import {RenderErrorBoundary} from '@/components/render-error-boundary';
 import {StyledSelectInput} from '@/components/ui/styled-select-input';
 import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
+import {addPermissionAllowRuleToProjectConfig} from '@/config/config-writer';
+import {reloadAppConfig} from '@/config/index';
 import {useTerminalWidth} from '@/hooks/useTerminalWidth';
 import {useTheme} from '@/hooks/useTheme';
 import {getToolManager} from '@/message-handler';
 import {getFileMutationCheckpointWarning} from '@/tools/approval-policy';
+import {suggestExecuteBashAllowRule} from '@/tools/command-permissions';
 import {
 	getToolJsonSchema,
 	validateArgsAgainstSchema,
@@ -30,7 +33,7 @@ interface ToolConfirmationProps {
 
 interface ConfirmationOption {
 	label: string;
-	value: boolean;
+	value: 'approve' | 'deny' | 'allow-rule';
 }
 
 export default function ToolConfirmation({
@@ -222,13 +225,54 @@ export default function ToolConfirmation({
 		toolCall.function.arguments,
 	);
 
+	let command: string | null = null;
+	if (toolCall.function.name === 'execute_bash') {
+		try {
+			const parsed = parseToolArguments<Record<string, unknown>>(
+				toolCall.function.arguments,
+			);
+			command = typeof parsed.command === 'string' ? parsed.command : null;
+		} catch {
+			command = null;
+		}
+	}
+	const suggestedAllowRule =
+		command !== null ? suggestExecuteBashAllowRule(command) : null;
+	const suggestedPattern =
+		suggestedAllowRule?.match(/^execute_bash\((.*)\)$/)?.[1] ?? null;
+	const suggestedLabel =
+		suggestedPattern === null
+			? null
+			: suggestedPattern.endsWith('*')
+				? `✓ Always allow commands starting with "${suggestedPattern.slice(0, -1)}"`
+				: `✓ Always allow this command ("${suggestedPattern}")`;
+
 	const options: ConfirmationOption[] = [
-		{label: '✓ Yes, execute this tool', value: true},
-		{label: '✗ No, cancel execution', value: false},
+		{label: '✓ Yes, execute this tool', value: 'approve'},
+		...(suggestedAllowRule && suggestedLabel
+			? [
+					{
+						label: suggestedLabel,
+						value: 'allow-rule' as const,
+					},
+				]
+			: []),
+		{label: '✗ No, cancel execution', value: 'deny'},
 	];
 
 	const handleSelect = (item: ConfirmationOption) => {
-		answerOnce(() => onConfirm(item.value));
+		answerOnce(() => {
+			if (item.value === 'allow-rule' && suggestedAllowRule) {
+				const saved = addPermissionAllowRuleToProjectConfig(suggestedAllowRule);
+				if (saved) {
+					// Reload so the saved rule applies to the rest of this session.
+					reloadAppConfig();
+				}
+				onConfirm(true);
+				return;
+			}
+			onConfirm(item.value === 'approve');
+		});
 	};
 
 	return (
