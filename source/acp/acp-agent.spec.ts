@@ -3942,6 +3942,23 @@ const freshDir = (label: string) => {
 	return dir;
 };
 
+test.serial('AcpAgent refuses provider setup in an untrusted folder before reading settings', async t => {
+	const launch = freshDir('launch');
+	const other = freshDir('other');
+	try {
+		const agent = trustAgent(launch);
+		for (const action of ['templates', 'save', 'discover']) {
+			const error = await t.throwsAsync(
+				agent.extMethod('_nanocoder/providers/setup', {cwd: other, action}),
+			);
+			t.is((error as {code?: number}).code, -32003);
+		}
+	} finally {
+		rmSync(launch, {recursive: true, force: true});
+		rmSync(other, {recursive: true, force: true});
+	}
+});
+
 test.serial('AcpAgent - a session in an untrusted folder is refused with the trust-required error', async t => {
 	const launch = freshDir('launch');
 	const other = freshDir('other');
@@ -4491,4 +4508,82 @@ test.serial('AcpAgent.newSession - startWith applies to that session only', asyn
 		const next = await agent.newSession({cwd: testConfigDir} as any);
 		t.is(optionValue(next.configOptions, 'model'), 'test-model');
 	});
+});
+
+test.serial('AcpAgent - an empty trusted folder can configure its first provider after waiting for trust', async t => {
+	const cwd = freshDir('first-provider');
+	const before = loadPreferences();
+	let starts = 0;
+	const agent = new AcpAgent(
+		{
+			launchDirectory: cwd,
+			start: async () => {
+				if (++starts === 1) return undefined;
+				return {...createMockInitContext(), launchDirectory: cwd};
+			},
+		},
+		createMockConn(),
+	);
+	try {
+		savePreferences(grantDirectoryTrust(loadPreferences(), cwd));
+		t.deepEqual(await agent.extMethod('_nanocoder/models/list', {cwd}), {
+			needsProvider: true,
+		});
+		await t.throwsAsync(agent.newSession({cwd}), {message: /Add a provider/});
+		await t.throwsAsync(
+			agent.extMethod('_nanocoder/providers/setup', {
+				cwd: testConfigDir,
+				action: 'templates',
+			}),
+		);
+		const added = await agent.extMethod('_nanocoder/providers/setup', {
+			cwd,
+			action: 'save',
+			template: 'custom',
+			scope: 'project',
+			answers: {
+				providerName: 'First provider',
+				baseUrl: 'http://localhost:9234/v1',
+				model: 'first',
+			},
+		});
+		t.like(added, {added: 'First provider', models: ['first']});
+		const changed = await t.throwsAsync(agent.listSessions({}));
+		t.is((changed as {code?: number}).code, ACP_TRUST_REQUIRED_ERROR_CODE);
+		const summary = await agent.extMethod('_nanocoder/trust/status', {cwd});
+		await agent.extMethod('_nanocoder/trust/grant', {
+			cwd,
+			fingerprint: summary.fingerprint,
+		});
+		await t.notThrowsAsync(agent.listSessions({}));
+		t.is(starts, 2);
+	} finally {
+		await agent.endAllSessions();
+		savePreferences(before);
+		rmSync(cwd, {recursive: true, force: true});
+	}
+});
+
+test.serial('AcpAgent - first provider setup honours explicit launch trust only for that folder', async t => {
+	const cwd = freshDir('temporary-trust');
+	const agent = new AcpAgent(
+		{
+			launchDirectory: cwd,
+			trustDirectory: true,
+			needsProvider: true,
+			start: async () => createMockInitContext(),
+		},
+		createMockConn(),
+	);
+	try {
+		t.deepEqual(await agent.extMethod('_nanocoder/models/list', {cwd}), {
+			needsProvider: true,
+		});
+		await t.throwsAsync(
+			agent.extMethod('_nanocoder/models/list', {cwd: testConfigDir}),
+		);
+	} finally {
+		await agent.endAllSessions();
+		rmSync(cwd, {recursive: true, force: true});
+	}
 });

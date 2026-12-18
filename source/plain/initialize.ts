@@ -30,6 +30,8 @@ import {setAgentToolExecutor, setAvailableAgentNames} from '@/tools/agent-tool';
 import {describeSkippedMCPTools, ToolManager} from '@/tools/tool-manager';
 import type {DevelopmentMode, LLMClient, MCPInitResult} from '@/types/index';
 
+export class MissingProviderError extends Error {}
+
 export interface PlainInitResult {
 	client: LLMClient;
 	toolManager: ToolManager;
@@ -101,11 +103,14 @@ export async function initializePlain(
 			if (error.unreadableError) {
 				throw new Error(error.unreadableError);
 			}
-			throw new Error(
-				error.isEmptyConfig || error.message.includes('No providers configured')
-					? 'No providers configured. Run nanocoder interactively to set them up.'
-					: error.message,
-			);
+			if (
+				error.isEmptyConfig ||
+				error.message.includes('No providers configured')
+			)
+				throw new MissingProviderError(
+					'No providers configured. Run nanocoder interactively to set them up.',
+				);
+			throw new Error(error.message);
 		}
 		throw new Error(`Failed to initialize provider: ${String(error)}`);
 	}
