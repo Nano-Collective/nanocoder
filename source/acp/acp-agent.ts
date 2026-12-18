@@ -1187,6 +1187,22 @@ export class AcpAgent implements Agent {
 			);
 		}
 
+		if (method === 'providers/setup') {
+			const {cwd, ...entry} = params;
+			if (typeof cwd !== 'string' || !path.isAbsolute(cwd))
+				throw new Error('Invalid folder');
+			await this.assertDirectoryTrusted(cwd, true);
+			return runInSessionContext(createSessionContext(cwd), async () => {
+				const {setupProvider} = await import('@/acp/provider-setup');
+				const result = await setupProvider(cwd, entry);
+				if (result.added) {
+					reloadAppConfig();
+					if (this.pendingStart?.needsProvider)
+						this.pendingStart.needsProvider = false;
+				}
+				return {...result};
+			});
+		}
 		if (method === 'providers/add') {
 			const {cwd, ...entry} = params;
 			if (typeof cwd !== 'string' || !path.isAbsolute(cwd))
@@ -1444,8 +1460,16 @@ export class AcpAgent implements Agent {
 	 * its project plugins load from there. The server checked only the folder
 	 * it was started in, so any other folder must be trusted on its own.
 	 */
-	private async assertDirectoryTrusted(cwd: string): Promise<void> {
-		await this.startOnceTrusted();
+	private async assertDirectoryTrusted(
+		cwd: string,
+		allowSetup = false,
+	): Promise<void> {
+		await this.startOnceTrusted(allowSetup);
+		if (this.pendingStart) {
+			if (path.resolve(cwd) !== path.resolve(this.pendingStart.launchDirectory))
+				throw new Error('Set up the launch folder first');
+			return;
+		}
 		const {launchDirectory} = this.initContext;
 		if (launchDirectory === undefined) return;
 		const resolved = path.resolve(cwd);
@@ -1459,21 +1483,30 @@ export class AcpAgent implements Agent {
 	 * the saved-session store - gets the trust-required error until the folder
 	 * is trusted, then the first one loads it. A failed load is tried again.
 	 */
-	private async startOnceTrusted(): Promise<void> {
+	private async startOnceTrusted(allowSetup = false): Promise<void> {
 		const pending = this.pendingStart;
 		if (!pending) return;
-		this.requireDirectoryTrust(pending.launchDirectory);
-		this.starting ??= pending.start().then(
-			context => {
-				this.initContext = context;
-				this.pendingStart = undefined;
-			},
-			error => {
-				this.starting = undefined;
-				throw error;
-			},
-		);
-		await this.starting;
+		this.requireDirectoryTrust(pending.launchDirectory, pending.trustDirectory);
+		if (!pending.needsProvider) {
+			this.starting ??= pending.start().then(
+				context => {
+					if (context) {
+						this.initContext = context;
+						this.pendingStart = undefined;
+					} else {
+						pending.needsProvider = true;
+						this.starting = undefined;
+					}
+				},
+				error => {
+					this.starting = undefined;
+					throw error;
+				},
+			);
+			await this.starting;
+		}
+		if (pending.needsProvider && !allowSetup)
+			throw new Error('Add a provider before starting a session');
 	}
 
 	/** Opens the saved-session store, whose settings come from the folder's config. */
@@ -1827,7 +1860,8 @@ export class AcpAgent implements Agent {
 		if (requested !== undefined && typeof requested !== 'string') {
 			throw new Error('models/list provider must be a string');
 		}
-		await this.assertDirectoryTrusted(cwd);
+		await this.assertDirectoryTrusted(cwd, true);
+		if (this.pendingStart?.needsProvider) return {needsProvider: true};
 		const context = createSessionContext(cwd);
 		return runInSessionContext(context, async () => {
 			const providers = (getAppConfig().providers ?? []).map(p => p.name);
