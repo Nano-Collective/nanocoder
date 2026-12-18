@@ -51,7 +51,11 @@ async function ensureRepositoryRoot(cwd: string): Promise<string> {
 	} catch {
 		throw new Error('Swarm needs to run inside a Git repository.');
 	}
-	if (realpathSync(root) !== realpathSync(cwd)) {
+	// `.native` canonicalises the spelling: on Windows the JS version keeps
+	// the case / 8.3 short name it was given, so the same folder spelled two
+	// ways (typed lowercase in cmd.exe, git's spelling, a `SAMUEL~1` temp
+	// path) would compare unequal and swarm would refuse its own root.
+	if (realpathSync.native(root) !== realpathSync.native(cwd)) {
 		throw new Error(`Run swarm from the repository root: ${root}`);
 	}
 	try {
@@ -146,7 +150,9 @@ export async function runSwarm(
 		await mkdir(path.resolve(cwd, runDirectory), {recursive: true});
 		// Outside the repository, so a worker path such as `../../a.ts` cannot
 		// reach the user's files.
-		const worktreeRoot = realpathSync(dependencies.worktreeRoot ?? tmpdir());
+		const worktreeRoot = realpathSync.native(
+			dependencies.worktreeRoot ?? tmpdir(),
+		);
 		worktreeDirectory = await mkdtemp(
 			path.join(worktreeRoot, `nanocoder-swarm-${runId}-`),
 		);
