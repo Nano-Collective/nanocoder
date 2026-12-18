@@ -306,7 +306,7 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 		defaultProviderName: 'Ollama',
 		defaultBaseUrl: 'http://localhost:11434/v1',
 		configFallbackName: 'ollama',
-		modelDefault: 'qwen3.8',
+		modelDefault: 'qwen4',
 	}),
 	localServerTemplate({
 		id: 'llama-cpp',
@@ -338,7 +338,7 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 		baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
 		apiKeyPrompt: 'API Key (from https://aistudio.google.com/apikey)',
 		sdkProvider: 'google',
-		modelDefault: 'gemini-3.8-flash',
+		modelDefault: 'gemini-4-hydrogen,gemini-4-neon',
 	}),
 	{
 		id: 'openrouter',
@@ -358,7 +358,7 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 			{
 				name: 'model',
 				prompt: 'Model name(s) (comma-separated)',
-				default: 'anthropic/claude-sonnet-5.5',
+				default: 'anthropic/claude-sonnet-5.5,openai/gpt-6.3-astra',
 				required: true,
 			},
 			{
@@ -406,7 +406,7 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 			{
 				name: 'fallbackModels',
 				prompt:
-					'Fallback model list (comma-separated, e.g. "anthropic/claude-sonnet-5.5, openai/gpt-6.1-sol"). Leave empty for no fallback',
+					'Fallback model list (comma-separated, e.g. "anthropic/claude-sonnet-5.5, openai/gpt-6.2-sol"). Leave empty for no fallback',
 				type: 'array',
 				default: '',
 			},
@@ -430,14 +430,14 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 		name: 'Requesty',
 		baseUrl: 'https://router.requesty.ai/v1',
 		apiKeyPrompt: 'API Key (from https://app.requesty.ai/api-keys)',
-		modelDefault: 'openai/gpt-6.1-sol',
+		modelDefault: 'openai/gpt-6.2-sol',
 	}),
 	apiKeyTemplate({
 		id: 'runcrate',
 		name: 'Runcrate',
 		baseUrl: 'https://api.runcrate.ai/v1',
 		apiKeyPrompt: 'API Key (from https://www.runcrate.ai/dashboard/api-keys)',
-		modelDefault: 'deepseek-ai/DeepSeek-V4.1-Flash',
+		modelDefault: 'deepseek-ai/DeepSeek-V4.1-Flash-1214',
 	}),
 	{
 		id: 'openai',
@@ -457,7 +457,7 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 			{
 				name: 'model',
 				prompt: 'Model name(s) (comma-separated)',
-				default: 'gpt-6.1-sol',
+				default: 'gpt-6.2-sol,gpt-6.3-astra',
 				required: true,
 			},
 			{
@@ -484,13 +484,13 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 		name: 'Anthropic Claude',
 		baseUrl: 'https://api.anthropic.com/v1',
 		sdkProvider: 'anthropic',
-		modelDefault: 'claude-sonnet-5-5',
+		modelDefault: 'claude-sonnet-5-5,claude-fable-5-2',
 	}),
 	apiKeyTemplate({
 		id: 'mistral',
 		name: 'Mistral AI',
 		baseUrl: 'https://api.mistral.ai/v1',
-		modelDefault: 'mistral-large-latest',
+		modelDefault: 'mistral-5-flash',
 	}),
 	apiKeyTemplate({
 		id: 'groq',
@@ -504,14 +504,14 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 		name: 'Z.ai',
 		baseUrl: 'https://api.z.ai/api/paas/v4/',
 		providerNameRequired: true,
-		modelDefault: 'glm-5.3',
+		modelDefault: 'glm-5.4',
 	}),
 	apiKeyTemplate({
 		id: 'z-ai-coding',
 		name: 'Z.ai Coding Subscription',
 		baseUrl: 'https://api.z.ai/api/coding/paas/v4/',
 		providerNameRequired: true,
-		modelDefault: 'glm-5.3',
+		modelDefault: 'glm-5.4',
 	}),
 	apiKeyTemplate({
 		id: 'github-models',
@@ -526,7 +526,7 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 		defaultProviderName: 'ChatGPT',
 		baseUrl: 'https://chatgpt.com/backend-api/codex',
 		sdkProvider: 'chatgpt-codex',
-		modelDefault: 'gpt-6.1-sol',
+		modelDefault: 'gpt-6.2-sol',
 	}),
 	oauthProviderTemplate({
 		id: 'github-copilot',
@@ -534,13 +534,13 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 		defaultProviderName: 'GitHub Copilot',
 		baseUrl: 'https://api.githubcopilot.com',
 		sdkProvider: 'github-copilot',
-		modelDefault: 'gpt-6.1-sol',
+		modelDefault: 'gpt-6.2-sol,gpt-6.3-astra',
 	}),
 	apiKeyTemplate({
 		id: 'kimi-code',
 		name: 'Kimi Code',
 		baseUrl: 'https://api.kimi.ai/coding/v1',
-		modelDefault: 'kimi-for-coding',
+		modelDefault: 'k3.1-pro,kimi-for-coding',
 		sdkProvider: 'anthropic',
 	}),
 	apiKeyTemplate({
@@ -548,7 +548,7 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 		name: 'MiniMax Coding Plan',
 		defaultProviderName: 'MiniMax Coding',
 		baseUrl: 'https://api.minimax.io/anthropic/v1',
-		modelDefault: 'MiniMax-M3.1-Flash,MiniMax-M3',
+		modelDefault: 'MiniMax-M4,MiniMax-M3.1-Flash',
 		sdkProvider: 'anthropic',
 	}),
 	apiKeyTemplate({
@@ -564,14 +564,14 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 		name: 'Poe',
 		baseUrl: 'https://api.poe.com/v1',
 		apiKeyPrompt: 'API Key (from poe.com/api_key)',
-		modelDefault: 'claude-sonnet-5.5',
+		modelDefault: 'claude-sonnet-5.5,qwen4-max',
 	}),
 	apiKeyTemplate({
 		id: 'atlas-cloud',
 		name: 'Atlas Cloud',
 		baseUrl: 'https://api.atlascloud.ai/v1',
 		apiKeyPrompt: 'API Key (from atlascloud.ai/developer)',
-		modelDefault: 'openai/gpt-6.1-sol',
+		modelDefault: 'openai/gpt-6.2-sol',
 	}),
 	apiKeyTemplate({
 		id: 'gmi-cloud',
@@ -584,21 +584,21 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 		name: 'PopNow',
 		baseUrl: 'https://api.popnow.ai/v1',
 		apiKeyPrompt: 'API Key (from popnow.ai/api/console/keys)',
-		modelDefault: 'deepseek/v4-flash/chat',
+		modelDefault: 'deepseek/v4.1-flash/chat',
 	}),
 	apiKeyTemplate({
 		id: 'cloudgpu',
 		name: 'CloudGPU',
 		baseUrl: 'https://cloudgpu.app/v1',
 		apiKeyPrompt: 'API Key (from cloudgpu.app/api/console)',
-		modelDefault: 'kimi-k3',
+		modelDefault: 'kimi-k3,deepseek-v4.1-flash',
 	}),
 	apiKeyTemplate({
 		id: 'together',
 		name: 'Together AI',
 		baseUrl: 'https://api.together.ai/v1',
 		apiKeyPrompt: 'API Key (from api.together.ai/settings/api-keys)',
-		modelDefault: 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
+		modelDefault: 'deepseek-ai/DeepSeek-V4.1-Flash-1214',
 	}),
 	{
 		id: 'custom',
