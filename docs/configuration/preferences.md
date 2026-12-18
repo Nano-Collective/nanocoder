@@ -187,6 +187,8 @@ Desktop notification preferences are stored under the top-level `notifications` 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `notifications.enabled` | boolean | `false` | Enable desktop notifications |
+| `notifications.method` | string | `"auto"` | `auto` (OS notifier locally, terminal escape sequence over SSH), `os`, `terminal` (OSC 9 / 777 / 99 written to the terminal; inside tmux this needs `set -g allow-passthrough on`), `bell` or `command` |
+| `notifications.command` | string | — | Shell command for the `command` method; gets `NANOCODER_NOTIFICATION_TITLE` and `NANOCODER_NOTIFICATION_MESSAGE` in its environment. Read only from the global preferences file, never from a project-level one |
 | `notifications.sound` | boolean | `false` | Play a sound with notifications |
 | `notifications.bell` | boolean | `false` | Also ring the terminal bell (works over SSH / tmux) |
 | `notifications.events.toolConfirmation` | boolean | `true` | Notify when a tool needs approval |
