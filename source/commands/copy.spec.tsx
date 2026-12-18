@@ -46,7 +46,7 @@ test('copyCommand has correct name and description', t => {
 	t.is(copyCommand.name, 'copy');
 	t.is(
 		copyCommand.description,
-		'Copy the last assistant response to the clipboard (/copy [code] for the last code block)',
+		'Copy the last assistant response to the clipboard (/copy code [n|all] for its code blocks)',
 	);
 });
 
@@ -144,7 +144,7 @@ test('copyCommand code copies the code block body only', async t => {
 
 	const {lastFrame} = renderWithTheme(result as React.ReactElement);
 	const output = lastFrame() || '';
-	t.true(output.includes('Copied code block to clipboard'));
+	t.true(output.includes('Copied code block 1 of 1 to clipboard'));
 	t.true(output.includes('1 line'));
 	t.false(output.includes('const x = 1;'));
 });
@@ -163,7 +163,7 @@ test('copyCommand code copies the last block when multiple exist', async t => {
 
 	const {lastFrame} = renderWithTheme(result as React.ReactElement);
 	const output = lastFrame() || '';
-	t.true(output.includes('Copied code block to clipboard'));
+	t.true(output.includes('Copied code block 2 of 2 to clipboard'));
 	t.true(output.includes('2 lines'));
 });
 
@@ -189,13 +189,13 @@ test('copyCommand warns on an unknown argument', async t => {
         const output = lastFrame() || '';
 
         t.true(output.includes('Unknown option "cod"'));
-        t.true(output.includes('Usage: /copy [code]'));
+        t.true(output.includes('Usage: /copy [code [n|all]]'));
         t.is(lastWritten, null);
 });
 
 test('copyCommand warns when multiple arguments are provided', async t => {
         const result = await copyCommand.handler(
-                ['code', 'extra'],
+                ['code', '1', 'extra'],
                 baseMessages,
                 testMetadata,
         );
@@ -205,7 +205,7 @@ test('copyCommand warns when multiple arguments are provided', async t => {
         const {lastFrame} = renderWithTheme(result as React.ReactElement);
         const output = lastFrame() || '';
 
-        t.true(output.includes('Too many arguments. Usage: /copy [code]'));
+        t.true(output.includes('Too many arguments. Usage: /copy [code [n|all]]'));
         t.is(lastWritten, null);
 });
 
@@ -272,6 +272,92 @@ test('copyCommand code handles indented fences inside lists', async t => {
 	t.is(lastWritten, 'const x = 1;');
 });
 
+const threeBlocks: Message[] = [
+	{
+		role: 'assistant',
+		content:
+			'Install it:\n```bash\nnpm install left-pad\n```\nConfigure it:\n```json\n{\n"pad": 2}\n```\nUse it:\n```js\nimport pad from \'left-pad\';\nconst s = pad(\'x\', 2);\nconsole.log(s);\n```',
+	},
+];
+
+async function copyCode(selector: string[]): Promise<string> {
+	const result = await copyCommand.handler(
+		['code', ...selector],
+		threeBlocks,
+		testMetadata,
+	);
+	const {lastFrame} = renderWithTheme(result as React.ReactElement);
+	return lastFrame() || '';
+}
+
+test('copyCommand code <n> copies block n counting from 1', async t => {
+	const output = await copyCode(['2']);
+
+	t.is(lastWritten, '{\n"pad": 2}');
+	t.true(output.includes('Copied code block 2 of 3'));
+	t.true(output.includes('(2 lines)'));
+});
+
+test('copyCommand code 1 copies the first block', async t => {
+	await copyCode(['1']);
+	t.is(lastWritten, 'npm install left-pad');
+});
+
+test('copyCommand code with a negative number counts from the end', async t => {
+	const output = await copyCode(['-1']);
+	t.is(
+		lastWritten,
+		"import pad from 'left-pad';\nconst s = pad('x', 2);\nconsole.log(s);",
+	);
+	t.true(output.includes('Copied code block 3 of 3'));
+
+	await copyCode(['-3']);
+	t.is(lastWritten, 'npm install left-pad');
+});
+
+test('copyCommand code all copies every block separated by a blank line', async t => {
+	const output = await copyCode(['ALL']);
+
+	t.is(
+		lastWritten,
+		"npm install left-pad\n\n{\n\"pad\": 2}\n\nimport pad from 'left-pad';\nconst s = pad('x', 2);\nconsole.log(s);",
+	);
+	t.true(output.includes('Copied 3 code blocks'));
+	t.true(output.includes('(8 lines)'));
+});
+
+for (const selector of ['4', '-4', '0']) {
+	test(`copyCommand code ${selector} warns with the block count when out of range`, async t => {
+		const output = await copyCode([selector]);
+
+		t.true(
+			output.includes(
+				'The last response has 3 code blocks. Usage: /copy code [n|all]',
+			),
+		);
+		t.is(lastWritten, null);
+	});
+}
+
+test('copyCommand code warns on a selector that is neither a number nor all', async t => {
+	const output = await copyCode(['first']);
+
+	t.true(output.includes('Unknown code block "first"'));
+	t.true(output.includes('Usage: /copy code [n|all]'));
+	t.is(lastWritten, null);
+});
+
+test('copyCommand code <n> warns when the response has no code blocks', async t => {
+	const result = await copyCommand.handler(
+		['code', '2'],
+		baseMessages,
+		testMetadata,
+	);
+	const {lastFrame} = renderWithTheme(result as React.ReactElement);
+
+	t.true((lastFrame() || '').includes('No code blocks found in the last response'));
+	t.is(lastWritten, null);
+});
 // OSC 52 route: the system write fails (no xclip over SSH, in a container) and
 // the terminal is a TTY, so the text goes to stdout as an escape sequence.
 async function withTerminalStdout<T>(
@@ -328,7 +414,7 @@ test.serial('copyCommand code reports the OSC 52 route for the code block', asyn
 
 	t.true(writes[0]?.includes(`]52;c;${Buffer.from('const x = 1;').toString('base64')}`));
 	const {lastFrame} = renderWithTheme(result as React.ReactElement);
-	t.true((lastFrame() || '').includes('Sent code block to the terminal clipboard via OSC 52 (1 line'));
+	t.true((lastFrame() || '').includes('Sent code block 1 of 1 to the terminal clipboard via OSC 52 (1 line'));
 });
 
 test.serial('copyCommand still reports the system error when stdout is not a terminal', async t => {
