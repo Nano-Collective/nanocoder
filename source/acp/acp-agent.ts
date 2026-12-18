@@ -1194,7 +1194,9 @@ export class AcpAgent implements Agent {
 			await this.assertDirectoryTrusted(cwd, true);
 			return runInSessionContext(createSessionContext(cwd), async () => {
 				const {setupProvider} = await import('@/acp/provider-setup');
-				const result = await setupProvider(cwd, entry);
+				const result = await setupProvider(cwd, entry, {
+					beforeSave: () => this.assertDirectoryTrusted(cwd, true),
+				});
 				if (result.added) {
 					reloadAppConfig();
 					if (this.pendingStart?.needsProvider)
