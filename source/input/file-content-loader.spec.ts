@@ -6,7 +6,11 @@ import {realpathSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
-import {MAX_DIRECTORY_ENTRIES, MAX_FILE_TAG_SIZE_BYTES} from '@/constants.js';
+import {
+	MAX_DIRECTORY_ENTRIES,
+	MAX_FILE_TAG_SIZE_BYTES,
+	MAX_LINE_LENGTH_CHARS,
+} from '@/constants.js';
 import {loadFileContent} from './file-content-loader.js';
 
 console.log(`\nfile-content-loader.spec.ts`);
@@ -42,8 +46,11 @@ test.before(async () => {
 	// Create a binary file (by extension)
 	await writeFile(join(testDir, 'image.gif'), Buffer.from('GIF89a'));
 
-	// Create a large text file exceeding the size limit
-	const largeContent = 'x'.repeat(MAX_FILE_TAG_SIZE_BYTES + 1);
+	// Create a large text file exceeding the size limit, in short lines so a
+	// line range of it is ordinary text rather than one minified line
+	const largeContent = `${'x'.repeat(99)}\n`.repeat(
+		Math.ceil((MAX_FILE_TAG_SIZE_BYTES + 1) / 100),
+	);
 	await writeFile(join(testDir, 'huge.csv'), largeContent, 'utf-8');
 
 	// Create test directory structure
@@ -209,6 +216,95 @@ test('returns metadata for binary file extensions', async t => {
 	t.true(result.content!.includes('Type: GIF'));
 	t.true(result.content!.includes('Binary files cannot be included'));
 	t.is(result.metadata.lineCount, 0);
+});
+
+test('returns binary metadata for an extensionless binary file', async t => {
+	// An executable's header: magic bytes, NULs and bytes that are not UTF-8.
+	const bytes = Buffer.concat([
+		Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]),
+		Buffer.alloc(16),
+		Buffer.from([0xff, 0xfe, 0x90, 0x80]),
+		Buffer.from('some text\n'),
+	]);
+	await writeFile(join(testDir, 'app'), bytes);
+
+	const result = await loadFileContent(join(testDir, 'app'));
+
+	t.true(result.success);
+	t.true(result.content!.startsWith('[Binary file:'));
+	t.true(result.content!.includes('Type: Unknown'));
+	t.true(result.content!.includes(`Size: ${bytes.length} bytes`));
+	t.true(result.content!.includes('Binary files cannot be included'));
+	t.false(result.content!.includes('\0'));
+	t.is(result.metadata.lineCount, 0);
+});
+
+test('returns binary metadata for a SQLite database', async t => {
+	const header = Buffer.concat([
+		Buffer.from('SQLite format 3\0', 'latin1'),
+		Buffer.alloc(84),
+	]);
+	await writeFile(join(testDir, 'data.sqlite'), header);
+
+	const result = await loadFileContent(join(testDir, 'data.sqlite'));
+
+	t.true(result.success);
+	t.true(result.content!.startsWith('[Binary file:'));
+	t.true(result.content!.includes('Type: SQLITE'));
+	t.false(result.content!.includes('\0'));
+});
+
+test('returns binary metadata for a binary file even with a line range', async t => {
+	await writeFile(join(testDir, 'ranged.bin.db'), Buffer.from('a\nb\0c\n'));
+
+	const result = await loadFileContent(join(testDir, 'ranged.bin.db'), {
+		start: 1,
+		end: 1,
+	});
+
+	t.true(result.content!.startsWith('[Binary file:'));
+	t.false(result.content!.includes('\0'));
+});
+
+test('returns metadata instead of a minified line', async t => {
+	const minified = `var a=1;${'b()'.repeat(MAX_LINE_LENGTH_CHARS)}\n`;
+	await writeFile(join(testDir, 'bundle.min.js'), `// header\n${minified}`);
+
+	const result = await loadFileContent(join(testDir, 'bundle.min.js'));
+
+	t.true(result.success);
+	t.true(result.content!.startsWith('[Binary file:'));
+	t.true(result.content!.includes('Type: JS'));
+	t.true(
+		result.content!.includes(
+			`Line 2 has ${minified.length - 1} characters: minified or binary content`,
+		),
+	);
+	t.false(result.content!.includes('b()b()'));
+});
+
+test('a line range that skips the minified line still loads', async t => {
+	const minified = 'b()'.repeat(MAX_LINE_LENGTH_CHARS);
+	await writeFile(
+		join(testDir, 'mixed.js'),
+		`line one\nline two\n${minified}\n`,
+	);
+
+	const skipped = await loadFileContent(join(testDir, 'mixed.js'), {
+		start: 1,
+		end: 2,
+	});
+	t.is(
+		skipped.content,
+		`Path: ${join(testDir, 'mixed.js')} (lines 1-2)\n\nline one\nline two`,
+	);
+
+	const included = await loadFileContent(join(testDir, 'mixed.js'), {
+		start: 2,
+		end: 3,
+	});
+	t.true(included.content!.startsWith('[Binary file:'));
+	t.true(included.content!.includes('Line 3 has'));
 });
 
 test('returns metadata for files exceeding size limit', async t => {
