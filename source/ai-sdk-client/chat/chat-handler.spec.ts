@@ -1790,3 +1790,177 @@ test.serial('a tool-pairing error in the history is surfaced, not retried withou
 	t.is(bodies.length, 1);
 	t.truthy(bodies[0]?.tools);
 });
+
+// --- JSON fallback with schema-constrained output ---
+
+async function chatWithStructuredOutputServer(
+	modelId: string,
+	providerExtra: Partial<AIProviderConfig>,
+	respond: (body: Record<string, unknown>) => Response,
+	callbacks: {onToken?: (token: string) => void} = {},
+) {
+	const {createOpenAICompatible} = await import('@ai-sdk/openai-compatible');
+	const bodies: Record<string, unknown>[] = [];
+	const providerConfig: AIProviderConfig = {
+		name: `local-json-${modelId}`,
+		type: 'openai',
+		models: [modelId],
+		...providerExtra,
+		config: {baseURL: 'http://localhost:8080/v1'},
+	};
+	const model = createOpenAICompatible({
+		name: providerConfig.name,
+		baseURL: 'http://localhost:8080/v1',
+		fetch: async (_input, init) => {
+			const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			bodies.push(body);
+			return respond(body);
+		},
+	})(modelId);
+	const run = () =>
+		handleChat({
+			model,
+			currentModel: modelId,
+			providerConfig,
+			modeOverrides: {
+				nonInteractiveMode: false,
+				nonInteractiveAlwaysAllow: [],
+				nativeToolsDisabled: true,
+				fallbackToolFormat: 'json',
+			},
+			messages: [
+				{role: 'system', content: 'You are a coding agent.'},
+				{role: 'user', content: 'read hello.txt'},
+			],
+			tools: {
+				read_file: tool({
+					description: 'read a file',
+					inputSchema: jsonSchema({
+						type: 'object',
+						properties: {path: {type: 'string'}},
+					}),
+				}),
+				write_file: tool({
+					description: 'write a file',
+					inputSchema: jsonSchema({
+						type: 'object',
+						properties: {
+							path: {type: 'string'},
+							content: {type: 'string'},
+						},
+					}),
+				}),
+			},
+			callbacks,
+			maxRetries: 0,
+		});
+	return {bodies, run};
+}
+
+test.serial('JSON fallback sends the tool envelope as response_format when opted in', async t => {
+	const {bodies, run} = await chatWithStructuredOutputServer(
+		'json-schema-on',
+		{structuredToolOutput: 'json_schema'},
+		() =>
+			sseReply('{"name": "read_file", "arguments": {"path": "hello.txt"}}'),
+	);
+
+	const result = await run();
+	t.true(result.toolsDisabled);
+	t.is(bodies.length, 1);
+	const responseFormat = bodies[0]?.response_format as {
+		type: string;
+		json_schema: {name: string; schema: Record<string, unknown>};
+	};
+	t.is(responseFormat?.type, 'json_schema');
+	t.is(responseFormat?.json_schema.name, 'nanocoder_tool_call');
+	const branches = responseFormat?.json_schema.schema.oneOf as Array<{
+		properties: {name?: {enum: string[]}; response?: {type: string}};
+	}>;
+	t.deepEqual(
+		branches
+			.filter(branch => branch.properties.name)
+			.map(branch => branch.properties.name?.enum[0]),
+		['read_file', 'write_file'],
+	);
+	t.deepEqual(branches.at(-1)?.properties.response, {type: 'string'});
+
+	const system = (
+		bodies[0]?.messages as Array<{role: string; content: string}>
+	)?.find(message => message.role === 'system')?.content;
+	t.true(system?.includes('FINISHING WITHOUT A TOOL'));
+});
+
+test.serial('a constrained final-answer reply is unwrapped to plain text', async t => {
+	const {bodies, run} = await chatWithStructuredOutputServer(
+		'json-schema-final-answer',
+		{structuredToolOutput: 'json_schema'},
+		() => sseReply('{"response": "All done."}'),
+	);
+
+	const result = await run();
+	t.is(result.choices[0]?.message.content, 'All done.');
+	t.is(bodies.length, 1);
+});
+
+test.serial('a streamed constrained final answer never shows the JSON wrapper', async t => {
+	const chunks = ['{"res', 'ponse": "All ', 'done."}'];
+	const sse = new Response(
+		[
+			...chunks.map(
+				content =>
+					`data: ${JSON.stringify({id: '1', choices: [{index: 0, delta: {role: 'assistant', content}}]})}`,
+			),
+			`data: ${JSON.stringify({id: '1', choices: [{index: 0, delta: {}, finish_reason: 'stop'}]})}`,
+			'data: [DONE]',
+			'',
+		].join('\n\n'),
+		{status: 200, headers: {'content-type': 'text/event-stream'}},
+	);
+	const tokens: string[] = [];
+	const {run} = await chatWithStructuredOutputServer(
+		'json-schema-streamed-final-answer',
+		{structuredToolOutput: 'json_schema'},
+		() => sse,
+		{onToken: token => tokens.push(token)},
+	);
+
+	const result = await run();
+	t.is(tokens.join(''), 'All done.');
+	t.is(result.choices[0]?.message.content, 'All done.');
+});
+
+test.serial('JSON fallback leaves response_format out without the opt-in', async t => {
+	const {bodies, run} = await chatWithStructuredOutputServer(
+		'json-schema-off',
+		{},
+		() =>
+			sseReply('{"name": "read_file", "arguments": {"path": "hello.txt"}}'),
+	);
+
+	await run();
+	t.is(bodies.length, 1);
+	t.is(bodies[0]?.response_format, undefined);
+});
+
+test.serial('a server that rejects response_format is retried without it and remembered', async t => {
+	const {bodies, run} = await chatWithStructuredOutputServer(
+		'json-schema-rejected',
+		{structuredToolOutput: 'json_schema'},
+		body =>
+			body.response_format
+				? badRequest('response_format type json_schema is not supported')
+				: sseReply('{"name": "read_file", "arguments": {"path": "hello.txt"}}'),
+	);
+
+	const first = await run();
+	t.true(first.toolsDisabled);
+	t.is(bodies.length, 2);
+	t.truthy(bodies[0]?.response_format);
+	t.is(bodies[1]?.response_format, undefined);
+
+	// The next turn goes straight to prompt-only parsing.
+	await run();
+	t.is(bodies.length, 3);
+	t.is(bodies[2]?.response_format, undefined);
+});

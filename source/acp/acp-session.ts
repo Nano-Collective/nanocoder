@@ -65,6 +65,8 @@ export class AcpSession {
 	 * send native tools too.
 	 */
 	nativeToolsDisabled = false;
+	/** The text format those definitions use, so chat can match the parser. */
+	fallbackToolFormat: 'xml' | 'json' = 'xml';
 	/** Reasoning effort the client chose for this session; unset means the provider default. */
 	reasoningEffort?: ReasoningEffort;
 	/**

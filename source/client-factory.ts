@@ -263,6 +263,7 @@ export function loadProviderConfigs(): AIProviderConfig[] {
 		// Tool configuration
 		disableTools: provider.disableTools,
 		disableToolModels: provider.disableToolModels,
+		structuredToolOutput: provider.structuredToolOutput,
 		// SDK provider package to use
 		sdkProvider: provider.sdkProvider,
 		extraBody: provider.extraBody,

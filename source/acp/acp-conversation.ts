@@ -489,6 +489,7 @@ async function runTurn(
 						nonInteractiveMode: true,
 						nonInteractiveAlwaysAllow,
 						nativeToolsDisabled: session.nativeToolsDisabled,
+						fallbackToolFormat: session.fallbackToolFormat,
 						...(session.reasoningEffort && {
 							modelParameters: {reasoningEffort: session.reasoningEffort},
 						}),
