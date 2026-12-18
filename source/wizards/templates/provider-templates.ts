@@ -580,6 +580,14 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 		apiKeyPrompt: 'GMI Cloud API Key (from console.gmicloud.ai)',
 	}),
 	apiKeyTemplate({
+		id: 'mittwald',
+		name: 'mittwald AI Hosting',
+		baseUrl: 'https://llm.aihosting.mittwald.de/v1',
+		apiKeyPrompt: 'mittwald AI Hosting API Key (from mStudio, AI Hosting)',
+		// Fallback only: the wizard lists the live /models catalogue.
+		modelDefault: 'DeepSeek-V4.1-Flash-1214',
+	}),
+	apiKeyTemplate({
 		id: 'popnow',
 		name: 'PopNow',
 		baseUrl: 'https://api.popnow.ai/v1',

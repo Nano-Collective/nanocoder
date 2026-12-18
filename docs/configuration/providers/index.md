@@ -48,6 +48,7 @@ Hosted services using the OpenAI-compatible API format.
 - [Poe](poe.md) - Access multiple AI models through Poe
 - [Atlas Cloud](atlas-cloud.md) - Aggregates 300+ models behind one OpenAI-compatible endpoint
 - [GMI Cloud](gmi-cloud.md) - Hosted text models through an OpenAI-compatible endpoint
+- [mittwald AI Hosting](mittwald.md) - EU-hosted chat models (GDPR) behind an OpenAI-compatible endpoint, with live model discovery
 - [PopNow](popnow.md) - Chat models from multiple vendors behind one OpenAI-compatible endpoint
 - [Runcrate](runcrate.md) - Open models behind one OpenAI-compatible endpoint
 - [CloudGPU](cloudgpu.md) - OpenAI-compatible model API
