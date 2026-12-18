@@ -47,6 +47,7 @@ const BARE_FLAGS = [
 	// the first two words of their prompt.
 	'--mouse',
 	'--no-mouse',
+	'--no-title',
 	'--telemetry',
 	'--continue',
 	'-c',

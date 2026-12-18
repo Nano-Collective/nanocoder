@@ -603,6 +603,13 @@ function blockSpecs(cwd?: string): BlockSpec[] {
 			leaf: true,
 		},
 		{
+			path: ['nanocoder', 'terminalTitle'],
+			file: agents,
+			// Unset means on, so report the value the TUI actually uses.
+			effective: config.terminalTitle ?? true,
+			leaf: true,
+		},
+		{
 			path: ['nanocoder', 'defaultProfile'],
 			file: agents,
 			effective: loadDefaultProfileName(cwd),

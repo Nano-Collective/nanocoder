@@ -49,6 +49,7 @@ import {useModeHandlers} from '@/hooks/useModeHandlers';
 import {useNonInteractiveMode} from '@/hooks/useNonInteractiveMode';
 import {useNotifications} from '@/hooks/useNotifications';
 import {useSessionAutosave} from '@/hooks/useSessionAutosave';
+import {useTerminalTitle} from '@/hooks/useTerminalTitle';
 import {useTerminalRows} from '@/hooks/useTerminalWidth';
 import {ThemeContext} from '@/hooks/useTheme';
 import {TitleShapeContext, updateTitleShape} from '@/hooks/useTitleShape';
@@ -60,6 +61,10 @@ import {CheckpointManager} from '@/services/checkpoint-manager';
 import {setNotificationsConfig} from '@/services/notifications';
 import {getProjectRoot} from '@/services/session-cwd';
 import {getAllSubagentProgress} from '@/services/subagent-events';
+import {
+	resolveTerminalTitleEnabled,
+	type TerminalTitleState,
+} from '@/terminal/terminal-title';
 import type {ThemePreset, TitleShape} from '@/types/ui';
 import {generateKey} from '@/utils/key-generator';
 import {createPinoLogger} from '@/utils/logging/pino-logger';
@@ -82,6 +87,7 @@ export default function App({
 	cliMode,
 	trustDirectory = false,
 	altScreenActive = false,
+	terminalTitleDisabled = false,
 	initialSession,
 	openSessionSelectorOnStart = false,
 }: AppProps) {
@@ -426,6 +432,34 @@ export default function App({
 		isQuestionMode: appState.isQuestionMode,
 		isGenerating: chatHandler.isGenerating,
 		isToolExecuting: false,
+	});
+
+	// Mirror the project/session name and state into the terminal title, so a
+	// tab waiting for approval is visible from the tab bar. Off when the run is
+	// not interactive (the title would flash and be restored immediately) or
+	// when `--no-title` / `NANOCODER_TERMINAL_TITLE` / `nanocoder.terminalTitle`
+	// turns it off.
+	const terminalTitleEnabled = React.useMemo(
+		() =>
+			!nonInteractiveMode &&
+			resolveTerminalTitleEnabled({
+				configured: getAppConfig().terminalTitle,
+				noTitle: terminalTitleDisabled,
+			}),
+		[nonInteractiveMode, terminalTitleDisabled],
+	);
+	const terminalTitleState: TerminalTitleState =
+		pendingToolConfirmation !== null || pendingSubagentApproval !== null
+			? 'needs-approval'
+			: appState.isQuestionMode
+				? 'needs-answer'
+				: chatHandler.isGenerating || appState.isToolExecuting
+					? 'working'
+					: 'idle';
+	useTerminalTitle({
+		enabled: terminalTitleEnabled,
+		sessionName: appState.sessionName,
+		state: terminalTitleState,
 	});
 
 	// Track context window usage percentage

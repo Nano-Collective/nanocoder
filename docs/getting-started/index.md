@@ -69,6 +69,7 @@ nanocoder -h
 | `--no-alt-screen` | | Disable fullscreen mode and force inline mode (main screen, chat history in the terminal's native scrollback). |
 | `--mouse` | | In fullscreen mode, the mouse wheel scrolls the chat viewport; select text with Shift+drag (Option+drag in iTerm2). Enabled by default. |
 | `--no-mouse` | | Disable mouse reporting in fullscreen mode: native text selection works directly, but the wheel no longer scrolls chat history. |
+| `--no-title` | | Leave the terminal window/tab title untouched. By default the interactive TUI shows `nanocoder: <project> (<state>)` and restores the previous title on exit. See [Terminal Title](../configuration/index.md#terminal-title). |
 | `--prompt-file <path>` | | Read the `run` prompt from a file instead of the command line. Takes precedence over a positional prompt. Pass `-` to read it from stdin (`git diff \| nanocoder run --prompt-file -`). Use it for large prompts: Linux caps a single argument at 128 KiB, and anything bigger fails to launch with `E2BIG`. Only valid with `run`. |
 | `--allowed-tools <names>` | | Offer only these tools for this run, comma-separated. Accepts built-in, custom and MCP tool names, plus `*` globs (`read_file,search_*`). Unknown names are an error listing the valid tools. See Tool Access Flags below. |
 | `--disallowed-tools <names>` | | Remove these tools for this run, comma-separated. Deny wins over `--allowed-tools`. Unknown names are an error. See Tool Access Flags below. |
