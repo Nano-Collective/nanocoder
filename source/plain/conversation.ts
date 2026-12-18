@@ -374,10 +374,17 @@ async function runPlainConversationBody(
 		sessionId,
 		policy: {
 			// As in the TUI: a tool-capable model that falls back to tool calls
-			// written as text gets them run, or retried when malformed.
+			// written as text gets them run, or retried when malformed. But a
+			// one-shot prompt may ask for an example of tool-call markup, so
+			// only calls naming an offered tool are parsed out of text.
 			textToolCalls: 'whenever-no-native',
+			onlyOfferedTextToolCalls: true,
+			onlyStandaloneTextToolCalls: true,
 			// Reasoning streamed as plain text is not part of the answer.
 			stripThinkTags: true,
+			// As in the TUI: calls with no id or name never reach history, so
+			// they are left out of the repeated-call streak.
+			repeatSignature: 'emitted',
 		},
 		adapter: {
 			history: {
