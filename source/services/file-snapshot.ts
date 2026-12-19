@@ -65,6 +65,84 @@ function isMaxBufferError(error: unknown): boolean {
 }
 
 /**
+ * Why git could not answer. A missing binary is an environment problem the
+ * user should hear about; a workspace that is simply not a repository is an
+ * ordinary state, and the two used to collapse into one misleading line.
+ */
+export type GitFailure = 'missing-binary' | 'not-a-repository' | 'unknown';
+
+/**
+ * The scan runs on every checkpoint and twice per ACP tool call, so a
+ * workspace-wide problem was reprinted after every tool call and drowned the
+ * transcript. One line per workspace and cause is enough: nothing changes
+ * until the user installs git or moves into a repository, and the scan itself
+ * keeps returning `available: false` so callers still behave correctly.
+ */
+const announcedGitFailures = new Map<string, Set<GitFailure>>();
+
+/**
+ * Classify an `execFileSync` failure. `ENOENT` is the binary missing; git's
+ * own `not a git repository` refusal is the ordinary non-repo case. Anything
+ * else keeps the old generic message rather than guessing.
+ */
+export function classifyGitFailure(error: unknown): GitFailure {
+	if (typeof error !== 'object' || error === null) {
+		return 'unknown';
+	}
+	if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+		return 'missing-binary';
+	}
+	const stderr = String((error as {stderr?: unknown}).stderr ?? '');
+	const message = error instanceof Error ? error.message : '';
+	return /not a git repository/i.test(`${message}\n${stderr}`)
+		? 'not-a-repository'
+		: 'unknown';
+}
+
+/**
+ * Git's own wording differs per subcommand: `git diff` outside a repository
+ * answers "Not a git repository. Use --no-index", while `git diff --cached`
+ * prints the usage block and never names the cause. Text matching alone is
+ * therefore not reliable, so the ambiguous case asks git directly instead of
+ * guessing from an exit code.
+ */
+export function isGitWorkTree(workspaceRoot: string): boolean {
+	try {
+		execFileSync('git', ['rev-parse', '--is-inside-work-tree'], {
+			cwd: workspaceRoot,
+			encoding: 'utf-8',
+			stdio: ['pipe', 'pipe', 'pipe'],
+		});
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Should this workspace hear about this cause? Records the answer, so the
+ * caller announces on the first occurrence only.
+ */
+export function shouldAnnounceGitFailure(
+	workspaceRoot: string,
+	failure: GitFailure,
+): boolean {
+	const announced =
+		announcedGitFailures.get(workspaceRoot) ?? new Set<GitFailure>();
+	if (announced.has(failure)) {
+		return false;
+	}
+	announced.add(failure);
+	announcedGitFailures.set(workspaceRoot, announced);
+	return true;
+}
+
+/** Test helper: forget which failures each workspace already announced. */
+export function resetGitFailureAnnouncements(): void {
+	announcedGitFailures.clear();
+}
+
+/**
  * Service for capturing and restoring file snapshots for checkpoints
  */
 export class FileSnapshotService {
@@ -508,12 +586,25 @@ export class FileSnapshotService {
 				truncatedCount: 0,
 				available: true,
 			};
-		} catch {
-			notifyWarning('Git not available for file tracking', true, {
-				context: {
-					workspaceRoot: this.workspaceRoot,
-				},
-			});
+		} catch (error) {
+			let failure = classifyGitFailure(error);
+			if (failure === 'unknown' && !isGitWorkTree(this.workspaceRoot)) {
+				failure = 'not-a-repository';
+			}
+			if (shouldAnnounceGitFailure(this.workspaceRoot, failure)) {
+				const message =
+					failure === 'missing-binary'
+						? 'Git is not installed, so checkpoint file tracking is off'
+						: failure === 'not-a-repository'
+							? 'This workspace is not a git repository, so checkpoint file tracking is off'
+							: 'Git not available for file tracking';
+				notifyWarning(message, true, {
+					context: {
+						workspaceRoot: this.workspaceRoot,
+						reason: failure,
+					},
+				});
+			}
 			return {
 				files: [],
 				truncated: false,
