@@ -576,6 +576,11 @@
 					"description": "Shell command to run. Receives hook context via NANOCODER_* env vars.",
 					"type": "string"
 				},
+				"io": {
+					"const": "json",
+					"description": "`json` writes the full hook context to stdin as one JSON object and reads\na JSON object on stdout as a decision (`decision`, `reason`,\n`updatedInput`, `additionalContext`). Stdout that is not a JSON object is\nhandled as plain text. Omitted means env vars only, with no stdin.",
+					"type": "string"
+				},
 				"matchPaths": {
 					"description": "Globs the acted-on file must match for this hook to run, so a formatter\nor linter can be bound to a language without shell dispatch inside the\ncommand. Omitted means \"every file\". Same dialect as skill subscriptions\n(`**`, `*`, `?`, `{a,b}`) — e.g. `[\"**\\/*.{ts,tsx}\"]`.\n\nUnlike `matchTools`, this excludes tools with no file to match: a hook\nscoped to `**\\/*.ts` is asking about files, so it must not fire for\n`execute_bash`. Ignored by non-tool events, which have no file either.",
 					"items": {
