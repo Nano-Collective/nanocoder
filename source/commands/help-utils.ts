@@ -33,6 +33,7 @@ const CATEGORY_COMMANDS: Record<HelpCategory, readonly string[]> = {
 		'compact',
 		'commands',
 		'copy',
+		'edit',
 		'expand',
 		'export',
 		'fork',
