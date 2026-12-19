@@ -11,6 +11,7 @@ import {
 } from '@/config/trust/project-trust';
 import {loadPreferences, resetPreferencesCache, savePreferences} from '@/config/preferences';
 import {isDirectoryTrusted} from '@/config/trust/directory-trust';
+import {setMessageQueueSink} from '@/utils/message-queue-core';
 import {useDirectoryTrust} from './useDirectoryTrust';
 
 console.log('\nuseDirectoryTrust.spec.tsx');
@@ -221,3 +222,52 @@ test.serial('an untrusted directory stays untrusted without the env var', async 
 		}
 	});
 });
+
+test.serial(
+	'handleConfirmTrust warns and skips added message when savePreferences fails',
+	async t => {
+		const root = await mkdtemp(join(tmpdir(), 'directory-trust-root-'));
+		const fileDir = await mkdtemp(join(tmpdir(), 'directory-trust-file-'));
+		const blockerFile = join(fileDir, 'not-a-directory');
+		writeFileSync(blockerFile, 'blocker');
+		const previous = process.env.NANOCODER_CONFIG_DIR;
+		process.env.NANOCODER_CONFIG_DIR = blockerFile;
+		resetPreferencesCache();
+
+		const messages: Array<{type: string; message: string}> = [];
+		setMessageQueueSink((type, message) => {
+			messages.push({type, message});
+		});
+
+		try {
+			const {hook, unmount} = mountHook(root);
+			await flush();
+			t.false(hook.current?.isTrusted);
+
+			hook.current?.handleConfirmTrust();
+			await flush();
+
+			t.true(hook.current?.isTrusted);
+			t.false(
+				messages.some(m =>
+					m.message.includes('Directory added to trusted list'),
+				),
+			);
+			t.true(
+				messages.some(
+					m =>
+						m.type === 'warning' &&
+						m.message.includes('saving it to your preferences failed'),
+				),
+			);
+			unmount();
+		} finally {
+			setMessageQueueSink(null);
+			if (previous === undefined) delete process.env.NANOCODER_CONFIG_DIR;
+			else process.env.NANOCODER_CONFIG_DIR = previous;
+			resetPreferencesCache();
+			await rm(root, {recursive: true, force: true});
+			await rm(fileDir, {recursive: true, force: true});
+		}
+	},
+);
