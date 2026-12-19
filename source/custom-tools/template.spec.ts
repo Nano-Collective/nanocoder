@@ -228,3 +228,34 @@ test('renderBody positive and inverted sections on the same var', t => {
 	t.is(renderBody(tpl, {id: '1', json: true}), "A '1'");
 	t.is(renderBody(tpl, {id: '1', json: false}), "B '1'");
 });
+
+test('findUnsafePlaceholder rejects placeholders in arithmetic and [[ ]] tests (#2331)', t => {
+	for (const body of [
+		'echo $(( {{ n }} + 1 ))',
+		'(( {{ n }} > 3 )) && echo big',
+		'[[ {{ n }} -gt 3 ]] && echo big',
+	]) {
+		const problem = findUnsafePlaceholder(body, 'posix');
+		t.truthy(problem, body);
+		t.regex(problem ?? '', /arithmetic/, body);
+	}
+});
+
+test('findUnsafePlaceholder allows assigning before arithmetic (#2331)', t => {
+	t.is(findUnsafePlaceholder('n={{ n }}; echo $(( n + 1 ))', 'posix'), undefined);
+	// Existing safe case: arithmetic with no placeholder, placeholder outside.
+	t.is(findUnsafePlaceholder('echo $(( 1 + 2 )) {{ q }}', 'posix'), undefined);
+});
+
+test('findUnsafePlaceholder rejects placeholders in let arguments (#2331)', t => {
+	const problem = findUnsafePlaceholder('let x={{ n }}', 'posix');
+	t.truthy(problem);
+	t.regex(problem ?? '', /arithmetic/);
+});
+
+test('findUnsafePlaceholder tracks nested parens in arithmetic (#2331)', t => {
+	for (const body of ['(( f({{ n }}) ))', '$(( (1+2) * {{ n }} ))']) {
+		t.regex(findUnsafePlaceholder(body, 'posix') ?? '', /arithmetic/, body);
+	}
+	t.is(findUnsafePlaceholder('(( a = (1) )) {{ q }}', 'posix'), undefined);
+});

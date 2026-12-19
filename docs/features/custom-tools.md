@@ -162,6 +162,7 @@ That protection only holds where the shell reads the quotes Nanocoder adds, whic
 - **inside `"..."`**: the added single quotes are literal there, so `$(...)` or backticks in the value run. With `grep "{{ q }}"` and `q = "$(rm -rf ~)"`, the shell runs `rm`.
 - **inside `'...'` or `$'...'`**: the value's own quotes close yours, and the value ends up unquoted.
 - **inside `${...}`**, or directly after `$` or a backslash: the added quotes are no longer read as quotes.
+- **inside `$(( ))`, `(( ))`, `[[ ]]`, or `let` arguments**: the shell evaluates these as arithmetic or tests, so an array subscript like `a[$(cmd)]` in the value can still run a command. Assign the value to a variable first, validate it is a plain number, then use `"$n"`.
 - **in a `#` comment or a here-document**: a newline in the value ends the comment, or a line in it ends the document, and the rest runs as commands. In an unquoted here-document `$(...)` runs as well.
 - **in a section that opens and closes in different quoting contexts**, for example `{{# a }}'{{/ a }}`: including or leaving out the section would change how the rest of the body is quoted.
 
