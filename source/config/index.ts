@@ -218,6 +218,10 @@ function loadAutoCompactConfig(cwd: string): AutoCompactConfig {
 							autoCompact.clearToolResults !== undefined
 								? Boolean(autoCompact.clearToolResults)
 								: defaults.clearToolResults,
+						...(typeof autoCompact.instructions === 'string' &&
+						autoCompact.instructions.trim()
+							? {instructions: autoCompact.instructions}
+							: {}),
 					};
 				}
 				return null;
