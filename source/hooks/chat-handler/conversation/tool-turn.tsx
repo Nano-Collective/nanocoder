@@ -17,6 +17,11 @@ import {consultPluginPermission} from '@/plugins/host';
 import {CheckpointManager} from '@/services/checkpoint-manager';
 import {recordToolOutcome} from '@/services/completion-ledger';
 import {runPreToolUseGate} from '@/services/lifecycle-hooks';
+import {
+	type OpaqueCaptureBaseline,
+	OpaqueWorkspaceCapture,
+	warnOpaqueCaptureSkipped,
+} from '@/services/opaque-capture';
 import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
 import {
 	type ExternalContentApproval,
@@ -422,6 +427,107 @@ export async function runToolTurn(
 		}
 	};
 
+	/**
+	 * Record snapshots captured around an opaque call (execute_bash) in the
+	 * architect turn checkpoint. Until this runs the checkpoint did not include
+	 * the bash-modified paths, so architect review/revert would miss them.
+	 */
+	const checkpointOpaqueChanges = async (
+		changes: Map<string, Buffer | null>,
+	): Promise<void> => {
+		if (changes.size === 0 || !architectCheckpointState) return;
+		try {
+			const checkpointManager = new CheckpointManager(getProjectRoot());
+			if (!architectCheckpointState.created) {
+				const checkpointMetadata =
+					await checkpointManager.saveCheckpointWithSnapshots(
+						`architect-${new Date().toISOString().replace(/[:.]/g, '-')}`,
+						turnStartMessages,
+						currentProvider,
+						currentModel,
+						changes,
+					);
+				architectCheckpointState.created = true;
+				architectCheckpointState.name = checkpointMetadata.name;
+			} else if (architectCheckpointState.name) {
+				await checkpointManager.extendCheckpointWithSnapshots(
+					architectCheckpointState.name,
+					changes,
+				);
+			}
+		} catch (error) {
+			notifyWarning('Could not checkpoint architect turn', true, {
+				context: {
+					error: formatError(error),
+					paths: [...changes.keys()].join(', '),
+				},
+			});
+		}
+	};
+
+	/**
+	 * Snapshot the workspace around execute_bash in architect mode so the
+	 * turn's checkpoint can restore files the command edited and delete files
+	 * it created. Other tools keep their path-based checkpoints.
+	 */
+	const aroundArchitectTool = async <T,>(
+		toolCall: ToolCall,
+		run: () => Promise<T>,
+	): Promise<T> => {
+		if (
+			!inArchitectMode ||
+			!architectCheckpointState ||
+			toolCall.function.name !== 'execute_bash'
+		) {
+			return run();
+		}
+
+		const capture = new OpaqueWorkspaceCapture(getProjectRoot());
+		let baseline: OpaqueCaptureBaseline | null = null;
+		try {
+			const began = await capture.begin();
+			if (began.kind === 'skipped') {
+				warnOpaqueCaptureSkipped(
+					toolCall.function.name,
+					began.reason,
+					began.fileCount !== undefined
+						? {fileCount: began.fileCount}
+						: undefined,
+				);
+			} else {
+				baseline = began.baseline;
+			}
+		} catch (error) {
+			warnOpaqueCaptureSkipped(toolCall.function.name, 'unavailable');
+			notifyWarning('Could not capture execute_bash file changes', true, {
+				context: {error: formatError(error)},
+			});
+		}
+
+		try {
+			return await run();
+		} finally {
+			if (baseline) {
+				try {
+					const finished = await capture.finish(baseline);
+					if (finished.skipReason) {
+						warnOpaqueCaptureSkipped(
+							toolCall.function.name,
+							finished.skipReason,
+						);
+					} else {
+						await checkpointOpaqueChanges(finished.files);
+					}
+				} catch (error) {
+					warnOpaqueCaptureSkipped(toolCall.function.name, 'unavailable');
+					notifyWarning('Could not capture execute_bash file changes', true, {
+						context: {error: formatError(error)},
+					});
+				}
+			}
+		}
+	};
+
 	if (inArchitectMode) {
 		await checkpointMutations(getArchitectMutationPaths(autoTools));
 	}
@@ -445,6 +551,7 @@ export async function runToolTurn(
 					turnId: timelineTurnId,
 					timelineMessageIndex,
 				},
+				aroundTool: aroundArchitectTool,
 				beforeExecute: async toolCall => {
 					// A mode switch since this batch was classified can hide the
 					// tool; alwaysAllow must not run it under the new mode.
@@ -661,18 +768,20 @@ export async function runToolTurn(
 			if (inArchitectMode && isFileMutationTool(toolCall.function.name)) {
 				await checkpointMutations(getArchitectMutationPaths([toolCall]));
 			}
-			const execution = await executeApprovedTool(
-				toolCall,
-				toolManager,
-				processToolWithContext,
-				setLiveComponent,
-				signal,
-				{
-					sessionId,
-					workingDirectory,
-					turnId: timelineTurnId,
-					timelineMessageIndex,
-				},
+			const execution = await aroundArchitectTool(toolCall, () =>
+				executeApprovedTool(
+					toolCall,
+					toolManager,
+					processToolWithContext,
+					setLiveComponent,
+					signal,
+					{
+						sessionId,
+						workingDirectory,
+						turnId: timelineTurnId,
+						timelineMessageIndex,
+					},
+				),
 			);
 			turnResults.push(execution.result);
 			recordToolOutcome(

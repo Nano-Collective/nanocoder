@@ -171,7 +171,7 @@ The AI works through your request without stopping for per-file confirmation. Wh
 
 ### What Happens in Architect Mode
 
-1. **The first file mutation of a turn takes a checkpoint** — a snapshot of every file the turn is about to touch, captured before it is modified. Files that do not exist yet are recorded as such, so reverting deletes them rather than leaving them behind.
+1. **The first file mutation of a turn takes a checkpoint** — a snapshot of every file the turn is about to touch, captured before it is modified. This includes files changed or created by `execute_bash`, captured by diffing the workspace before and after the command. Files that do not exist yet are recorded as such, so reverting deletes them rather than leaving them behind.
 2. **Tools execute for real** — nothing is held back or buffered. The AI reads back what it wrote, notices its own mistakes, and fixes them before you ever see the result.
 3. **Later mutations extend the same checkpoint** — one logical checkpoint covers the whole turn, including files first touched partway through.
 4. **The review bar appears at turn completion** with the files changed and the files created.
@@ -187,7 +187,7 @@ The AI works through your request without stopping for per-file confirmation. Wh
 
 Reverting also tells the AI what happened, so its next turn does not try to edit files against a state that no longer exists.
 
-Revert restores files. It does not undo side effects — a `git push`, a deleted branch, or anything a bash command did to the world outside your working tree. That is why bash still prompts.
+Revert restores workspace files, including files modified or created by `execute_bash`. It does not undo side effects — a `git push`, a deleted branch, or anything a bash command did to the world outside your working tree (or a command whose workspace snapshot was skipped on a huge repo, which warns when it runs). That is why bash still prompts.
 
 ### Approval Posture
 

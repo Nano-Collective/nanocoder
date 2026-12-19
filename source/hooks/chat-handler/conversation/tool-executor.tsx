@@ -556,6 +556,11 @@ export const executeToolsDirectly = async (
 		executionContext?: Omit<ToolExecutionContext, 'abortSignal'>;
 		/** Stop the batch when an execution-time approval decision changes. */
 		beforeExecute?: (toolCall: ToolCall) => Promise<boolean>;
+		/**
+		 * Wrap a sequential tool execution, e.g. to snapshot the workspace
+		 * around an opaque tool call. Not applied to parallel groups.
+		 */
+		aroundTool?: <T>(toolCall: ToolCall, run: () => Promise<T>) => Promise<T>;
 	},
 ): Promise<ToolResult[]> => {
 	// Import processToolUse here to avoid circular dependencies
@@ -624,15 +629,19 @@ export const executeToolsDirectly = async (
 			for (const toolCall of group) {
 				// Escape during the previous tool: don't start the next one.
 				if (options?.signal?.aborted) break;
-				executions.push(
-					await executeApprovedTool(
+				const runTool = () =>
+					executeApprovedTool(
 						toolCall,
 						toolManager,
 						processToolWithContext,
 						options?.setLiveComponent,
 						options?.signal,
 						options?.executionContext,
-					),
+					);
+				executions.push(
+					await (options?.aroundTool
+						? options.aroundTool(toolCall, runTool)
+						: runTool()),
 				);
 			}
 		}

@@ -7,6 +7,11 @@ import {
 	isTimelineMutatingTool,
 	resolveTruncationPoint,
 } from '@/acp/acp-timeline';
+import type {
+	OpaqueCaptureBaseline,
+	OpaqueCaptureBeginResult,
+	OpaqueCaptureFinishResult,
+} from '@/services/opaque-capture';
 import type {Message, ToolCall} from '@/types/core';
 import type {TimelineEntryMeta} from '@/types/timeline';
 
@@ -66,7 +71,7 @@ test('extractTimelineTargets - file_op includes destination for move/copy', t =>
 	);
 });
 
-test('extractTimelineTargets - opaque tools return the git-diff fallback', t => {
+test('extractTimelineTargets - opaque tools return the workspace-diff fallback', t => {
 	t.is(extractTimelineTargets('execute_bash', {command: 'rm -rf src'}), 'opaque');
 	t.is(extractTimelineTargets('agent', {prompt: 'edit files'}), 'opaque');
 	t.is(extractTimelineTargets('git_commit', {message: 'wip'}), 'opaque');
@@ -127,7 +132,7 @@ test('resolveTruncationPoint - clamps an out-of-range stored index', t => {
 });
 
 // ============================================================================
-// Opaque capture (bash, agent, MCP)
+// Capture forwarding (opaque capture itself is tested in opaque-capture.spec)
 // ============================================================================
 
 const toolCall = (name: string, args: Record<string, unknown>): ToolCall =>
@@ -137,79 +142,60 @@ const toolCall = (name: string, args: Record<string, unknown>): ToolCall =>
 		function: {name, arguments: args},
 	}) as ToolCall;
 
+const baselineFixture: OpaqueCaptureBaseline = {
+	mode: 'git',
+	headCommit: 'head-1',
+	beforePaths: new Set<string>(),
+	files: new Map<string, Buffer | null>(),
+};
+
 /**
- * Minimal stand-in for the parts of TimelineManager the capture helpers touch.
- * `scans` is consumed one entry per getModifiedFiles call: the first is the
- * before scan, the second the after scan.
+ * Minimal stand-in for the parts of TimelineManager the capture helpers
+ * touch. Opaque capture itself lives in `OpaqueWorkspaceCapture`; this mock
+ * only checks what the capture helpers forward and skip.
  */
-const mockSession = (options: {
-	scans: Array<{
-		files: string[];
-		truncated?: boolean;
-		available?: boolean;
-	}>;
-	head?: Record<string, {kind: 'text'; content: string} | {kind: 'binary'}>;
-	/** Disk contents for each snapshotPaths call, in order. */
-	disks?: Array<Record<string, string | Buffer>>;
-	/**
-	 * HEAD commit for each getHeadCommit call, in order. A single value is
-	 * returned for every probe; two values model a command that moved HEAD.
-	 */
-	headCommits?: Array<string | null>;
-}) => {
-	const scans = [...options.scans];
-	const disks = [...(options.disks ?? [])];
-	const headCommits = [...(options.headCommits ?? ['head-1'])];
-	/** Each capture's before-images, decoded so assertions can compare text. */
+const mockSession = (
+	options: {
+		beginResult?: OpaqueCaptureBeginResult;
+		finishResult?: OpaqueCaptureFinishResult;
+		disk?: Record<string, string | Buffer>;
+	} = {},
+) => {
 	const captured: Array<Map<string, string | null>> = [];
-	/** The same before-images as the bytes the timeline would write. */
 	const capturedBytes: Array<Map<string, Buffer | null>> = [];
-	const inputs: Array<{turnId?: string}> = [];
+	const inputs: Array<{turnId?: string; toolName?: string}> = [];
+	const counts = {begin: 0, finish: 0};
 	return {
 		captured,
 		capturedBytes,
 		inputs,
+		counts,
 		session: {
 			timeline: {
-				getModifiedFiles: () => {
-					const next = scans.shift() ?? {files: []};
-					return {
-						files: next.files,
-						truncated: next.truncated ?? false,
-						available: next.available ?? true,
-					};
+				beginOpaqueCapture: async () => {
+					counts.begin += 1;
+					return (
+						options.beginResult ?? {kind: 'ready', baseline: baselineFixture}
+					);
 				},
-				toRelativePath: (value: string) =>
-					value.startsWith('..') ? null : value,
-				getHeadCommit: () =>
-					headCommits.length > 1
-						? (headCommits.shift() ?? null)
-						: (headCommits[0] ?? null),
-				readHeadSnapshot: (value: string) => {
-					const head = options.head?.[value];
-					return head?.kind === 'text'
-						? {kind: 'text', content: Buffer.from(head.content)}
-						: (head ?? {kind: 'absent'});
+				finishOpaqueCapture: async () => {
+					counts.finish += 1;
+					return options.finishResult ?? {files: new Map()};
 				},
-				// Fresh Buffers on every call, as reading the disk would return, so
-				// an identity comparison cannot pass by accident.
 				snapshotPaths: async (paths: string[]) => {
-					const disk = disks.shift() ?? {};
+					const disk = options.disk ?? {};
 					const map = new Map<string, Buffer | null>();
 					for (const relative of paths) {
 						const content = disk[relative];
-						map.set(
-							relative,
-							content === undefined ? null : Buffer.from(content),
-						);
+						map.set(relative, content === undefined ? null : Buffer.from(content));
 					}
 					return map;
 				},
 				capture: async (input: {
 					files: Map<string, Buffer | null>;
 					turnId?: string;
+					toolName?: string;
 				}) => {
-					// Matches TimelineManager.capture: an empty checkpoint is a no-op.
 					if (input.files.size === 0) {
 						return null;
 					}
@@ -222,7 +208,7 @@ const mockSession = (options: {
 							]),
 						),
 					);
-					inputs.push({turnId: input.turnId});
+					inputs.push({turnId: input.turnId, toolName: input.toolName});
 					return metaFor();
 				},
 			},
@@ -230,9 +216,9 @@ const mockSession = (options: {
 	};
 };
 
-test('opaque capture - a truncated before scan records no checkpoint', async t => {
-	const {session, captured} = mockSession({
-		scans: [{files: ['a.ts'], truncated: true}],
+test('opaque capture - a skipped begin records no checkpoint and does not finish', async t => {
+	const {session, captured, counts} = mockSession({
+		beginResult: {kind: 'skipped', reason: 'too-many-files', fileCount: 6000},
 	});
 
 	const context = await beginTimelineCapture(
@@ -243,32 +229,19 @@ test('opaque capture - a truncated before scan records no checkpoint', async t =
 		'execute_bash',
 	);
 
-	// A truncated scan makes dirty files look clean, so their before-images
-	// would be taken from HEAD and revert would discard uncommitted work.
 	t.is(context, null);
+	t.is(counts.begin, 1);
+	t.is(counts.finish, 0);
 	t.is(captured.length, 0);
 });
 
-test('opaque capture - no checkpoint when git cannot answer', async t => {
-	const {session} = mockSession({scans: [{files: [], available: false}]});
-
-	t.is(
-		await beginTimelineCapture(
-			session,
-			mockToolManager(),
-			toolCall('execute_bash', {command: 'ls'}),
-			[{role: 'assistant', content: ''}],
-			'execute_bash',
-		),
-		null,
-	);
-});
-
-test('opaque capture - newly dirty files take their before-image from HEAD', async t => {
-	const {session, captured} = mockSession({
-		scans: [{files: ['dirty.ts']}, {files: ['dirty.ts', 'clean.ts']}],
-		disks: [{'dirty.ts': 'working copy'}, {'dirty.ts': 'agent edit'}],
-		head: {'clean.ts': {kind: 'text', content: 'committed'}},
+test('opaque capture - finish forwards before-images and created files', async t => {
+	const createdAndEdited = new Map<string, Buffer | null>([
+		['dirty.ts', Buffer.from('working copy')],
+		['brand-new.ts', null],
+	]);
+	const {session, captured, counts} = mockSession({
+		finishResult: {files: createdAndEdited},
 	});
 
 	const context = await beginTimelineCapture(
@@ -280,136 +253,16 @@ test('opaque capture - newly dirty files take their before-image from HEAD', asy
 	);
 	await finishTimelineCapture(session, context);
 
+	t.is(counts.begin, 1);
+	t.is(counts.finish, 1);
 	t.is(captured.length, 1);
-	// The already-dirty file keeps its on-disk before-image, not HEAD.
 	t.is(captured[0].get('dirty.ts'), 'working copy');
-	t.is(captured[0].get('clean.ts'), 'committed');
+	t.is(captured[0].get('brand-new.ts'), null);
 });
 
-test('opaque capture - a file created during the call is not recorded as created', async t => {
-	const {session, captured} = mockSession({
-		scans: [{files: []}, {files: ['brand-new.ts']}],
-	});
-
-	const context = await beginTimelineCapture(
-		session,
-		mockToolManager(),
-		toolCall('execute_bash', {command: 'touch brand-new.ts'}),
-		[{role: 'assistant', content: ''}],
-		'execute_bash',
-	);
-	await finishTimelineCapture(session, context);
-
-	// A path absent from HEAD cannot be attributed: the tool may have created
-	// it, or the user may have while the command was running. Marking it
-	// created would delete the user's file on revert, so it is left alone.
-	t.is(captured.length, 0);
-});
-
-test('opaque capture - an unchanged dirty file is not checkpointed', async t => {
-	const {session, captured} = mockSession({
-		scans: [{files: ['notes.txt']}, {files: ['notes.txt']}],
-		disks: [{'notes.txt': 'N1'}, {'notes.txt': 'N1'}],
-	});
-
-	const context = await beginTimelineCapture(
-		session,
-		mockToolManager(),
-		toolCall('execute_bash', {command: 'ls'}),
-		[{role: 'assistant', content: ''}],
-		'execute_bash',
-	);
-	await finishTimelineCapture(session, context);
-
-	// The command did not touch notes.txt, so a later `/rewind` must not
-	// overwrite an edit the user made after it finished.
-	t.is(captured.length, 0);
-});
-
-test('opaque capture - a dirty file the call changed keeps its first before-image', async t => {
-	const {session, captured} = mockSession({
-		scans: [{files: ['notes.txt']}, {files: ['notes.txt']}],
-		disks: [{'notes.txt': 'N1'}, {'notes.txt': 'N2'}],
-	});
-
-	const context = await beginTimelineCapture(
-		session,
-		mockToolManager(),
-		toolCall('execute_bash', {command: 'sed -i s/N1/N2/ notes.txt'}),
-		[{role: 'assistant', content: ''}],
-		'execute_bash',
-	);
-	await finishTimelineCapture(session, context);
-
-	t.is(captured[0].get('notes.txt'), 'N1');
-});
-
-test('opaque capture - a committed dirty file is not checkpointed', async t => {
-	// Edit notes.txt by hand (N1), then `git commit -am wip` leaves its bytes
-	// unchanged but no longer dirty. Its before-image must drop out, or a later
-	// edit (N2) plus `/rewind` would put N1 back.
-	const {session, captured} = mockSession({
-		scans: [{files: ['notes.txt']}, {files: []}],
-		disks: [{'notes.txt': 'N1'}, {'notes.txt': 'N1'}],
-	});
-
-	const context = await beginTimelineCapture(
-		session,
-		mockToolManager(),
-		toolCall('execute_bash', {command: 'git commit -am wip'}),
-		[{role: 'assistant', content: ''}],
-		'execute_bash',
-	);
-	await finishTimelineCapture(session, context);
-
-	t.is(captured.length, 0);
-});
-
-test('opaque capture - a soft reset does not restore unchanged files from HEAD', async t => {
-	// After `git reset --soft HEAD~1` the file is dirty relative to the parent
-	// commit, but its bytes never changed. HEAD moved during the call, so it
-	// cannot supply the before-image.
-	const {session, captured} = mockSession({
-		scans: [{files: []}, {files: ['notes.txt']}],
-		headCommits: ['head-2', 'head-1'],
-		head: {'notes.txt': {kind: 'text', content: 'parent'}},
-	});
-
-	const context = await beginTimelineCapture(
-		session,
-		mockToolManager(),
-		toolCall('execute_bash', {command: 'git reset --soft HEAD~1'}),
-		[{role: 'assistant', content: ''}],
-		'execute_bash',
-	);
-	await finishTimelineCapture(session, context);
-
-	t.is(captured.length, 0);
-});
-
-test('opaque capture - a tracked binary is skipped, not marked created', async t => {
-	const {session, captured} = mockSession({
-		scans: [{files: []}, {files: ['logo.png']}],
-		head: {'logo.png': {kind: 'binary'}},
-	});
-
-	const context = await beginTimelineCapture(
-		session,
-		mockToolManager(),
-		toolCall('execute_bash', {command: 'optipng logo.png'}),
-		[{role: 'assistant', content: ''}],
-		'execute_bash',
-	);
-	await finishTimelineCapture(session, context);
-
-	// Recording it as created would make revert delete a file that only
-	// changed, and a UTF-8 snapshot of it would be corrupt either way.
-	t.false(captured[0]?.has('logo.png') ?? false);
-});
-
-test('opaque capture - a truncated after scan abandons the checkpoint', async t => {
-	const {session, captured} = mockSession({
-		scans: [{files: []}, {files: ['a.ts'], truncated: true}],
+test('opaque capture - a skipped finish records no checkpoint', async t => {
+	const {session, captured, counts} = mockSession({
+		finishResult: {files: new Map(), skipReason: 'timeout'},
 	});
 
 	const context = await beginTimelineCapture(
@@ -420,11 +273,47 @@ test('opaque capture - a truncated after scan abandons the checkpoint', async t 
 		'execute_bash',
 	);
 	t.is(await finishTimelineCapture(session, context), null);
+	t.is(counts.finish, 1);
 	t.is(captured.length, 0);
 });
 
+test('opaque capture - an unchanged call records no checkpoint', async t => {
+	const {session, captured} = mockSession({
+		finishResult: {files: new Map()},
+	});
+
+	const context = await beginTimelineCapture(
+		session,
+		mockToolManager(),
+		toolCall('execute_bash', {command: 'ls'}),
+		[{role: 'assistant', content: ''}],
+		'execute_bash',
+	);
+	t.is(await finishTimelineCapture(session, context), null);
+	t.is(captured.length, 0);
+});
+
+test('direct capture - snapshotPaths feeds the checkpoint', async t => {
+	const {session, captured, inputs} = mockSession({
+		disk: {'a.ts': 'old'},
+	});
+
+	const context = await beginTimelineCapture(
+		session,
+		mockToolManager(),
+		toolCall('write_file', {path: 'a.ts'}),
+		[{role: 'assistant', content: ''}],
+		'write_file',
+	);
+
+	t.is(captured.length, 1);
+	t.is(captured[0].get('a.ts'), 'old');
+	t.is(inputs[0]?.toolName, 'write_file');
+	t.is(context?.mode, 'direct');
+});
+
 test('capture - the turn id reaches the checkpoint, for direct and opaque tools', async t => {
-	const direct = mockSession({scans: []});
+	const direct = mockSession({disk: {'a.ts': 'before'}});
 	await beginTimelineCapture(
 		direct.session,
 		mockToolManager(),
@@ -433,11 +322,12 @@ test('capture - the turn id reaches the checkpoint, for direct and opaque tools'
 		'write_file',
 		'turn-1',
 	);
-	t.deepEqual(direct.inputs, [{turnId: 'turn-1'}]);
+	t.deepEqual(direct.inputs, [{turnId: 'turn-1', toolName: 'write_file'}]);
 
 	const opaque = mockSession({
-		scans: [{files: []}, {files: ['edited.ts']}],
-		head: {'edited.ts': {kind: 'text', content: 'committed'}},
+		finishResult: {
+			files: new Map([['edited.ts', Buffer.from('committed')]]),
+		},
 	});
 	const context = await beginTimelineCapture(
 		opaque.session,
@@ -448,53 +338,5 @@ test('capture - the turn id reaches the checkpoint, for direct and opaque tools'
 		'turn-2',
 	);
 	await finishTimelineCapture(opaque.session, context);
-	t.deepEqual(opaque.inputs, [{turnId: 'turn-2'}]);
-});
-
-// #2653: the comparison has to be on bytes. Comparing decoded text would call
-// two different non-UTF-8 files equal once both decode to U+FFFD.
-test('opaque capture - an unchanged non-UTF-8 dirty file is not checkpointed', async t => {
-	const latin1 = [0x63, 0x61, 0x66, 0xe9, 0x0a];
-	const {session, captured} = mockSession({
-		scans: [{files: ['legacy.txt']}, {files: ['legacy.txt']}],
-		disks: [
-			{'legacy.txt': Buffer.from(latin1)},
-			{'legacy.txt': Buffer.from(latin1)},
-		],
-	});
-
-	const context = await beginTimelineCapture(
-		session,
-		mockToolManager(),
-		toolCall('execute_bash', {command: 'ls'}),
-		[{role: 'assistant', content: ''}],
-		'execute_bash',
-	);
-	await finishTimelineCapture(session, context);
-
-	t.is(captured.length, 0);
-});
-
-test('opaque capture - a changed non-UTF-8 dirty file keeps its exact bytes', async t => {
-	const before = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]);
-	const {session, capturedBytes} = mockSession({
-		scans: [{files: ['legacy.txt']}, {files: ['legacy.txt']}],
-		// Decodes to the same text as `before` (both bytes become U+FFFD).
-		disks: [
-			{'legacy.txt': before},
-			{'legacy.txt': Buffer.from([0x63, 0x61, 0x66, 0xe8, 0x0a])},
-		],
-	});
-
-	const context = await beginTimelineCapture(
-		session,
-		mockToolManager(),
-		toolCall('execute_bash', {command: 'iconv'}),
-		[{role: 'assistant', content: ''}],
-		'execute_bash',
-	);
-	await finishTimelineCapture(session, context);
-
-	t.is(capturedBytes.length, 1);
-	t.is(capturedBytes[0].get('legacy.txt')?.toString('hex'), before.toString('hex'));
+	t.deepEqual(opaque.inputs, [{turnId: 'turn-2', toolName: 'execute_bash'}]);
 });
