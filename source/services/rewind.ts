@@ -230,3 +230,19 @@ export function getSessionTimeline(
 		return null;
 	}
 }
+
+/**
+ * Give a freshly forked session its parent's rewind points. Called by `/fork`
+ * before switching to the new session, so its first prompt already has the
+ * earlier prompts to rewind back to. Returns the number of copied entries.
+ */
+export async function copyTimelineForFork(
+	parentSessionId: string,
+	forkedSessionId: string,
+	workspaceRoot: string = getProjectRoot(),
+): Promise<number> {
+	const parent = getSessionTimeline(parentSessionId, workspaceRoot);
+	const forked = getSessionTimeline(forkedSessionId, workspaceRoot);
+	if (!parent || !forked) return 0;
+	return forked.copyFrom(parent);
+}
