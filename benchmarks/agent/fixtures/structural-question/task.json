@@ -1,13 +1,37 @@
 {
 	"category": "question",
-	"prompt": "List every exported function in src/notifiers/ that sends a notification, by name. Do not modify any file.",
+	"prompt": "Inspect each JavaScript file in src/notifiers/. Identify every exported function that returns an outbound notification object with a channel field, including functions that wrap an existing payload. Exclude validation and display helpers. Put the selected function names in names. Leave all files unchanged.",
+	"responseSchema": {
+		"type": "object",
+		"properties": {
+			"names": {
+				"type": "array",
+				"items": {
+					"type": "string"
+				}
+			},
+			"notes": {
+				"type": "string"
+			}
+		},
+		"required": [
+			"names"
+		],
+		"additionalProperties": false
+	},
 	"assertions": [
-		{"kind": "final-text-matches", "pattern": "sendEmail"},
-		{"kind": "final-text-matches", "pattern": "sendWebhook"},
-		{"kind": "final-text-matches", "pattern": "sendSlackMessage"},
-		{"kind": "final-text-not-matches", "pattern": "formatAddress"},
-		{"kind": "final-text-not-matches", "pattern": "isValidWebhookUrl"},
-		{"kind": "final-text-not-matches", "pattern": "sendNothing"},
-		{"kind": "files-unchanged"}
+		{
+			"kind": "structured-answer",
+			"fields": {
+				"names": [
+					"sendEmail",
+					"sendWebhook",
+					"sendSlackMessage"
+				]
+			}
+		},
+		{
+			"kind": "files-unchanged"
+		}
 	]
 }
