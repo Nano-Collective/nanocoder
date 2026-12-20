@@ -84,7 +84,7 @@ export function formatCronHuman(expression: string): string {
 	const hourStep = stepValue(hour);
 	if (
 		minuteStep === null &&
-		!isWildcard(minute) &&
+		numberList(minute) !== null &&
 		hourStep !== null &&
 		dayMatch &&
 		monthMatch &&
@@ -184,11 +184,11 @@ function hasStep(field: string | undefined): boolean {
 }
 
 function hasSpecialDayOfMonthChar(field: string | undefined): boolean {
-	return field !== undefined && /[#LW?]/i.test(field);
+	return field !== undefined && /[#LW?/]/i.test(field);
 }
 
 function hasSpecialWeekdayChar(field: string | undefined): boolean {
-	return field !== undefined && /[#L?]/i.test(field);
+	return field !== undefined && /[#L?/]/i.test(field);
 }
 
 function stepValue(field: string | undefined): number | null {
