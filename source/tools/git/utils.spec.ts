@@ -25,6 +25,7 @@ import {
 	execGitBuffer,
 	execGitReadOnly,
 	getCommits,
+	resolveGitPathspec,
 	isGitAvailable,
 	isGhAvailable,
 	resetBinaryAvailabilityCacheForTests,
@@ -522,6 +523,80 @@ test('execGit closes stdin so a prompt cannot block', async t => {
 	const out = await execGit(['-c', 'alias.readstdin=!cat', 'readstdin']);
 	t.is(out, '');
 });
+
+// ============================================================================
+// Pathspec Resolution Tests (#2569)
+// ============================================================================
+
+test('resolveGitPathspec resolves a bare path against the session cwd', async t => {
+	const repo = realpathSync(mkdtempSync(join(tmpdir(), 'nanocoder-git-spec-')));
+	const sub = join(repo, 'pkg');
+	try {
+		execSync('git init -q', {cwd: repo});
+		mkdirSync(sub);
+		const scope = createSessionContext(repo);
+		scope.sessionCwd = sub;
+
+		const resolved = runInSessionContext(scope, () =>
+			resolveGitPathspec('a.txt'),
+		);
+
+		t.is(resolved, join(sub, 'a.txt'));
+		// An absolute path is already where the caller wants it.
+		t.is(resolveGitPathspec(join(sub, 'a.txt')), join(sub, 'a.txt'));
+		// Pathspec magic is git's own syntax, not a path to prefix.
+		t.is(resolveGitPathspec(':(exclude)a.txt'), ':(exclude)a.txt');
+	} finally {
+		rmSync(repo, {recursive: true, force: true});
+	}
+});
+
+// The three git tools that take a path each have to mean the same file as
+// `read_file` after a `cd`, which is the whole of #2569.
+test.serial(
+	'git_diff, git_add and git_log read a path relative to the session cwd',
+	async t => {
+		const repo = realpathSync(mkdtempSync(join(tmpdir(), 'nanocoder-git-cwd-')));
+		const sub = join(repo, 'pkg');
+		try {
+			execSync('git init -q -b main', {cwd: repo});
+			execSync('git config user.email test@example.com', {cwd: repo});
+			execSync('git config user.name Test', {cwd: repo});
+			mkdirSync(sub);
+			writeFileSync(join(sub, 'a.txt'), 'baseline\n');
+			execSync('git add .', {cwd: repo});
+			execSync('git commit -q -m baseline', {cwd: repo});
+			writeFileSync(join(sub, 'a.txt'), 'changed\n');
+
+			const scope = createSessionContext(repo);
+			scope.sessionCwd = sub;
+
+			await runInSessionContext(scope, async () => {
+				const before = await execGitReadOnly(['diff', '--stat']);
+				t.regex(before, /pkg\/a\.txt/);
+
+				const diff = await execGitReadOnly([
+					'diff',
+					'--no-ext-diff',
+					'--no-textconv',
+					'--',
+					resolveGitPathspec('a.txt'),
+				]);
+				t.regex(diff, /^\+changed$/m);
+
+				await execGit(['add', '--', resolveGitPathspec('a.txt')]);
+				const staged = await execGitReadOnly(['status', '--porcelain']);
+				t.regex(staged, /^M +pkg\/a\.txt$/m);
+
+				const commits = await getCommits({count: 5, file: 'a.txt'});
+				t.is(commits.length, 1);
+				t.is(commits[0]?.subject, 'baseline');
+			});
+		} finally {
+			rmSync(repo, {recursive: true, force: true});
+		}
+	},
+);
 
 // ============================================================================
 // truncateDiff Tests

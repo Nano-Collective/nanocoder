@@ -3,7 +3,13 @@
  */
 
 import {execSync} from 'node:child_process';
-import {existsSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	rmSync,
+	writeFileSync,
+} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import React from 'react';
@@ -11,6 +17,7 @@ import test from 'ava';
 import {render} from 'ink-testing-library';
 import {ThemeContext} from '../../hooks/useTheme';
 import {themes} from '../../config/themes';
+import {resetSessionCwd, setProjectRoot, setSessionCwd} from '@/services/session-cwd';
 import {gitDiffTool} from './git-diff';
 
 // ============================================================================
@@ -85,6 +92,42 @@ test.serial(
 			t.false(result.includes('Use the file parameter'));
 		} finally {
 			process.chdir(originalCwd);
+			rmSync(dir, {recursive: true, force: true});
+		}
+	},
+);
+
+// #2569: after a `cd pkg`, `read_file` resolves `a.txt` against the session
+// cwd. git_diff has to mean the same file, or it reports "No unstaged changes"
+// for a file the model just watched the user edit.
+test.serial(
+	'git_diff resolves a bare file against the session cwd after a cd',
+	async t => {
+		const dir = mkdtempSync(join(tmpdir(), 'nanocoder-git-diff-cwd-'));
+
+		try {
+			execSync('git init -q -b main', {cwd: dir});
+			execSync('git config user.email test@example.com', {cwd: dir});
+			execSync('git config user.name Test', {cwd: dir});
+			mkdirSync(join(dir, 'pkg'));
+			writeFileSync(join(dir, 'pkg', 'a.txt'), 'baseline\n');
+			execSync('git add .', {cwd: dir});
+			execSync('git commit -q -m baseline', {cwd: dir});
+			writeFileSync(join(dir, 'pkg', 'a.txt'), 'changed in pkg\n');
+
+			setProjectRoot(dir);
+			setSessionCwd(join(dir, 'pkg'));
+
+			// biome-ignore lint/suspicious/noExplicitAny: Test accesses the AI SDK execute function.
+			const execute = (gitDiffTool.tool as any).execute as (args: {
+				file?: string;
+			}) => Promise<string>;
+			const result = await execute({file: 'a.txt'});
+
+			t.regex(result, /diff --git a\/pkg\/a\.txt b\/pkg\/a\.txt/);
+			t.regex(result, /^\+changed in pkg$/m);
+		} finally {
+			resetSessionCwd();
 			rmSync(dir, {recursive: true, force: true});
 		}
 	},

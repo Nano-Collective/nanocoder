@@ -11,7 +11,7 @@ import {useTheme} from '@/hooks/useTheme';
 import type {NanocoderToolExport} from '@/types/core';
 import {jsonSchema, tool} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
-import {execGitReadOnly, truncateDiff} from './utils';
+import {execGitReadOnly, resolveGitPathspec, truncateDiff} from './utils';
 
 // ============================================================================
 // Types
@@ -47,7 +47,7 @@ function buildGitDiffArgs(
 	}
 
 	if (args.file) {
-		gitArgs.push('--', args.file);
+		gitArgs.push('--', resolveGitPathspec(args.file));
 	}
 
 	return gitArgs;
