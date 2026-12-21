@@ -244,6 +244,8 @@ test('collectMCPSecurityFindings - env references with surrounding text are not 
 				'Proxy-Authorization': 'Basic ${PROXY_CREDENTIALS}',
 				Cookie: 'session=$SESSION_ID',
 				'X-API-Key': '${API_KEY:-}',
+				'X-Fallback-Key': '${API_KEY:-$FALLBACK_KEY}',
+				'X-Nested-Key': '${API_KEY:-${FALLBACK_KEY:-}}',
 			},
 			env: {
 				API_KEY: '$API_KEY',
@@ -258,7 +260,8 @@ test('collectMCPSecurityFindings - env references with surrounding text are not 
 
 test('collectMCPSecurityFindings - values that are never expanded count as hardcoded', t => {
 	// Same grammar as substituteEnvVars: `$$` is a literal dollar, lowercase
-	// names are not expanded, and a ${VAR:-default} default is a literal.
+	// names are not expanded, and a ${VAR:-default} default that is itself a
+	// literal (however deeply nested) counts as hardcoded.
 	const mcpServers: MCPServerConfig[] = [
 		{
 			name: 'literals',
@@ -268,6 +271,7 @@ test('collectMCPSecurityFindings - values that are never expanded count as hardc
 				ESCAPED_TOKEN: '$$TOKEN',
 				LOWER_KEY: '$notreally_abcdef1234567890',
 				DEFAULT_SECRET: '${SECRET:-sk-live-literal}',
+				NESTED_DEFAULT_SECRET: '${SECRET:-${OTHER_SECRET:-sk-live-literal}}',
 			},
 		},
 	];
@@ -276,7 +280,12 @@ test('collectMCPSecurityFindings - values that are never expanded count as hardc
 		collectMCPSecurityFindings(mcpServers).map(
 			f => f.match(/environment variable "([^"]+)"/)?.[1],
 		),
-		['ESCAPED_TOKEN', 'LOWER_KEY', 'DEFAULT_SECRET'],
+		[
+			'ESCAPED_TOKEN',
+			'LOWER_KEY',
+			'DEFAULT_SECRET',
+			'NESTED_DEFAULT_SECRET',
+		],
 	);
 });
 
