@@ -1,7 +1,9 @@
+import path from 'node:path';
 import {Box, Text} from 'ink';
 import React from 'react';
 import ToolMessage from '@/components/tool-message';
 import {ThemeContext} from '@/hooks/useTheme';
+import {getReadDenyMatch, readDenyError} from '@/services/read-deny';
 import {getSafeSessionCwd} from '@/services/session-cwd';
 import {
 	getContainingWorkingRoot,
@@ -10,6 +12,7 @@ import {
 import type {NanocoderToolExport} from '@/types/core';
 import {jsonSchema, tool} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
+import {describeDenyReadMatch} from '@/utils/fs/deny-read';
 import {walkDirectory} from '@/utils/fs/directory-walker';
 import {
 	isValidFilePath,
@@ -49,6 +52,22 @@ const executeListDirectory = async (
 	const resolvedPath = realResolvedPrefix(resolveFilePath(dirPath, cwd, roots));
 	const root = realResolvedPrefix(getContainingWorkingRoot(resolvedPath));
 
+	// A directory matching denyRead (`secrets/`, say) is not listed at all.
+	const deniedDirectory = readDenyError(resolvedPath, dirPath, true);
+	if (deniedDirectory) {
+		throw new Error(deniedDirectory);
+	}
+
+	// Entries matching denyRead stay visible, so the model knows the file is
+	// there and can ask the user about it, but are marked as unreadable.
+	const denyMarker = (relativePath: string, isDirectory: boolean): string => {
+		const match = getReadDenyMatch(
+			path.join(resolvedPath, relativePath),
+			isDirectory,
+		);
+		return match ? ` [${describeDenyReadMatch(match)}]` : '';
+	};
+
 	try {
 		const {entries} = await walkDirectory({
 			root,
@@ -77,7 +96,7 @@ const executeListDirectory = async (
 		if (tree) {
 			// Tree format: flat paths, one per line
 			for (const entry of entries) {
-				output += `${entry.relativePath}\n`;
+				output += `${entry.relativePath}${denyMarker(entry.relativePath, entry.type === 'directory')}\n`;
 			}
 		} else {
 			// Standard format: directories get a trailing "/", symlinks "@" (ls -F style)
@@ -90,7 +109,11 @@ const executeListDirectory = async (
 							: '';
 				const displayPath = recursive ? entry.relativePath : entry.name;
 				const sizeStr = entry.size ? ` (${entry.size} bytes)` : '';
-				output += `${displayPath}${suffix}${sizeStr}\n`;
+				const denied = denyMarker(
+					entry.relativePath,
+					entry.type === 'directory',
+				);
+				output += `${displayPath}${suffix}${sizeStr}${denied}\n`;
 			}
 		}
 

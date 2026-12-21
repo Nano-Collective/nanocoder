@@ -6,6 +6,7 @@ import {
 	MAX_DIRECTORY_MENTION_DEPTH,
 	MAX_FILE_TAG_SIZE_BYTES,
 } from '@/constants.js';
+import {readDenyError} from '@/services/read-deny';
 import {getProjectRoot} from '@/services/session-cwd';
 import {getContainingWorkingRoot} from '@/services/working-directories';
 import {formatError} from '@/utils/error-formatter';
@@ -39,6 +40,24 @@ export async function loadFileContent(
 ): Promise<FileContentResult> {
 	try {
 		const absPath = resolve(getProjectRoot(), filePath);
+
+		// nanocoder.permissions.denyRead: an `@.env` mention is refused before
+		// anything is read, so the contents never reach the prompt.
+		const denied = readDenyError(absPath, filePath);
+		if (denied) {
+			return {
+				success: false,
+				error: denied,
+				metadata: {
+					path: filePath,
+					absolutePath: absPath,
+					size: 0,
+					lineCount: 0,
+					lineRange,
+					tokens: 0,
+				},
+			};
+		}
 
 		// Check if file exists and get stats
 		const fileStats = await stat(absPath);

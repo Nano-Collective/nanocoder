@@ -18,6 +18,27 @@ export function getAllFilesInDirectory(node: FileNode): string[] {
 }
 
 /**
+ * The tree without nodes `isDenied` rejects (nanocoder.permissions.denyRead),
+ * so the explorer neither shows a denied file nor lets it be attached. A
+ * denied directory is dropped with everything in it.
+ */
+export function withoutDeniedNodes(
+	nodes: FileNode[],
+	isDenied: (absolutePath: string, isDirectory: boolean) => boolean,
+): FileNode[] {
+	const kept: FileNode[] = [];
+	for (const node of nodes) {
+		if (isDenied(node.absolutePath, node.isDirectory)) continue;
+		kept.push(
+			node.children
+				? {...node, children: withoutDeniedNodes(node.children, isDenied)}
+				: node,
+		);
+	}
+	return kept;
+}
+
+/**
  * Get the highlight.js language name from a file path
  */
 export function getLanguageFromPath(filePath: string): string {
