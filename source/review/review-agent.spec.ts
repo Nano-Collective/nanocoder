@@ -146,7 +146,9 @@ test('text fallback advertises tools in the prompt and parses XML calls', async 
 
 	t.is(outcome.status, 'completed');
 	t.is(outcome.toolCalls, 1);
-	t.deepEqual(calls[0]!.tools, {});
+	// Schemas travel so chat can build the structured-output envelope for the
+	// JSON fallback; nativeToolsDisabled keeps them off the wire.
+	t.deepEqual(Object.keys(calls[0]!.tools), ['review_read_file']);
 	t.true(calls[0]!.messages[0]!.content.includes('review_read_file'));
 	const result = calls[1]!.messages.at(-1);
 	t.is(result?.role, 'user');

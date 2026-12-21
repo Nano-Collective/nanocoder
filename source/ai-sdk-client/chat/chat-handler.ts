@@ -56,12 +56,20 @@ import {convertAISDKToolCalls} from '../converters/tool-converter.js';
 import {extractRootError} from '../error-handling/error-extractor.js';
 import {parseAPIError} from '../error-handling/error-parser.js';
 import {isImageSupportError} from '../error-handling/image-error-detector.js';
+import {isStructuredOutputRejection} from '../error-handling/structured-output-error-detector.js';
 import {isToolSupportError} from '../error-handling/tool-error-detector.js';
+import {
+	buildStructuredToolOutputSchema,
+	createStructuredFinalAnswerStreamFilter,
+	STRUCTURED_FINAL_ANSWER_GUIDANCE,
+	unwrapStructuredFinalAnswer,
+} from '../tools/structured-tool-output.js';
 import {appendToolDefinitionsToPrompt} from '../tools/system-prompt-assembler.js';
 import type {PrefixTracker} from './prefix-tracker.js';
 import {rehydrateResponse, scrubOutgoing} from './privacy.js';
 import {
 	buildProviderOptions,
+	forwardsRequestBodyExtras,
 	isPromptCachingEnabled,
 } from './provider-options.js';
 import {createStreamYielder, StreamFramer} from './stream-frames.js';
@@ -88,7 +96,14 @@ const imageRejectingModels = new Set<string>();
  */
 const toolRejectingModels = new Set<string>();
 
-function imageRejectionKey(
+/**
+ * Provider/model pairs that rejected schema-constrained output this session.
+ * Later JSON fallback requests omit `response_format` and use prompt-only
+ * parsing, so a server without support pays for the rejection once.
+ */
+const structuredOutputRejectingModels = new Set<string>();
+
+function providerModelKey(
 	providerConfig: AIProviderConfig,
 	currentModel: string,
 ): string {
@@ -160,9 +175,25 @@ export async function handleChat(
 	const disabledByRejection =
 		!disabledByConfig &&
 		(skipTools ||
-			toolRejectingModels.has(imageRejectionKey(providerConfig, currentModel)));
+			toolRejectingModels.has(providerModelKey(providerConfig, currentModel)));
 	const shouldDisableTools = disabledByConfig || disabledByRejection;
 	const sendsNativeTools = !shouldDisableTools && Object.keys(tools).length > 0;
+	const fallbackFormat = modeOverrides?.fallbackToolFormat ?? 'xml';
+
+	// The JSON fallback can ask the server to constrain the reply to the
+	// `{name, arguments}` envelope. Gated on the provider's opt-in, tune's JSON
+	// mode, and a server that has not already rejected the parameter this
+	// session. Without tools there is nothing to constrain.
+	const structuredOutputSchema =
+		disabledByTune &&
+		fallbackFormat === 'json' &&
+		providerConfig.structuredToolOutput === 'json_schema' &&
+		forwardsRequestBodyExtras(providerConfig) &&
+		!structuredOutputRejectingModels.has(
+			providerModelKey(providerConfig, currentModel),
+		)
+			? buildStructuredToolOutputSchema(tools)
+			: undefined;
 
 	// Start performance tracking
 	const metrics = startMetrics();
@@ -228,7 +259,7 @@ export async function handleChat(
 					.map(m => m.content)
 					.join('\n\n'),
 				disabledByRejection,
-				'xml',
+				fallbackFormat,
 				tools,
 			);
 			const nonSystemMessages = messages.filter(m => m.role !== 'system');
@@ -249,6 +280,12 @@ export async function handleChat(
 				}
 			}
 
+			// The constrained decoder enforces the schema but does not show it
+			// to the model, so tell it how to answer without a tool.
+			if (structuredOutputSchema) {
+				finalSystemContent += STRUCTURED_FINAL_ANSWER_GUIDANCE;
+			}
+
 			// Convert messages to AI SDK v5 ModelMessage format
 			const promptCaching = isPromptCachingEnabled(providerConfig);
 			// `*.chat` is the SDK's Chat Completions model: openai-compatible
@@ -262,7 +299,7 @@ export async function handleChat(
 			const omitToolImages =
 				hasToolImages &&
 				(imageRejectingModels.has(
-					imageRejectionKey(providerConfig, currentModel),
+					providerModelKey(providerConfig, currentModel),
 				) ||
 					(await getModelAcceptsImages(currentModel)) === false);
 			sentToolImages = hasToolImages && !omitToolImages;
@@ -326,6 +363,7 @@ export async function handleChat(
 				finalSystemContent,
 				modeOverrides?.modelParameters,
 				currentModel,
+				structuredOutputSchema,
 			);
 
 			// Resolved out here, not inside the `modelParameters` spread below,
@@ -416,9 +454,18 @@ export async function handleChat(
 			// the loop reading the stream is time-sliced, so neither rendering
 			// nor a backlog of buffered chunks starves input and paints.
 			let flushingOnAbort = false;
+			// A `{"response": "..."}` reply is the schema's tool-free branch, not
+			// text to show. Unwrap it as it streams so the raw JSON wrapper
+			// never reaches the TUI or `--plain`; tool envelopes pass through.
+			const answerStream = structuredOutputSchema
+				? createStructuredFinalAnswerStreamFilter()
+				: null;
 			const frames = new StreamFramer({
 				onText: text => {
-					if (!signal?.aborted || flushingOnAbort) callbacks.onToken?.(text);
+					if (!signal?.aborted || flushingOnAbort) {
+						const shown = answerStream ? answerStream.push(text) : text;
+						if (shown) callbacks.onToken?.(shown);
+					}
 				},
 				onReasoning: text => {
 					if (!signal?.aborted || flushingOnAbort)
@@ -429,6 +476,8 @@ export async function handleChat(
 				flushingOnAbort = true;
 				try {
 					frames.flush();
+					const tail = answerStream?.flush();
+					if (tail) callbacks.onToken?.(tail);
 				} finally {
 					flushingOnAbort = false;
 				}
@@ -470,6 +519,8 @@ export async function handleChat(
 					// Preserve buffered output when a stream fails without being
 					// cancelled, even if it never sent a matching end marker.
 					frames.flush();
+					const tail = answerStream?.flush();
+					if (tail) callbacks.onToken?.(tail);
 				}
 			}
 
@@ -532,6 +583,12 @@ export async function handleChat(
 				finalContent = rehydrated.content;
 				finalReasoning = rehydrated.reasoning;
 				finalToolCalls = rehydrated.toolCalls;
+			}
+
+			// A reply shaped as `{"response": "..."}` is the schema's
+			// tool-free branch, not text the user should see.
+			if (structuredOutputSchema) {
+				finalContent = unwrapStructuredFinalAnswer(finalContent);
 			}
 
 			// Calculate performance metrics
@@ -600,7 +657,7 @@ export async function handleChat(
 			// now in the set), so this runs at most once per request.
 			if (sentToolImages && isImageSupportError(error, streamingErrors)) {
 				imageRejectingModels.add(
-					imageRejectionKey(providerConfig, currentModel),
+					providerModelKey(providerConfig, currentModel),
 				);
 				logger.warn('Model rejected image input, retrying without images', {
 					model: currentModel,
@@ -611,13 +668,35 @@ export async function handleChat(
 				return await handleChat(params);
 			}
 
+			// The server refused the `response_format` we sent for the JSON
+			// fallback. Retry once with the prompt-only path and remember it, so
+			// later turns skip the parameter instead of failing again. Checked
+			// before the tool-support retry because a response_format rejection
+			// can read like a generic 400 with an invalid parameter.
+			if (
+				structuredOutputSchema &&
+				isStructuredOutputRejection(error, streamingErrors)
+			) {
+				structuredOutputRejectingModels.add(
+					providerModelKey(providerConfig, currentModel),
+				);
+				logger.warn(
+					'Server rejected schema-constrained tool output, retrying with prompt-only JSON parsing',
+					{
+						model: currentModel,
+						error: error instanceof Error ? error.message : error,
+						correlationId,
+						provider: providerConfig.name,
+					},
+				);
+				return await handleChat(params);
+			}
+
 			// Check if error indicates tool support issue and we haven't retried.
 			// Only a request that actually sent native tools can have been
 			// rejected for them.
 			if (sendsNativeTools && isToolSupportError(error, streamingErrors)) {
-				toolRejectingModels.add(
-					imageRejectionKey(providerConfig, currentModel),
-				);
+				toolRejectingModels.add(providerModelKey(providerConfig, currentModel));
 				logger.warn('Tool support error detected, retrying without tools', {
 					model: currentModel,
 					error: error instanceof Error ? error.message : error,
@@ -751,7 +830,9 @@ export async function handleChat(
 							{
 								message: {
 									role: 'assistant',
-									content: accumulatedText,
+									content: structuredOutputSchema
+										? unwrapStructuredFinalAnswer(accumulatedText)
+										: accumulatedText,
 									reasoning: accumulatedReasoning || undefined,
 								},
 							},

@@ -12,6 +12,16 @@ export type SdkProvider =
 	| 'chatgpt-codex'
 	| 'github-copilot';
 
+/**
+ * Server-side constraint for the JSON tool-call fallback.
+ *
+ * `json_schema` sends the `{name, arguments}` envelope to an
+ * OpenAI-compatible server as `response_format`, letting constrained decoding
+ * reject malformed calls before they reach the parser. `off` keeps the
+ * historical prompt-only path.
+ */
+export type StructuredToolOutputMode = 'json_schema' | 'off';
+
 /** Prices per million tokens, in USD. */
 export interface ModelPricingConfig {
 	input: number;
@@ -43,6 +53,14 @@ export interface AIProviderConfig {
 	// Tool configuration
 	disableTools?: boolean; // Disable tools for entire provider
 	disableToolModels?: string[]; // List of model names to disable tools for
+	/**
+	 * Ask an OpenAI-compatible server to constrain the JSON tool-call fallback
+	 * to a schema, so a small model cannot emit a malformed envelope. Only
+	 * applies when tune's tool mode is 'json'; off by default. Servers that
+	 * reject `response_format` fall back to prompt-only parsing after one
+	 * warning.
+	 */
+	structuredToolOutput?: StructuredToolOutputMode;
 	// SDK provider package to use (default: 'openai-compatible')
 	sdkProvider?: SdkProvider;
 	// Arbitrary request body fields for OpenAI-compatible chat endpoints.
@@ -108,6 +126,12 @@ export interface ProviderConfig {
 	// Tool configuration
 	disableTools?: boolean; // Disable tools for entire provider
 	disableToolModels?: string[]; // List of model names to disable tools for
+	/**
+	 * Build the JSON tool-call fallback's `{name, arguments}` envelope into a
+	 * JSON Schema and send it as `response_format` to an OpenAI-compatible
+	 * server. Off by default.
+	 */
+	structuredToolOutput?: StructuredToolOutputMode;
 	headers?: Record<string, string>;
 	// Whether to request streaming usage from OpenAI-compatible endpoints (defaults to true)
 	includeUsage?: boolean;

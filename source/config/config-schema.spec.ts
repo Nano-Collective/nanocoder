@@ -199,6 +199,21 @@ test('provider accepts headers/timeout/orgId used by the loader', t => {
 	});
 });
 
+test('provider structuredToolOutput accepts only json_schema or off', t => {
+	for (const value of ['json_schema', 'off']) {
+		assertValid(t, `structuredToolOutput ${value}`, {
+			nanocoder: {
+				providers: [{name: 'x', models: ['a'], structuredToolOutput: value}],
+			},
+		});
+	}
+	assertInvalid(t, 'structuredToolOutput unknown value', {
+		nanocoder: {
+			providers: [{name: 'x', models: ['a'], structuredToolOutput: 'grammar'}],
+		},
+	});
+});
+
 test('provider accepts per-model pricing overrides and validates their shape', t => {
 	assertValid(t, 'provider pricing', {
 		nanocoder: {

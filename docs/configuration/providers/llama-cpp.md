@@ -35,3 +35,18 @@ Set the context size as high as your system's memory can handle when starting th
 ```bash
 llama-server -m model.gguf --ctx-size 32768
 ```
+
+## Structured Tool Output
+
+**Untested:** this server has not been run with Nanocoder's structured tool output yet. llama.cpp documents that it converts a `response_format` JSON Schema into a GBNF grammar, but that is not verified here. Enable it on the provider and select the JSON tool fallback in [`/tune`](../../features/tune.md#structured-tool-output):
+
+```json
+{
+	"name": "llama-cpp",
+	"baseUrl": "http://localhost:8080/v1",
+	"models": ["your-model-name"],
+	"structuredToolOutput": "json_schema"
+}
+```
+
+Nanocoder sends `response_format` with `type: "json_schema"` and falls back to prompt-only parsing after one warning if the server rejects it.
