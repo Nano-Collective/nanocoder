@@ -341,6 +341,13 @@ function filterValidProviders(
 	return valid;
 }
 
+const temporaryProviders = new Map<string, ProviderConfig[]>();
+export function addTemporaryProvider(root: string, provider: ProviderConfig) {
+	const list = temporaryProviders.get(root) ?? [];
+	if (list.length >= 32) throw new Error('Too many temporary providers');
+	temporaryProviders.set(root, [...list, provider]);
+}
+
 /**
  * Load provider configurations from all available levels (project and global)
  * This mirrors the approach used for MCP servers to support hierarchical loading
@@ -383,6 +390,10 @@ export function loadAllProviderConfigs(
 		providerMap.set(provider.name, provider);
 	}
 
+	for (const provider of temporaryProviders.get(cwd) ?? []) {
+		if (!providerMap.has(provider.name))
+			providerMap.set(provider.name, provider);
+	}
 	return Array.from(providerMap.values());
 }
 
