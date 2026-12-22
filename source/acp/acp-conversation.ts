@@ -33,6 +33,7 @@ import {processToolUse} from '@/message-handler';
 import {planTurnContext} from '@/plans/context';
 import {
 	consultPluginPermission,
+	hasToolPluginHooks,
 	withTrustedProjectPlugins,
 } from '@/plugins/host';
 import {
@@ -45,6 +46,12 @@ import {
 	onSubagentRunEvent,
 	type SubagentRunEvent,
 } from '@/services/subagent-events';
+import {runExploreBatch} from '@/subagents/explore-batch';
+import {
+	isReadOnlyExplore,
+	MAX_CONCURRENT_AGENTS,
+} from '@/subagents/subagent-executor';
+import {getSubagentLoader} from '@/subagents/subagent-loader';
 import {stripThinkTags} from '@/tool-calling/index';
 import {
 	type ExternalContentApproval,
@@ -300,6 +307,40 @@ export function clearAcpReadStubs(sessionId: string): void {
 }
 
 const SUBAGENT_TOOL_CALL_PREFIX = 'subagent:';
+
+async function canRunExploreBatch(
+	calls: ToolCall[],
+	manager: ToolManager,
+): Promise<boolean> {
+	const descriptions = new Set<string>();
+	const ids = new Set<string>();
+	for (const call of calls) {
+		const args = call.function.arguments;
+		if (
+			call.function.name !== 'agent' ||
+			call.argumentsError !== undefined ||
+			args?.subagent_type !== 'explore' ||
+			typeof args.description !== 'string'
+		)
+			return false;
+		const task = args.description.trim();
+		if (!task || descriptions.has(task) || !call.id || ids.has(call.id))
+			return false;
+		descriptions.add(task);
+		ids.add(call.id);
+	}
+	const agent = manager.getToolEntry('agent');
+	if (
+		agent?.approval !== false ||
+		(agent.source ?? 'builtin') !== 'builtin' ||
+		hasToolPluginHooks()
+	)
+		return false;
+	return isReadOnlyExplore(
+		await getSubagentLoader().getSubagent('explore'),
+		manager,
+	);
+}
 
 async function runTurn(
 	options: RunAcpConversationOptions,
@@ -642,10 +683,13 @@ async function runTurn(
 					}
 				}
 
-				// Process tool calls
-				const toolResults: ToolResult[] = [];
-				for (let index = 0; index < validToolCalls.length; index++) {
-					const toolCall = validToolCalls[index];
+				const parallel =
+					announcedBatch &&
+					!externalContent.inContext &&
+					(await canRunExploreBatch(validToolCalls, toolManager));
+				const runCall = async (
+					toolCall: ToolCall,
+				): Promise<{result: ToolResult; executed?: boolean} | 'cancelled'> => {
 					// Stop was pressed: don't start any remaining queued tools. Record a
 					// cancelled result for each so the assistant's tool_calls keep matched
 					// results in history; the turn ends below instead of re-prompting.
@@ -659,13 +703,14 @@ async function runTurn(
 								'Cancelled by user',
 							);
 						}
-						toolResults.push({
-							tool_call_id: toolCall.id,
-							role: 'tool',
-							name: toolCall.function.name,
-							content: 'Error: cancelled by user',
-						});
-						continue;
+						return {
+							result: {
+								tool_call_id: toolCall.id,
+								role: 'tool',
+								name: toolCall.function.name,
+								content: 'Error: cancelled by user',
+							},
+						};
 					}
 
 					// A registered tool the session's current mode does not offer is refused
@@ -706,13 +751,14 @@ async function runTurn(
 							);
 						}
 						await emitToolCallUpdate(session, conn, toolCall, 'failed', reason);
-						toolResults.push({
-							tool_call_id: toolCall.id,
-							role: 'tool',
-							name: toolName,
-							content: reason,
-						});
-						continue;
+						return {
+							result: {
+								tool_call_id: toolCall.id,
+								role: 'tool',
+								name: toolName,
+								content: reason,
+							},
+						};
 					}
 
 					// Enrich the call with ACP metadata (kind, file locations, and a diff
@@ -742,8 +788,7 @@ async function runTurn(
 							toolCall,
 							abortController.signal,
 						);
-						toolResults.push(answer);
-						continue;
+						return {result: answer};
 					}
 
 					// Check if approval is needed. resolveToolApproval is the single
@@ -770,13 +815,14 @@ async function runTurn(
 								'failed',
 								vote.reason,
 							);
-							toolResults.push({
-								tool_call_id: toolCall.id,
-								role: 'tool',
-								name: toolCall.function.name,
-								content: `Tool call denied: ${vote.reason}`,
-							});
-							continue;
+							return {
+								result: {
+									tool_call_id: toolCall.id,
+									role: 'tool',
+									name: toolCall.function.name,
+									content: `Tool call denied: ${vote.reason}`,
+								},
+							};
 						}
 
 						const permission = await requestToolPermission(
@@ -800,30 +846,7 @@ async function runTurn(
 								: undefined,
 						);
 
-						if (permission === 'cancelled') {
-							await emitToolCallUpdate(
-								session,
-								conn,
-								toolCall,
-								'failed',
-								'Cancelled by user',
-							);
-							if (announcedBatch) {
-								for (const queued of validToolCalls.slice(index + 1)) {
-									await emitToolCallUpdate(
-										session,
-										conn,
-										queued,
-										'failed',
-										'Cancelled by user',
-									);
-								}
-							}
-							toolResults.push(
-								...createCancellationResults(validToolCalls.slice(index)),
-							);
-							return {kind: 'stop', payload: 'cancelled', results: toolResults};
-						}
+						if (permission === 'cancelled') return 'cancelled';
 
 						if (permission === 'denied') {
 							await emitToolCallUpdate(
@@ -833,27 +856,30 @@ async function runTurn(
 								'failed',
 								'Denied by user',
 							);
-							toolResults.push({
-								tool_call_id: toolCall.id,
-								role: 'tool',
-								name: toolCall.function.name,
-								content: 'Tool call denied by user',
-							});
-							continue;
+							return {
+								result: {
+									tool_call_id: toolCall.id,
+									role: 'tool',
+									name: toolCall.function.name,
+									content: 'Tool call denied by user',
+								},
+							};
 						}
 					}
 
 					// Execute tool
 					await emitToolCallUpdate(session, conn, toolCall, 'in_progress');
 
-					const timelineCapture = await beginTimelineCapture(
-						session,
-						toolManager,
-						toolCall,
-						session.messages,
-						meta.title,
-						turnId,
-					);
+					const timelineCapture = parallel
+						? null
+						: await beginTimelineCapture(
+								session,
+								toolManager,
+								toolCall,
+								session.messages,
+								meta.title,
+								turnId,
+							);
 
 					const toolResult = await processToolUse(toolCall, {
 						abortSignal: abortController.signal,
@@ -868,6 +894,10 @@ async function runTurn(
 					});
 					await finishTimelineCapture(session, timelineCapture);
 
+					return {result: toolResult, executed: true};
+				};
+
+				const settle = async (toolCall: ToolCall, toolResult: ToolResult) => {
 					// isError covers failures whose text doesn't start with "Error": a
 					// validation failure, or a command that exited non-zero.
 					const status: ToolCallStatus =
@@ -881,7 +911,6 @@ async function runTurn(
 						status,
 						toolResult.content,
 					);
-					toolResults.push(toolResult);
 					recordToolOutcome(walkthroughLifecycle.ledger, toolCall, toolResult);
 					if (status === 'completed') {
 						observeSuccessfulLifecycleTool(walkthroughLifecycle, toolCall);
@@ -898,8 +927,50 @@ async function runTurn(
 					) {
 						await emitPlanUpdate(session, conn, toolCall);
 					}
-				}
+				};
 
+				const toolResults: ToolResult[] = [];
+				const width = parallel ? MAX_CONCURRENT_AGENTS : 1;
+				for (let index = 0; index < validToolCalls.length; index += width) {
+					const batch = validToolCalls.slice(index, index + width);
+					// Read-only tools can have shell hooks that change files. One
+					// checkpoint covers the batch so siblings cannot overlap snapshots.
+					const capture =
+						parallel && !abortController.signal.aborted
+							? await beginTimelineCapture(
+									session,
+									toolManager,
+									batch[0],
+									session.messages,
+									'Explore',
+									turnId,
+								)
+							: null;
+					const outcomes = parallel
+						? await runExploreBatch(batch, runCall)
+						: await Promise.allSettled(batch.map(runCall));
+					if (capture) await finishTimelineCapture(session, capture);
+					for (const [offset, outcome] of outcomes.entries()) {
+						if (outcome.status === 'rejected') throw outcome.reason;
+						if (outcome.value === 'cancelled') {
+							const remaining = validToolCalls.slice(index + offset);
+							for (const call of remaining) {
+								await emitToolCallUpdate(
+									session,
+									conn,
+									call,
+									'failed',
+									'Cancelled by user',
+								);
+							}
+							toolResults.push(...createCancellationResults(remaining));
+							return {kind: 'stop', payload: 'cancelled', results: toolResults};
+						}
+						const {result, executed} = outcome.value;
+						if (executed) await settle(batch[offset], result);
+						toolResults.push(result);
+					}
+				}
 				return {kind: 'continue', results: toolResults};
 			},
 		},

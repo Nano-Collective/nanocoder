@@ -8,6 +8,7 @@ import {matchGlob, toPosixPath} from '@/events/event-router';
 import {runPluginHooks} from '@/plugins/host';
 import {getActiveSessionContext} from '@/services/session-context';
 import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
+import {serialExploreStep} from '@/subagents/explore-batch';
 import {truncateToolResult} from '@/tools/runtime/truncate-tool-result';
 import type {HookDefinition, HookEvent} from '@/types/config';
 import type {ToolCall} from '@/types/core';
@@ -932,15 +933,17 @@ export async function runLifecycleHooks(
 	context: HookContext = {},
 	signal?: AbortSignal,
 ): Promise<HookOutcome> {
-	const shell = await runShellHooks(event, context, signal);
-	if (shell.blocked) return shell;
+	return serialExploreStep(async () => {
+		const shell = await runShellHooks(event, context, signal);
+		if (shell.blocked) return shell;
 
-	// A cancelled turn must not go on to run plugin hooks either.
-	const plugin = signal?.aborted
-		? {blocked: false, output: '', failures: []}
-		: await runPluginHooks(event, context);
-	const output = [shell.output, plugin.output].filter(Boolean).join('\n');
-	return {...plugin, output, failures: shell.failures};
+		// A cancelled turn must not go on to run plugin hooks either.
+		const plugin = signal?.aborted
+			? {blocked: false, output: '', failures: []}
+			: await runPluginHooks(event, context);
+		const output = [shell.output, plugin.output].filter(Boolean).join('\n');
+		return {...plugin, output, failures: shell.failures};
+	}, event === 'post-tool-use');
 }
 
 async function runShellHooks(

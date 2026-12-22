@@ -59,6 +59,7 @@ import {
 	updateSubagentSessionStreaming,
 } from '@/services/subagent-session-store';
 import {formatWorkingDirectoriesContext} from '@/services/working-directories';
+import {inExploreBatch, serialExploreStep} from '@/subagents/explore-batch';
 import {
 	escalationExplainsApproval,
 	resolveToolApproval,
@@ -118,6 +119,31 @@ const MAX_SUBAGENT_DEPTH = 2;
 
 /** Maximum number of concurrent subagents */
 export const MAX_CONCURRENT_AGENTS = 5;
+
+function builtInReadOnly(manager: ToolManager, name: string): boolean {
+	const entry = manager.getToolEntry(name);
+	return (
+		entry?.readOnly === true &&
+		(entry.source ?? 'builtin') === 'builtin' &&
+		!entry.externalSource &&
+		!entry.approval
+	);
+}
+
+export function isReadOnlyExplore(
+	config: SubagentConfigWithSource | null,
+	manager: ToolManager,
+): boolean {
+	return (
+		config?.name === 'explore' &&
+		config.source.isBuiltIn &&
+		!config.ownerSkill &&
+		!!config.tools?.length &&
+		config.tools.every(
+			name => /^[a-z_]+$/.test(name) && builtInReadOnly(manager, name),
+		)
+	);
+}
 
 /** Receives provider-reported usage for one subagent model invocation. */
 export type SubagentApiCallHandler = (
@@ -355,6 +381,15 @@ export class SubagentExecutor {
 					error: `Subagent '${task.subagent_type}' not found`,
 					executionTimeMs: Date.now() - startTime,
 				};
+			}
+
+			if (
+				inExploreBatch() &&
+				!isReadOnlyExplore(loadedConfig, this.toolManager)
+			) {
+				throw new Error(
+					'The explore definition changed while the review was queued. Retry separately.',
+				);
 			}
 
 			const config: SubagentConfigWithSource = toolOverride
@@ -1039,9 +1074,8 @@ export class SubagentExecutor {
 						emitProgress('tool_call', toolName);
 						await new Promise(resolve => setTimeout(resolve, 50));
 
-						const toolResult = await runWithReadContentScope(
-							agentId ?? 'subagent',
-							() =>
+						const toolResult = await serialExploreStep(() =>
+							runWithReadContentScope(agentId ?? 'subagent', () =>
 								this.executeToolCall(
 									toolName,
 									toolCall.function.arguments,
@@ -1058,6 +1092,7 @@ export class SubagentExecutor {
 									// view: either way the approval rule sees it.
 									context.externalContent.inContext,
 								),
+							),
 						);
 
 						// Count tokens from tool results
@@ -1218,6 +1253,7 @@ export class SubagentExecutor {
 		// Checked against the session's mode as it is now, so a switch to plan
 		// mid-run stops a subagent writing.
 		if (
+			(inExploreBatch() && !builtInReadOnly(this.toolManager, toolName)) ||
 			!this.getAvailableToolNames(
 				config,
 				bridge?.getMode(),
