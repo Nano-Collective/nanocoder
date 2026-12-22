@@ -7,6 +7,7 @@ blockExoticSubdeps: true
 trustPolicy: no-downgrade
 
 overrides:
+  "parse5@^7": "8.1.1"
   tmp: ">=0.2.6"
   # Security floors for transitive dependencies, each kept within the major
   # its parents already allow (pnpm update cannot move these on its own).
