@@ -680,6 +680,40 @@ test('cloudgpu template: uses default provider name and model', t => {
 	);
 });
 
+test('sidehop template: uses fixed endpoint and parses model IDs', t => {
+	const template = PROVIDER_TEMPLATES.find(t => t.id === 'sidehop');
+	t.truthy(template);
+
+	const config = template!.buildConfig({
+		providerName: 'Sidehop',
+		apiKey: 'test-key',
+		model: 'deepseek-v4.1-flash, kimi-k3.1-pro',
+	});
+
+	t.is(config.baseUrl, 'https://api.sidehop.com/v1');
+	t.is(config.apiKey, 'test-key');
+	t.is(config.sdkProvider, undefined);
+	t.deepEqual(config.models, ['deepseek-v4.1-flash', 'kimi-k3.1-pro']);
+});
+
+test('sidehop template: uses default provider name and model', t => {
+	const template = PROVIDER_TEMPLATES.find(t => t.id === 'sidehop');
+	t.truthy(template);
+
+	const modelField = template!.fields.find(f => f.name === 'model');
+	t.is(modelField?.default, 'deepseek-v4.1-flash');
+	const apiKeyField = template!.fields.find(f => f.name === 'apiKey');
+	t.is(apiKeyField?.prompt, 'API Key (from sidehop.com/dashboard)');
+	t.is(
+		template!.buildConfig({
+			providerName: '',
+			apiKey: 'test-key',
+			model: 'deepseek-v4.1-flash',
+		}).name,
+		'Sidehop',
+	);
+});
+
 test('together template: sets baseUrl and parses models', t => {
 	const template = PROVIDER_TEMPLATES.find(t => t.id === 'together');
 	t.truthy(template);
@@ -876,6 +910,7 @@ test('thesean template: sets sdkProvider to anthropic with thesean baseUrl', t =
 test('major providers have correct default models', t => {
 	const expectedDefaults: Record<string, string> = {
 		'cloudgpu': 'kimi-k3,deepseek-v4.1-flash',
+		'sidehop': 'deepseek-v4.1-flash',
 		'popnow': 'deepseek/v4.1-flash/chat',
 		'minimax-coding': 'MiniMax-M4,MiniMax-M3.1-Flash',
 		'kimi-code': 'k3.1-pro,kimi-for-coding',
