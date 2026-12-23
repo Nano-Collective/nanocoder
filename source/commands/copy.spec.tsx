@@ -1,8 +1,10 @@
 import test from 'ava';
 import React from 'react';
 import clipboard from 'clipboardy';
+import {BASH_OUTPUT_PREFIX} from '@/constants';
 import {renderWithTheme} from '@/test-utils/render-with-theme';
 import type {Message} from '@/types/core';
+import {appendTurnContext} from '@/utils/turn-context';
 import {copyCommand} from './copy';
 
 // In a CI/Linux sandbox clipboardy.write may not have a backing binary
@@ -189,7 +191,7 @@ test('copyCommand warns on an unknown argument', async t => {
         const output = lastFrame() || '';
 
         t.true(output.includes('Unknown option "cod"'));
-        t.true(output.includes('Usage: /copy [code]'));
+        t.true(output.includes('Usage: /copy [code|prompt]'));
         t.is(lastWritten, null);
 });
 
@@ -205,7 +207,7 @@ test('copyCommand warns when multiple arguments are provided', async t => {
         const {lastFrame} = renderWithTheme(result as React.ReactElement);
         const output = lastFrame() || '';
 
-        t.true(output.includes('Too many arguments. Usage: /copy [code]'));
+        t.true(output.includes('Too many arguments. Usage: /copy [code|prompt]'));
         t.is(lastWritten, null);
 });
 
@@ -357,4 +359,107 @@ test.serial('copyCommand says when only the remote machine clipboard was set', a
 			process.env.SSH_CLIENT = original;
 		}
 	}
+});
+
+const multilinePrompt = 'Why does this fail?\n\n  npm test\n\nIt passes on CI.';
+
+async function copyPrompt(
+	messages: Message[],
+	args: string[] = ['prompt'],
+): Promise<string> {
+	const result = await copyCommand.handler(args, messages, testMetadata);
+	const {lastFrame} = renderWithTheme(result as React.ReactElement);
+	return lastFrame() || '';
+}
+
+test('copyCommand prompt copies a multiline prompt and skips a later synthetic turn', async t => {
+	const output = await copyPrompt([
+		{role: 'user', content: 'An older prompt'},
+		{role: 'assistant', content: 'An older answer'},
+		{
+			role: 'user',
+			content: appendTurnContext(multilinePrompt, ['## Project Context\n\n- npm']),
+		},
+		{role: 'assistant', content: 'Looking into it.'},
+		{role: 'user', content: 'Please continue.', synthetic: true},
+		{role: 'assistant', content: 'The lockfile is stale.'},
+	]);
+
+	t.is(lastWritten, multilinePrompt);
+	t.true(output.includes('Copied last prompt to clipboard'));
+	t.true(output.includes(`${multilinePrompt.length} characters`));
+	t.false(output.includes('Why does this fail?'));
+});
+
+test('copyCommand PROMPT works case-insensitively', async t => {
+	await copyPrompt(baseMessages, ['PROMPT']);
+	t.is(lastWritten, "I don't know, why?");
+});
+
+for (const [kind, message] of [
+	['a compaction summary', {content: 'Earlier work.', compactionSummary: true}],
+	['a display-only entry', {content: '/status', displayOnly: true}],
+	[
+		'a plan approval',
+		{content: 'The plan above is approved. Proceed with implementing it now.'},
+	],
+	['shell output', {content: `${BASH_OUTPUT_PREFIX}\n\`\`\`\n$ ls\nREADME.md\n\`\`\``}],
+] as const) {
+	test(`copyCommand prompt skips ${kind}`, async t => {
+		await copyPrompt([...baseMessages, {role: 'user', ...message}]);
+		t.is(lastWritten, "I don't know, why?");
+	});
+
+	test(`copyCommand prompt warns when only ${kind} is left`, async t => {
+		const output = await copyPrompt([{role: 'user', ...message}]);
+		t.true(output.includes('No prompt to copy yet'));
+		t.is(lastWritten, null);
+	});
+}
+
+test('copyCommand prompt warns on an empty history', async t => {
+	const output = await copyPrompt([]);
+
+	t.true(output.includes('No prompt to copy yet'));
+	t.is(lastWritten, null);
+});
+
+test('copyCommand prompt does not fall back to an older prompt when the last one is only an image', async t => {
+	const output = await copyPrompt([
+		...baseMessages,
+		{
+			role: 'user',
+			content: '',
+			images: [{data: 'aGk=', mediaType: 'image/png'}],
+		},
+	]);
+
+	t.true(output.includes('The last prompt has no text to copy'));
+	t.is(lastWritten, null);
+});
+
+test('copyCommand prompt returns an error when clipboard write fails', async t => {
+	writeImpl = async () => {
+		throw new Error('no clipboard tool available');
+	};
+
+	const output = await copyPrompt(baseMessages);
+
+	t.true(output.includes('Failed to copy to clipboard'));
+	t.true(output.includes('no clipboard tool available'));
+});
+
+test.serial('copyCommand prompt reports the OSC 52 route', async t => {
+	writeImpl = async () => {
+		throw new Error('xclip not found');
+	};
+
+	const {output, writes} = await withTerminalStdout(async writes => ({
+		output: await copyPrompt(baseMessages),
+		writes,
+	}));
+
+	const expected = Buffer.from("I don't know, why?").toString('base64');
+	t.true(writes[0]?.includes(`]52;c;${expected}`));
+	t.true(output.includes('Sent last prompt to the terminal clipboard via OSC 52'));
 });
