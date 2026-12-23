@@ -1939,6 +1939,12 @@ test.serial(
 	async t => {
 		await withProviders(async () => {
 			const {agent} = createAgent();
+			const options = agent['buildConfigOptions'].bind(agent);
+			const selections: string[] = [];
+			agent['buildConfigOptions'] = session => {
+				selections.push(session.model);
+				return options(session);
+			};
 			const created = await agent.newSession({
 				cwd: testConfigDir,
 				_meta: {
@@ -1949,6 +1955,7 @@ test.serial(
 				},
 			});
 			t.is(optionValue(created.configOptions, 'provider'), 'second-provider');
+			t.deepEqual(selections, ['other-model']);
 			t.is(optionValue(created.configOptions, 'model'), 'other-model');
 		});
 	},
@@ -4586,4 +4593,42 @@ test.serial('AcpAgent - first provider setup honours explicit launch trust only 
 		await agent.endAllSessions();
 		rmSync(cwd, {recursive: true, force: true});
 	}
+});
+
+test.serial(
+	'matching start selection keeps the initial client without rediscovering models',
+	async t => {
+		await withProviders(async () => {
+			const context = createMockInitContext();
+			const agent = new AcpAgent(context, createMockConn());
+			const created = await agent.newSession({
+				cwd: testConfigDir,
+				_meta: {
+					'nanocoder/startWith': {
+						provider: context.provider,
+						model: context.model,
+					},
+				},
+			});
+			t.true(
+				(agent as any).sessions.get(created.sessionId).client ===
+					context.client,
+			);
+		});
+	},
+);
+
+test.serial('startWith keeps the new provider default when its requested model is missing', async t => {
+	await withProviders(async () => {
+		const {agent} = createAgent();
+		const created = await agent.newSession({
+			cwd: testConfigDir,
+			_meta: {'nanocoder/startWith': {provider: 'second-provider', model: 'missing'}},
+		});
+		t.is(optionValue(created.configOptions, 'provider'), 'second-provider');
+		t.is(optionValue(created.configOptions, 'model'), 'second-model');
+		const next = await agent.newSession({cwd: testConfigDir});
+		t.is(optionValue(next.configOptions, 'provider'), 'test-provider');
+		t.is(optionValue(next.configOptions, 'model'), 'test-model');
+	});
 });

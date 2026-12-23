@@ -1878,3 +1878,65 @@ test.serial(
 		}
 	},
 );
+
+test.serial(
+	'configured models start without discovery and concurrent list requests share one lookup',
+	async t => {
+		const dir = join(testDir, 'model-discovery');
+		mkdirSync(dir);
+		process.env.NANOCODER_CONFIG_DIR = dir;
+		process.cwd = () => dir;
+		const provider = {
+			name: 'Test',
+			sdkProvider: 'chatgpt-codex',
+			baseUrl: 'https://api.test.com',
+			models: ['local'],
+		};
+		createTestConfig({nanocoder: {providers: [provider]}}, dir);
+		writeFileSync(
+			join(dir, 'codex-credentials.json'),
+			JSON.stringify({
+				Test: {
+					accessToken: 'fixture',
+					accountId: 'fixture',
+					expiresAt: Date.now() + 3600000,
+				},
+			}),
+		);
+		reloadAppConfig();
+		t.teardown(clearAppConfig);
+		let calls = 0;
+		globalThis.fetch = async input => {
+			if (!String(input).includes('/models?'))
+				throw new Error('unexpected request');
+			calls++;
+			return Response.json({models: [{slug: 'remote', visibility: 'list'}]});
+		};
+		const {client} = await createLLMClient('Test', 'local');
+		t.is(calls, 0);
+		const lists = await Promise.all([
+			client.getAvailableModels(),
+			client.getAvailableModels(),
+		]);
+		t.deepEqual(lists, [
+			['local', 'remote'],
+			['local', 'remote'],
+		]);
+		t.is(calls, 1);
+		t.is(client.getCurrentModel(), 'local');
+		const other = await createLLMClient('Test', 'remote');
+		t.is(other.client.getCurrentModel(), 'remote');
+		await t.throwsAsync(createLLMClient('Test', 'unknown'), {
+			message: /not available/,
+		});
+		t.is(calls, 3);
+		createTestConfig(
+			{nanocoder: {providers: [{...provider, models: []}]}},
+			dir,
+		);
+		reloadAppConfig();
+		const discovered = await createLLMClient('Test');
+		t.is(discovered.client.getCurrentModel(), 'remote');
+		t.is(calls, 4);
+	},
+);

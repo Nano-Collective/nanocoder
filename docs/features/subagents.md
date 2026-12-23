@@ -18,7 +18,7 @@ Subagents are specialized AI agents that the main agent can delegate tasks to. E
 
 The main agent has access to an `agent` tool. When it decides a task would benefit from focused research, exploration, or specialized processing, it calls the `agent` tool with a subagent type and description. The subagent runs independently, executes tool calls as needed, and returns its findings.
 
-You don't need to explicitly ask for a subagent — the main agent decides when delegation is appropriate based on the task.
+For a short lookup, name the files you want checked. Nanocoder is prompted to read known files directly and request independent reads together. This saves a round trip through a subagent. For broader searches, a subagent can scan many files and return a summary without putting every result in the main conversation.
 
 ### Parallel Execution
 

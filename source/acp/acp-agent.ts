@@ -854,16 +854,20 @@ export class AcpAgent implements Agent {
 		if (!session) {
 			throw new Error(`Session not found: ${params.sessionId}`);
 		}
-		return runInSessionContext(session.context, () =>
-			this.applySessionConfigOption(params, session),
-		);
+		return runInSessionContext(session.context, async () => {
+			await this.applySessionConfigOption(params, session);
+			return {configOptions: await this.buildConfigOptions(session)};
+		});
 	}
 
 	private async applySessionConfigOption(
 		params: SetSessionConfigOptionRequest,
 		session: AcpSession,
-		{sessionOnly = false}: {sessionOnly?: boolean} = {},
-	): Promise<SetSessionConfigOptionResponse> {
+		{
+			sessionOnly = false,
+			preferredModel,
+		}: {sessionOnly?: boolean; preferredModel?: string} = {},
+	): Promise<void> {
 		if (params.configId === 'provider') {
 			const providerId = params.value;
 			if (typeof providerId !== 'string') {
@@ -882,9 +886,11 @@ export class AcpAgent implements Agent {
 				{strictProvider: true},
 			);
 
-			// Keep the session's model when the new provider has it.
-			let model = session.model;
 			const availableModels = await newClient.getAvailableModels();
+			let model =
+				preferredModel && availableModels.includes(preferredModel)
+					? preferredModel
+					: session.model;
 			if (availableModels.includes(model)) {
 				newClient.setModel(model);
 			} else if (availableModels.length > 0) {
@@ -903,7 +909,7 @@ export class AcpAgent implements Agent {
 			logger.info(
 				`ACP setSessionConfigOption: session=${params.sessionId} configId=${params.configId} value=${providerId}`,
 			);
-			return {configOptions: await this.buildConfigOptions(session)};
+			return;
 		}
 
 		if (params.configId === REASONING_CONFIG_ID) {
@@ -915,7 +921,7 @@ export class AcpAgent implements Agent {
 				throw new Error(`Invalid reasoning effort: ${String(params.value)}`);
 			}
 			session.reasoningEffort = choice.effort;
-			return {configOptions: await this.buildConfigOptions(session)};
+			return;
 		}
 
 		if (params.configId !== MODEL_CONFIG_ID) {
@@ -948,8 +954,6 @@ export class AcpAgent implements Agent {
 		logger.info(
 			`ACP setSessionConfigOption: session=${params.sessionId} configId=${params.configId} value=${modelId}`,
 		);
-
-		return {configOptions: await this.buildConfigOptions(session)};
 	}
 
 	/**
@@ -1828,15 +1832,16 @@ export class AcpAgent implements Agent {
 		if (provider && provider !== session.provider) {
 			requests.push(['provider', provider]);
 		}
-		if (model && (provider || model !== session.model)) {
+		if (model) {
 			requests.push([MODEL_CONFIG_ID, model]);
 		}
 		for (const [configId, value] of requests) {
+			if (configId === MODEL_CONFIG_ID && value === session.model) continue;
 			try {
 				await this.applySessionConfigOption(
 					{sessionId: session.sessionId, configId, value},
 					session,
-					{sessionOnly: true},
+					{sessionOnly: true, preferredModel: model},
 				);
 			} catch (error) {
 				logger.warn(

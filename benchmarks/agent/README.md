@@ -13,6 +13,7 @@ packaging and is untouched by this.
 pnpm run build                       # the harness measures dist/cli.js
 pnpm run test:agent-eval             # every fixture, 5 runs each
 pnpm run test:agent-eval -- --fixture single-file-edit --runs 1
+pnpm run test:agent-eval -- --fixture known-file-lookup --runs 5
 pnpm run test:agent-eval -- --model qwen3:8b --provider ollama
 pnpm run test:agent-eval -- --cli ../nanocoder-1.29.0/dist/cli.js
 pnpm run test:agent-eval -- --help
@@ -50,6 +51,11 @@ Each directory under `fixtures/` is one task: a vendored project tree, a
 `task.json` holding the prompt, and machine-checkable assertions. Vendored
 rather than cloned, so runs are reproducible, offline, and immune to upstream
 drift.
+
+Use `known-file-lookup` to compare the time and steps needed to answer a
+question about two named files. Check the pass count before comparing median
+duration. A run must identify the build command, timer and function without
+changing the workspace. Run both builds with the same harness and provider.
 
 Every fixture carries distractors — a similarly named neighbour, a second
 timeout constant, a sender-shaped helper outside the target directory — so a

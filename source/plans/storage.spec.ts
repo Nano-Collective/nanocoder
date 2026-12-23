@@ -1,4 +1,4 @@
-import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {mkdtemp, readdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
@@ -219,5 +219,12 @@ test('parsePlanJsonl reports malformed files clearly', async t => {
 		t.throws(() => parsePlanJsonl('{"type":"node","id":"a","title":"A"}\n'), {
 			instanceOf: PlanStoreError,
 		});
+	});
+});
+
+test('looking up an active plan in a fresh project leaves the tree unchanged', async t => {
+	await withStore(async (store, root) => {
+		t.is(await store.getActivePlan(), null);
+		t.deepEqual(await readdir(root), []);
 	});
 });
