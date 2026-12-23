@@ -51,6 +51,15 @@
 			"timeout": 45000,
 			"description": "Documentation lookup for any repository"
 		},
+		"floo": {
+			"transport": "http",
+			"url": "https://api.getfloo.com/mcp",
+			"headers": {
+				"Authorization": "Bearer $FLOO_KEY"
+			},
+			"timeout": 45000,
+			"description": "Floo: build and run production web apps (hosting, Postgres, auth, scheduled jobs, storage and sandboxes)"
+		},
 		"sequential-thinking": {
 			"transport": "http",
 			"url": "https://remote.mcpservers.org/sequentialthinking/mcp",
