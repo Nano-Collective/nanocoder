@@ -72,12 +72,16 @@ export function StorageApp({report}: {report: StorageReport}) {
 	const [sectionIndex, setSectionIndex] = useState(0);
 	const [entryIndex, setEntryIndex] = useState(0);
 	const [focus, setFocus] = useState<Focus>('stores');
+	const [sortedBySize, setSortedBySize] = useState(false);
 	const name: SectionName = sectionNames[sectionIndex];
 	const active: StorageSection = report.sections[name];
+	const items = sortedBySize
+		? [...active.items].sort((a, b) => b.sizeBytes - a.sizeBytes)
+		: active.items;
 	const entries: Array<
 		{kind: 'item'; data: StorageItem} | {kind: 'finding'; data: StorageFinding}
 	> = [
-		...active.items.map(data => ({kind: 'item' as const, data})),
+		...items.map(data => ({kind: 'item' as const, data})),
 		...active.findings.map(data => ({kind: 'finding' as const, data})),
 	];
 	const compact = columns < 72;
@@ -109,6 +113,11 @@ export function StorageApp({report}: {report: StorageReport}) {
 			return;
 		}
 		if (focus === 'detail') return;
+		if (focus === 'entries' && input.toLowerCase() === 's') {
+			setSortedBySize(sorted => !sorted);
+			setEntryIndex(0);
+			return;
+		}
 		if (key.upArrow || key.downArrow) {
 			const delta = key.downArrow ? 1 : -1;
 			if (focus === 'stores') {
@@ -131,7 +140,7 @@ export function StorageApp({report}: {report: StorageReport}) {
 		focus === 'detail'
 			? 'Esc Back   q Quit'
 			: focus === 'entries'
-				? '↑↓ Select   Enter Details   Esc Stores   q Quit'
+				? '↑↓ Select   s Sort   Enter Details   Esc Stores   q Quit'
 				: '↑↓ Select   Enter Explore   Esc Exit   q Quit';
 	const bodyHeight = Math.max(1, rows - (short ? 5 : 7));
 	const sidebarWidth = Math.min(32, Math.max(24, Math.floor(columns * 0.33)));
@@ -185,7 +194,7 @@ export function StorageApp({report}: {report: StorageReport}) {
 				<EntryDetails entry={entries[selectedEntry]} />
 			) : (
 				<>
-					<Text bold>Entries</Text>
+					<Text bold>Entries{sortedBySize ? ' · largest first' : ''}</Text>
 					{entries.length === 0 && <Text dimColor>No {name} found.</Text>}
 					{visibleEntries.map((entry, index) => {
 						const selected = firstVisible + index === selectedEntry;
