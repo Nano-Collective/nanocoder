@@ -13,7 +13,7 @@ import {infoMsg} from '@/components/message-factory';
 import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
 import {useTerminalWidth} from '@/hooks/useTerminalWidth';
 import {useTheme} from '@/hooks/useTheme';
-import {formatCronHuman} from '@/schedule/cron';
+import {formatCronHuman, getNextRunTime} from '@/schedule/cron';
 import {getLoadedSkills} from '@/skills/skill-registry';
 import type {Command} from '@/types/index';
 import {generateKey} from '@/utils/key-generator';
@@ -23,7 +23,43 @@ interface CronEntry {
 	target: string;
 	cron: string;
 	human: string;
+	nextMatch: string;
 	confirm?: boolean;
+}
+
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+/**
+ * `Mon 2027-01-04 09:00 UTC+01:00`, in local time with the offset in force on
+ * that date. Seconds only show when a six-field expression sets them.
+ */
+function formatLocalTime(date: Date): string {
+	const pad = (value: number) => String(value).padStart(2, '0');
+	const day = [
+		date.getFullYear(),
+		pad(date.getMonth() + 1),
+		pad(date.getDate()),
+	].join('-');
+	const seconds = date.getSeconds();
+	const time = [
+		date.getHours(),
+		date.getMinutes(),
+		...(seconds ? [seconds] : []),
+	]
+		.map(pad)
+		.join(':');
+	const offset = -date.getTimezoneOffset();
+	const sign = offset < 0 ? '-' : '+';
+	const hours = pad(Math.floor(Math.abs(offset) / 60));
+	const minutes = pad(Math.abs(offset) % 60);
+	return `${WEEKDAYS[date.getDay()]} ${day} ${time} UTC${sign}${hours}:${minutes}`;
+}
+
+function describeNextMatch(cron: string): string {
+	const next = getNextRunTime(cron);
+	return next
+		? `Next match: ${formatLocalTime(next)}`
+		: 'Next match unavailable';
 }
 
 function collectCronSubscriptions(): CronEntry[] {
@@ -36,6 +72,7 @@ function collectCronSubscriptions(): CronEntry[] {
 				target: trig.target ?? '(self)',
 				cron: trig.cron,
 				human: formatCronHuman(trig.cron),
+				nextMatch: describeNextMatch(trig.cron),
 				confirm: trig.confirm,
 			});
 		}
@@ -88,6 +125,7 @@ function ScheduleView({entries}: {entries: CronEntry[]}) {
 					<Text color={colors.secondary}>
 						{e.human} — declared in skill "{e.skill}"
 					</Text>
+					<Text color={colors.secondary}>{e.nextMatch}</Text>
 				</Box>
 			))}
 		</TitledBoxWithPreferences>
