@@ -1,0 +1,2 @@
+Retired depot: DEPOT-OLD
+Active depot: DEPOT-K7Q
