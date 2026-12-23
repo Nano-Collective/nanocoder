@@ -36,7 +36,7 @@ export function ReverseSearchPrompt({
 				</Text>
 			</Box>
 			<Text color={colors.secondary}>
-				Enter: select · Esc: cancel · Ctrl+R: cycle older
+				Enter: select · Esc: cancel · Up/Ctrl+R: older · Down: newer
 			</Text>
 		</Box>
 	);
