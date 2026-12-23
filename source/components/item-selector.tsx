@@ -10,6 +10,8 @@ export interface ItemSelectorOption<TValue extends string = string> {
 	value: TValue;
 	/** Text the filter matches against, when it should differ from `label`. */
 	searchText?: string;
+	/** Additional search terms which do not outrank an exact primary match. */
+	searchAliases?: readonly string[];
 }
 
 interface ItemSelectorProps<TValue extends string = string> {

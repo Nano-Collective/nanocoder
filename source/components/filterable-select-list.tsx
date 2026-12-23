@@ -59,7 +59,12 @@ export function FilterableSelectList<TValue extends string = string>({
 		return items
 			.map(item => ({
 				item,
-				score: fuzzyScore(item.searchText ?? item.label, query),
+				score: Math.max(
+					fuzzyScore(item.searchText ?? item.label, query),
+					...(item.searchAliases ?? []).map(alias =>
+						Math.min(800, fuzzyScore(alias, query)),
+					),
+				),
 			}))
 			.filter(entry => entry.score > 0)
 			.sort((a, b) => b.score - a.score)
