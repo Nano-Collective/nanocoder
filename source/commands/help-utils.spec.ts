@@ -59,8 +59,9 @@ test('getCommandHelpDetails exposes usage, options, aliases, and examples', t =>
 
 test('getCommandHelpDetails documents export --json and privacy inspect', t => {
 	const exportDetails = getCommandHelpDetails(command('export'));
-	t.is(exportDetails.usage, '/export [--json] [filename]');
+	t.is(exportDetails.usage, '/export [--json|--chat] [filename]');
 	t.true(exportDetails.examples?.includes('/export --json'));
+	t.true(exportDetails.examples?.includes('/export --chat'));
 
 	const privacy = getCommandHelpDetails(command('privacy'));
 	t.is(privacy.usage, '/privacy inspect <text>');

@@ -32,7 +32,7 @@ Type `/` in the chat input to see available commands. All commands start with `/
 | `/compact` | Compress message history to reduce context usage. Flags include `--llm`, `--mechanical`, `--default`, `--conservative`, `--aggressive`, `--preview` and `--restore`; `--strategy`, `--threshold`, `--auto-on` and `--auto-off` only change session settings (see [Context Compression](context-compression.md)) |
 | `/context-max` | Set maximum context length for the current session (supports positive integer or decimal values, k/K and m/M suffixes), or inspect the resolved context source. `/context-max --reset` clears the session override. Also available as `--context-max` CLI flag |
 | `/exit` | Exit the application |
-| `/export` | Export the current session to a markdown file, or to JSON with `/export --json` or a `.json` filename (see [Exporting a Session](#exporting-a-session)) |
+| `/export` | Export the current session to a markdown file, or to JSON with `/export --json` or a `.json` filename. `/export --chat` writes markdown with only your prompts and the replies (see [Exporting a Session](#exporting-a-session)) |
 | `/share` | Write the current session to a single, self-contained HTML page you can open in any browser or send to someone, with secrets redacted. `/share --json` writes the same content as deterministic JSON (see [Sharing a Session](#sharing-a-session)) |
 | `/copy` | Copy the last assistant response to the system clipboard. Use `/copy code` to copy just the last fenced code block from the last response. When the system clipboard fails, and always over SSH, the text is also sent to the terminal clipboard through OSC 52; the terminal does not confirm receipt, and inside tmux you need `set -g allow-passthrough on` (and `set -g set-clipboard on` for bare sequences) |
 | `/expand [n]` | Print tool result `n` in full. Long tool output is cut to 20 lines with a `/expand n` hint; run `/expand` without a number to list recent results |
@@ -101,10 +101,14 @@ Hands-free mode is paused in yolo mode, so ambient speech cannot trigger unconfi
 ```bash
 /export                     # markdown, filename generated from your first prompt and the date
 /export notes/auth.md       # markdown, your filename
+/export --chat              # markdown, prompts and replies only
+/export --chat "debug notes.md"
 /export --json              # JSON, generated filename
 /export --json run.json     # JSON, your filename
 /export run.json            # a .json filename also selects JSON
 ```
+
+`--chat` keeps your prompts and the assistant's text, code examples included. It leaves out tool calls, tool output and the messages Nanocoder generates itself. It cannot be combined with `--json` or a `.json` filename. It does not redact anything: a reply that quotes a secret still contains it.
 
 JSON exports keep full message content and session metadata, for replay or evaluation. The file is written relative to the current directory and must stay inside the project: `~` is not expanded, `..` segments are refused, and absolute paths outside the project root are rejected. A generated filename gets a numeric suffix rather than overwriting an earlier export; a filename you type overwrites an existing file.
 

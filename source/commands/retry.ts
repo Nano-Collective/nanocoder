@@ -1,15 +1,6 @@
-import {isInternalWalkthroughMessage} from '@/artifacts/walkthrough-lifecycle';
+import {isGeneratedUserMessage} from '@/commands/user-prompt';
 import {errorMsg} from '@/components/message-factory';
-import {
-	ARCHITECT_REVERT_NOTICE_PREFIX,
-	BASH_OUTPUT_PREFIX,
-	COMPACTION_RETRY_NOTICE,
-} from '@/constants';
-import {isCompactionSummary} from '@/conversation/compaction/llm-summariser';
 import {parseCustomCommandArgs} from '@/custom-commands/args';
-import {isAutoDiagnosticsMessage} from '@/hooks/chat-handler/conversation/auto-diagnostics';
-import {isTurnRecoveryNotice} from '@/hooks/chat-handler/utils/headless-retry-guards';
-import {isEvidenceRejectionMessage} from '@/services/completion-ledger';
 import type {Message, StatefulCommand} from '@/types/index';
 import {stripTurnContext} from '@/utils/turn-context';
 
@@ -21,20 +12,7 @@ interface RetryArgs {
 function findRetryTarget(messages: Message[]) {
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
-		if (
-			message?.role !== 'user' ||
-			message.displayOnly ||
-			message.synthetic ||
-			// Legacy shell output is formatted in source/app/utils/app-util.ts.
-			message.content.startsWith(BASH_OUTPUT_PREFIX + '\n```\n$ ') ||
-			message.content.startsWith(ARCHITECT_REVERT_NOTICE_PREFIX) ||
-			message.content === COMPACTION_RETRY_NOTICE ||
-			isCompactionSummary(message) ||
-			isTurnRecoveryNotice(message.content) ||
-			isInternalWalkthroughMessage(message) ||
-			isAutoDiagnosticsMessage(message) ||
-			isEvidenceRejectionMessage(message)
-		) {
+		if (message?.role !== 'user' || isGeneratedUserMessage(message)) {
 			continue;
 		}
 
