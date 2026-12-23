@@ -11,9 +11,11 @@ import {
 	successMsg,
 	warningMsg,
 } from '@/components/message-factory';
+import {MAX_CHECKPOINT_FILES} from '@/constants';
 import {CheckpointManager} from '@/services/checkpoint-manager';
 import {describeGapsMessage} from '@/services/checkpoint-utils';
 import type {
+	CheckpointListItem,
 	CommandCompletion,
 	CommandContext,
 	Message,
@@ -52,6 +54,10 @@ function CheckpointHelp() {
 
 /checkpoint list - List all available checkpoints
   • Shows checkpoint name, creation time, message count, and files changed
+
+/checkpoint show <name> - Show which files a checkpoint would restore
+  • Lists saved files, files a restore would remove, and files that were skipped
+  • Reads the saved metadata only; nothing is restored
 
 /checkpoint load [name] - Restore files from a checkpoint
   • Without a name, choose from available checkpoints interactively
@@ -138,6 +144,74 @@ async function listCheckpoints(): Promise<React.ReactElement> {
 	} catch (error) {
 		return errorMsg(
 			`Failed to list checkpoints: ${formatError(error)}`,
+			'error',
+		);
+	}
+}
+
+function describeCheckpoint({name, metadata}: CheckpointListItem): string {
+	const list = (lines: string[]) => lines.map(line => `\n  • ${line}`).join('');
+	// Older checkpoints have none of the optional fields.
+	const missing = metadata.filesMissing ?? [];
+	const skipped = metadata.skippedFiles ?? [];
+	const truncatedCount = metadata.truncatedFileCount ?? 0;
+
+	const sections = [
+		`Checkpoint '${name}', saved ${new Date(metadata.timestamp).toLocaleString()}`,
+		metadata.filesChanged.length > 0
+			? `Would restore (${metadata.filesChanged.length}):${list(metadata.filesChanged)}`
+			: 'Would restore: no files',
+	];
+	if (missing.length > 0) {
+		sections.push(
+			`Would remove (${missing.length}), absent when the checkpoint was saved:${list(missing)}`,
+		);
+	}
+	if (skipped.length > 0) {
+		sections.push(
+			`Skipped when the checkpoint was saved (${skipped.length}), would not be restored:${list(
+				skipped.map(file => `${file.path} (${file.reason})`),
+			)}`,
+		);
+	}
+	if (truncatedCount > 0) {
+		sections.push(
+			`Not saved because of the ${MAX_CHECKPOINT_FILES}-file limit: ${truncatedCount} more modified file(s)`,
+		);
+	}
+	sections.push(
+		'This is the saved metadata, not a comparison with the workspace. A file may already match its snapshot.',
+	);
+	return sections.join('\n\n');
+}
+
+/**
+ * Show checkpoint subcommand. Reads metadata only: no restore, no backup.
+ */
+async function showCheckpoint(args: string[]): Promise<React.ReactElement> {
+	try {
+		if (args.length === 0) {
+			return errorMsg(
+				'Please specify a checkpoint name to show. Usage: /checkpoint show <name>',
+				'error',
+			);
+		}
+
+		const checkpointName = args.join(' ');
+		const checkpoints = await getDefaultCheckpointManager().listCheckpoints();
+		const checkpoint = checkpoints.find(item => item.name === checkpointName);
+
+		if (!checkpoint) {
+			return errorMsg(
+				`Checkpoint '${checkpointName}' does not exist. Use /checkpoint list to see available checkpoints.`,
+				'error',
+			);
+		}
+
+		return infoMsg(describeCheckpoint(checkpoint), 'show');
+	} catch (error) {
+		return errorMsg(
+			`Failed to show checkpoint: ${formatError(error)}`,
 			'error',
 		);
 	}
@@ -344,6 +418,9 @@ export async function runCheckpointSubcommand(
 		case 'list':
 		case 'ls':
 			return await listCheckpoints();
+
+		case 'show':
+			return await showCheckpoint(subArgs);
 
 		case 'load':
 		case 'restore':

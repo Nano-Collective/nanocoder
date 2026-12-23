@@ -124,16 +124,18 @@ const COMMAND_HELP_OVERRIDES: Record<string, CommandHelpOverrides> = {
 	},
 	checkpoint: {
 		usage:
-			'/checkpoint <create|save|list|ls|load|restore|delete|remove|rm> [name]',
+			'/checkpoint <create|save|list|ls|show|load|restore|delete|remove|rm> [name]',
 		options: [
 			'create|save [name]',
 			'list|ls',
+			'show <name>',
 			'load|restore [name]',
 			'delete|remove|rm <name>',
 		],
 		examples: [
 			'/checkpoint save before-refactor',
 			'/checkpoint list',
+			'/checkpoint show before-refactor',
 			'/checkpoint load before-refactor',
 		],
 	},

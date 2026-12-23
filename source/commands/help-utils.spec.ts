@@ -122,6 +122,7 @@ test('getCommandHelpDetails matches what the commands actually accept', t => {
 
 	const checkpoint = getCommandHelpDetails(command('checkpoint'));
 	t.true(checkpoint.options?.includes('create|save [name]'));
+	t.true(checkpoint.options?.includes('show <name>'));
 	t.true(checkpoint.options?.includes('load|restore [name]'));
 
 	t.is(
