@@ -23,6 +23,8 @@ overrides:
   "form-data@^4": "^4.0.6"
   "source-map-js@^1": "^1.2.2"
   "cross-spawn@^7": "^7.1.2"
+  # Cheerio and its parsers still require domutils 3, which has no patched release.
+  "domutils@^3": "4.1.2"
   # node-tar: dev-only via ava -> @vercel/nft -> @mapbox/node-pre-gyp, whose ^7 range only
   # reaches the vulnerable releases. Remove once node-pre-gyp supports tar 8.
   "@mapbox/node-pre-gyp>tar": "^8.0.2"
@@ -73,3 +75,5 @@ onlyBuiltDependencies:
 
 patchedDependencies:
   '@ai-sdk/openai@3.0.71': patches/@ai-sdk__openai@3.0.71.patch
+  # Restore the isTag export until cheerio-select and css-select use domhandler directly.
+  domutils@4.1.2: patches/domutils@4.1.2.patch
