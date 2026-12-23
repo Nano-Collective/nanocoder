@@ -1939,6 +1939,12 @@ test.serial(
 	async t => {
 		await withProviders(async () => {
 			const {agent} = createAgent();
+			const options = agent['buildConfigOptions'].bind(agent);
+			const selections: string[] = [];
+			agent['buildConfigOptions'] = session => {
+				selections.push(session.model);
+				return options(session);
+			};
 			const created = await agent.newSession({
 				cwd: testConfigDir,
 				_meta: {
@@ -1949,6 +1955,7 @@ test.serial(
 				},
 			});
 			t.is(optionValue(created.configOptions, 'provider'), 'second-provider');
+			t.deepEqual(selections, ['other-model']);
 			t.is(optionValue(created.configOptions, 'model'), 'other-model');
 		});
 	},
@@ -4610,3 +4617,18 @@ test.serial(
 		});
 	},
 );
+
+test.serial('startWith keeps the new provider default when its requested model is missing', async t => {
+	await withProviders(async () => {
+		const {agent} = createAgent();
+		const created = await agent.newSession({
+			cwd: testConfigDir,
+			_meta: {'nanocoder/startWith': {provider: 'second-provider', model: 'missing'}},
+		});
+		t.is(optionValue(created.configOptions, 'provider'), 'second-provider');
+		t.is(optionValue(created.configOptions, 'model'), 'second-model');
+		const next = await agent.newSession({cwd: testConfigDir});
+		t.is(optionValue(next.configOptions, 'provider'), 'test-provider');
+		t.is(optionValue(next.configOptions, 'model'), 'test-model');
+	});
+});
