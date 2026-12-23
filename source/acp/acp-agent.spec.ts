@@ -4587,3 +4587,26 @@ test.serial('AcpAgent - first provider setup honours explicit launch trust only 
 		rmSync(cwd, {recursive: true, force: true});
 	}
 });
+
+test.serial(
+	'matching start selection keeps the initial client without rediscovering models',
+	async t => {
+		await withProviders(async () => {
+			const context = createMockInitContext();
+			const agent = new AcpAgent(context, createMockConn());
+			const created = await agent.newSession({
+				cwd: testConfigDir,
+				_meta: {
+					'nanocoder/startWith': {
+						provider: context.provider,
+						model: context.model,
+					},
+				},
+			});
+			t.true(
+				(agent as any).sessions.get(created.sessionId).client ===
+					context.client,
+			);
+		});
+	},
+);

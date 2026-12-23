@@ -197,6 +197,7 @@ async function createAISDKClient(
 			if (requestedModel) {
 				if (
 					effectiveProviderConfig.sdkProvider === 'chatgpt-codex' &&
+					!effectiveProviderConfig.models.includes(requestedModel) &&
 					!(await client.getAvailableModels()).includes(requestedModel)
 				) {
 					throw new ConfigurationError(

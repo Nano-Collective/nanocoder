@@ -1098,3 +1098,13 @@ test('buildSystemPrompt - reports the local calendar date, not the UTC one', t =
 		else process.env.TZ = originalTz;
 	}
 });
+
+test('file lookups favour direct reads while retaining independent exploration', t => {
+	const prompt = buildSystemPrompt('normal', undefined, ['read_file', 'agent']);
+	t.regex(prompt, /read known files directly/i);
+	t.regex(prompt, /independent .*in one response/i);
+	t.notRegex(
+		buildSystemPrompt('normal', undefined, ['read_file']),
+		/## SUBAGENTS/,
+	);
+});

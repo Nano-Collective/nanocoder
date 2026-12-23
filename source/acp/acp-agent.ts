@@ -1825,10 +1825,11 @@ export class AcpAgent implements Agent {
 	): Promise<void> {
 		const {provider, model} = parseStartSelection(meta);
 		const requests: Array<[string, string]> = [];
-		if (provider && provider !== session.provider) {
+		const switchingProvider = provider && provider !== session.provider;
+		if (switchingProvider) {
 			requests.push(['provider', provider]);
 		}
-		if (model && (provider || model !== session.model)) {
+		if (model && (switchingProvider || model !== session.model)) {
 			requests.push([MODEL_CONFIG_ID, model]);
 		}
 		for (const [configId, value] of requests) {
