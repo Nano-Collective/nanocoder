@@ -680,6 +680,38 @@ test('cloudgpu template: uses default provider name and model', t => {
 	);
 });
 
+test('atlara template: sets baseUrl and parses models', t => {
+	const template = PROVIDER_TEMPLATES.find(t => t.id === 'atlara');
+	t.truthy(template);
+
+	const config = template!.buildConfig({
+		providerName: 'Atlara',
+		apiKey: 'test-key',
+		model: 'DeepSeek-V4.1-Flash, GLM-5.3',
+	});
+
+	t.is(config.name, 'Atlara');
+	t.is(config.baseUrl, 'https://api.atlara.ai/v1');
+	t.is(config.apiKey, 'test-key');
+	t.deepEqual(config.models, ['DeepSeek-V4.1-Flash', 'GLM-5.3']);
+});
+
+test('atlara template: uses default provider name and model default', t => {
+	const template = PROVIDER_TEMPLATES.find(t => t.id === 'atlara');
+	t.truthy(template);
+
+	const modelField = template!.fields.find(f => f.name === 'model');
+	t.is(modelField?.default, 'DeepSeek-V4.1-Flash');
+
+	const config = template!.buildConfig({
+		providerName: '',
+		apiKey: 'test-key',
+		model: 'DeepSeek-V4.1-Flash',
+	});
+
+	t.is(config.name, 'Atlara');
+});
+
 test('together template: sets baseUrl and parses models', t => {
 	const template = PROVIDER_TEMPLATES.find(t => t.id === 'together');
 	t.truthy(template);

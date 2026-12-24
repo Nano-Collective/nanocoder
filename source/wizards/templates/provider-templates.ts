@@ -594,6 +594,13 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 		modelDefault: 'kimi-k3,deepseek-v4.1-flash',
 	}),
 	apiKeyTemplate({
+		id: 'atlara',
+		name: 'Atlara',
+		baseUrl: 'https://api.atlara.ai/v1',
+		apiKeyPrompt: 'API Key (from cloud.atlara.ai)',
+		modelDefault: 'DeepSeek-V4.1-Flash',
+	}),
+	apiKeyTemplate({
 		id: 'together',
 		name: 'Together AI',
 		baseUrl: 'https://api.together.ai/v1',
