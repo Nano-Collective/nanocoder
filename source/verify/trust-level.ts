@@ -71,6 +71,8 @@ const INVESTIGATION_TOOLS: readonly ToolAllowance[] = [
 	{tool: 'git_status'},
 	{tool: 'git_diff'},
 	{tool: 'git_log'},
+	{tool: 'git_show'},
+	{tool: 'git_blame'},
 	{tool: 'lsp_get_diagnostics'},
 ];
 

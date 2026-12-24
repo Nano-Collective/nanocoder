@@ -36,7 +36,8 @@ A codebase exploration agent. Use when you need to explore file structure, searc
 
 ```
 Tools: read_file, search_file_contents, find_files, list_directory,
-       lsp_get_diagnostics, git_status, git_log, git_diff
+       lsp_get_diagnostics, git_status, git_log, git_diff, git_show,
+       git_blame
 ```
 
 ### verify-pr-review
