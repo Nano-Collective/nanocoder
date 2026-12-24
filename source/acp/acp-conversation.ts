@@ -66,6 +66,7 @@ import {
 	clearReadContentScope,
 	runWithReadContentScope,
 } from '@/tools/runtime/read-tracker';
+import {getSessionApprovalRules} from '@/tools/runtime/session-approval-rules';
 import {
 	registerSubagentToolBridge,
 	type SubagentToolBridge,
@@ -840,10 +841,12 @@ async function runTurn(
 									mode: session.developmentMode,
 									alwaysAllow: nonInteractiveAlwaysAllow,
 									externalContent,
+									sessionRules: getSessionApprovalRules(),
 								},
 							))
 								? EXTERNAL_CONTENT_REASON
 								: undefined,
+							toolManager.hasTool(toolCall.function.name),
 						);
 
 						if (permission === 'cancelled') return 'cancelled';
@@ -1233,6 +1236,11 @@ async function evaluateNeedsApproval(
 		toolCall.function.name,
 		toolEntry,
 		toolCall.function.arguments,
-		{mode, alwaysAllow: nonInteractiveAlwaysAllow, externalContent},
+		{
+			mode,
+			alwaysAllow: nonInteractiveAlwaysAllow,
+			externalContent,
+			sessionRules: getSessionApprovalRules(),
+		},
 	);
 }
