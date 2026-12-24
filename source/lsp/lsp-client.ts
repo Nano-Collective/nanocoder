@@ -7,6 +7,7 @@ import {EventEmitter} from 'node:events';
 import {pathToFileURL} from 'node:url';
 import type {ChildProcess} from 'child_process';
 import spawn from 'cross-spawn';
+import {TIMEOUT_LSP_REQUEST_MS, TIMEOUT_LSP_SHUTDOWN_MS} from '@/constants';
 import {createChildLogger} from '@/utils/logging';
 import {signalProcessTree} from '@/utils/process-tree';
 import {
@@ -187,8 +188,13 @@ export class LSPClient extends EventEmitter {
 		this.stopping = true;
 
 		try {
-			// Send shutdown request
-			await this.sendRequest(LSPMethods.Shutdown, null);
+			// Keep shutdown within the app's overall shutdown budget so a hung
+			// server can still be force-killed before the app exits.
+			await this.sendRequest(
+				LSPMethods.Shutdown,
+				null,
+				TIMEOUT_LSP_SHUTDOWN_MS,
+			);
 			// Send exit notification
 			this.sendNotification(LSPMethods.Exit, null);
 		} catch (error) {
@@ -525,7 +531,11 @@ export class LSPClient extends EventEmitter {
 		};
 	}
 
-	private sendRequest(method: string, params: unknown): Promise<unknown> {
+	private sendRequest(
+		method: string,
+		params: unknown,
+		timeoutMs = TIMEOUT_LSP_REQUEST_MS,
+	): Promise<unknown> {
 		return new Promise((resolve, reject) => {
 			if (!this.process?.stdin) {
 				reject(new Error('LSP process not running'));
@@ -540,13 +550,12 @@ export class LSPClient extends EventEmitter {
 				params,
 			};
 
-			// Timeout after 30 seconds
 			const timeoutId = setTimeout(() => {
 				if (this.pendingRequests.has(id)) {
 					this.pendingRequests.delete(id);
 					reject(new Error(`LSP request timeout: ${method}`));
 				}
-			}, 30000);
+			}, timeoutMs);
 
 			this.pendingRequests.set(id, {resolve, reject, method, timeoutId});
 			this.send(request);

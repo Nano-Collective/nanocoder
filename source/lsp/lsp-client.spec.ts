@@ -1,4 +1,7 @@
 import {EventEmitter} from 'node:events';
+import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {Writable} from 'stream';
 import test from 'ava';
 import {LSPClient, type LSPServerConfig} from './lsp-client';
@@ -17,6 +20,24 @@ function createMockConfig(
 		languages: ['ts', 'js'],
 		...overrides,
 	};
+}
+
+function isProcessRunning(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === 'EPERM';
+	}
+}
+
+async function exitsWithin(pid: number, timeoutMs: number): Promise<boolean> {
+	const deadline = Date.now() + timeoutMs;
+	while (isProcessRunning(pid)) {
+		if (Date.now() >= deadline) return false;
+		await new Promise(resolve => setTimeout(resolve, 25));
+	}
+	return true;
 }
 
 // LSPClient constructor tests
@@ -1457,3 +1478,73 @@ test('LSPClient - timeout ID is stored in pending request', async t => {
 	// Verify timeout was cleared
 	global.clearTimeout = originalClearTimeout;
 });
+
+test.serial(
+	'LSPClient - stop kills a server that never answers shutdown',
+	async t => {
+		t.timeout(10_000);
+		const fixtureDir = mkdtempSync(join(tmpdir(), 'nanocoder-lsp-shutdown-'));
+		const script = join(fixtureDir, 'silent-lsp.cjs');
+		const pidFile = join(fixtureDir, 'silent-lsp.pid');
+		writeFileSync(
+			script,
+			`const fs = require('node:fs');
+fs.writeFileSync(process.argv[2], String(process.pid));
+let buf = '';
+const reply = (id, result) => {
+  const body = JSON.stringify({jsonrpc: '2.0', id, result});
+  process.stdout.write('Content-Length: ' + Buffer.byteLength(body) + '\\r\\n\\r\\n' + body);
+};
+process.stdin.on('data', chunk => {
+  buf += chunk;
+  for (;;) {
+    const end = buf.indexOf('\\r\\n\\r\\n');
+    if (end === -1) return;
+    const match = /Content-Length: (\\d+)/i.exec(buf.slice(0, end));
+    if (!match) return;
+    const length = Number(match[1]);
+    if (buf.length < end + 4 + length) return;
+    const message = JSON.parse(buf.slice(end + 4, end + 4 + length));
+    buf = buf.slice(end + 4 + length);
+    if (message.method === 'initialize') reply(message.id, {capabilities: {}});
+    // Deliberately ignore shutdown so the client must enforce its short timeout.
+  }
+});
+setInterval(() => {}, 1000);
+`,
+		);
+
+		const client = new LSPClient({
+			name: 'silent-shutdown',
+			command: process.execPath,
+			args: [script, pidFile],
+			languages: ['ts'],
+		});
+		let pid: number | undefined;
+
+		try {
+			await client.start();
+			pid = Number(readFileSync(pidFile, 'utf8'));
+			const started = Date.now();
+			await client.stop();
+
+			t.true(
+				Date.now() - started < 5_000,
+				'stop() should not wait for the default 30-second request timeout',
+			);
+			t.false(client.isReady());
+			t.true(
+				await exitsWithin(pid, 5_000),
+				`server pid ${pid} is still running after stop()`,
+			);
+		} finally {
+			await client.stop();
+			if (pid !== undefined && isProcessRunning(pid)) {
+				try {
+					process.kill(pid);
+				} catch {}
+			}
+			rmSync(fixtureDir, {recursive: true, force: true});
+		}
+	},
+);
