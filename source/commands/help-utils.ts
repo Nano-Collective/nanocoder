@@ -347,9 +347,9 @@ const COMMAND_HELP_OVERRIDES: Record<string, CommandHelpOverrides> = {
 		],
 	},
 	stats: {
-		usage: '/stats [7d|3m|all-time|reset]',
-		options: ['7d', '3m', 'all-time', 'reset'],
-		examples: ['/stats 7d', '/stats reset'],
+		usage: '/stats [today|7d|3m|all-time|reset]',
+		options: ['today', '7d', '3m', 'all-time', 'reset'],
+		examples: ['/stats today', '/stats 7d', '/stats reset'],
 	},
 	tasks: {
 		usage:

@@ -33,10 +33,13 @@ test('statsCommand exports expected name and description', t => {
 
 test('parseStatsRangeArg normalizes aliases', t => {
 	t.is(parseStatsRangeArg([]), '7d');
+	t.is(parseStatsRangeArg(['today']), 'today');
+	t.is(parseStatsRangeArg(['TODAY']), 'today');
 	t.is(parseStatsRangeArg(['3m']), '3m');
 	t.is(parseStatsRangeArg(['90d']), '3m');
 	t.is(parseStatsRangeArg(['all']), 'all-time');
 	t.is(parseStatsRangeArg(['all-time']), 'all-time');
+	t.is(parseStatsRangeArg(['unknown']), '7d');
 });
 
 test('createStatsDisplayElement returns a React element', t => {
@@ -118,18 +121,21 @@ test('StatsDisplay changes range with arrow keys and closes on Escape', async t 
 	await waitFor(frameMatches(/\[3m\]/));
 	t.regex(stripAnsi(lastFrame() ?? ''), /\[3m\]/);
 
-	// Two presses in one tick. Ink re-registers the input handler in a passive
-	// effect that runs after the frame is painted, so the second press is still
-	// dispatched with the previous render's range - stepping from that captured
-	// value lands on 3m again and wedges the tabs there.
+	// Two presses in one tick step from the range React holds, advancing two
+	// tabs: 3m -> all-time -> today.
 	stdin.write('\u001B[C');
 	stdin.write('\u001B[C');
-	await waitFor(frameMatches(/\[7d\]/));
-	t.regex(stripAnsi(lastFrame() ?? ''), /\[7d\]/);
+	await waitFor(frameMatches(/\[today\]/));
+	t.regex(stripAnsi(lastFrame() ?? ''), /\[today\]/);
 
+	// Left wraps from today back to all-time; right wraps back to today.
 	stdin.write('\u001B[D');
 	await waitFor(frameMatches(/\[all-time\]/));
 	t.regex(stripAnsi(lastFrame() ?? ''), /\[all-time\]/);
+
+	stdin.write('\u001B[C');
+	await waitFor(frameMatches(/\[today\]/));
+	t.regex(stripAnsi(lastFrame() ?? ''), /\[today\]/);
 
 	let closed = 0;
 	unmount();
@@ -156,4 +162,71 @@ test('StatsDisplay empty state', t => {
 	);
 	const frame = stripAnsi(lastFrame() ?? '');
 	t.regex(frame, /No activity/i);
+});
+
+test("StatsDisplay today shows only today's local usage with no cumulative chart", t => {
+	const ledger = createEmptyLedger(new Date(2026, 7, 24).getTime());
+	applySessionIncrement(ledger, '2026-08-24');
+	applyPromptIncrement(ledger, 'OpenRouter', 'yesterday-model', '2026-08-24');
+	applyTokenIncrement(
+		ledger,
+		'OpenRouter',
+		'yesterday-model',
+		900,
+		0.9,
+		'2026-08-24',
+	);
+	applySessionIncrement(ledger, '2026-08-25');
+	applyPromptIncrement(ledger, 'Ollama', 'qwen3', '2026-08-25');
+	applyPromptIncrement(ledger, 'OpenRouter', 'gpt-5', '2026-08-25');
+	applyTokenIncrement(ledger, 'Ollama', 'qwen3', 250, 0, '2026-08-25');
+	applyTokenIncrement(ledger, 'OpenRouter', 'gpt-5', 150, 0.05, '2026-08-25');
+
+	const {lastFrame} = renderWithTheme(
+		<StatsDisplay
+			ledger={ledger}
+			initialRange="today"
+			interactive={false}
+			now={new Date(2026, 7, 25)}
+		/>,
+	);
+
+	const frame = stripAnsi(lastFrame() ?? '');
+	t.regex(frame, /\[today\]/);
+	t.regex(frame, /Sessions\s+1/);
+	t.regex(frame, /Prompts\s+2/);
+	t.regex(frame, /Tokens\s+400/);
+	t.regex(frame, /Top providers/);
+	t.regex(frame, /Ollama/);
+	t.regex(frame, /qwen3/);
+	t.regex(frame, /gpt-5/);
+	t.notRegex(frame, /yesterday-model/);
+	t.notRegex(frame, /Cumulative tokens/);
+});
+
+test('StatsDisplay today shows the empty state on a quiet local day', t => {
+	const ledger = createEmptyLedger(new Date(2026, 7, 24).getTime());
+	applyTokenIncrement(
+		ledger,
+		'OpenRouter',
+		'gpt-5',
+		900,
+		0.1,
+		'2026-08-24',
+	);
+
+	const {lastFrame} = renderWithTheme(
+		<StatsDisplay
+			ledger={ledger}
+			initialRange="today"
+			interactive={false}
+			now={new Date(2026, 7, 25)}
+		/>,
+	);
+
+	const frame = stripAnsi(lastFrame() ?? '');
+	t.regex(frame, /\[today\]/);
+	t.regex(frame, /No activity/i);
+	t.notRegex(frame, /Cumulative tokens/);
+	t.notRegex(frame, /gpt-5/);
 });

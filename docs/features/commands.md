@@ -42,7 +42,7 @@ Type `/` in the chat input to see available commands. All commands start with `/
 | `/whoami` | Show the active provider, model, base URL, and API key. The key keeps its first 3 and last 4 characters and hides the rest (keys under 20 characters are fully hidden), so the output is safe to screenshot |
 | `/update` | Update Nanocoder to the latest version |
 | `/usage` | Get current model context usage visually. Accepts `?context-max=<n>` to preview usage against a different limit (see [Inline Overrides](#inline-overrides)) |
-| `/stats` | Lifetime usage (sessions, prompts, tokens). Ranges: `7d` / `3m` / `all-time`, either as an argument (`/stats 7d`) or with `←`/`→` in the view; `Esc`/`Enter` to close. Use `/stats reset` to clear the ledger |
+| `/stats` | Lifetime usage (sessions, prompts, tokens). Ranges: `today` / `7d` / `3m` / `all-time` (default `7d`), either as an argument (`/stats today`) or with `←`/`→` in the view; `Esc`/`Enter` to close. `today` shows usage since local midnight across sessions with no cumulative chart. Use `/stats reset` to clear the ledger |
 | `/tip [text]` | Show a random usage tip, shortcut, or slash command; pass text to pick from tips mentioning it |
 | `/lsp` | List connected LSP servers |
 | `/repomap` | Show a PageRank-ordered map of the codebase - the most-referenced files and the symbols they define. Use `/repomap --tokens <n>` to widen the map beyond its default 1024-token budget |
