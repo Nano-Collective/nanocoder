@@ -79,7 +79,7 @@ const TUNE_PRESETS: TunePreset[] = [
 	{
 		name: 'Nano (low-end hardware)',
 		description:
-			'Strictest budget — 5 tools, ultra-slim prompt, single-tool, aggressive compact, no AGENTS.md. Run bigger models on smaller machines.',
+			'Strictest budget — 8 tools, ultra-slim prompt, single-tool, aggressive compact, no AGENTS.md. Run bigger models on smaller machines.',
 		config: {
 			enabled: true,
 			toolProfile: 'nano',
@@ -214,12 +214,10 @@ function ToolProfilePanel({
 	currentProfile,
 	onSelect,
 	onBack,
-	onCancel,
 }: {
 	currentProfile: ToolProfile;
 	onSelect: (profile: ToolProfile) => void;
 	onBack: () => void;
-	onCancel: () => void;
 }) {
 	const {colors} = useTheme();
 	const {boxWidth, isNarrow} = useResponsiveTerminal();
@@ -242,10 +240,7 @@ function ToolProfilePanel({
 	}, [currentProfile]);
 
 	useInput((_, key) => {
-		if (key.escape) {
-			onCancel();
-		}
-		if (key.shift && key.tab) {
+		if (key.escape || (key.shift && key.tab)) {
 			onBack();
 		}
 	});
@@ -315,11 +310,9 @@ function ToolProfilePanel({
 function PresetPanel({
 	onSelect,
 	onBack,
-	onCancel,
 }: {
 	onSelect: (config: TuneConfig) => void;
 	onBack: () => void;
-	onCancel: () => void;
 }) {
 	const {colors} = useTheme();
 	const {boxWidth, isNarrow} = useResponsiveTerminal();
@@ -337,10 +330,7 @@ function PresetPanel({
 	);
 
 	useInput((_input, key) => {
-		if (key.escape) {
-			onCancel();
-		}
-		if (key.shift && key.tab) {
+		if (key.escape || (key.shift && key.tab)) {
 			onBack();
 		}
 	});
@@ -484,12 +474,10 @@ function ParametersPanel({
 	currentParams,
 	onApply,
 	onBack,
-	onCancel,
 }: {
 	currentParams?: ModelParameters;
 	onApply: (params: ModelParameters | undefined) => void;
 	onBack: () => void;
-	onCancel: () => void;
 }) {
 	const {colors} = useTheme();
 	const {boxWidth, isNarrow} = useResponsiveTerminal();
@@ -520,10 +508,7 @@ function ParametersPanel({
 	const highlightedDef = PARAM_DEFS.find(d => d.key === highlighted);
 
 	useInput((_input, key) => {
-		if (key.escape) {
-			onCancel();
-		}
-		if (key.shift && key.tab) {
+		if (key.escape || (key.shift && key.tab)) {
 			onApply(params);
 			onBack();
 		}
@@ -703,7 +688,6 @@ export function TuneSelector({
 						setStep('main');
 					}}
 					onBack={() => setStep('main')}
-					onCancel={onCancel}
 				/>
 			);
 		case 'parameters':
@@ -715,7 +699,6 @@ export function TuneSelector({
 						setStep('main');
 					}}
 					onBack={() => setStep('main')}
-					onCancel={onCancel}
 				/>
 			);
 		case 'preset':
@@ -726,7 +709,6 @@ export function TuneSelector({
 						setStep('main');
 					}}
 					onBack={() => setStep('main')}
-					onCancel={onCancel}
 				/>
 			);
 	}

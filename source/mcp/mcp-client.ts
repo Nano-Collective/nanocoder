@@ -8,6 +8,7 @@ import {
 import {ErrorCode, McpError} from '@modelcontextprotocol/sdk/types.js';
 import type {
 	AISDKCoreTool,
+	MCPFailedServer,
 	MCPHealthChange,
 	MCPHealthStatus,
 	MCPInitResult,
@@ -32,6 +33,8 @@ import {
 	startMetrics,
 } from '@/utils/logging/performance.js';
 import {getSafeMemory} from '@/utils/logging/safe-process.js';
+import {truncateText} from '@/utils/truncate-text';
+import {redactUrlsInText} from '@/utils/url-utils';
 import {
 	type HealthTimers,
 	type LifecycleTransport,
@@ -89,6 +92,8 @@ async function listAllPages<T>(
 	}
 }
 
+const MAX_FAILED_SERVER_ERROR_LENGTH = 200;
+
 export class MCPClient {
 	private clients: Map<string, Client> = new Map();
 	private transports: Map<string, ClientTransport> = new Map();
@@ -118,6 +123,8 @@ export class MCPClient {
 	 * the URL even though the server is not connected.
 	 */
 	private authRequired: Map<string, MCPServer> = new Map();
+	/** Servers whose startup connection failed, so `/mcp` can say why. */
+	private failedServers: Map<string, MCPFailedServer> = new Map();
 	/**
 	 * Every server a connection was attempted for, connected or not, keyed by
 	 * name. Lets `/mcp login <name>` recover a configured server whose first
@@ -476,6 +483,7 @@ export class MCPClient {
 				this.serverResources.set(normalizedServer.name, resources);
 				this.serverPrompts.set(normalizedServer.name, prompts);
 				this.authRequired.delete(normalizedServer.name);
+				this.failedServers.delete(normalizedServer.name);
 				this.healthMonitor.setStatus(normalizedServer.name, 'connected');
 				const healthInterval = normalizedServer.healthCheckInterval ?? 30_000;
 				this.healthMonitor.watch(
@@ -532,7 +540,7 @@ export class MCPClient {
 				this.logger.error('Failed to connect to MCP server', {
 					serverName: normalizedServer.name,
 					transport: normalizedServer.transport,
-					error: error instanceof Error ? error.message : error,
+					error: redactUrlsInText(formatError(error)),
 					errorName: error instanceof Error ? error.name : 'Unknown',
 					duration: `${finalMetrics.duration.toFixed(2)}ms`,
 					memoryDelta: formatMemoryUsage(
@@ -593,11 +601,21 @@ export class MCPClient {
 					return result;
 				} catch (error) {
 					const normalizedServer = this.normalizeServerConfig(server);
+					const errorMessage = redactUrlsInText(formatError(error));
 					const result: MCPInitResult = {
 						serverName: normalizedServer.name,
 						success: false,
-						error: formatError(error),
+						error: errorMessage,
 					};
+					this.failedServers.set(normalizedServer.name, {
+						name: normalizedServer.name,
+						transport: normalizedServer.transport,
+						// A server that answers with junk yields a multi-page error.
+						error: truncateText(
+							errorMessage.replace(/\s+/g, ' ').trim(),
+							MAX_FAILED_SERVER_ERROR_LENGTH,
+						),
+					});
 
 					this.logger.error('MCP server connection failed in batch', {
 						serverName: normalizedServer.name,
@@ -1222,6 +1240,7 @@ export class MCPClient {
 		const correlationId = generateCorrelationId();
 		const serverNames = Array.from(this.clients.keys());
 		this.lifecycleEpoch++;
+		this.failedServers.clear();
 
 		if (serverNames.length === 0) {
 			this.logger.debug('No MCP servers to disconnect from');
@@ -1303,6 +1322,13 @@ export class MCPClient {
 	 */
 	getAuthRequiredServers(): string[] {
 		return Array.from(this.authRequired.keys());
+	}
+
+	/** Configured servers that could not connect for any other reason. */
+	getFailedServers(): MCPFailedServer[] {
+		return Array.from(this.failedServers.values()).filter(
+			({name}) => !this.clients.has(name) && !this.authRequired.has(name),
+		);
 	}
 
 	/**

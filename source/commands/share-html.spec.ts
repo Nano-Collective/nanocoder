@@ -8,12 +8,21 @@ console.log('\nshare-html.spec.ts');
 
 function render(
 	messages: Message[],
-	options: {redact?: boolean; provider?: string; model?: string} = {},
+	options: {
+		redact?: boolean;
+		provider?: string;
+		model?: string;
+		extraSecrets?: readonly string[];
+	} = {},
 ): string {
 	const {payload} = buildSharePayload(
 		messages,
 		{provider: options.provider ?? 'ollama', model: options.model ?? 'qwen'},
-		{redact: options.redact ?? true, env: {}},
+		{
+			redact: options.redact ?? true,
+			env: {},
+			extraSecrets: options.extraSecrets ?? [],
+		},
 	);
 	return renderShareHtml(payload);
 }
@@ -81,6 +90,42 @@ test('provider, model, title and code-fence language are escaped', t => {
 	t.true(html.includes('<div class="lang">&quot;&gt;&lt;i&gt;</div>'));
 	t.false(html.includes('<b>'));
 	t.false(html.includes('<i>'));
+});
+
+// #2695: the header prints the provider and model, and every call prints its
+// name, so a secret parked in one of those fields used to reach the page even
+// with redaction on.
+test('a secret in a label or a tool call stays out of the page', t => {
+	const secret = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789';
+	const html = render(
+		[
+			{role: 'user', content: 'Check the MCP server'},
+			{
+				role: 'assistant',
+				content: 'Calling it',
+				tool_calls: [
+					{
+						id: `call_${secret}`,
+						function: {name: `mcp_${secret}`, arguments: {}},
+					},
+				],
+			},
+			{
+				role: 'tool',
+				tool_call_id: `call_${secret}`,
+				name: `mcp_${secret}`,
+				content: 'ok',
+			},
+		],
+		{
+			provider: `prov-${secret}`,
+			model: `model-${secret}`,
+			extraSecrets: [secret],
+		},
+	);
+
+	t.false(html.includes(secret));
+	t.true(html.includes('[REDACTED]'));
 });
 
 test('rendering is deterministic', t => {

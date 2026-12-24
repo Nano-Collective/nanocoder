@@ -13,6 +13,7 @@ import {validateProjectConfigSecurity} from '@/config/validation';
 import {CustomCommandLoader} from '@/custom-commands/loader';
 import {resolveStartupProvider} from '@/hooks/startup-provider';
 import {setAvailableSubagents} from '@/input/prompt-processor';
+import {startConfiguredLSPServers} from '@/lsp/start-configured';
 import {
 	setCommandLoaderGetter,
 	setToolManagerGetter,
@@ -29,6 +30,8 @@ import {setAgentToolExecutor, setAvailableAgentNames} from '@/tools/agent-tool';
 import {describeSkippedMCPTools, ToolManager} from '@/tools/tool-manager';
 import type {DevelopmentMode, LLMClient, MCPInitResult} from '@/types/index';
 
+export class MissingProviderError extends Error {}
+
 export interface PlainInitResult {
 	client: LLMClient;
 	toolManager: ToolManager;
@@ -44,6 +47,8 @@ export interface PlainInitOptions {
 	developmentMode?: DevelopmentMode;
 	/** Avoid changing the user's last-provider/model preference for a scoped run. */
 	persistSelection?: boolean;
+	/** Start language servers so the LSP tools work; only `run` / `--plain` ask. */
+	startLanguageServers?: boolean;
 }
 
 /**
@@ -98,11 +103,14 @@ export async function initializePlain(
 			if (error.unreadableError) {
 				throw new Error(error.unreadableError);
 			}
-			throw new Error(
-				error.isEmptyConfig || error.message.includes('No providers configured')
-					? 'No providers configured. Run nanocoder interactively to set them up.'
-					: error.message,
-			);
+			if (
+				error.isEmptyConfig ||
+				error.message.includes('No providers configured')
+			)
+				throw new MissingProviderError(
+					'No providers configured. Run nanocoder interactively to set them up.',
+				);
+			throw new Error(error.message);
 		}
 		throw new Error(`Failed to initialize provider: ${String(error)}`);
 	}
@@ -180,7 +188,10 @@ export async function initializePlain(
 	setAvailableSubagents(agentSummaries);
 	setAvailableAgentNames(agentSummaries);
 
-	await initializeMCP(toolManager);
+	await Promise.all([
+		initializeMCP(toolManager),
+		options.startLanguageServers ? initializeLSP() : undefined,
+	]);
 
 	return {
 		client,
@@ -189,6 +200,27 @@ export async function initializePlain(
 		provider: actualProvider,
 		model: finalModel,
 	};
+}
+
+// Awaited rather than left in the background as the TUI does: a run can
+// call the LSP tools on its first step, before startup would finish.
+async function initializeLSP(): Promise<void> {
+	const configured = new Set(
+		getAppConfig().lspServers?.map(server => server.name) ?? [],
+	);
+	try {
+		await startConfiguredLSPServers(result => {
+			if (result.success) {
+				writeStatus(`LSP server connected: ${result.serverName}`);
+			} else if (configured.has(result.serverName)) {
+				writeStatus(
+					`LSP server failed: ${result.serverName} (${result.error})`,
+				);
+			}
+		});
+	} catch (error) {
+		writeStatus(`LSP initialization error: ${String(error)}`);
+	}
 }
 
 async function initializeMCP(toolManager: ToolManager): Promise<void> {

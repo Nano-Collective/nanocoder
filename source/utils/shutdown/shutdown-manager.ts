@@ -30,17 +30,18 @@ export class ShutdownManager {
 			(isValidTimeout ? parsedEnvTimeout : undefined) ??
 			DEFAULT_TIMEOUT_MS;
 
+		// Registered with `on`, not `once`: the exit hook Ink installs re-raises
+		// the signal when it finds no other listener left, which would kill the
+		// process before the handlers below have saved anything. A repeated
+		// signal is ignored, and the timeout bounds how long a shutdown can take.
 		this.boundSigterm = () => {
 			void this.gracefulShutdown(0);
 		};
 		this.boundSigint = () => {
 			void this.gracefulShutdown(0);
 		};
-		// A closed terminal or dropped SSH session. With no listener Node exits
-		// on SIGHUP straight away and no handler runs. Kept with `on`, unlike
-		// the two above: a hangup often arrives twice (the shell forwards one,
-		// then the kernel sends one when the shell exits), and a second one
-		// is not a request to force-quit.
+		// A closed terminal or dropped SSH session. It often arrives twice: the
+		// shell forwards one, then the kernel sends one when the shell exits.
 		this.boundSighup = () => {
 			void this.gracefulShutdown(0);
 		};
@@ -156,8 +157,8 @@ export class ShutdownManager {
 	}
 
 	private setupSignalHandlers(): void {
-		nodeProcess.once('SIGTERM', this.boundSigterm);
-		nodeProcess.once('SIGINT', this.boundSigint);
+		nodeProcess.on('SIGTERM', this.boundSigterm);
+		nodeProcess.on('SIGINT', this.boundSigint);
 		nodeProcess.on('SIGHUP', this.boundSighup);
 		nodeProcess.on('uncaughtException', this.boundUncaughtException);
 		nodeProcess.on('unhandledRejection', this.boundUnhandledRejection);

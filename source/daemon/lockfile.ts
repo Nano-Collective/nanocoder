@@ -15,7 +15,13 @@
 
 import {createHash, randomBytes} from 'node:crypto';
 import {existsSync, mkdirSync} from 'node:fs';
-import {readFile, rename, unlink, writeFile} from 'node:fs/promises';
+import {
+	open as openFile,
+	readFile,
+	rename,
+	unlink,
+	writeFile,
+} from 'node:fs/promises';
 import {createConnection} from 'node:net';
 import {tmpdir} from 'node:os';
 import {dirname, join, posix} from 'node:path';
@@ -138,6 +144,71 @@ export async function writeLockfile(lock: DaemonLock): Promise<void> {
 }
 
 /**
+ * Take the lockfile before the daemon does its slow startup work.
+ *
+ * `writeLockfile` replaces whatever is there, so it cannot arbitrate between
+ * two `startDaemon` calls that both read "nothing running" before either has
+ * written. `open(path, 'wx')` is the arbitration: the kernel creates the file
+ * for exactly one caller, and the loser gets EEXIST instead of a raw
+ * `listen EADDRINUSE` from the IPC server several hundred milliseconds later
+ *
+ * The file is written with an empty `socketPath` because the endpoint cannot
+ * exist yet. `claimLockfileIfLive` and `readLiveLockfile` treat that as a
+ * startup in progress, not as a stale daemon; the claimant rewrites it with
+ * the real path once the IPC server is listening.
+ *
+ * Returns false when another caller holds the claim.
+ */
+export async function claimLockfile(lock: DaemonLock): Promise<boolean> {
+	await ensureNanocoderGitignore(lock.projectRoot);
+
+	const path = getLockfilePath(lock.projectRoot);
+	mkdirSync(dirname(path), {recursive: true});
+
+	let handle: Awaited<ReturnType<typeof openFile>>;
+	try {
+		handle = await openFile(path, 'wx');
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false;
+		throw err;
+	}
+
+	try {
+		await handle.writeFile(JSON.stringify(lock, null, 2), 'utf-8');
+	} finally {
+		await handle.close();
+	}
+	return true;
+}
+
+/**
+ * Describe the daemon that holds the claim, for the "already running" error.
+ *
+ * The claim may have been taken moments ago by a start that has not reached
+ * its IPC listen yet, so `socketPath` can still be empty. Reporting the claim
+ * as live is what stops a second start from deleting it and starting a
+ * second daemon over the socket the first is about to bind. A claim is only
+ * reaped when its PID is gone, which is the same rule `readLiveLockfile`
+ * applies to a written lockfile.
+ */
+export async function claimLockfileIfLive(
+	projectRoot: string,
+): Promise<DaemonLock | null> {
+	const lock = await readLockfile(projectRoot);
+	if (!lock) return null;
+	// A claim with no socket path yet is live as long as its process is.
+	const startingUp = lock.socketPath === '';
+	if (
+		!isProcessAlive(lock.pid) ||
+		(!startingUp && (await isIpcEndpointGone(lock.socketPath)))
+	) {
+		await removeLockfile(projectRoot, lock.pid);
+		return null;
+	}
+	return lock;
+}
+
+/**
  * Remove the lockfile. When `expectedPid` is provided, the lockfile is only
  * removed if its recorded PID matches, preventing an exiting daemon or stale
  * lockfile reap from deleting a successor daemon's lockfile.
@@ -224,9 +295,13 @@ export async function readLiveLockfile(
 ): Promise<DaemonLock | null> {
 	const lock = await readLockfile(projectRoot);
 	if (!lock) return null;
+	// A claim with no socket path yet is a start that has not reached its IPC
+	// listen; its endpoint does not exist and must not be read as "gone".
+	// Reaping it here would delete the claim of a daemon that is starting.
+	const startingUp = lock.socketPath === '';
 	if (
 		!isProcessAlive(lock.pid) ||
-		(verifyIpc && (await isIpcEndpointGone(lock.socketPath)))
+		(verifyIpc && !startingUp && (await isIpcEndpointGone(lock.socketPath)))
 	) {
 		await removeLockfile(projectRoot, lock.pid);
 		return null;

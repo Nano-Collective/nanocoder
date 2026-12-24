@@ -846,6 +846,31 @@ test('UserInput reports and restores submitted drafts with attachments', async t
 	unmount();
 });
 
+test('UserInput reports a restored draft as applied so a remount cannot apply it again', async t => {
+	let applied = 0;
+	const {lastFrame, unmount} = render(
+		<TestWrapper>
+			<UserInput
+				forceFocus={true}
+				onSubmit={() => {}}
+				restoreSubmittedDraft={{
+					id: 1,
+					inputState: {displayValue: 'cancelled prompt', placeholderContent: {}},
+					attachments: [],
+				}}
+				onRestoreSubmittedDraftApplied={() => {
+					applied++;
+				}}
+			/>
+		</TestWrapper>,
+	);
+	await waitForFrame(lastFrame, /cancelled prompt/);
+	await waitForCondition(() => applied > 0);
+
+	t.is(applied, 1);
+	unmount();
+});
+
 test('UserInput queues submitted messages while busy', async t => {
 	let submittedMessage = '';
 	let queuedMessage = '';

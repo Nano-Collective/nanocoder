@@ -2,6 +2,7 @@ import test from 'ava';
 import React from 'react';
 import stripAnsi from 'strip-ansi';
 import {renderWithTheme} from '@/test-utils/render-with-theme';
+import {pasteEvents} from '@/terminal/terminal-paste';
 import type {FetchedModel} from '../utils/fetch-models';
 import {ModelSelectionList} from './model-selection-list';
 
@@ -231,5 +232,22 @@ test('truncates long model labels with an ellipsis', t => {
 	t.regex(output, /…/);
 	t.notRegex(output, new RegExp(longId.replace(/\//g, '\\/')));
 
+	unmount();
+});
+
+test.serial('pasted text goes into the search field only while searching', async t => {
+	const {stdin, lastFrame, unmount} = renderList();
+	await wait();
+	pasteEvents.emit('paste', 'model-17');
+	await wait();
+	t.regex(lastFrame() || '', /model-01/);
+
+	stdin.write('/');
+	await wait();
+	pasteEvents.emit('paste', 'model-17');
+	await wait();
+	const output = stripAnsi(lastFrame() || '');
+	t.regex(output, /model-17/);
+	t.notRegex(output, /model-01/);
 	unmount();
 });

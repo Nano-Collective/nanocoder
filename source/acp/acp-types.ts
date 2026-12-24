@@ -24,11 +24,12 @@ export interface AcpInitContext {
 }
 
 /**
- * What a server started with `--wait-for-trust` has while its folder is not
- * trusted: nothing from the project is loaded yet. `start` loads it, and runs
- * the first time a session is opened after the folder became trusted.
+ * A server waiting for folder trust or its first provider. A trusted folder
+ * with no providers returns undefined from start until setup succeeds.
  */
 export interface AcpPendingStart {
+	needsProvider?: boolean;
+	trustDirectory?: boolean;
 	launchDirectory: string;
-	start: () => Promise<AcpInitContext>;
+	start: () => Promise<AcpInitContext | undefined>;
 }

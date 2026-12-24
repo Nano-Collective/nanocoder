@@ -21,9 +21,9 @@ export interface SettingsData {
 /**
  * Manages reading and writing Nanocoder configuration files from the
  * extension host. Mirrors the resolution logic in the CLI's config/index.ts:
- *   1. Check <cwd>/agents.config.json
- *   2. Fall back to ~/.config/nanocoder/agents.config.json
- * Same for nanocoder-preferences.json.
+ * agents.config.json is layered, <cwd> over the global config directory, and
+ * writes go to the project file when there is one. nanocoder-preferences.json
+ * is read from whichever of the two exists, project first.
  *
  * MCP servers are the exception: they never live in agents.config.json. The
  * CLI reads them from .mcp.json (see config/mcp-config-loader.ts), merging
@@ -87,36 +87,48 @@ export class SettingsManager {
 	 */
 	readSettings(cwd: string): SettingsData {
 		const paths = this.getConfigPaths(cwd);
-		const agentsConfig = this.readJsonSafe(paths.agentsConfig);
 		const preferences = this.readJsonSafe(paths.preferences);
 
-		const nc = agentsConfig?.nanocoder ?? {};
+		const layers = this.readAgentsConfigLayers(cwd);
+		const block = (key: string) => layers.find(layer => layer[key] !== undefined)?.[key];
+
+		const providersByName = new Map<string, any>();
+		for (const layer of layers) {
+			for (const provider of Array.isArray(layer.providers) ? layer.providers : []) {
+				const name = provider?.name || 'unnamed';
+				if (!providersByName.has(name)) {
+					providersByName.set(name, provider);
+				}
+			}
+		}
 
 		// Parse providers — mask API keys
-		const providers = Array.isArray(nc.providers) ? nc.providers.map((p: any) => ({
-			name: p.name || 'unnamed',
-			baseUrl: p.baseUrl,
-			models: Array.isArray(p.models) ? p.models : [],
-			apiKeySet: Boolean(p.apiKey),
-		})) : [];
+		const providers = Array.from(providersByName, ([name, p]) => ({
+			name,
+			baseUrl: p?.baseUrl,
+			models: Array.isArray(p?.models) ? p.models : [],
+			apiKeySet: Boolean(p?.apiKey),
+		}));
 
 		// MCP servers come from .mcp.json, never agents.config.json
 		const mcpServers = this.readMcpServers(cwd);
 
 		// Parse alwaysAllow
-		const alwaysAllow: string[] = Array.isArray(nc.alwaysAllow)
-			? nc.alwaysAllow.filter((x: unknown) => typeof x === 'string')
+		const configuredAllow = block('alwaysAllow');
+		const alwaysAllow: string[] = Array.isArray(configuredAllow)
+			? configuredAllow.filter((x: unknown) => typeof x === 'string')
 			: [];
 
 		// Parse defaultMode
 		const validModes = ['normal', 'auto-accept', 'yolo', 'plan'];
-		let defaultMode: string | null = typeof nc.defaultMode === 'string' ? nc.defaultMode : null;
+		const configuredMode = block('defaultMode');
+		let defaultMode: string | null = typeof configuredMode === 'string' ? configuredMode : null;
 		if (defaultMode && !validModes.includes(defaultMode)) {
 			defaultMode = 'normal';
 		}
 
 		// Parse autoCompact
-		const ac = nc.autoCompact ?? {};
+		const ac = block('autoCompact') ?? {};
 		const autoCompact = {
 			enabled: ac.enabled !== false,
 			threshold: typeof ac.threshold === 'number' ? ac.threshold : 60,
@@ -134,7 +146,7 @@ export class SettingsManager {
 
 		// Web search
 		const webSearch = {
-			configured: Boolean(nc.nanocoderTools?.webSearch?.apiKey),
+			configured: Boolean(block('nanocoderTools')?.webSearch?.apiKey),
 		};
 
 		return {
@@ -184,13 +196,13 @@ export class SettingsManager {
 				if (typeof value !== 'boolean') {
 					return { success: false, error: 'autoCompact.enabled must be a boolean' };
 				}
-				this.updateAgentsConfigNested(paths.agentsConfig, 'autoCompact', 'enabled', value);
+				this.updateAutoCompact(cwd, paths.agentsConfig, 'enabled', value);
 			} else if (key === 'autoCompact.threshold') {
 				if (typeof value !== 'number' || !Number.isFinite(value)) {
 					return { success: false, error: 'autoCompact.threshold must be a number' };
 				}
 				const threshold = Math.max(50, Math.min(95, Math.round(value)));
-				this.updateAgentsConfigNested(paths.agentsConfig, 'autoCompact', 'threshold', threshold);
+				this.updateAutoCompact(cwd, paths.agentsConfig, 'threshold', threshold);
 			} else if (key === 'autoCompact.mode') {
 				if (typeof value !== 'string') {
 					return { success: false, error: 'autoCompact.mode must be a string' };
@@ -199,7 +211,7 @@ export class SettingsManager {
 				if (!validModes.includes(value as (typeof validModes)[number])) {
 					return { success: false, error: `Invalid autoCompact.mode: ${value}` };
 				}
-				this.updateAgentsConfigNested(paths.agentsConfig, 'autoCompact', 'mode', value);
+				this.updateAutoCompact(cwd, paths.agentsConfig, 'mode', value);
 			} else if (key === 'reasoningTraces') {
 				if (typeof value !== 'boolean') {
 					return { success: false, error: 'reasoningTraces must be a boolean' };
@@ -256,6 +268,17 @@ export class SettingsManager {
 	}
 
 	// ----- Private helpers -----
+
+	/**
+	 * The `nanocoder` blocks of the project and global agents.config.json, highest
+	 * priority first. Like the CLI, providers merge by name across them and every
+	 * other block is taken whole from the first layer that has it.
+	 */
+	private readAgentsConfigLayers(cwd: string): any[] {
+		return [cwd, this.getGlobalConfigDir()]
+			.map(dir => this.readJsonSafe(path.join(dir, 'agents.config.json'))?.nanocoder) // nosemgrep
+			.filter(layer => layer && typeof layer === 'object');
+	}
 
 	/**
 	 * Read MCP servers the way the CLI does: merge <cwd>/.mcp.json, the global
@@ -372,18 +395,14 @@ export class SettingsManager {
 		this.atomicWrite(configPath, config);
 	}
 
-	private updateAgentsConfigNested(configPath: string, parentKey: string, childKey: string, value: unknown): void {
-		let config = this.readJsonSafe(configPath);
-		if (config === null) throw new Error(`Config file ${configPath} contains invalid JSON. Cannot update.`);
-		config = config || {};
-		if (!config.nanocoder || typeof config.nanocoder !== 'object') {
-			config.nanocoder = {};
-		}
-		if (!config.nanocoder[parentKey] || typeof config.nanocoder[parentKey] !== 'object') {
-			config.nanocoder[parentKey] = {};
-		}
-		config.nanocoder[parentKey][childKey] = value;
-		this.atomicWrite(configPath, config);
+	/**
+	 * A block in the project file hides the global one as a whole, so a first
+	 * write there starts from the values in effect.
+	 */
+	private updateAutoCompact(cwd: string, configPath: string, key: string, value: unknown): void {
+		const current = this.readAgentsConfigLayers(cwd).find(layer => layer.autoCompact !== undefined)?.autoCompact;
+		const base = current && typeof current === 'object' ? current : {};
+		this.updateAgentsConfig(configPath, 'autoCompact', { ...base, [key]: value });
 	}
 
 	private updatePreferences(filePath: string, key: string, value: unknown): void {

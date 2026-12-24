@@ -107,6 +107,9 @@ yarn.lock
 agents.config.json
 .claude
 agents
+# ...except in the example recipes, which ship them on purpose
+!examples/**/agents.config.json
+!examples/**/agents/
 
 # Nanocoder checkpoints (user data)
 # These contain conversation snapshots and should not be committed

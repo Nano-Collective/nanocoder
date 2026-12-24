@@ -9,6 +9,7 @@ import {
 	formatExternalContentReason,
 	isExternalResult,
 	markSessionExternalContent,
+	marksExternalContent,
 	sessionExternalContentTouched,
 	toToolMessage,
 } from './external-content.js';
@@ -365,6 +366,26 @@ test('an MCP frame names its server', t => {
 		]),
 		{inContext: true, summary: 'mcp:github'},
 	);
+});
+
+test('a tool schema is framed but does not count as content that was read', t => {
+	const source = externalSourceFor({kind: 'mcp', catalog: true}, {});
+	const message = toToolMessage(
+		result({name: 'load_tool_schema', content: 'schema', externalSource: source}),
+	);
+
+	t.true(message.content.startsWith('<external_content source="mcp-catalog">'));
+	t.false(marksExternalContent(source));
+	t.deepEqual(externalContentIn([message]), {inContext: false});
+	t.deepEqual(
+		externalContentIn([
+			message,
+			framedToolMessage('<external_content source="mcp:github">\nissues\n</external_content>'),
+		]),
+		{inContext: true, summary: 'mcp:github'},
+	);
+	t.true(marksExternalContent({kind: 'mcp', server: 'github'}));
+	t.false(marksExternalContent(undefined));
 });
 
 test('a very long url is shortened in the summary', t => {

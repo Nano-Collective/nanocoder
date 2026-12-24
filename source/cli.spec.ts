@@ -1,6 +1,7 @@
 import test from 'ava';
 import {readFileSync} from 'node:fs';
 import {parseReviewCliArgs} from './commands/review-cli.js';
+import {isCiEnvironment} from './utils/ci-environment.js';
 import {
 	KNOWN_RUN_FLAGS,
 	parseRunPrompt,
@@ -207,15 +208,7 @@ function resolvePlainMode(opts: {
 	const vscodeMode = args.includes('--vscode');
 	const plainRequested = args.includes('--plain');
 	const noPlainRequested = args.includes('--no-plain');
-	const ciDetected =
-		env.CI === 'true' ||
-		Boolean(
-			env.GITHUB_ACTIONS ||
-				env.GITLAB_CI ||
-				env.BUILDKITE ||
-				env.CIRCLECI ||
-				env.JENKINS_URL,
-		);
+	const ciDetected = isCiEnvironment(env);
 	const plainAuto =
 		nonInteractiveMode &&
 		!noPlainRequested &&

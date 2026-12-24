@@ -539,18 +539,77 @@ test('parseToolCalls - handles escaped characters', t => {
 	t.deepEqual(result[0].parameters, {value: '&lt;tag&gt;'});
 });
 
-test('parseToolCalls - parses tool and parameter names containing hyphens and dots', t => {
+test('parseToolCalls - parses offered tool and parameter names containing hyphens and dots', t => {
 	const content = [
 		'<mcp-github-search><search-query>nanocoder</search-query></mcp-github-search>',
 		'<tool.name><param.key>value</param.key></tool.name>',
 	].join('\n');
-	const result = XMLToolCallParser.parseToolCalls(content);
+	const result = XMLToolCallParser.parseToolCalls(content, undefined, [
+		'mcp-github-search',
+		'tool.name',
+	]);
 
 	t.is(result.length, 2);
 	t.is(result[0].toolName, 'mcp-github-search');
 	t.deepEqual(result[0].parameters, {'search-query': 'nanocoder'});
 	t.is(result[1].toolName, 'tool.name');
 	t.deepEqual(result[1].parameters, {'param.key': 'value'});
+});
+
+test('parseToolCalls - hyphenated prose tags are not tool calls, even with nested tags', t => {
+	// Custom elements and framework tags share the hyphenated shape of MCP
+	// tool names, and are far more common in answers: they must stay prose
+	// whether or not they wrap nested tags or text.
+	for (const content of [
+		'Add <my-component>hello</my-component> to your page.',
+		'Wrap it: <app-root><router-outlet></router-outlet></app-root>',
+	]) {
+		const result = XMLToolCallParser.parseToolCalls(content, undefined, [
+			'read_file',
+		]);
+
+		t.deepEqual(result, [], content);
+	}
+});
+
+test('parseToolCalls - a hyphenated call to an unoffered tool stays prose', t => {
+	const content =
+		'<mcp-github-search><search-query>nanocoder</search-query></mcp-github-search>';
+
+	t.deepEqual(
+		XMLToolCallParser.parseToolCalls(content, undefined, ['read_file']),
+		[],
+		'offered list without the tool',
+	);
+	t.deepEqual(
+		XMLToolCallParser.parseToolCalls(content),
+		[],
+		'no offered list at all',
+	);
+});
+
+test('parseToolCalls - a hyphenated call with no parameters parses when offered', t => {
+	const result = XMLToolCallParser.parseToolCalls(
+		'<mcp-github-search></mcp-github-search>',
+		undefined,
+		['mcp-github-search'],
+	);
+
+	t.is(result.length, 1);
+	t.is(result[0].toolName, 'mcp-github-search');
+	t.deepEqual(result[0].parameters, {});
+});
+
+test('detectMalformedToolCall - detects [tool_use: name] and <parameter=name> with hyphens and dots', t => {
+	for (const content of [
+		'[tool_use: mcp-github-search]',
+		'[Tool: aws.dynamodb.query]',
+		'<parameter=mcp-github-search>',
+	]) {
+		const result = XMLToolCallParser.detectMalformedToolCall(content);
+
+		t.truthy(result, content);
+	}
 });
 
 // Edge cases

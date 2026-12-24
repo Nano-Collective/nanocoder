@@ -231,7 +231,12 @@ export async function runPlainShell(
 				}),
 			);
 		}
-		init = await deps.initializePlain({cliProvider, cliModel, developmentMode});
+		init = await deps.initializePlain({
+			cliProvider,
+			cliModel,
+			developmentMode,
+			startLanguageServers: true,
+		});
 	} catch (error) {
 		const formattedErr = formatError(error);
 		if (isJson) {
