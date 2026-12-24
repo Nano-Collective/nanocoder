@@ -5,6 +5,7 @@ import * as fs from 'fs/promises';
 import type {Message} from '@/types/core';
 import {
 	buildRewindPoints,
+	copyTimelineForFork,
 	listRewindPoints,
 	messagesAfterRewind,
 	planRewind,
@@ -450,5 +451,114 @@ test.serial('restoreConversation drops the entries from the point onward', async
 		t.deepEqual(await manager.list(), []);
 	} finally {
 		await cleanupTempDir(tempDir);
+	}
+});
+
+test.serial(
+	'copyTimelineForFork gives the fork earlier rewind points and before-images',
+	async t => {
+		const repo = await createRepo();
+		try {
+			const parent = new TimelineManager(repo, 'fork-timeline-parent');
+			const messages: Message[] = [
+				{role: 'user', content: 'first', id: 'm1'},
+				{role: 'assistant', content: 'edited', id: 'm2'},
+				{role: 'user', content: 'second', id: 'm3'},
+				{role: 'assistant', content: 'edited again', id: 'm4'},
+			];
+
+			await recordPromptStart({
+				timeline: parent,
+				promptText: 'first',
+				messageIndex: 0,
+				turnId: 'turn-1',
+				messageId: 'm1',
+			});
+			await parent.capture({
+				toolCallId: 'call-1',
+				toolName: 'write_file',
+				title: 'write_file: src/a.ts',
+				truncateToMessageIndex: 1,
+				turnId: 'turn-1',
+				files: new Map([['src/a.ts', Buffer.from('a0')]]),
+			});
+			await writeFile(repo, 'src/a.ts', 'a1');
+
+			await recordPromptStart({
+				timeline: parent,
+				promptText: 'second',
+				messageIndex: 2,
+				turnId: 'turn-2',
+				messageId: 'm3',
+			});
+			await parent.capture({
+				toolCallId: 'call-2',
+				toolName: 'write_file',
+				title: 'write_file: src/a.ts',
+				truncateToMessageIndex: 3,
+				turnId: 'turn-2',
+				files: new Map([['src/a.ts', Buffer.from('a1')]]),
+			});
+			await writeFile(repo, 'src/a.ts', 'a2');
+
+			const copied = await copyTimelineForFork(
+				'fork-timeline-parent',
+				'fork-timeline-child',
+				repo,
+			);
+			t.is(copied, 4);
+
+			const fork = new TimelineManager(repo, 'fork-timeline-child');
+			const points = await listRewindPoints(fork, messages);
+			t.is(points.length, 2);
+			const first = points.find(point => point.promptText === 'first');
+			t.truthy(first);
+			t.is(first?.messageIndex, 0);
+			t.deepEqual(first?.files, ['src/a.ts']);
+
+			const result = await restoreFiles(fork, first!);
+			t.deepEqual(result.filesRestored, ['src/a.ts']);
+			t.is(await fs.readFile(path.join(repo, 'src/a.ts'), 'utf-8'), 'a0');
+			t.deepEqual(messagesAfterRewind(messages, first!), []);
+
+			// Rewinding the fork consumes its own entries, not the original's.
+			t.is((await parent.list()).length, 4);
+			t.is((await listRewindPoints(parent, messages)).length, 2);
+		} finally {
+			await cleanupTempDir(repo);
+		}
+	},
+);
+
+test.serial('copyTimelineForFork keeps later entries in the fork only', async t => {
+	const repo = await createRepo();
+	try {
+		const parent = new TimelineManager(repo, 'fork-later-parent');
+		await recordPromptStart({
+			timeline: parent,
+			promptText: 'before the fork',
+			messageIndex: 0,
+			turnId: 'turn-1',
+			messageId: 'm1',
+		});
+
+		t.is(
+			await copyTimelineForFork('fork-later-parent', 'fork-later-child', repo),
+			1,
+		);
+
+		const fork = new TimelineManager(repo, 'fork-later-child');
+		await recordPromptStart({
+			timeline: fork,
+			promptText: 'after the fork',
+			messageIndex: 1,
+			turnId: 'turn-2',
+			messageId: 'm2',
+		});
+
+		t.is((await parent.list()).length, 1);
+		t.is((await fork.list()).length, 2);
+	} finally {
+		await cleanupTempDir(repo);
 	}
 });

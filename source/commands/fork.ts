@@ -1,9 +1,10 @@
 import crypto from 'node:crypto';
 import {pairUnansweredToolCalls} from '@/ai-sdk-client/converters/message-converter';
 import {isInternalWalkthroughMessage} from '@/artifacts/walkthrough-lifecycle';
-import {errorMsg, infoMsg} from '@/components/message-factory';
+import {errorMsg, infoMsg, warningMsg} from '@/components/message-factory';
 import {MAX_SESSION_NAME_LENGTH} from '@/constants';
 import {deriveSessionTitle} from '@/hooks/useSessionAutosave';
+import {copyTimelineForFork} from '@/services/rewind';
 import {sessionManager} from '@/session/session-manager';
 import type {Message} from '@/types/core';
 import type {StatefulCommand} from '@/types/index';
@@ -130,6 +131,21 @@ export const forkCommand: StatefulCommand = {
 					errorMsg('Session to fork was not found.', 'fork-error'),
 				);
 				return 'done';
+			}
+
+			// The fork keeps the message ids, so copying the parent's timeline
+			// gives /rewind in the fork points from before the fork. A failure
+			// here must not undo the fork itself: the new session just loses
+			// its earlier undo points.
+			try {
+				await copyTimelineForFork(parentId, forked.id);
+			} catch (error) {
+				addToChatQueue(
+					warningMsg(
+						`Forked the conversation, but its rewind timeline could not be copied: ${formatError(error)}`,
+						'fork-timeline-warning',
+					),
+				);
 			}
 
 			await resumeSession(forked, 'fork');
