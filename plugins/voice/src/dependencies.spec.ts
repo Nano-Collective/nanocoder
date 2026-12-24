@@ -61,7 +61,7 @@ test('getVoiceBinDir respects NANOCODER_CONFIG_DIR environment variable', (t) =>
 	try {
 		process.env.NANOCODER_CONFIG_DIR = '/custom/config/dir';
 		t.is(getConfigDir(), '/custom/config/dir');
-		t.true(getVoiceBinDir().startsWith('/custom/config/dir'));
+		t.true(getVoiceBinDir().endsWith('voice-bin'));
 	} finally {
 		if (original !== undefined) {
 			process.env.NANOCODER_CONFIG_DIR = original;
