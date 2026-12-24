@@ -317,9 +317,41 @@ test('substituteEnvVars - supports $$ escape in default values', t => {
 	t.is(result, 'pa$WORD');
 });
 
-test('substituteEnvVars - preserves $VAR in default values without expanding', t => {
-	const result = substituteEnvVars('${MISSING_VAR:-literal $NOT_EXPANDED}');
-	t.is(result, 'literal $NOT_EXPANDED');
+test('substituteEnvVars - expands $VAR and ${VAR} in default values', t => {
+	process.env.HOME_Y = 'homey';
+	t.is(substituteEnvVars('${UNSET_X:-$HOME_Y}'), 'homey');
+	t.is(substituteEnvVars('${UNSET_X:-${HOME_Y}/bin}'), 'homey/bin');
+	delete process.env.HOME_Y;
+});
+
+test('substituteEnvVars - expands nested ${VAR:-default} in default values', t => {
+	t.is(substituteEnvVars('${UNSET_X:-${UNSET_Z:-deep}}'), 'deep');
+	t.deepEqual(
+		substituteEnvVars([
+			'${UNSET_X:-$UNSET_Y}',
+			'${UNSET_X:-${UNSET_Z:-deep}}',
+		]),
+		['', 'deep'],
+	);
+});
+
+test('substituteEnvVars - uses the outer value when it is set, ignoring a nested default', t => {
+	process.env.OUTER_VAR = 'outer';
+	t.is(substituteEnvVars('${OUTER_VAR:-${UNSET_Z:-deep}}!'), 'outer!');
+	delete process.env.OUTER_VAR;
+});
+
+test('substituteEnvVars - keeps $$ escapes inside a nested default', t => {
+	t.is(substituteEnvVars('${UNSET_X:-${UNSET_Z:-pa$$WORD}}'), 'pa$WORD');
+	t.is(
+		substituteEnvVars('${UNSET_X:-literal $$NOT_EXPANDED}'),
+		'literal $NOT_EXPANDED',
+	);
+});
+
+test('substituteEnvVars - leaves an unbalanced ${VAR:-default as literal text', t => {
+	t.is(substituteEnvVars('${UNSET_X:-${UNSET_Z:-deep}'), '${UNSET_X:-deep');
+	t.is(substituteEnvVars('${UNSET_X:-open'), '${UNSET_X:-open');
 });
 
 test('substituteEnvVars - prevents prototype pollution with __proto__ key', t => {
