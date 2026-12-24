@@ -353,13 +353,14 @@ const COMMAND_HELP_OVERRIDES: Record<string, CommandHelpOverrides> = {
 	},
 	tasks: {
 		usage:
-			'/tasks [list|add <title>|start <number>|done|complete <number>|remove|rm <number>|clear]',
+			'/tasks [list|add <title>|start <number>|done|complete <number>|remove|rm <number>|rename <number> <title>|clear]',
 		options: [
 			'list',
 			'add <title>',
 			'start <number>',
 			'done|complete <number>',
 			'remove|rm <number>',
+			'rename <number> <title>',
 			'clear',
 		],
 		examples: [
@@ -368,6 +369,7 @@ const COMMAND_HELP_OVERRIDES: Record<string, CommandHelpOverrides> = {
 			'/tasks start 1',
 			'/tasks done 1',
 			'/tasks remove 2',
+			'/tasks rename 1 review release notes',
 		],
 	},
 	tools: {
