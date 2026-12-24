@@ -39,9 +39,20 @@ export function formatForSpeech(
 	// 4. Strip markdown syntax
 	// Headings
 	result = result.replace(/^#{1,6}\s+(.*)$/gm, '$1');
-	// Bold/Italic (**, *, __, _)
-	result = result.replace(/(\*\*|__)(.*?)\1/g, '$2');
-	result = result.replace(/(\*|_)(.*?)\1/g, '$2');
+	// Bold/Italic (**, *, __, _). As in Markdown, a marker only opens emphasis
+	// when text follows it directly and only closes it when text precedes it,
+	// so the asterisks in "2 * 3 * 4" stay. An underscore also has to sit at a
+	// word edge, so snake_case names such as get_user_name keep theirs.
+	result = result.replace(/\*\*(?=\S)(.+?)(?<=\S)\*\*/g, '$1');
+	result = result.replace(
+		/(?<![\p{L}\p{N}_])__(?=\S)(.+?)(?<=\S)__(?![\p{L}\p{N}_])/gu,
+		'$1',
+	);
+	result = result.replace(/\*(?=\S)([^*\n]+?)(?<=\S)\*/g, '$1');
+	result = result.replace(
+		/(?<![\p{L}\p{N}_])_(?=\S)([^_\n]+?)(?<=\S)_(?![\p{L}\p{N}_])/gu,
+		'$1',
+	);
 	// Links: [text](url) -> text
 	result = result.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
 	// Blockquotes
