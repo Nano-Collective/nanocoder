@@ -203,6 +203,14 @@ export function loadPreferences(): UserPreferences {
 				if (value === undefined) delete mutable[key];
 				else mutable[key] = value;
 			}
+
+			// A committed project file must not choose a shell command to run.
+			if (data.notifications) {
+				const {command: _projectCommand, ...notifications} = data.notifications;
+				const command = globalPrefs?.notifications?.command;
+				data.notifications =
+					command === undefined ? notifications : {...notifications, command};
+			}
 		}
 
 		preferencesCache = {
@@ -290,6 +298,11 @@ export function savePreferences(preferences: UserPreferences): boolean {
 				delete rest[key];
 				if (preferences[key] !== undefined)
 					globalValues[key] = preferences[key];
+			}
+			if (preferences.notifications) {
+				const {command: _globalCommand, ...notifications} =
+					preferences.notifications;
+				rest.notifications = notifications;
 			}
 			atomicWriteFileSync(preferencesPath, JSON.stringify(rest, null, 2));
 			if (Object.keys(globalValues).length > 0) {
