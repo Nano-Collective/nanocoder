@@ -55,7 +55,6 @@ test.beforeEach(() => {
 	resetAgentsMdTracker();
 	resetAgentsMdIgnoreCache();
 	resetAgentsMdWarnings();
-	delete process.env.NANOCODER_CONFIG_DIR;
 });
 
 test.afterEach(() => {
