@@ -159,8 +159,8 @@ export function toPosixPath(path: string): string {
 
 /**
  * Whether `path` matches a subscription, formatter or hook glob. Uses the
- * shared matcher in utils/fs/glob-match (`*`, `?`, `**`, `{a,b}`; no `!`
- * negation), after normalising both sides to `/`.
+ * shared matcher in utils/fs/glob-match (`*`, `?`, `**`, `{a,b}`, `[abc]`;
+ * no `!` negation), after normalising both sides to `/`.
  *
  * A pattern ending in `**` + `/` keeps its long-standing meaning here of
  * "anything under this directory", so `docs/**` + `/` matches `docs/a.md`.
