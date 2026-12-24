@@ -1,4 +1,5 @@
 import type {Message} from '@/types/core';
+import {truncateText} from '@/utils/truncate-text';
 
 const MAX_WORDS = 4;
 const MAX_SLUG_LENGTH = 40;
@@ -17,7 +18,13 @@ function truncateAtWordBoundary(slug: string, maxLength: number): string {
 		return slug;
 	}
 
-	const truncated = slug.substring(0, maxLength);
+	// Letters outside the Basic Multilingual Plane (rarer CJK, for one) are two
+	// UTF-16 units. truncateText never cuts between them; a bare substring
+	// would, and half a pair is not a valid character in a file name.
+	const truncated = truncateText(slug, maxLength, {
+		ellipsis: '',
+		unit: 'code-units',
+	});
 	const lastHyphen = truncated.lastIndexOf('-');
 	return lastHyphen > 0 ? truncated.substring(0, lastHyphen) : truncated;
 }
