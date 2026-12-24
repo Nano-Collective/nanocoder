@@ -1,5 +1,5 @@
-// `@nanocollective/get-md` (and its transitive chain: cheerio, turndown,
-// readability, domutils, entities) is loaded lazily inside the handler —
+// `@/utils/document-converter` (and its conversion chain: turndown,
+// readability, happy-dom, pdf-parse) is loaded lazily inside the handler —
 // only users who actually invoke `fetch_url` pay the cost.
 import {Box, Text} from 'ink';
 import React from 'react';
@@ -245,14 +245,16 @@ const pageToText = async (page: PageResponse, url: string): Promise<string> => {
 		}
 	}
 
-	const {convertToMarkdown} = await import('@nanocollective/get-md');
-	// Guarded to protect `globalThis.process` from happy-dom overwrites.
-	const result = await withPreservedProcess(() =>
-		isPdf
-			? convertToMarkdown(page.body, {baseUrl: url})
-			: convertToMarkdown(decodeText(page), {inputType: 'html', baseUrl: url}),
+	const {convertHtmlToMarkdown, convertPdfToMarkdown} = await import(
+		'@/utils/document-converter'
 	);
-	return result.markdown;
+	// Guarded to protect `globalThis.process` from happy-dom overwrites.
+	const markdown = await withPreservedProcess(() =>
+		isPdf
+			? convertPdfToMarkdown(page.body)
+			: convertHtmlToMarkdown(decodeText(page), {baseUrl: url}),
+	);
+	return markdown;
 };
 
 const fetchPageResponse = async (
@@ -427,7 +429,7 @@ const executeFetchUrl = async (
 	abortSignal?: AbortSignal,
 ): Promise<string> => {
 	try {
-		// Send the probes below, and get-md's own download, through
+		// Send the probes and the page download below through
 		// HTTP(S)_PROXY / NO_PROXY when set.
 		await installProxyGlobalDispatcher();
 
@@ -443,11 +445,11 @@ const executeFetchUrl = async (
 			return windowContent(cached, args);
 		}
 
-		// get-md's URL fetcher does not accept AbortSignal; fetch the bounded
-		// response here so cancelling the turn also closes its network request.
-		// The redirect chain was validated hop by hop above. Keep redirects off
-		// for the conversion fetch as well, so a changed response cannot escape
-		// validation between the probe and conversion requests.
+		// Fetch the bounded response here so cancelling the turn also closes
+		// the network request. The redirect chain was validated hop by hop
+		// above. Keep redirects off for the conversion fetch as well, so a
+		// changed response cannot escape validation between the probe and
+		// conversion requests.
 		const page = await fetchPageResponse(safeUrl, abortSignal);
 		const content = await pageToText(page, safeUrl);
 

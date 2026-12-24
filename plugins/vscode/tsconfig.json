@@ -24,6 +24,7 @@
 	},
 	"include": [
 		"src/**/*",
+		"../../source/types/**/*.d.ts",
 		"../../source/vscode/cli-path-discovery.ts",
 		"../../source/vscode/discovery.ts",
 		"../../source/wizards/templates/provider-templates.ts"

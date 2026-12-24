@@ -61,7 +61,7 @@ const MockThemeProvider = ({children}: {children: React.ReactNode}) => {
 // Note: These tests validate the tool configuration and validator logic.
 // Handler tests that make actual network requests are skipped to avoid flakiness.
 // For handler testing, consider using integration tests with known stable URLs
-// or mocking the convertToMarkdown function at the module level.
+// or mocking the document converter at the module level.
 
 test('handler validates URL format', async t => {
 	if (!fetchUrlTool) {

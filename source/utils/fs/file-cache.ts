@@ -232,13 +232,13 @@ async function readAndCacheFile(
 
 	if (derived) {
 		try {
-			const {convertToMarkdown} = await import('@nanocollective/get-md');
-			// The conversion runs guarded to protect `globalThis.process`.
-			const result = await withPreservedProcess(() =>
-				// biome-ignore lint/suspicious/noExplicitAny: buffer types mismatch between get-md and native
-				convertToMarkdown(buffer as any),
+			const {convertDocumentToMarkdown} = await import(
+				'@/utils/document-converter'
 			);
-			content = result.markdown;
+			// The conversion runs guarded to protect `globalThis.process`.
+			content = await withPreservedProcess(() =>
+				convertDocumentToMarkdown(buffer),
+			);
 		} catch (error) {
 			const errorMessage =
 				error instanceof Error ? error.message : String(error);

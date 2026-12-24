@@ -443,7 +443,7 @@ test('getCachedFileContent - throws descriptive error for corrupt PDF', async t 
 		// Write a dummy PDF signature
 		await writeFile(filePath, '%PDF-1.4\n%Fake PDF content');
 
-		// The real get-md will fail on a fake PDF and throw an error.
+		// The converter will fail on a fake PDF and throw an error.
 		await t.throwsAsync(
 			async () => getCachedFileContent(filePath),
 			{ message: /Failed to extract text from document/ }
@@ -460,7 +460,7 @@ test('getCachedFileContent - throws descriptive error for corrupt DOCX', async t
 		// Write a dummy ZIP signature for DOCX
 		await writeFile(filePath, 'PK\x03\x04\nFake DOCX content');
 
-		// The real get-md will fail on a corrupt/fake zip and throw an error.
+		// The converter will fail on a corrupt/fake zip and throw an error.
 		// We expect the file-cache to catch this and throw a descriptive error.
 		await t.throwsAsync(
 			async () => getCachedFileContent(filePath),
