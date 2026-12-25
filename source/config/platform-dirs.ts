@@ -16,7 +16,7 @@ import {join, resolve} from 'node:path';
  */
 function envOverride(name: string): string | null {
 	const value = process.env[name];
-	if (value === undefined || value.trim() === '') return null;
+	if (value === undefined || value === '') return null;
 	return resolve(value);
 }
 
