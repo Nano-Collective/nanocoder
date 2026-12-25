@@ -419,14 +419,19 @@ binding(
 // --- Queued messages ----------------------------------------------------------
 
 coveredBy(
-	'↓ then Enter / Delete',
+	'↓ then Enter / Delete / ← →',
 	'user-input.spec.tsx',
 	'UserInput loads selected queued message for editing while busy',
 );
 coveredBy(
-	'↓ then Enter / Delete',
+	'↓ then Enter / Delete / ← →',
 	'user-input.spec.tsx',
 	'UserInput removes selected queued message with Delete',
+);
+coveredBy(
+	'↓ then Enter / Delete / ← →',
+	'user-input.spec.tsx',
+	'UserInput moves the selected queued message with Left and Right',
 );
 
 // --- App-level toggles routed through the composer ----------------------------

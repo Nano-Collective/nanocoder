@@ -383,11 +383,15 @@ test('does not immediately retry a failed queued dispatch', async t => {
 	t.is(dispatchAttempts, 1);
 });
 
-test('← reorders queued prompts, sending the one moved ahead of a failed head', async t => {
+test('← reorders queued prompts during a turn, and they send in the new order', async t => {
 	const submitted: string[] = [];
+	let finishTurn = () => {};
 
 	const ReorderHarness = () => {
 		const userMessageQueue = useUserMessageQueue();
+		const [isConversationComplete, setIsConversationComplete] =
+			React.useState(false);
+		finishTurn = () => setIsConversationComplete(true);
 
 		React.useEffect(() => {
 			userMessageQueue.enqueueMessage({message: 'first', displayValue: 'first'});
@@ -400,13 +404,9 @@ test('← reorders queued prompts, sending the one moved ahead of a failed head'
 					startChat: true,
 					client: {},
 					toolManager: {},
-					isConversationComplete: true,
+					isConversationComplete,
 					handleUserSubmit: async message => {
 						submitted.push(message);
-						if (submitted.length === 1) {
-							await new Promise(resolve => setTimeout(resolve, 10));
-							throw new Error('dispatch failed');
-						}
 					},
 				})}
 				userMessageQueue={userMessageQueue}
@@ -414,17 +414,21 @@ test('← reorders queued prompts, sending the one moved ahead of a failed head'
 		);
 	};
 
-	const {stdin, unmount} = renderWithTheme(<ReorderHarness />);
+	const {stdin, lastFrame, unmount} = renderWithTheme(<ReorderHarness />);
 	t.teardown(unmount);
-	await new Promise(resolve => setTimeout(resolve, 50));
-	t.deepEqual(submitted, ['first']);
+	const frame = () => stripAnsi(lastFrame() ?? '');
+	await waitForCondition(() => /second/.test(frame()));
 
-	for (const key of ['\u001B[B', '\u001B[B', '\u001B[D']) {
-		stdin.write(key);
-		await new Promise(resolve => setTimeout(resolve, 30));
-	}
-	await waitForCondition(() => submitted.length === 3);
-	t.deepEqual(submitted, ['first', 'second', 'first']);
+	stdin.write('\u001B[B');
+	await waitForCondition(() => /▸ first/.test(frame()));
+	stdin.write('\u001B[B');
+	await waitForCondition(() => /▸ second/.test(frame()));
+	stdin.write('\u001B[D');
+	await waitForCondition(() => /▸ second[\s\S]*first/.test(frame()));
+
+	finishTurn();
+	await waitForCondition(() => submitted.length === 2);
+	t.deepEqual(submitted, ['second', 'first']);
 });
 
 test('does not drain queued prompts while conversation is incomplete', async t => {

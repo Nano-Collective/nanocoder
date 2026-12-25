@@ -122,8 +122,8 @@ export const KEYMAP_LEGEND: readonly LegendRow[] = [
 		handledBy: {bindings: ['attachClipboardImage', 'removeLastImage']},
 	},
 	{
-		keys: '↓ then Enter / Del / ← →',
-		label: 'Queued message: edit / remove / move',
+		keys: '↓ then Enter / Delete / ← →',
+		label: 'Edit / remove / move a queued message',
 		handledBy: {component: 'UserInput'},
 	},
 	{
