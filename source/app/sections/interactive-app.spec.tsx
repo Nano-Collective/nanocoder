@@ -195,6 +195,7 @@ function makeProps(o: Overrides = {}) {
 				displayValue: '',
 			}),
 			removeMessage: noop,
+			moveMessage: noop,
 			drainNextMessage: o.drainNextMessage ?? (async () => false),
 		},
 		handleIdeSelect: noop,
@@ -380,6 +381,50 @@ test('does not immediately retry a failed queued dispatch', async t => {
 	releaseFailure();
 	await new Promise(resolve => setTimeout(resolve, 25));
 	t.is(dispatchAttempts, 1);
+});
+
+test('← reorders queued prompts, sending the one moved ahead of a failed head', async t => {
+	const submitted: string[] = [];
+
+	const ReorderHarness = () => {
+		const userMessageQueue = useUserMessageQueue();
+
+		React.useEffect(() => {
+			userMessageQueue.enqueueMessage({message: 'first', displayValue: 'first'});
+			userMessageQueue.enqueueMessage({message: 'second', displayValue: 'second'});
+		}, [userMessageQueue.enqueueMessage]);
+
+		return (
+			<InteractiveApp
+				{...makeProps({
+					startChat: true,
+					client: {},
+					toolManager: {},
+					isConversationComplete: true,
+					handleUserSubmit: async message => {
+						submitted.push(message);
+						if (submitted.length === 1) {
+							await new Promise(resolve => setTimeout(resolve, 10));
+							throw new Error('dispatch failed');
+						}
+					},
+				})}
+				userMessageQueue={userMessageQueue}
+			/>
+		);
+	};
+
+	const {stdin, unmount} = renderWithTheme(<ReorderHarness />);
+	t.teardown(unmount);
+	await new Promise(resolve => setTimeout(resolve, 50));
+	t.deepEqual(submitted, ['first']);
+
+	for (const key of ['\u001B[B', '\u001B[B', '\u001B[D']) {
+		stdin.write(key);
+		await new Promise(resolve => setTimeout(resolve, 30));
+	}
+	await waitForCondition(() => submitted.length === 3);
+	t.deepEqual(submitted, ['first', 'second', 'first']);
 });
 
 test('does not drain queued prompts while conversation is incomplete', async t => {

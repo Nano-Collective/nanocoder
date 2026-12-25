@@ -12,6 +12,8 @@ export interface QueuedUserMessage {
 
 export type UserMessageQueueDraft = Omit<QueuedUserMessage, 'id'>;
 
+export type QueueMoveDirection = 'earlier' | 'later';
+
 export function useUserMessageQueue() {
 	const [queuedMessages, setQueuedMessages] = React.useState<
 		QueuedUserMessage[]
@@ -43,6 +45,20 @@ export function useUserMessageQueue() {
 		[setQueue],
 	);
 
+	/** Swap a message with its neighbour. No-op at either end or once it has left the queue. */
+	const moveMessage = React.useCallback(
+		(id: string, direction: QueueMoveDirection) => {
+			const next = [...queuedMessagesRef.current];
+			const from = next.findIndex(message => message.id === id);
+			const to = direction === 'earlier' ? from - 1 : from + 1;
+			if (from < 0 || to < 0 || to >= next.length) return;
+
+			[next[from], next[to]] = [next[to], next[from]];
+			setQueue(next);
+		},
+		[setQueue],
+	);
+
 	const drainNextMessage = React.useCallback(
 		async (
 			dispatch: (message: QueuedUserMessage) => boolean | Promise<boolean>,
@@ -69,6 +85,7 @@ export function useUserMessageQueue() {
 		queuedMessages,
 		enqueueMessage,
 		removeMessage,
+		moveMessage,
 		drainNextMessage,
 	};
 }
