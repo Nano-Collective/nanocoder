@@ -1,7 +1,9 @@
 import chalk from 'chalk';
 import {getSyntaxTheme} from '@/config/themes';
+import {DEFAULT_TERMINAL_WIDTH} from '@/constants';
 import {highlight} from '@/terminal/highlighter';
 import type {Colors} from '../types/markdown-parser.js';
+import {renderAsteriskEmphasis} from './emphasis.js';
 import {decodeHtmlEntities} from './html-entities.js';
 import {renderMarkdownTables} from './table-parser.js';
 
@@ -134,6 +136,21 @@ function _parseMarkdownCore(
 	});
 
 	// Step 4: Process markdown formatting (now safe from code interference)
+	// Handle thematic breaks before bullet lists so `* * *` renders as a rule
+	// rather than a `• * *` list item.
+	const ruleWidth = Math.max(
+		3,
+		Math.min(
+			(width ?? process.stdout.columns ?? DEFAULT_TERMINAL_WIDTH) - 4,
+			40,
+		),
+	);
+	result = result.replace(
+		/^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*(\r?)$/gm,
+		(_match, _char, cr: string) =>
+			chalk.hex(themeColors.secondary)('─'.repeat(ruleWidth)) + cr,
+	);
+
 	// Process lists FIRST before italic, since * at start of line is a list, not italic
 	result = result.replace(/^([ \t]*)[-*]\s+(.+)$/gm, (_match, indent, text) => {
 		return indent + chalk.hex(themeColors.text)(`• ${text}`);
@@ -145,17 +162,14 @@ function _parseMarkdownCore(
 		},
 	);
 
-	// Bold (**text** only - avoid __ to prevent conflicts with snake_case)
-	result = result.replace(/\*\*([^*]+)\*\*/g, (_match, text) => {
-		return chalk.hex(themeColors.text).bold(text);
-	});
-
-	// Italic (*text* only - avoid _ to prevent conflicts with snake_case)
-	result = result.replace(
-		/(^|\s)\*([^*\n]*[a-zA-Z][^*\n]*)\*($|\s)/gm,
-		(_match, before, text, after) => {
-			return before + chalk.hex(themeColors.text).italic(text) + after;
-		},
+	// Bold (**text**) and italic (*text*) following CommonMark flanking rules
+	// (underscores stay untouched so snake_case identifiers stay intact)
+	result = renderAsteriskEmphasis(
+		result,
+		inner => chalk.hex(themeColors.text).bold(inner),
+		inner => chalk.hex(themeColors.text).italic(inner),
+		[codePrefix, inlinePrefix],
+		[codePrefix],
 	);
 
 	// Headings (# Heading)
