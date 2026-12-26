@@ -136,8 +136,16 @@ export class CLITestHarness extends EventEmitter {
 		let args: string[];
 
 		if (needsTsx(cliPath)) {
-			command = 'npx';
-			args = ['tsx', ...opts.nodeArgs, cliPath, ...opts.args];
+			// Load tsx into node directly rather than through `npx`: on Windows npx
+			// is `npx.cmd`, which spawn() cannot start without a shell (ENOENT).
+			command = process.execPath;
+			args = [
+				'--import',
+				import.meta.resolve('tsx'),
+				...opts.nodeArgs,
+				cliPath,
+				...opts.args,
+			];
 		} else {
 			command = 'node';
 			args = [...opts.nodeArgs, cliPath, ...opts.args];
