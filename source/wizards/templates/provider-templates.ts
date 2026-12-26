@@ -594,6 +594,13 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 		modelDefault: 'kimi-k3,deepseek-v4.1-flash',
 	}),
 	apiKeyTemplate({
+		id: 'sidehop',
+		name: 'Sidehop',
+		baseUrl: 'https://api.sidehop.com/v1',
+		apiKeyPrompt: 'API Key (from sidehop.com/dashboard)',
+		modelDefault: 'deepseek-v4.1-flash',
+	}),
+	apiKeyTemplate({
 		id: 'together',
 		name: 'Together AI',
 		baseUrl: 'https://api.together.ai/v1',
