@@ -58,6 +58,51 @@ test('isIrreversible is not consulted outside auto-accept', t => {
 	t.is(calls, 0);
 });
 
+test('auto-accept requires approval when path or destination targets .git/', t => {
+	const approvalFn = createFileToolApproval<{
+		path?: string;
+		destination?: string;
+	}>('write_file');
+
+	for (const path of [
+		'.git',
+		'.git/config',
+		'.GIT/config',
+		'.git\\hooks\\pre-commit',
+		'sub/../.git/config',
+		'/repo/.git/config',
+		'C:\\repo\\.git\\config',
+	]) {
+		t.true(
+			approvalFn({path}, 'auto-accept'),
+			`path=${path} should require approval`,
+		);
+		t.true(
+			approvalFn({destination: path}, 'auto-accept'),
+			`destination=${path} should require approval`,
+		);
+	}
+
+	for (const path of [
+		'.gitignore',
+		'.gitattributes',
+		'.gitmodules',
+		'.github/workflows/ci.yml',
+		'src/index.ts',
+		'foo/.git/../README.md',
+	]) {
+		t.false(
+			approvalFn({path}, 'auto-accept'),
+			`path=${path} should not require approval`,
+		);
+	}
+
+	// Headless and architect policies remain unchanged.
+	t.false(approvalFn({path: '.git/config'}, 'headless'));
+	t.false(approvalFn({path: '.git/config'}, 'architect'));
+	t.true(approvalFn({path: '.git/config'}, 'normal'));
+});
+
 test('different tool names produce independent functions', t => {
 	const fn1 = createFileToolApproval('write_file');
 	const fn2 = createFileToolApproval('delete_file');

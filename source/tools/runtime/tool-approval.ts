@@ -1,5 +1,28 @@
+import {posix} from 'node:path';
 import {isNanocoderToolAlwaysAllowed} from '@/config/nanocoder-tools-config';
 import type {DevelopmentMode} from '@/types/core';
+
+/**
+ * True when a path points to `.git` or anything inside `.git/`, after
+ * normalizing separators and `..` segments. Case-insensitive so `.GIT/config`
+ * is caught on Windows/macOS too, without flagging `.gitignore`,
+ * `.gitattributes`, `.gitmodules`, or `.github/`.
+ */
+function isGitInternalPath(value: unknown): boolean {
+	if (typeof value !== 'string' || value.length === 0) return false;
+	const normalized = posix.normalize(value.replaceAll('\\', '/'));
+	return normalized
+		.split('/')
+		.some(segment => segment.toLowerCase() === '.git');
+}
+
+function targetsGitInternalPath(args: unknown): boolean {
+	if (!args || typeof args !== 'object') return false;
+	const record = args as Record<string, unknown>;
+	return (
+		isGitInternalPath(record.path) || isGitInternalPath(record.destination)
+	);
+}
 
 /**
  * Every tool whose approval runs through `createFileToolApproval`, which is
@@ -41,7 +64,8 @@ interface FileToolApprovalOptions<Args> {
  * Creates an approval policy for file-mutation tools.
  * Returns false (no approval) if the tool is always-allowed or the current
  * mode is auto-accept/headless/architect; otherwise requires approval. In
- * auto-accept, a call `isIrreversible` flags still requires approval.
+ * auto-accept, a call that writes under `.git/` or that `isIrreversible` flags
+ * still requires approval.
  * `alwaysAllow` deliberately wins over `isIrreversible`: pre-authorizing a
  * tool covers all of its calls. resolveToolApproval checks the list before it
  * reaches this policy, and the check here covers callers that skip it. (Yolo
@@ -58,7 +82,9 @@ export function createFileToolApproval<Args = unknown>(
 
 	return (args, mode) => {
 		if (isNanocoderToolAlwaysAllowed(toolName)) return false;
-		if (mode === 'auto-accept') return isIrreversible?.(args) ?? false;
+		if (mode === 'auto-accept') {
+			return targetsGitInternalPath(args) || (isIrreversible?.(args) ?? false);
+		}
 		return mode !== 'headless' && mode !== 'architect';
 	};
 }

@@ -8,7 +8,7 @@
 import {execFileSync, spawn} from 'node:child_process';
 import {existsSync, readFileSync} from 'node:fs';
 import {devNull} from 'node:os';
-import {isAbsolute, join} from 'node:path';
+import {isAbsolute, join, resolve} from 'node:path';
 import {TIMEOUT_GH_METADATA_MS, TIMEOUT_GIT_PUSH_MS} from '@/constants';
 import {getProjectRoot} from '@/services/session-cwd';
 import {getLogger} from '@/utils/logging';
@@ -421,13 +421,116 @@ const READ_ONLY_GIT_CONFIG = [
 	`core.hooksPath=${devNull}`,
 ];
 
+const GIT_FILTER_COMMAND_KEY_RE = /^(filter\..+)\.(clean|process|smudge)$/i;
+
+/**
+ * Resolve the effective working directory for a git invocation, honoring any
+ * leading `-C <path>` flags so filter config is queried from the same repo.
+ */
+function resolveGitCommandCwd(baseCwd: string, args: string[]): string {
+	let cwd = baseCwd;
+	for (let i = 0; i < args.length; i++) {
+		if (args[i] === '-C' && args[i + 1] !== undefined) {
+			cwd = resolve(cwd, args[i + 1]);
+			i++;
+			continue;
+		}
+		if (args[i].startsWith('-C') && args[i].length > 2) {
+			cwd = resolve(cwd, args[i].slice(2));
+			continue;
+		}
+		break;
+	}
+	return cwd;
+}
+
+/**
+ * Turn NUL-delimited `git config --list --name-only -z` output into `-c`
+ * overrides that neutralize every configured filter command (`clean`,
+ * `process`, `smudge`). Original key casing is preserved because git filter
+ * subsection names are case-sensitive. Setting `required=false` keeps git from
+ * aborting with exit 128 on required filters when the command is cleared.
+ */
+function buildFilterDisableArgs(configNamesOutput: string): string[] {
+	const overrides = new Set<string>();
+	for (const rawKey of configNamesOutput.split('\0')) {
+		if (!rawKey) continue;
+		const match = GIT_FILTER_COMMAND_KEY_RE.exec(rawKey);
+		if (!match) continue;
+		overrides.add(`${rawKey}=`);
+		overrides.add(`${match[1]}.required=false`);
+	}
+	const args: string[] = [];
+	for (const entry of overrides) {
+		args.push('-c', entry);
+	}
+	return args;
+}
+
+function getFilterDisableArgsSync(cwd: string, timeoutMs = 2_000): string[] {
+	try {
+		const output = execFileSync(
+			'git',
+			[...READ_ONLY_GIT_CONFIG, 'config', '--list', '--name-only', '-z'],
+			{
+				cwd,
+				encoding: 'utf8',
+				stdio: ['ignore', 'pipe', 'ignore'],
+				env: {...GIT_ENV, GIT_OPTIONAL_LOCKS: '0'},
+				timeout: timeoutMs,
+				maxBuffer: 1024 * 1024,
+				windowsHide: true,
+			},
+		);
+		return buildFilterDisableArgs(output);
+	} catch {
+		return [];
+	}
+}
+
+async function getFilterDisableArgs(
+	cwd: string,
+	timeoutMs?: number,
+	options?: ExecOptions,
+): Promise<string[]> {
+	try {
+		const output = await execProcessRaw(
+			'git',
+			[
+				...READ_ONLY_GIT_CONFIG,
+				'-C',
+				cwd,
+				'config',
+				'--list',
+				'--name-only',
+				'-z',
+			],
+			'Git',
+			timeoutMs ?? 2_000,
+			{
+				signal: options?.signal,
+				env: {...options?.env, GIT_OPTIONAL_LOCKS: '0'},
+			},
+		);
+		return buildFilterDisableArgs(output.toString('utf8'));
+	} catch {
+		return [];
+	}
+}
+
 /** execGit for commands that only read: see READ_ONLY_GIT_CONFIG. */
 export async function execGitReadOnly(
 	args: string[],
 	timeoutMs?: number,
 	options?: ExecOptions,
 ): Promise<string> {
-	return execGit([...READ_ONLY_GIT_CONFIG, ...args], timeoutMs, options);
+	const cwd = resolveGitCommandCwd(getProjectRoot(), args);
+	const filterOverrides = await getFilterDisableArgs(cwd, timeoutMs, options);
+	return execGit(
+		[...READ_ONLY_GIT_CONFIG, ...filterOverrides, ...args],
+		timeoutMs,
+		options,
+	);
 }
 
 /**
@@ -441,15 +544,21 @@ export function execGitReadOnlySync(
 	args: string[],
 	{cwd = getProjectRoot(), timeoutMs = 2_000, maxBuffer = 1024 * 1024} = {},
 ): string {
-	return execFileSync('git', [...READ_ONLY_GIT_CONFIG, ...args], {
-		cwd,
-		encoding: 'utf8',
-		stdio: ['ignore', 'pipe', 'ignore'],
-		env: {...GIT_ENV, GIT_OPTIONAL_LOCKS: '0'},
-		timeout: timeoutMs,
-		maxBuffer,
-		windowsHide: true,
-	}).trimEnd();
+	const effectiveCwd = resolveGitCommandCwd(cwd, args);
+	const filterOverrides = getFilterDisableArgsSync(effectiveCwd, timeoutMs);
+	return execFileSync(
+		'git',
+		[...READ_ONLY_GIT_CONFIG, ...filterOverrides, ...args],
+		{
+			cwd,
+			encoding: 'utf8',
+			stdio: ['ignore', 'pipe', 'ignore'],
+			env: {...GIT_ENV, GIT_OPTIONAL_LOCKS: '0'},
+			timeout: timeoutMs,
+			maxBuffer,
+			windowsHide: true,
+		},
+	).trimEnd();
 }
 
 /** Execute git and preserve stdout bytes exactly for target file snapshots. */
