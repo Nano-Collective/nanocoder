@@ -18,6 +18,7 @@ Checkpointing lets you save a snapshot of your current session - conversation hi
 
 - `/checkpoint create [name]` (alias `save`) - Save a checkpoint (auto-generates a timestamp name if omitted)
 - `/checkpoint list` (alias `ls`) - List all checkpoints with creation time, message count, and files changed
+- `/checkpoint show <name>` - Show which files a checkpoint would restore or remove, and which it skipped, without restoring anything
 - `/checkpoint load [name]` (alias `restore`) - Restore files from a checkpoint (interactive selector if no name given)
 - `/checkpoint delete <name>` (aliases `remove`, `rm`) - Permanently delete a checkpoint, immediately and without a confirmation prompt
 - `/checkpoint help` - Show command help
@@ -59,7 +60,12 @@ Any of these are reported when you restore, naming the files that were not put b
 
 # Compare what you have:
 /checkpoint list
+
+# See which files one of them covers before loading it:
+/checkpoint show before-refactor
 ```
+
+`/checkpoint show` reads the saved metadata and does not compare it with your workspace, so a file it lists may already match its snapshot.
 
 When you load a checkpoint through the interactive selector (`/checkpoint load` with no name) and the current session has messages, Nanocoder offers to create a backup checkpoint first. `/checkpoint load <name>` restores straight away, with no prompt.
 
