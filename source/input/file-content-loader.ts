@@ -8,6 +8,13 @@ import {
 } from '@/constants.js';
 import {getProjectRoot} from '@/services/session-cwd';
 import {getContainingWorkingRoot} from '@/services/working-directories';
+import {
+	formatNotebookRead,
+	getNotebookRevision,
+	isNotebookPath,
+	parseNotebook,
+	readNotebookText,
+} from '@/tools/file-ops/notebook';
 import {formatError} from '@/utils/error-formatter';
 import {walkDirectory} from '@/utils/fs/directory-walker';
 import {realResolvedPrefix} from '@/utils/fs/path-validation';
@@ -61,6 +68,20 @@ export async function loadFileContent(
 					tokens: 0,
 				},
 			};
+		}
+
+		// Render notebooks before the binary and size checks so large saved
+		// plot outputs do not trigger raw JSON inlining or line-range fallback.
+		if (isNotebookPath(absPath)) {
+			const notebookResult = await loadNotebookContent(
+				filePath,
+				absPath,
+				fileStats.size,
+				lineRange,
+			);
+			if (notebookResult) {
+				return notebookResult;
+			}
 		}
 
 		// Binary extension check
@@ -219,6 +240,41 @@ function formatFileContent(
 		: '';
 
 	return `Path: ${filePath}${rangeText}\n\n${lines.join('\n')}`;
+}
+
+async function loadNotebookContent(
+	filePath: string,
+	absPath: string,
+	size: number,
+	lineRange?: {start: number; end?: number},
+): Promise<FileContentResult | undefined> {
+	try {
+		const text = await readNotebookText(absPath);
+		const notebook = await parseNotebook(text);
+		let body = formatNotebookRead(notebook, getNotebookRevision(text), {});
+		const truncated = body.includes('[More cells:');
+		if (lineRange) {
+			body +=
+				'\n\n[Note: line ranges do not apply to notebooks; showing the first page of cells. Use read_file with start_cell/end_cell for specific cells.]';
+		}
+		const formattedContent = `Path: ${filePath}\n\n${body}`;
+		return {
+			success: true,
+			content: formattedContent,
+			metadata: {
+				path: filePath,
+				absolutePath: absPath,
+				size,
+				lineCount: body.split('\n').length,
+				lineRange,
+				tokens: estimateTokens(formattedContent),
+				...(truncated ? {truncated: true} : {}),
+			},
+		};
+	} catch {
+		// Fall back to regular text/size handling for malformed or unsupported files.
+		return undefined;
+	}
 }
 
 async function loadDirectoryContent(

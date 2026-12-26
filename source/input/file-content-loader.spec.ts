@@ -364,3 +364,84 @@ test('caps directory listing at MAX_DIRECTORY_ENTRIES and sets truncated metadat
 	const bodyLines = result.content!.split('\n').slice(2);
 	t.is(bodyLines.length, MAX_DIRECTORY_ENTRIES);
 });
+
+function makeNotebookJson(pngBytes: number): string {
+	return JSON.stringify({
+		nbformat: 4,
+		nbformat_minor: 5,
+		metadata: {},
+		cells: [
+			{
+				cell_type: 'code',
+				id: 'cell_a',
+				metadata: {},
+				execution_count: 1,
+				source: ['import matplotlib.pyplot as plt\n', 'plt.plot([1, 2, 3])'],
+				outputs: [
+					{
+						output_type: 'display_data',
+						metadata: {},
+						data: {
+							'text/plain': ['<Figure>'],
+							'image/png': 'A'.repeat(pngBytes),
+						},
+					},
+				],
+			},
+		],
+	});
+}
+
+test('renders .ipynb mentions cell-by-cell without raw JSON or base64 images', async t => {
+	const nbPath = join(testDir, 'analysis.ipynb');
+	const fakeBase64 = 'A'.repeat(5000);
+	await writeFile(nbPath, makeNotebookJson(fakeBase64.length), 'utf-8');
+
+	const result = await loadFileContent(nbPath);
+
+	t.true(result.success);
+	t.true(result.content!.includes('Jupyter notebook (nbformat 4.5, 1 cells)'));
+	t.true(result.content!.includes('Notebook revision: '));
+	t.true(result.content!.includes('plt.plot([1, 2, 3])'));
+	t.true(result.content!.includes('[image/png omitted,'));
+	t.false(result.content!.includes(fakeBase64));
+});
+
+test('renders .ipynb mentions over MAX_FILE_TAG_SIZE_BYTES instead of falling back to large-file stub', async t => {
+	const nbPath = join(testDir, 'large-plot.ipynb');
+	await writeFile(
+		nbPath,
+		makeNotebookJson(MAX_FILE_TAG_SIZE_BYTES + 1024),
+		'utf-8',
+	);
+
+	const result = await loadFileContent(nbPath);
+
+	t.true(result.success);
+	t.true(result.content!.includes('Jupyter notebook (nbformat 4.5, 1 cells)'));
+	t.true(result.content!.includes('[image/png omitted,'));
+	t.false(result.content!.includes('[Large file:'));
+	t.false(result.content!.includes('A'.repeat(200)));
+});
+
+test('adds a cell-range hint when a line range is passed for a notebook', async t => {
+	const nbPath = join(testDir, 'ranged.ipynb');
+	await writeFile(nbPath, makeNotebookJson(128), 'utf-8');
+
+	const result = await loadFileContent(nbPath, {start: 10, end: 20});
+
+	t.true(result.success);
+	t.true(result.content!.includes('Jupyter notebook (nbformat 4.5, 1 cells)'));
+	t.true(result.content!.includes('line ranges do not apply to notebooks'));
+	t.true(result.content!.includes('start_cell/end_cell'));
+});
+
+test('falls back to plain text handling for malformed .ipynb files', async t => {
+	const nbPath = join(testDir, 'broken.ipynb');
+	await writeFile(nbPath, '{not valid json', 'utf-8');
+
+	const result = await loadFileContent(nbPath);
+
+	t.true(result.success);
+	t.true(result.content!.includes('{not valid json'));
+});
