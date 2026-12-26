@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import {rm} from 'node:fs/promises';
+import {readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
@@ -25,13 +25,16 @@ process.env.NANOCODER_DATA_DIR = dataDir;
 let tasksCommand: Command;
 let loadTasks: typeof import('@/tools/tasks/storage.js').loadTasks;
 let saveTasks: typeof import('@/tools/tasks/storage.js').saveTasks;
+let getTasksPath: typeof import('@/tools/tasks/storage.js').getTasksPath;
 let setCliSessionId: typeof import('@/session/cli-session-context.js').setCliSessionId;
 
 test.before(async () => {
 	// No mkdir needed: the artifact manager creates session directories on
 	// demand with the right permissions.
 	({tasksCommand} = await import('./tasks.js'));
-	({loadTasks, saveTasks} = await import('@/tools/tasks/storage.js'));
+	({getTasksPath, loadTasks, saveTasks} = await import(
+		'@/tools/tasks/storage.js'
+	));
 	({setCliSessionId} = await import('@/session/cli-session-context.js'));
 });
 
@@ -396,6 +399,116 @@ test('handler - returns error for status task number out of range', async t => {
 		t.truthy(result);
 		const tasks = await loadTasks();
 		t.is(tasks.length, 3);
+	} finally {
+		env.restore();
+	}
+});
+
+// Rename Task Tests
+
+test('handler - rename changes only the title and updatedAt', async t => {
+	const env = await setupTestEnv('rename-task');
+	try {
+		const [first, second, completed] = getSampleTasks();
+		const seeded = [first!, completed!, second!];
+		await saveTasks(seeded);
+		const before = new Date().toISOString();
+
+		await tasksCommand.handler(['rename', '2', 'Better', 'title']);
+
+		const tasks = await loadTasks();
+		t.deepEqual(tasks, [
+			first!,
+			{...completed!, title: 'Better title', updatedAt: tasks[1]!.updatedAt},
+			second!,
+		]);
+		t.true(tasks[1]!.updatedAt >= before);
+	} finally {
+		env.restore();
+	}
+});
+
+test('handler - rename keeps quotes and a leading number in the title', async t => {
+	const env = await setupTestEnv('rename-quotes');
+	try {
+		await saveTasks(getSampleTasks());
+
+		// Split the way the command dispatcher splits typed input.
+		await tasksCommand.handler('RENAME 1 2  "big"   Wins'.split(/\s+/));
+
+		const tasks = await loadTasks();
+		t.is(tasks[0]?.title, '2 "big" Wins');
+	} finally {
+		env.restore();
+	}
+});
+
+test('handler - rename to the same title still bumps updatedAt', async t => {
+	const env = await setupTestEnv('rename-same');
+	try {
+		await saveTasks(getSampleTasks());
+
+		await tasksCommand.handler(['rename', '1', 'First', 'Task']);
+
+		const tasks = await loadTasks();
+		t.is(tasks[0]?.title, 'First Task');
+		t.true(tasks[0]!.updatedAt > '2024-01-01T00:00:00.000Z');
+	} finally {
+		env.restore();
+	}
+});
+
+const renameUsage = 'Usage: /tasks rename <number> <title>';
+const renameBadNumber =
+	'Please provide a valid task number (e.g., /tasks rename 1 new title)';
+
+for (const [label, args, message] of [
+	['nothing', ['rename'], renameUsage],
+	['no title', ['rename', '1'], renameUsage],
+	['a blank title', ['rename', '1', '   '], renameUsage],
+	['no number', ['rename', 'New', 'title'], renameBadNumber],
+	['trailing characters', ['rename', '2x', 'New'], renameBadNumber],
+	['zero', ['rename', '0', 'New'], renameBadNumber],
+	[
+		'an out of range number',
+		['rename', '4', 'New'],
+		'Task 4 not found. You have 3 task(s).',
+	],
+] as const) {
+	test(`handler - rename refuses ${label} without saving`, async t => {
+		const env = await setupTestEnv('rename-invalid');
+		try {
+			await saveTasks(getSampleTasks());
+			// Compact JSON, so any save would reformat the file.
+			const path = getTasksPath(env.sessionId)!;
+			const stored = JSON.stringify(getSampleTasks());
+			await writeFile(path, stored);
+
+			const result = await tasksCommand.handler([...args]);
+
+			const {props} = result as React.ReactElement<{
+				message: string;
+				isError?: boolean;
+			}>;
+			t.is(props.message, message);
+			t.true(props.isError);
+			t.is(await readFile(path, 'utf8'), stored);
+		} finally {
+			env.restore();
+		}
+	});
+}
+
+test('handler - rename on an empty list saves nothing', async t => {
+	const env = await setupTestEnv('rename-empty');
+	try {
+		const result = await tasksCommand.handler(['rename', '1', 'New']);
+
+		const {props} = result as React.ReactElement<{message: string}>;
+		t.is(props.message, 'Task 1 not found. You have 0 task(s).');
+		await t.throwsAsync(readFile(getTasksPath(env.sessionId)!), {
+			code: 'ENOENT',
+		});
 	} finally {
 		env.restore();
 	}
