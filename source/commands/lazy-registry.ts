@@ -71,6 +71,12 @@ export const lazyCommands: LazyCommand[] = [
 		load: () => import('@/commands/copy').then(m => m.copyCommand),
 	},
 	{
+		name: 'edit',
+		description:
+			'Write the prompt in $VISUAL / $EDITOR, then load it into the input (/edit [text])',
+		load: () => import('@/commands/edit').then(m => m.editCommand),
+	},
+	{
 		name: 'expand',
 		description:
 			'Show one tool result in full (/expand <n>); run without a number to list recent results',

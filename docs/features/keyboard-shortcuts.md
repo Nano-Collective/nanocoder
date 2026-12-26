@@ -59,6 +59,15 @@ Take care to send a bare `\n`. A sequence such as `"\\\r\n"` sends a literal bac
 | Clear input | Esc (twice) |
 | Clear the typed text, keeping attachments (Ctrl+Z brings it back) | Ctrl+C |
 | Undo / redo the last input edit | Ctrl+Z / Ctrl+Y |
+| Edit the prompt in your own editor | Ctrl+X Ctrl+E, or `/edit` |
+
+### Editing the prompt in your editor
+
+Ctrl+X Ctrl+E (the readline shortcut) opens the current prompt in `$VISUAL`, then `$EDITOR`. Without either it uses `code --wait` in the VS Code terminal, Notepad on Windows, and `nano` elsewhere. Pasted text is expanded back to its full content in the editor. Save and quit to load the edited text into the input, with the cursor at the end. Quitting without saving, or saving an empty file, keeps the draft as it was. If the editor exits with an error, Nanocoder shows a one-line error and the draft is not changed. Fullscreen mode, mouse reporting and bracketed paste are switched off while the editor runs and come back when it exits.
+
+If your terminal swallows the chord, type `/edit` instead. `/edit some text` opens the editor seeded with that text. A GUI editor has to wait for its window to close, so set `VISUAL` to something like `code --wait`. On Windows, set `VISUAL` if you do not want Notepad.
+
+Ctrl+X still removes the last attached image. When Ctrl+E follows straight after, the image comes back and the editor opens.
 
 ## Autocomplete
 
