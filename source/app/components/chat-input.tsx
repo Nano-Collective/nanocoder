@@ -13,6 +13,7 @@ import {VoiceInstallPrompt} from '@/components/voice-install-prompt';
 import {useTheme} from '@/hooks/useTheme';
 import type {
 	QueuedUserMessage,
+	QueueMoveDirection,
 	UserMessageQueueDraft,
 } from '@/hooks/useUserMessageQueue';
 import type {PendingQuestion} from '@/tools/runtime/question-queue';
@@ -70,6 +71,7 @@ export interface ChatInputProps {
 	queuedMessages?: QueuedUserMessage[];
 	onQueueMessage?: (message: UserMessageQueueDraft) => void;
 	onRemoveQueuedMessage?: (id: string) => void;
+	onMoveQueuedMessage?: (id: string, direction: QueueMoveDirection) => void;
 	// True when in-flight work makes Escape a cancel; lets UserInput defer to
 	// the section-level global cancel handler instead of clearing the input.
 	isBusy: boolean;
@@ -158,6 +160,7 @@ export function ChatInput({
 	queuedMessages = [],
 	onQueueMessage,
 	onRemoveQueuedMessage,
+	onMoveQueuedMessage,
 	isBusy,
 	developmentMode,
 	contextPercentUsed,
@@ -310,6 +313,7 @@ export function ChatInput({
 					onQueueMessage={onQueueMessage}
 					queuedMessages={queuedMessages}
 					onRemoveQueuedMessage={onRemoveQueuedMessage}
+					onMoveQueuedMessage={onMoveQueuedMessage}
 					disabled={inputDisabled && !isBusy}
 					isBusy={isBusy}
 					onToggleMode={onToggleMode}

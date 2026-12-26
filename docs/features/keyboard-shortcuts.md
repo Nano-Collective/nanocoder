@@ -108,10 +108,11 @@ Note that Ctrl+V is bound to *image* paste, not text. Use your terminal's paste 
 | Select a queued message (empty input) | Down / Up |
 | Load the selected queued message back into the input | Enter |
 | Remove the selected queued message | Backspace / Delete |
+| Move the selected queued message earlier / later | Left / Right |
 | Scroll transcript half a page up / down (fullscreen) | PgUp / PgDn |
 | Scroll transcript 3 rows per tick (fullscreen) | Mouse wheel |
 
-Messages you send while the agent is busy are queued below the input. With the input empty, Down moves into the queue and Up moves back out.
+Messages you send while the agent is busy are queued below the input. With the input empty, Down moves into the queue and Up moves back out. With a message selected, Left sends it one place earlier and Right one place later.
 
 Long prompts (more than 40 words or 300 characters) are shown collapsed in the transcript, ending in `...` with a `Full prompt: ↑ history` hint. The full text is still sent to the model; press Up to recall it into the input.
 

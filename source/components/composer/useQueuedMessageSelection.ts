@@ -1,11 +1,15 @@
 import {useCallback, useEffect, useState} from 'react';
-import type {QueuedUserMessage} from '@/hooks/useUserMessageQueue';
+import type {
+	QueuedUserMessage,
+	QueueMoveDirection,
+} from '@/hooks/useUserMessageQueue';
 
 interface UseQueuedMessageSelectionOptions {
 	queuedMessages: QueuedUserMessage[];
 	/** The composer's text. The queue is only navigable from an empty prompt. */
 	input: string;
 	onRemoveQueuedMessage?: (id: string) => void;
+	onMoveQueuedMessage?: (id: string, direction: QueueMoveDirection) => void;
 	/**
 	 * Put a queued message back in the composer for editing. Called before the
 	 * message is removed from the queue. Must be stable across renders.
@@ -16,32 +20,34 @@ interface UseQueuedMessageSelectionOptions {
 /**
  * Picking a queued message from an empty prompt: ↓ walks into the list, ↑
  * walks back out to the prompt, Enter loads the highlighted message for
- * editing (taking it out of the queue), Delete removes it.
+ * editing (taking it out of the queue), Delete removes it, ←/→ move it earlier
+ * or later.
  *
- * `selectedIndex` is -1 while the prompt itself is selected.
+ * The selection follows the message, not its position. `selectedIndex` is -1
+ * while the prompt itself is selected.
  */
 export function useQueuedMessageSelection({
 	queuedMessages,
 	input,
 	onRemoveQueuedMessage,
+	onMoveQueuedMessage,
 	onLoadForEditing,
 }: UseQueuedMessageSelectionOptions) {
-	const [selectedIndex, setSelectedIndex] = useState(-1);
+	const [selectedId, setSelectedId] = useState<string | null>(null);
+	const selectedIndex = queuedMessages.findIndex(
+		message => message.id === selectedId,
+	);
 
-	// Keep the selection inside the queue as messages are sent or removed.
+	// Drop the selection once its message leaves the queue, so it does not come
+	// back if a failed dispatch re-queues it.
 	useEffect(() => {
-		if (queuedMessages.length === 0) {
-			setSelectedIndex(-1);
-			return;
+		if (selectedId !== null && selectedIndex < 0) {
+			setSelectedId(null);
 		}
-
-		setSelectedIndex(index =>
-			index >= queuedMessages.length ? queuedMessages.length - 1 : index,
-		);
-	}, [queuedMessages.length]);
+	}, [selectedId, selectedIndex]);
 
 	/** Back to the prompt (after a submit or queue). */
-	const resetSelection = useCallback(() => setSelectedIndex(-1), []);
+	const resetSelection = useCallback(() => setSelectedId(null), []);
 
 	/**
 	 * Move through the queue. Returns false when the key should fall through
@@ -60,7 +66,7 @@ export function useQueuedMessageSelection({
 				if (selectedIndex < 0) {
 					return false;
 				}
-				setSelectedIndex(selectedIndex - 1);
+				setSelectedId(queuedMessages[selectedIndex - 1]?.id ?? null);
 				return true;
 			}
 
@@ -69,16 +75,13 @@ export function useQueuedMessageSelection({
 			if (selectedIndex >= queuedMessages.length - 1) {
 				return selectedIndex >= 0;
 			}
-			setSelectedIndex(selectedIndex + 1);
+			setSelectedId(queuedMessages[selectedIndex + 1].id);
 			return true;
 		},
-		[input.length, queuedMessages.length, selectedIndex],
+		[input.length, queuedMessages, selectedIndex],
 	);
 
-	const hasSelection =
-		input.length === 0 &&
-		selectedIndex >= 0 &&
-		selectedIndex < queuedMessages.length;
+	const hasSelection = input.length === 0 && selectedIndex >= 0;
 
 	/** Enter: load the highlighted message for editing. False if none. */
 	const loadSelected = useCallback(() => {
@@ -89,7 +92,7 @@ export function useQueuedMessageSelection({
 		const queuedMessage = queuedMessages[selectedIndex];
 		onLoadForEditing(queuedMessage);
 		onRemoveQueuedMessage?.(queuedMessage.id);
-		setSelectedIndex(-1);
+		setSelectedId(null);
 		return true;
 	}, [
 		hasSelection,
@@ -109,12 +112,28 @@ export function useQueuedMessageSelection({
 			return false;
 		}
 
+		const neighbour =
+			queuedMessages[selectedIndex + 1] ?? queuedMessages[selectedIndex - 1];
 		onRemoveQueuedMessage?.(queuedMessages[selectedIndex].id);
-		setSelectedIndex(index =>
-			index >= queuedMessages.length - 1 ? queuedMessages.length - 2 : index,
-		);
+		setSelectedId(neighbour?.id ?? null);
 		return true;
 	}, [hasSelection, selectedIndex, queuedMessages, onRemoveQueuedMessage]);
+
+	/**
+	 * ← / →: move the highlighted message. False when nothing is selected, so the
+	 * arrows keep moving the cursor. At either end the key is still consumed.
+	 */
+	const moveSelected = useCallback(
+		(direction: QueueMoveDirection) => {
+			if (!hasSelection) {
+				return false;
+			}
+
+			onMoveQueuedMessage?.(queuedMessages[selectedIndex].id, direction);
+			return true;
+		},
+		[hasSelection, selectedIndex, queuedMessages, onMoveQueuedMessage],
+	);
 
 	return {
 		selectedIndex,
@@ -122,5 +141,6 @@ export function useQueuedMessageSelection({
 		navigate,
 		loadSelected,
 		removeSelected,
+		moveSelected,
 	};
 }
