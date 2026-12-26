@@ -98,12 +98,15 @@ export function stripThinkTags(content: string): string {
  * and JSON, so a `<think>` in a `write_file` argument survives whichever shape
  * the model used.
  */
-export function stripThinkTagsOutsideToolCalls(content: string): string {
+export function stripThinkTagsOutsideToolCalls(
+	content: string,
+	toolNames?: readonly string[],
+): string {
 	// Nothing to strip: skip the call-range scan, which parses the reply three
 	// times (XML, function tags, JSON) and is measurable on a large body.
 	if (!/<\/?think/i.test(content)) return content;
 	const calls = [
-		...XMLToolCallParser.findToolCallRanges(content),
+		...XMLToolCallParser.findToolCallRanges(content, toolNames),
 		...parseFunctionTagToolCalls(content).ranges,
 		...parseJSONToolCalls(content).ranges,
 	];
@@ -470,9 +473,10 @@ function parseFunctionTagToolCalls(content: string): {
 function maskEmbeddedCalls(
 	content: string,
 	ranges: Array<[number, number]>,
+	toolNames?: readonly string[],
 ): string {
 	if (ranges.length === 0) return content;
-	const xmlRanges = XMLToolCallParser.findToolCallRanges(content);
+	const xmlRanges = XMLToolCallParser.findToolCallRanges(content, toolNames);
 	let result = content;
 	for (const [start, end] of ranges) {
 		if (xmlRanges.some(([s, e]) => s <= start && end <= e)) continue;
@@ -565,7 +569,7 @@ export function parseToolCalls(
 	// Strip think tags first - some models (like GLM-4) emit these for
 	// chain-of-thought. Tool-call spans are left alone: a `<think>` inside a
 	// `write_file` argument is file content, not reasoning.
-	const strippedContent = stripThinkTagsOutsideToolCalls(contentStr);
+	const strippedContent = stripThinkTagsOutsideToolCalls(contentStr, toolNames);
 
 	const fnTagResult = parseFunctionTagToolCalls(strippedContent);
 	let jsonResult = parseJSONToolCalls(strippedContent);
@@ -574,7 +578,7 @@ export function parseToolCalls(
 		// it shouldn't use up the budget.
 		jsonResult = parseJSONToolCalls(
 			strippedContent,
-			XMLToolCallParser.findToolCallRanges(strippedContent),
+			XMLToolCallParser.findToolCallRanges(strippedContent, toolNames),
 		);
 	}
 	// Unscanned JSON calls can't be masked, so XML quoted in their arguments
@@ -587,10 +591,11 @@ export function parseToolCalls(
 			examples: FORMAT_GUIDANCE_MESSAGE,
 		};
 	}
-	const xmlContent = maskEmbeddedCalls(strippedContent, [
-		...fnTagResult.ranges,
-		...jsonResult.ranges,
-	]);
+	const xmlContent = maskEmbeddedCalls(
+		strippedContent,
+		[...fnTagResult.ranges, ...jsonResult.ranges],
+		toolNames,
+	);
 
 	// A broken call fails the whole reply, even next to calls that parsed, so
 	// the model never acts on half of what it sent.
@@ -605,11 +610,12 @@ export function parseToolCalls(
 	}
 
 	// 2. Try XML parser for valid tool calls (OPTIMISTIC: Success first!)
-	if (XMLToolCallParser.hasToolCalls(xmlContent)) {
+	if (XMLToolCallParser.hasToolCalls(xmlContent, toolNames)) {
 		// Parse valid XML tool calls
 		const parsedCalls = XMLToolCallParser.parseToolCalls(
 			xmlContent,
 			toolSchemas,
+			toolNames,
 		);
 		const broken = parsedCalls.find(
 			call => call.brokenTag && toolNames?.includes(call.toolName),

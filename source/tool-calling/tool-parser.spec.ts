@@ -91,6 +91,37 @@ test('parseToolCalls: preserves markup beside an XML tool call', t => {
 	);
 });
 
+test('parseToolCalls: hyphenated prose tags are not tool calls and survive untouched', t => {
+	// Custom elements and framework tags share the hyphenated shape of MCP
+	// tool names, and are far more common in answers than underscore tool
+	// names. With only read_file offered they must stay prose: no unknown
+	// tool error, and no stripped text.
+	for (const prose of [
+		'Add <my-component>hello</my-component> to your page.',
+		'Wrap it: <app-root><router-outlet></router-outlet></app-root>',
+	]) {
+		const result = parseToolCalls(prose, ['read_file']);
+
+		if (!result.success) return t.fail(`${prose}: ${result.error}`);
+		t.deepEqual(result.toolCalls, [], prose);
+		t.is(result.cleanedContent, prose);
+	}
+});
+
+test('parseToolCalls: parses an offered hyphenated tool call', t => {
+	const result = parseToolCalls(
+		'<mcp-github-search><search-query>nanocoder</search-query></mcp-github-search>',
+		['mcp-github-search'],
+	);
+
+	if (!result.success) return t.fail(result.error);
+	t.deepEqual(
+		result.toolCalls.map(call => call.function),
+		[{name: 'mcp-github-search', arguments: {'search-query': 'nanocoder'}}],
+	);
+	t.is(result.cleanedContent, '');
+});
+
 test('parseToolCalls: removes a parsed unoffered tool call from prose', t => {
 	const prose = 'Checking <kbd>Ctrl</kbd>.';
 	const result = parseToolCalls(

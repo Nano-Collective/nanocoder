@@ -624,7 +624,7 @@ export async function runTurnEngine<S>(
 		// `write_file` argument is file content, not reasoning, and the
 		// interactive frontend turns this pre-strip on.
 		const fullContent = stripThink
-			? stripThinkTagsOutsideToolCalls(message.content || '')
+			? stripThinkTagsOutsideToolCalls(message.content || '', shownToolNames)
 			: message.content || '';
 		const unparsed = (cleanedContent: string) => ({
 			success: true as const,
