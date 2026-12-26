@@ -57,7 +57,19 @@ async function runCustomCommand(
 	if (!processedPrompt) {
 		return 'done';
 	}
-	await onHandleChatMessage(processedPrompt);
+	const prompt = options.gateExpandedPrompt
+		? await options.gateExpandedPrompt(processedPrompt)
+		: processedPrompt;
+	if (prompt === null) {
+		// A user-prompt-submit hook blocked the expanded prompt.
+		return 'done';
+	}
+	// Hook context rides with the model's copy only; the transcript shows the
+	// expanded prompt as it would without a hook.
+	await onHandleChatMessage(
+		prompt,
+		prompt === processedPrompt ? undefined : processedPrompt,
+	);
 	return 'handed-off';
 }
 
@@ -132,14 +144,32 @@ function createCommandContext(
 		switchModel: options.onSwitchModel,
 		switchMode: options.onSwitchMode,
 		onApiCallComplete: options.onApiCallComplete,
-		submitChatMessage: (message, displayValue, submission) =>
-			options.onHandleChatMessage(
-				message,
-				displayValue,
-				submission?.images,
-				undefined,
-				submission?.replaceFrom,
-			),
+		// Whatever a command sends here becomes a user turn the model receives
+		// (/retry's past prompt, the name in a `/... create` design prompt), so
+		// it passes user-prompt-submit like a typed prompt.
+		submitChatMessage: async (message, displayValue, submission) => {
+			const prompt = options.gateExpandedPrompt
+				? await options.gateExpandedPrompt(message)
+				: message;
+			if (prompt === null) {
+				// Blocked: the gate already showed the denial and ended the turn.
+				return;
+			}
+			// Hook context rides with the model's copy only.
+			const display =
+				prompt === message ? displayValue : (displayValue ?? message);
+			if (submission) {
+				await options.onHandleChatMessage(
+					prompt,
+					display,
+					submission.images,
+					undefined,
+					submission.replaceFrom,
+				);
+				return;
+			}
+			await options.onHandleChatMessage(prompt, display);
+		},
 	};
 }
 
