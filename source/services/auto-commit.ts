@@ -16,6 +16,7 @@ const AUTO_COMMIT_TOOLS: ReadonlySet<string> = new Set([
 	'write_file',
 	'string_replace',
 	'diff_edit',
+	'edit_notebook',
 ]);
 
 /** Lines of diff handed to the model. One file's edit rarely needs more. */
