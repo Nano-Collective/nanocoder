@@ -5,18 +5,22 @@ import {promptHistory} from '@/prompt-history';
 import type {InputState} from '@/types/hooks';
 
 /**
- * Newest history entry at or before `startIndex` whose text contains `query`
- * (case-insensitive). Malformed entries are skipped rather than thrown on.
+ * Find the next history entry from `startIndex` in the requested direction
+ * whose text contains `query` (case-insensitive). Skip malformed entries.
  */
 export function findReverseMatch(
 	history: InputState[],
 	query: string,
 	startIndex: number,
+	direction: -1 | 1 = -1,
 ): {index: number; match: InputState} | null {
 	if (history.length === 0) return null;
 	const queryLower = query.toLowerCase();
-	const start = Math.min(startIndex, history.length - 1);
-	for (let i = start; i >= 0; i--) {
+	const start =
+		direction === -1
+			? Math.min(startIndex, history.length - 1)
+			: Math.max(startIndex, 0);
+	for (let i = start; i >= 0 && i < history.length; i += direction) {
 		const displayValue = history[i]?.displayValue;
 		if (
 			typeof displayValue === 'string' &&
@@ -106,15 +110,21 @@ export function useReverseSearch() {
 			return {restore: match};
 		}
 
-		if (isComposerKey('reverseSearch', input, key)) {
-			// Cycle to the next older match for the same query (stop at oldest).
-			const history = promptHistory.getHistory();
-			if (history.length > 0 && matchIndex > 0) {
-				const older = findReverseMatch(history, query, matchIndex - 1);
-				if (older) {
-					setMatchIndex(older.index);
-					setMatch(older.match);
-				}
+		const older =
+			isComposerKey('reverseSearch', input, key) ||
+			(key.upArrow && !key.ctrl && !key.meta);
+		const newer = key.downArrow && !key.ctrl && !key.meta;
+		if (older || newer) {
+			if (matchIndex >= 0) {
+				const history = promptHistory.getHistory();
+				const direction = older ? -1 : 1;
+				const result = findReverseMatch(
+					history,
+					query,
+					matchIndex + direction,
+					direction,
+				);
+				if (result) showMatch(result);
 			}
 			return null;
 		}

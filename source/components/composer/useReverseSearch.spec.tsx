@@ -93,6 +93,12 @@ test('findReverseMatch searches backwards from startIndex, case-insensitively', 
 	t.is(findReverseMatch([], 'git', 0), null);
 });
 
+test('findReverseMatch searches forward without wrapping and skips malformed entries', t => {
+	const history = [state('Git status'), {} as InputState, state('npm test'), state('git push')];
+	t.is(findReverseMatch(history, 'GIT', 1, 1)?.index, 3);
+	t.is(findReverseMatch(history, 'git', history.length, 1), null);
+});
+
 test.serial('start shows the newest prompt for the empty query', async t => {
 	await seedHistory(['older', 'newest']);
 	const s = setup();
@@ -140,6 +146,51 @@ test.serial('Ctrl+R cycles to older matches and stops at the oldest', async t =>
 	t.is(s.search.match?.displayValue, 'echo one');
 });
 
+test.serial('Up and Down move through matches in both directions without wrapping', async t => {
+	await seedHistory(['echo one', 'unrelated', 'Echo two', 'echo three']);
+	const s = setup();
+	t.teardown(s.unmount);
+	await s.start(state(''));
+	await s.type('echo');
+	await s.key('', {downArrow: true});
+	t.is(s.search.match?.displayValue, 'echo three');
+	await s.key('', {upArrow: true});
+	t.is(s.search.match?.displayValue, 'Echo two');
+	await s.key('', {upArrow: true});
+	t.is(s.search.match?.displayValue, 'echo one');
+	await s.key('', {upArrow: true});
+	t.is(s.search.match?.displayValue, 'echo one');
+	await s.key('', {downArrow: true});
+	t.is(s.search.match?.displayValue, 'Echo two');
+	await s.key('', {downArrow: true});
+	t.is(s.search.match?.displayValue, 'echo three');
+	await s.key('', {downArrow: true});
+	t.is(s.search.match?.displayValue, 'echo three');
+	t.is(s.search.query, 'echo');
+});
+
+test.serial('new query and no results reset directional navigation', async t => {
+	await seedHistory(['echo one', 'echo two', 'echo three']);
+	const s = setup();
+	t.teardown(s.unmount);
+	await s.start(state(''));
+	await s.type('echo');
+	await s.key('', {upArrow: true});
+	t.is(s.search.match?.displayValue, 'echo two');
+	await s.type(' z');
+	t.is(s.search.match, null);
+	await s.key('', {upArrow: true});
+	await s.key('', {downArrow: true});
+	t.is(s.search.match, null);
+	t.is(s.search.query, 'echo z');
+	await s.key('', {backspace: true});
+	t.is(s.search.match?.displayValue, 'echo three');
+	await s.key('', {upArrow: true});
+	t.is(s.search.match?.displayValue, 'echo two');
+	const accepted = await s.key('', {return: true});
+	t.is(accepted?.restore?.displayValue, 'echo two');
+});
+
 test.serial('Enter exits with the match; Escape exits with the draft', async t => {
 	await seedHistory(['picked prompt']);
 	const s = setup();
@@ -152,10 +203,13 @@ test.serial('Enter exits with the match; Escape exits with the draft', async t =
 	t.is(s.search.query, '');
 	t.is(s.search.match, null);
 
-	await s.start(state('draft'));
+	const draft = {displayValue: 'draft [Paste 1]', placeholderContent: {'[Paste 1]': 'pasted text'}};
+	await s.start(draft);
 	await s.type('picked');
+	await s.key('', {upArrow: true});
+	await s.key('', {downArrow: true});
 	const cancelled = await s.key('', {escape: true});
-	t.is(cancelled?.restore?.displayValue, 'draft');
+	t.deepEqual(cancelled?.restore, draft);
 	t.false(s.search.isActive);
 });
 
@@ -170,7 +224,7 @@ test.serial('Enter with no match exits without anything to restore', async t => 
 	t.deepEqual(exit, {restore: null});
 });
 
-test.serial('arrows, Tab and other Ctrl/Meta keys are swallowed without changing the query', async t => {
+test.serial('Left and Right, Tab and other Ctrl/Meta keys are swallowed without changing the query', async t => {
 	await seedHistory(['abc']);
 	const s = setup();
 	t.teardown(s.unmount);
@@ -178,8 +232,6 @@ test.serial('arrows, Tab and other Ctrl/Meta keys are swallowed without changing
 	await s.start(state(''));
 	await s.type('a');
 	for (const key of [
-		{upArrow: true},
-		{downArrow: true},
 		{leftArrow: true},
 		{rightArrow: true},
 		{tab: true},

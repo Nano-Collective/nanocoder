@@ -2742,8 +2742,9 @@ test.serial('UserInput filters history during reverse search as query is typed',
 	unmount();
 });
 
-test.serial('UserInput cycles older matches on repeated ctrl+r', async t => {
+test.serial('UserInput navigates reverse-search matches with Ctrl+R and the arrow keys', async t => {
 	promptHistory.addPrompt('echo first unique');
+	promptHistory.addPrompt('unrelated prompt');
 	promptHistory.addPrompt('echo second unique');
 	promptHistory.addPrompt('echo third unique');
 	await promptHistory.saveHistory();
@@ -2773,6 +2774,12 @@ test.serial('UserInput cycles older matches on repeated ctrl+r', async t => {
 	stdin.write('\u0012');
 	await wait(50);
 	t.regex(lastFrame()!, /echo first unique/);
+
+	stdin.write('\u001b[B');
+	await waitForFrame(lastFrame, /echo second unique/);
+	stdin.write('\u001b[A');
+	await waitForFrame(lastFrame, /echo first unique/);
+	t.regex(stripAnsi(lastFrame() ?? ''), /Down: newer/);
 
 	unmount();
 });
