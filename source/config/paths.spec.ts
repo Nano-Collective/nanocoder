@@ -99,7 +99,7 @@ test.serial(
 		testPathGetter(
 			t,
 			'win32',
-			{APPDATA: undefined, HOME: path.join('C:', 'Users', 'test')},
+			{APPDATA: undefined, HOME: path.join('C:', 'Users', 'test'), USERPROFILE: path.join('C:', 'Users', 'test')},
 			getAppDataPath,
 			path.join('C:', 'Users', 'test', 'AppData', 'Roaming', 'nanocoder'),
 		);
@@ -191,6 +191,7 @@ test.serial(
 				NANOCODER_CONFIG_DIR: undefined,
 				APPDATA: undefined,
 				HOME: path.join('C:', 'Users', 'test'),
+				USERPROFILE: path.join('C:', 'Users', 'test'),
 			},
 			getConfigPath,
 			path.join('C:', 'Users', 'test', 'AppData', 'Roaming', 'nanocoder'),
