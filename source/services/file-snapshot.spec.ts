@@ -6,7 +6,12 @@ import {promisify} from 'util';
 import test from 'ava';
 import * as fs from 'fs/promises';
 import {MAX_CHECKPOINT_FILES} from '@/constants';
-import {FileSnapshotService} from './file-snapshot';
+import {setMessageQueueSink} from '@/utils/message-queue-core';
+import {
+	classifyGitFailure,
+	FileSnapshotService,
+	resetGitFailureAnnouncements,
+} from './file-snapshot';
 
 const execFileAsync = promisify(execFile);
 
@@ -19,6 +24,12 @@ async function createTempDir(): Promise<string> {
 	);
 	await fs.mkdir(tempDir, {recursive: true});
 	return tempDir;
+}
+
+// A directory outside any git checkout: createTempDir() lives under the
+// repository, so git still answers there and the non-repo path never runs.
+async function createNonRepoDir(): Promise<string> {
+	return fs.mkdtemp(path.join(tmpdir(), 'nanocoder-nonrepo-'));
 }
 
 // Helper to clean up temp directory
@@ -1294,3 +1305,64 @@ test.serial(
 		}
 	},
 );
+
+test('classifyGitFailure separates a missing git binary from a non-repo', t => {
+	const missing = Object.assign(new Error('spawn git ENOENT'), {code: 'ENOENT'});
+	t.is(classifyGitFailure(missing), 'missing-binary');
+
+	const nonRepo = Object.assign(new Error('Command failed: git diff'), {
+		stderr: 'fatal: not a git repository (or any of the parent directories): .git\n',
+	});
+	t.is(classifyGitFailure(nonRepo), 'not-a-repository');
+
+	t.is(classifyGitFailure(new Error('boom')), 'unknown');
+	t.is(classifyGitFailure(undefined), 'unknown');
+});
+
+test('a non-git workspace warns once, not once per scan', async t => {
+	const tempDir = await createNonRepoDir();
+	const seen: string[] = [];
+	setMessageQueueSink((_type, message) => {
+		seen.push(message);
+	});
+	resetGitFailureAnnouncements();
+	try {
+		const service = new FileSnapshotService(tempDir);
+		const first = service.getModifiedFilesResult();
+		const second = service.getModifiedFilesResult();
+		t.false(first.available);
+		t.false(second.available);
+		const warnings = seen.filter(message => message.includes('not a git repository'));
+		// Every checkpoint and every ACP tool call re-runs the scan; the same
+		// workspace must not reprint the line each time.
+		t.is(warnings.length, 1);
+	} finally {
+		setMessageQueueSink(null);
+		resetGitFailureAnnouncements();
+		await cleanupTempDir(tempDir);
+	}
+});
+
+test('each non-git workspace gets its own single warning', async t => {
+	const first = await createNonRepoDir();
+	const second = await createNonRepoDir();
+	const roots: string[] = [];
+	setMessageQueueSink((_type, message) => {
+		roots.push(message);
+	});
+	resetGitFailureAnnouncements();
+	try {
+		new FileSnapshotService(first).getModifiedFilesResult();
+		new FileSnapshotService(first).getModifiedFilesResult();
+		new FileSnapshotService(second).getModifiedFilesResult();
+		t.is(
+			roots.filter(message => message.includes('not a git repository')).length,
+			2,
+		);
+	} finally {
+		setMessageQueueSink(null);
+		resetGitFailureAnnouncements();
+		await cleanupTempDir(first);
+		await cleanupTempDir(second);
+	}
+});
