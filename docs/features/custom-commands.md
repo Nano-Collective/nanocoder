@@ -241,7 +241,7 @@ Creates a new command file in `.nanocoder/commands/` and starts an AI-assisted s
 /commands create lint-fix
 ```
 
-The `.md` extension is added automatically.
+The `.md` extension is added automatically. To create a namespaced command, put folders in the name: `/commands create refactor/dry` creates `.nanocoder/commands/refactor/dry.md`, which becomes `/refactor:dry` after a restart.
 
 ## Examples
 
