@@ -239,6 +239,9 @@ test('getClosestConfigFile creates default config if none exists', t => {
 test('getClosestConfigFile prefers cwd config over home config', t => {
 	const fileName = 'test-priority.json';
 	const cwdConfig = join(process.cwd(), fileName);
+	// An explicit config dir skips the cwd lookup.
+	const previousConfigDir = process.env.NANOCODER_CONFIG_DIR;
+	delete process.env.NANOCODER_CONFIG_DIR;
 
 	// Create a config in cwd
 	writeFileSync(cwdConfig, JSON.stringify({test: 'cwd'}), 'utf-8');
@@ -252,6 +255,9 @@ test('getClosestConfigFile prefers cwd config over home config', t => {
 		const content = JSON.parse(readFileSync(configPath, 'utf-8'));
 		t.deepEqual(content, {test: 'cwd'});
 	} finally {
+		if (previousConfigDir !== undefined) {
+			process.env.NANOCODER_CONFIG_DIR = previousConfigDir;
+		}
 		// Clean up
 		if (existsSync(cwdConfig)) {
 			rmSync(cwdConfig, {force: true});
