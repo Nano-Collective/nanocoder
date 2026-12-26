@@ -2,9 +2,9 @@
  * Lifetime stats ledger types for `/stats`.
  */
 
-export type StatsRange = '7d' | '3m' | 'all-time';
+export type StatsRange = 'today' | '7d' | '3m' | 'all-time';
 
-export const STATS_RANGES: StatsRange[] = ['7d', '3m', 'all-time'];
+export const STATS_RANGES: StatsRange[] = ['today', '7d', '3m', 'all-time'];
 
 /** Version 2 adds lifetime monthly token rollups. */
 export const STATS_LEDGER_VERSION = 2 as const;
@@ -90,6 +90,7 @@ export interface StatsViewModel {
 	streak: StreakInfo;
 	/** Present only for all-time. */
 	since: {createdAt: number; days: number} | null;
+	/** Empty for today, which has no cumulative trend chart. */
 	cumulative: CumulativePoint[];
 	topPairs: TopPair[];
 	isEmpty: boolean;
