@@ -55,9 +55,8 @@ export function createDispatcher(
 let globalInstalled = false;
 
 /**
- * Route Node's global `fetch` (used by libraries such as get-md that take no
- * dispatcher option) through the proxy too. A no-op without proxy variables,
- * and only installs once.
+ * Route Node's global `fetch` through the proxy too. A no-op without proxy
+ * variables, and only installs once.
  */
 export async function installProxyGlobalDispatcher(
 	env: NodeJS.ProcessEnv = process.env,

@@ -16,9 +16,9 @@ import {isIP} from 'node:net';
  * chain is rejected at the hop rather than followed (#1089).
  *
  * Known gap: DNS rebinding. The address is checked, not pinned, and the final
- * download is made by `@nanocollective/get-md`, which resolves the name again
- * and offers no way to supply a resolver. Closing it needs that package to
- * accept a lookup or dispatcher.
+ * download is made by `fetchPageResponse` through Node's global `fetch`,
+ * which resolves the name again and offers no way to supply a resolver.
+ * Closing it needs the downloader to accept a lookup or dispatcher.
  */
 
 function parseIpv4(host: string): number | null {
