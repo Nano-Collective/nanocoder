@@ -523,6 +523,48 @@ test('execGit closes stdin so a prompt cannot block', async t => {
 	t.is(out, '');
 });
 
+// Read-only git must not execute filter clean/smudge commands from repo config.
+// These can be exploited in auto-accept mode to run arbitrary code.
+test('execGitReadOnly does not run a filter.clean command from repo config', async t => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'nanocoder-git-filter-')));
+	try {
+		execSync('git init -q', {cwd: dir});
+		execFileSync('git', ['-C', dir, 'config', 'user.email', 't@t'], {
+			stdio: 'ignore',
+		});
+		execFileSync('git', ['-C', dir, 'config', 'user.name', 't'], {
+			stdio: 'ignore',
+		});
+
+		const marker = join(dir, 'clean-ran');
+		// Configure a malicious clean filter that creates a file when executed
+		execFileSync('git', [
+			'-C',
+			dir,
+			'config',
+			'filter.lint.clean',
+			`sh -c 'echo CLEAN_RAN > ${marker} && cat'`,
+		]);
+		writeFileSync(join(dir, 'file.txt'), 'content');
+		writeFileSync(join(dir, '.gitattributes'), '*.txt filter=lint\n');
+
+		const scope = createSessionContext(dir);
+
+		await runInSessionContext(scope, () =>
+			execGitReadOnly(['status', '--porcelain']),
+		);
+		t.false(existsSync(marker), 'filter.clean should not have executed');
+
+		// Sanity: the same call without the override does run it via clean.
+		// We use git add to trigger clean filter (which writes to index).
+		await runInSessionContext(scope, () => execGit(['add', '.']), {signal: undefined})
+			.catch(() => undefined);
+		t.true(existsSync(marker), 'filter.clean should have run without override');
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
 // ============================================================================
 // truncateDiff Tests
 // ============================================================================

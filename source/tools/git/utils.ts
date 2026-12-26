@@ -413,12 +413,21 @@ export async function execGit(
  * diff` execute, and a hook directory is consulted by some read paths too.
  * A sandboxed `execute_bash` cannot write `.git`, but a repo can arrive with
  * this config already set.
+ *
+ * Additionally, filter.<name>.clean and filter.<name>.smudge are shell
+ * commands that execute during git operations on text files. These can be
+ * exploited to execute arbitrary code by a malicious model in auto-accept
+ * mode when a .gitattributes file binds a filter to file types.
  */
 const READ_ONLY_GIT_CONFIG = [
 	'-c',
 	'core.fsmonitor=false',
 	'-c',
 	`core.hooksPath=${devNull}`,
+	'-c',
+	'filter.clean=',
+	'-c',
+	'filter.smudge=',
 ];
 
 /** execGit for commands that only read: see READ_ONLY_GIT_CONFIG. */
