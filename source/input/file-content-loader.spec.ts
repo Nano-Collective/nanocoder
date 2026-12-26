@@ -211,6 +211,46 @@ test('returns metadata for binary file extensions', async t => {
 	t.is(result.metadata.lineCount, 0);
 });
 
+test('renders notebooks cell by cell and omits base64 outputs', async t => {
+	const png = 'A'.repeat(MAX_FILE_TAG_SIZE_BYTES / 2);
+	const notebook = {
+		nbformat: 4,
+		nbformat_minor: 5,
+		metadata: {},
+		cells: [
+			{
+				cell_type: 'code',
+				id: 'a',
+				metadata: {},
+				execution_count: 1,
+				source: ['import matplotlib.pyplot as plt\n', 'plt.plot([1,2,3])'],
+				outputs: [
+					{
+						output_type: 'display_data',
+						metadata: {},
+						data: {'image/png': png, 'text/plain': ['<Figure>']},
+					},
+				],
+			},
+		],
+	};
+	await writeFile(join(testDir, 'nb.ipynb'), JSON.stringify(notebook));
+
+	const result = await loadFileContent(join(testDir, 'nb.ipynb'));
+
+	t.true(result.success);
+	t.true(result.content!.includes('Jupyter notebook (nbformat 4.5, 1 cells)'));
+	t.true(result.content!.includes('Notebook revision: '));
+	t.true(result.content!.includes('plt.plot([1,2,3])'));
+	t.true(result.content!.includes('[image/png omitted'));
+	t.false(result.content!.includes(png.slice(0, 100)));
+
+	const ranged = await loadFileContent(join(testDir, 'nb.ipynb'), {start: 1});
+	t.true(ranged.success);
+	t.true(ranged.content!.includes('start_cell'));
+	t.false(ranged.content!.includes(png.slice(0, 100)));
+});
+
 test('returns metadata for files exceeding size limit', async t => {
 	const result = await loadFileContent(join(testDir, 'huge.csv'));
 
