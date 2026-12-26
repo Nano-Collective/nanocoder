@@ -20,7 +20,7 @@ import {
 	collapseUnchangedLines,
 	computeLineDiff,
 } from '@/tools/file-ops/inline-diff';
-import {fitContentToLineEndings} from '@/tools/file-ops/line-endings';
+import {fitContentToFileStyle} from '@/tools/file-ops/line-endings';
 import {isNotebookPath, parseNotebook} from '@/tools/file-ops/notebook';
 import {
 	validateEditableEncoding,
@@ -51,6 +51,7 @@ import {
 	publishFileNoClobber,
 } from '@/utils/fs/atomic-write';
 import {getCachedFileContent, invalidateCache} from '@/utils/fs/file-cache';
+import {stripUtf8Bom} from '@/utils/strip-utf8-bom';
 import {estimateTokens} from '@/utils/token-calculator';
 import {truncateText} from '@/utils/truncate-text';
 import {ensureString} from '@/utils/type-helpers';
@@ -243,8 +244,8 @@ const executeWriteFile = async (args: {
 		}
 	}
 
-	// Keep a CRLF file CRLF when the model sends LF content.
-	const content = fitContentToLineEndings(
+	// Keep a file's BOM and CRLF style when the model omits them.
+	const content = fitContentToFileStyle(
 		fileExists ? originalContent : null,
 		contentStr,
 	);
@@ -387,7 +388,7 @@ const WriteFileFormatter = React.memo(
 		const path = args.path || args.file_path || 'unknown';
 		// Show the content as it lands on disk, so a CRLF file is not shown
 		// as every line changed.
-		const newContent = fitContentToLineEndings(
+		const newContent = fitContentToFileStyle(
 			previousContent,
 			ensureString(args.content),
 		);
@@ -402,7 +403,11 @@ const WriteFileFormatter = React.memo(
 		// Calculate available width for line content (terminal width - line number prefix - padding)
 		const terminalWidth = process.stdout.columns || DEFAULT_TERMINAL_COLUMNS;
 
-		const isDiff = previousContent !== null && previousContent !== newContent;
+		const previousDiffContent =
+			previousContent === null ? null : stripUtf8Bom(previousContent);
+		const newDiffContent = stripUtf8Bom(newContent);
+		const isDiff =
+			previousDiffContent !== null && previousDiffContent !== newDiffContent;
 
 		const body = isDiff ? (
 			(() => {
@@ -411,7 +416,10 @@ const WriteFileFormatter = React.memo(
 					terminalWidth - diffLineNumPrefixWidth - 2,
 					20,
 				);
-				const entries = computeLineDiff(previousContent as string, newContent);
+				const entries = computeLineDiff(
+					previousDiffContent as string,
+					newDiffContent,
+				);
 				const addedCount = entries.filter(e => e.type === 'added').length;
 				const removedCount = entries.filter(e => e.type === 'removed').length;
 				// Collapse untouched stretches so the line cap never spends its
@@ -620,10 +628,7 @@ const writeFileFormatter = async (
 
 	// Send diff to VS Code during preview phase (before execution)
 	if (result === undefined && isVSCodeConnected()) {
-		const content = fitContentToLineEndings(
-			previousContent,
-			args.content || '',
-		);
+		const content = fitContentToFileStyle(previousContent, args.content || '');
 
 		const changeId = sendFileChangeToVSCode(
 			absPath,
