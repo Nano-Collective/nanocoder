@@ -862,7 +862,8 @@ function mapStatusChar(char: string): FileChangeStatus {
 }
 
 /**
- * Parse git status --porcelain output
+ * Parse git status --porcelain output, either NUL-separated (`-z`) or line-based.
+ * With `-z`, renames and copies have a second NUL-separated field for the source path.
  */
 export function parseGitStatus(statusOutput: string): {
 	staged: FileChange[];
@@ -875,14 +876,29 @@ export function parseGitStatus(statusOutput: string): {
 	const untracked: string[] = [];
 	const conflicts: string[] = [];
 
-	const lines = statusOutput.split('\n').filter(line => line);
+	const nulSeparated = statusOutput.includes('\0');
+	const entries = nulSeparated
+		? statusOutput.split('\0').filter(entry => entry)
+		: statusOutput.split('\n').filter(line => line);
 
-	for (const line of lines) {
+	for (let i = 0; i < entries.length; i++) {
+		const line = entries[i];
 		if (line.length < 3) continue;
 
 		const indexStatus = line[0];
 		const workTreeStatus = line[1];
 		const path = line.slice(3);
+
+		// In -z output a rename/copy is followed by the original path.
+		if (
+			nulSeparated &&
+			(indexStatus === 'R' ||
+				indexStatus === 'C' ||
+				workTreeStatus === 'R' ||
+				workTreeStatus === 'C')
+		) {
+			i++;
+		}
 
 		// Detect conflicts
 		if (
@@ -936,19 +952,22 @@ export async function getDiffStats(
 	const stats = new Map<string, {additions: number; deletions: number}>();
 
 	try {
-		const args = ['diff', '--numstat'];
+		const args = ['diff', '--numstat', '-z'];
 		if (staged) args.push('--cached');
 
 		const output = await execGitReadOnly(args);
 		if (!output.trim()) return stats;
 
-		for (const line of output.split('\n')) {
-			const parts = line.split('\t');
+		const records = output.split('\0');
+		for (let i = 0; i < records.length; i++) {
+			const parts = records[i].split('\t');
 			if (parts.length >= 3) {
 				const additions = parts[0] === '-' ? 0 : parseInt(parts[0], 10) || 0;
 				const deletions = parts[1] === '-' ? 0 : parseInt(parts[1], 10) || 0;
-				const path = parts[2];
-				stats.set(path, {additions, deletions});
+				// Renames/copies use `adds\tdeletes\t\0old\0new\0`; keep the new path.
+				const path = parts[2] || records[i + 2];
+				if (parts[2] === '') i += 2;
+				if (path) stats.set(path, {additions, deletions});
 			}
 		}
 	} catch (error) {

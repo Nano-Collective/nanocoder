@@ -25,6 +25,7 @@ import {
 	execGitBuffer,
 	execGitReadOnly,
 	getCommits,
+	getDiffStats,
 	isGitAvailable,
 	isGhAvailable,
 	resetBinaryAvailabilityCacheForTests,
@@ -288,6 +289,55 @@ UU conflict.ts`;
 	t.is(result.unstaged.length, 1);
 	t.is(result.untracked.length, 1);
 	t.is(result.conflicts.length, 1);
+});
+
+test('parseGitStatus parses NUL-separated paths, including renames', t => {
+	const statusOutput =
+		'M  café.txt\0 M my notes.txt\0?? new notes.txt\0R  new name.txt\0old name.txt\0UU conflict name.txt\0';
+
+	const result = parseGitStatus(statusOutput);
+	t.deepEqual(
+		result.staged.map(file => [file.path, file.status]),
+		[
+			['café.txt', 'modified'],
+			['new name.txt', 'renamed'],
+		],
+	);
+	t.deepEqual(
+		result.unstaged.map(file => [file.path, file.status]),
+		[['my notes.txt', 'modified']],
+	);
+	t.deepEqual(result.untracked, ['new notes.txt']);
+	t.deepEqual(result.conflicts, ['conflict name.txt']);
+});
+
+test('getDiffStats keeps paths with spaces and non-ASCII characters', async t => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'nanocoder-git-numstat-')));
+	try {
+		execFileSync('git', ['init', '-q', '-b', 'main', dir]);
+		execFileSync('git', ['-C', dir, 'config', 'core.autocrlf', 'false']);
+		execFileSync('git', ['-C', dir, 'config', 'user.email', 'test@example.com']);
+		execFileSync('git', ['-C', dir, 'config', 'user.name', 'Test']);
+		writeFileSync(join(dir, 'my notes.txt'), 'one\n');
+		writeFileSync(join(dir, 'café.txt'), 'one\n');
+		writeFileSync(join(dir, 'old name.txt'), 'one\ntwo\nthree\n');
+		execFileSync('git', ['-C', dir, 'add', '-A']);
+		execFileSync('git', ['-C', dir, 'commit', '-qm', 'init']);
+		writeFileSync(join(dir, 'my notes.txt'), 'one\ntwo\n');
+		writeFileSync(join(dir, 'café.txt'), 'one\ntwo\n');
+		execFileSync('git', ['-C', dir, 'mv', 'old name.txt', 'new name.txt']);
+		execFileSync('git', ['-C', dir, 'add', '-A']);
+
+		const stats = await runInSessionContext(createSessionContext(dir), () =>
+			getDiffStats(true),
+		);
+		t.deepEqual(stats.get('my notes.txt'), {additions: 1, deletions: 0});
+		t.deepEqual(stats.get('café.txt'), {additions: 1, deletions: 0});
+		t.deepEqual(stats.get('new name.txt'), {additions: 0, deletions: 0});
+		t.false(stats.has('old name.txt'));
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
 });
 
 test('parseGitStatus handles files with spaces', t => {

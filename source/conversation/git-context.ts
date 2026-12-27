@@ -93,23 +93,33 @@ export function readGitSnapshot(root: string): GitSnapshot | null {
 
 	try {
 		const output = execGitReadOnlySync(
-			['status', '--porcelain', '--branch', '--untracked-files=normal'],
+			['status', '--porcelain', '--branch', '--untracked-files=normal', '-z'],
 			{cwd: root},
 		);
-		const lines = output.split('\n');
-		const header = lines[0]?.startsWith('##') ? lines.shift() : undefined;
+		const entries = output.split('\0').filter(entry => entry);
+		const header = entries[0]?.startsWith('##') ? entries.shift() : undefined;
 		if (header) Object.assign(snapshot, parseBranchHeader(header));
-		const changed = lines.filter(line => line.length >= 3);
+		const changed = entries.filter(entry => entry.length >= 3);
 		const {staged, unstaged, untracked, conflicts} = parseGitStatus(
-			changed.join('\n'),
+			changed.join('\0'),
 		);
+		const paths: string[] = [];
+		let totalPaths = 0;
+		for (let i = 0; i < changed.length; i++) {
+			const entry = changed[i];
+			const status = entry.slice(0, 2);
+			const path = entry.slice(3);
+			totalPaths++;
+			if (paths.length < MAX_CHANGED_PATHS) paths.push(clip(path));
+			if (status.includes('R') || status.includes('C')) i++;
+		}
 		snapshot.status = {
 			staged: staged.length,
 			modified: unstaged.length,
 			untracked: untracked.length,
 			conflicted: conflicts.length,
-			paths: changed.slice(0, MAX_CHANGED_PATHS).map(clip),
-			totalPaths: changed.length,
+			paths,
+			totalPaths,
 		};
 	} catch (error) {
 		getLogger().debug('Git snapshot: status unavailable', {error});
