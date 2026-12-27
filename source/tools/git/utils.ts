@@ -834,7 +834,9 @@ export async function getCommits(
 		});
 	} catch (error) {
 		logger.debug('Failed to get commits', {error});
-		return [];
+		// Rethrow so a failed `git log` (unknown branch, invalid range or
+		// pattern) reaches the caller as an error instead of an empty history.
+		throw error;
 	}
 }
 

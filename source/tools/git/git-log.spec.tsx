@@ -265,10 +265,36 @@ test.serial(
 	'git_log reports the branch when it has no matching commits',
 	async t => {
 		const result = await runInRepoWithFeatureBranch({
+			branch: 'feature',
+			grep: 'no-such-message',
+		});
+
+		t.is(
+			result,
+			'No commits found matching filters: branch: feature, grep: no-such-message',
+		);
+	},
+);
+
+test.serial(
+	'git_log returns the git error for an unknown branch instead of an empty result',
+	async t => {
+		const result = await runInRepoWithFeatureBranch({
 			branch: 'does-not-exist',
 		});
 
-		t.is(result, 'No commits found matching filters: branch: does-not-exist');
+		t.regex(result, /^Error: .*does-not-exist/);
+		t.false(result.startsWith('No commits found'));
+	},
+);
+
+test.serial(
+	'git_log returns the git error for an invalid grep pattern instead of an empty result',
+	async t => {
+		const result = await runInRepoWithFeatureBranch({grep: 'base['});
+
+		t.regex(result, /^Error: .*invalid regular expression/i);
+		t.false(result.startsWith('No commits found'));
 	},
 );
 

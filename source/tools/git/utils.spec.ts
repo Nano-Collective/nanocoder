@@ -484,6 +484,21 @@ test('getCommits follows file history across renames when follow is true', async
 	}
 });
 
+test('getCommits rejects with the git error for an unknown branch', async t => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'nanocoder-git-log-')));
+	try {
+		execSync('git init -q', {cwd: dir});
+		const error = await t.throwsAsync(() =>
+			runInSessionContext(createSessionContext(dir), () =>
+				getCommits({branch: 'does-not-exist'}),
+			),
+		);
+		t.regex(error?.message ?? '', /does-not-exist/);
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
 // Read-only git backs tools that run without approval, so a repo whose
 // config names a core.fsmonitor hook must not get it executed.
 test('execGitReadOnly does not run a core.fsmonitor hook from repo config', async t => {
