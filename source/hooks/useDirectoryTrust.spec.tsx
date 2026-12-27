@@ -11,6 +11,7 @@ import {
 } from '@/config/trust/project-trust';
 import {loadPreferences, resetPreferencesCache, savePreferences} from '@/config/preferences';
 import {isDirectoryTrusted} from '@/config/trust/directory-trust';
+import {setMessageQueueSink} from '@/utils/message-queue-core';
 import {useDirectoryTrust} from './useDirectoryTrust';
 
 console.log('\nuseDirectoryTrust.spec.tsx');
@@ -178,6 +179,42 @@ test.serial(
 				},
 			]);
 			t.false(isDirectoryTrusted(root, loadPreferences()));
+		});
+	},
+);
+
+test.serial(
+	'handleConfirmTrust warns when preferences cannot be saved instead of claiming success',
+	async t => {
+		await withIsolatedPreferences(async root => {
+			const configFile = join(root, 'not-a-directory');
+			writeFileSync(configFile, '');
+			process.env.NANOCODER_CONFIG_DIR = configFile;
+			resetPreferencesCache();
+
+			const messages: Array<{type: string; message: string}> = [];
+			setMessageQueueSink((type, message) => {
+				messages.push({type: String(type), message});
+			});
+			try {
+				const {hook, unmount} = mountHook(root);
+				t.false(hook.current?.isTrusted);
+
+				hook.current?.handleConfirmTrust();
+				await flush();
+
+				// Trusted for this session only; nothing was persisted.
+				t.true(hook.current?.isTrusted);
+				t.true(
+					messages.some(
+						m => m.type === 'warning' && /trusted for this session only/.test(m.message),
+					),
+				);
+				t.false(messages.some(m => /added to trusted list/.test(m.message)));
+				unmount();
+			} finally {
+				setMessageQueueSink(null);
+			}
 		});
 	},
 );
