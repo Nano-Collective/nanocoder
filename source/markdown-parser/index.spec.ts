@@ -574,3 +574,155 @@ test('parseMarkdownParts preserves namespaced literal markers after entity decod
 	t.true(codeContent.includes('real code'));
 	t.false(`${textContent}${codeContent}`.includes('__NANOCODER_MD_2__'));
 });
+
+test('parseMarkdown leaves spaced multiplication asterisks unchanged', t => {
+	const previousLevel = chalk.level;
+	chalk.level = 3;
+	try {
+		const text = 'volume = width * height * depth';
+		t.is(parseMarkdown(text, mockColors), text);
+	} finally {
+		chalk.level = previousLevel;
+	}
+});
+
+test('parseMarkdown italicizes emphasis adjacent to punctuation', t => {
+	const previousLevel = chalk.level;
+	chalk.level = 3;
+	try {
+		const result = parseMarkdown('This is *important*. (*note*) here', mockColors);
+		t.true(result.includes(chalk.hex(mockColors.text).italic('important')));
+		t.true(result.includes(chalk.hex(mockColors.text).italic('note')));
+		t.is(stripAnsi(result), 'This is important. (note) here');
+
+		const listResult = parseMarkdown('- *item*.', mockColors);
+		t.true(listResult.includes(chalk.hex(mockColors.text).italic('item')));
+		t.is(stripAnsi(listResult), '• item.');
+	} finally {
+		chalk.level = previousLevel;
+	}
+});
+
+test('parseMarkdown renders thematic breaks instead of bullet lists', t => {
+	for (const divider of ['* * *', '***', '- - -', '---', '___']) {
+		const plain = stripAnsi(parseMarkdown(divider, mockColors, 40));
+		t.false(plain.includes('•'), divider);
+		t.true(plain.includes('─'), divider);
+	}
+});
+
+test('parseMarkdown preserves intraword asterisks like exponentiation and pointers', t => {
+	const previousLevel = chalk.level;
+	chalk.level = 3;
+	try {
+		t.is(parseMarkdown('2**10 and 3**4', mockColors), '2**10 and 3**4');
+		t.is(parseMarkdown('char*ptr and int*val', mockColors), 'char*ptr and int*val');
+	} finally {
+		chalk.level = previousLevel;
+	}
+});
+
+test('parseMarkdown handles nested emphasis and punctuation-adjacent bold', t => {
+	const previousLevel = chalk.level;
+	chalk.level = 3;
+	try {
+		const punctResult = parseMarkdown('**critical**. (**check**)', mockColors);
+		t.true(punctResult.includes(chalk.hex(mockColors.text).bold('critical')));
+		t.true(punctResult.includes(chalk.hex(mockColors.text).bold('check')));
+		t.is(stripAnsi(punctResult), 'critical. (check)');
+
+		const nested = parseMarkdown('**bold with *italic* inside** and ***both***', mockColors);
+		t.is(stripAnsi(nested), 'bold with italic inside and both');
+
+		const standaloneStrongItalic = parseMarkdown('***bold italic***', mockColors);
+		t.is(stripAnsi(standaloneStrongItalic), 'bold italic');
+		t.true(
+			standaloneStrongItalic.includes(
+				chalk.hex(mockColors.text).italic(chalk.hex(mockColors.text).bold('bold italic')),
+			),
+		);
+
+		const mixedGlob = parseMarkdown('Match *.tsx or **/*.js and **real**!', mockColors);
+		const plainMixed = stripAnsi(mixedGlob);
+		t.true(plainMixed.includes('*.tsx'));
+		t.true(plainMixed.includes('**/*.js'));
+		t.true(mixedGlob.includes(chalk.hex(mockColors.text).bold('real')));
+
+		// Escaped asterisks, unmatched closers, inline code next to *, list emphasis, and CommonMark rule of 3
+		t.is(parseMarkdown('literal \\*not italic\\*', mockColors), 'literal \\*not italic\\*');
+		t.is(parseMarkdown('foo* bar', mockColors), 'foo* bar');
+		const codeItalic = parseMarkdown('*`code`*', mockColors);
+		t.true(codeItalic.includes(chalk.italic(chalk.hex(mockColors.tool)('code'))));
+		t.is(stripAnsi(codeItalic), 'code');
+		const listItalic = parseMarkdown('- *item*', mockColors);
+		t.true(listItalic.includes(chalk.hex(mockColors.text).italic('item')));
+		t.is(stripAnsi(listItalic), '• item');
+		const ruleOfThreeText = parseMarkdown('(*(a)**', mockColors);
+		t.is(ruleOfThreeText, '(*(a)**');
+	} finally {
+		chalk.level = previousLevel;
+	}
+});
+
+test('parseMarkdown supports emphasis spanning soft line breaks inside a paragraph', t => {
+	const previousLevel = chalk.level;
+	chalk.level = 3;
+	try {
+		const multilineBold = parseMarkdown('**bold\nspanning** lines', mockColors);
+		t.true(multilineBold.includes(chalk.hex(mockColors.text).bold('bold\nspanning')));
+		t.is(stripAnsi(multilineBold), 'bold\nspanning lines');
+
+		const multilineWithCode = parseMarkdown('**bold with\n`code` inside**', mockColors);
+		t.is(stripAnsi(multilineWithCode), 'bold with\ncode inside');
+		t.false(multilineWithCode.includes('**'));
+
+		const acrossBlankLine = parseMarkdown('**unclosed\n\n**closed**', mockColors);
+		t.true(acrossBlankLine.includes('**unclosed'));
+		t.true(acrossBlankLine.includes(chalk.hex(mockColors.text).bold('closed')));
+
+		const acrossBlocks = parseMarkdown(
+			'**before\n# Heading\n- first *\n- * second\n```js\nconst x = 1;\n```\nafter**',
+			mockColors,
+		);
+		t.true(acrossBlocks.includes('**before'));
+		t.true(acrossBlocks.includes('after**'));
+
+		const quotedMultiline = parseMarkdown('> **quoted\n> line**', mockColors);
+		t.is(stripAnsi(quotedMultiline), '> quoted\n> line');
+		t.false(quotedMultiline.includes('**'));
+
+		const crossQuote = parseMarkdown('**unquoted\n> quoted**', mockColors);
+		t.true(crossQuote.includes('**unquoted'));
+
+		const ruleUnderParagraph = parseMarkdown('Paragraph line\n---\nNext line\n***', mockColors);
+		const ruleLines = stripAnsi(ruleUnderParagraph).split('\n');
+		t.is(ruleLines[0], 'Paragraph line');
+		t.true(ruleLines[1]?.includes('─'));
+		t.is(ruleLines[2], 'Next line');
+		t.true(ruleLines[3]?.includes('─'));
+	} finally {
+		chalk.level = previousLevel;
+	}
+});
+
+test('parseMarkdown handles intraword and CJK asterisk emphasis without breaking operators', t => {
+	const previousLevel = chalk.level;
+	chalk.level = 3;
+	try {
+		const suffixAttached = parseMarkdown('**bold**text and text**bold**', mockColors);
+		t.is(stripAnsi(suffixAttached), 'boldtext and textbold');
+		t.is(suffixAttached, `${chalk.hex(mockColors.text).bold('bold')}text and text${chalk.hex(mockColors.text).bold('bold')}`);
+
+		const cjkBold = parseMarkdown('日本語**強調**です', mockColors);
+		t.is(cjkBold, `日本語${chalk.hex(mockColors.text).bold('強調')}です`);
+
+		const cjkSpaced = parseMarkdown('日本語**強調 と 説明**です', mockColors);
+		t.is(cjkSpaced, `日本語${chalk.hex(mockColors.text).bold('強調 と 説明')}です`);
+
+		t.is(parseMarkdown('a**2 and b**3', mockColors), 'a**2 and b**3');
+		const boldContainingPower = parseMarkdown('**value is 2**10**', mockColors);
+		t.is(boldContainingPower, chalk.hex(mockColors.text).bold('value is 2**10'));
+	} finally {
+		chalk.level = previousLevel;
+	}
+});
