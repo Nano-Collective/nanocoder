@@ -190,9 +190,9 @@ const COMMAND_HELP_OVERRIDES: Record<string, CommandHelpOverrides> = {
 		],
 	},
 	copy: {
-		usage: '/copy [code]',
-		options: ['code'],
-		examples: ['/copy', '/copy code'],
+		usage: '/copy [code|prompt]',
+		options: ['code', 'prompt'],
+		examples: ['/copy', '/copy code', '/copy prompt'],
 	},
 	expand: {
 		usage: '/expand [result-number]',

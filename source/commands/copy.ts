@@ -2,11 +2,14 @@
  * /copy command
  * Copies the last assistant response to the system clipboard.
  * `/copy code` copies just the last fenced code block from that response.
+ * `/copy prompt` copies the last prompt the user wrote.
  */
+import {isUserPrompt} from '@/commands/user-prompt';
 import {errorMsg, successMsg, warningMsg} from '@/components/message-factory';
 import type {Command} from '@/types/commands';
 import type {Message} from '@/types/core';
 import {type ClipboardRoute, copyTextToClipboard} from '@/utils/clipboard';
+import {stripTurnContext} from '@/utils/turn-context';
 
 function findLastAssistantContent(messages: Message[]): string | undefined {
 	for (let i = messages.length - 1; i >= 0; i--) {
@@ -16,6 +19,35 @@ function findLastAssistantContent(messages: Message[]): string | undefined {
 		}
 	}
 	return undefined;
+}
+
+async function copyLastPrompt(messages: Message[]) {
+	const prompt = [...messages].reverse().find(isUserPrompt);
+	if (!prompt) {
+		return warningMsg('No prompt to copy yet.', 'copy');
+	}
+
+	const text = stripTurnContext(prompt.content);
+	if (!text.trim()) {
+		return warningMsg('The last prompt has no text to copy.', 'copy');
+	}
+
+	let route: ClipboardRoute;
+	try {
+		route = await copyTextToClipboard(text);
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		return errorMsg(`Failed to copy to clipboard: ${detail}`, 'copy');
+	}
+
+	return successMsg(
+		copiedMessage(
+			route,
+			'last prompt',
+			`${text.length.toLocaleString()} characters`,
+		),
+		'copy',
+	);
 }
 
 /**
@@ -78,12 +110,19 @@ export const copyCommand: Command = {
 		const argument = args[0]?.toLowerCase();
 
 		if (args.length > 1) {
-			return warningMsg('Too many arguments. Usage: /copy [code]', 'copy');
+			return warningMsg(
+				'Too many arguments. Usage: /copy [code|prompt]',
+				'copy',
+			);
+		}
+
+		if (argument === 'prompt') {
+			return copyLastPrompt(messages);
 		}
 
 		if (args.length === 1 && argument !== 'code') {
 			return warningMsg(
-				`Unknown option "${args[0]}". Usage: /copy [code]`,
+				`Unknown option "${args[0]}". Usage: /copy [code|prompt]`,
 				'copy',
 			);
 		}
