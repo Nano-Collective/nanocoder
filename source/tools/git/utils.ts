@@ -8,9 +8,12 @@
 import {execFileSync, spawn} from 'node:child_process';
 import {existsSync, readFileSync} from 'node:fs';
 import {devNull} from 'node:os';
-import {isAbsolute, join} from 'node:path';
+import {isAbsolute, join, relative, sep} from 'node:path';
 import {TIMEOUT_GH_METADATA_MS, TIMEOUT_GIT_PUSH_MS} from '@/constants';
-import {getProjectRoot} from '@/services/session-cwd';
+import {getProjectRoot, getSessionCwd} from '@/services/session-cwd';
+import {getWorkingRoots} from '@/services/working-directories';
+import {formatError} from '@/utils/error-formatter';
+import {isValidFilePath, resolveFilePath} from '@/utils/fs/path-validation';
 import {getLogger} from '@/utils/logging';
 import {resolveBinaryOnPath} from '@/utils/resolve-binary-on-path';
 
@@ -973,6 +976,31 @@ export async function getStashCount(): Promise<number> {
 	} catch (error) {
 		logger.debug('Failed to get stash count', {error});
 		return 0;
+	}
+}
+
+// ============================================================================
+// Path Arguments
+// ============================================================================
+
+/**
+ * Checks a path argument of a git tool against the project boundary, like
+ * the file tools do, and returns it as git takes a pathspec: relative to the
+ * project root, where git runs, with forward slashes.
+ */
+export function toRepoPath(file: string): {path: string} | {error: string} {
+	const roots = getWorkingRoots();
+	if (!isValidFilePath(file, roots)) {
+		return {
+			error: `Invalid path: ${file}. Path must be within the project directory.`,
+		};
+	}
+	try {
+		const absolute = resolveFilePath(file, getSessionCwd(), roots);
+		const path = relative(getProjectRoot(), absolute).split(sep).join('/');
+		return {path: path || '.'};
+	} catch (error) {
+		return {error: formatError(error)};
 	}
 }
 

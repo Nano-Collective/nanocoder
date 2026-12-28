@@ -96,6 +96,8 @@ test.serial(
 					'git_status',
 					'git_diff',
 					'git_log',
+					'git_show',
+					'git_blame',
 					'git_add',
 					'git_commit',
 				]) {

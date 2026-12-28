@@ -40,7 +40,7 @@ Plan and architect are the two reviewing modes, and they review different things
 
 The default mode. Every tool call that can change something requires your explicit confirmation before execution.
 
-Read-only tools (`read_file`, `find_files`, `search_file_contents`, `list_directory`, `git_status`, `git_diff`, `git_log`, `lsp_get_diagnostics`, `web_search`, `fetch_url`, `check_skill`, `get_plan`) and the conversation tools (`ask_user`, `agent`, `write_tasks`, `write_plan`, `update_plan_node`, `write_walkthrough`) run without a prompt. So does anything in `nanocoder.alwaysAllow`.
+Read-only tools (`read_file`, `find_files`, `search_file_contents`, `list_directory`, `git_status`, `git_diff`, `git_log`, `git_show`, `git_blame`, `lsp_get_diagnostics`, `web_search`, `fetch_url`, `check_skill`, `get_plan`) and the conversation tools (`ask_user`, `agent`, `write_tasks`, `write_plan`, `update_plan_node`, `write_walkthrough`) run without a prompt. So does anything in `nanocoder.alwaysAllow`.
 
 - See exactly what the AI wants to do before it happens
 - Approve or reject each action individually
@@ -99,7 +99,7 @@ Plan mode removes mutation tools and leaves only read-only and interaction tools
 | Category | Tools Available |
 |----------|---------------|
 | **Exploration** | `read_file`, `find_files`, `search_file_contents`, `list_directory`, `check_skill` |
-| **Git (read-only)** | `git_status`, `git_diff`, `git_log` |
+| **Git (read-only)** | `git_status`, `git_diff`, `git_log`, `git_show`, `git_blame` |
 | **Diagnostics** | `lsp_get_diagnostics` |
 | **Web** | `web_search`, `fetch_url` |
 | **Interaction** | `ask_user`, `agent` |

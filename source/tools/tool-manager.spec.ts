@@ -1333,6 +1333,8 @@ test('isReadOnly - returns true for all read-only tools', t => {
 		'git_status',
 		'git_diff',
 		'git_log',
+		'git_show',
+		'git_blame',
 		'list_tasks',
 	];
 
@@ -1531,6 +1533,16 @@ test('plan mode hides every mutating built-in tool except its safe interaction a
 				`${name} mutates but is available in plan mode — add it to MODE_EXCLUDED_TOOLS.plan`,
 			);
 		}
+	}
+});
+
+test('git_show and git_blame run without approval and stay available in plan mode', t => {
+	const manager = new ToolManager();
+	const planTools = new Set(manager.getAvailableToolNames(undefined, 'plan'));
+
+	for (const name of ['git_show', 'git_blame']) {
+		t.true(manager.isReadOnly(name), `${name} should be read-only`);
+		t.true(planTools.has(name), `${name} should be available in plan mode`);
 	}
 });
 

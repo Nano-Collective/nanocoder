@@ -88,6 +88,10 @@ function getGroupedCompactDescription(toolName: string, count: number): string {
 			return `Viewed ${count} git diff${s}`;
 		case 'git_log':
 			return `Checked git log ${count} time${s}`;
+		case 'git_show':
+			return `Showed ${count} git object${s}`;
+		case 'git_blame':
+			return `Ran git blame ${count} time${s}`;
 		case 'lsp_get_diagnostics':
 			return `Got diagnostics ${count} time${s}`;
 		case 'lsp_format_document':

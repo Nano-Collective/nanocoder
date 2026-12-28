@@ -10,6 +10,8 @@ tools:
   - git_status
   - git_diff
   - git_log
+  - git_show
+  - git_blame
   - lsp_get_diagnostics
   - git_pr
 ---
