@@ -1790,3 +1790,39 @@ test.serial('a tool-pairing error in the history is surfaced, not retried withou
 	t.is(bodies.length, 1);
 	t.truthy(bodies[0]?.tools);
 });
+
+test('file lookups keep optional ranges optional on Responses only', async t => {
+	const requests: Array<{
+		tools: Array<{strict?: boolean; function?: {strict?: boolean}}>;
+	}> = [];
+	const provider = createOpenAI({
+		apiKey: 'test-key',
+		fetch: async (_input, init) => {
+			requests.push(JSON.parse(String(init?.body)));
+			throw new Error('request captured');
+		},
+	});
+	const {readFileTool} = await import('@/tools/read-file');
+	const read = readFileTool.tool;
+	for (const model of [provider.responses('test'), provider.chat('test')]) {
+		await handleChat({
+			model,
+			currentModel: 'test',
+			providerConfig: {
+				name: 'Test',
+				type: 'openai',
+				models: ['test'],
+				config: {baseURL: 'https://api.test.com'},
+			},
+			messages: [{role: 'user', content: 'read the files'}],
+			tools: {read_file: read, another: {...read, strict: true}},
+			callbacks: {},
+			maxRetries: 0,
+		}).catch(() => undefined);
+	}
+	t.is(requests.length, 2);
+	t.is(requests[0].tools[0].strict, false);
+	t.is(requests[0].tools[1].strict, true);
+	t.is(requests[1].tools[0].function?.strict, undefined);
+	t.is(read.strict, undefined);
+});

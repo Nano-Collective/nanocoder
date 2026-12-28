@@ -48,6 +48,15 @@ function currentState(): PluginState {
 	return pluginScope.getStore() ?? defaultState;
 }
 
+export function hasToolPluginHooks(): boolean {
+	return currentState().plugins.some(
+		({hooks}) =>
+			hooks?.['tool.execute.before'] ||
+			hooks?.['tool.execute.after'] ||
+			hooks?.['permission.asked'],
+	);
+}
+
 export function loadPlugins(trusted: boolean): Promise<void> {
 	if (!trusted) return Promise.resolve();
 	// A load that already started is not cancelled by a later false.

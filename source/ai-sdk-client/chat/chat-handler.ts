@@ -211,7 +211,19 @@ export async function handleChat(
 		try {
 			// Tools arrive with approval policy already resolved by ToolManager.
 			// No approval mutation needed here — chat handler is a pure SDK caller.
-			const aiTools = sendsNativeTools ? tools : undefined;
+			let aiTools = sendsNativeTools ? tools : undefined;
+			// Responses can otherwise require both notebook and text ranges on every read.
+			if (
+				aiTools?.read_file &&
+				aiTools.read_file.strict === undefined &&
+				typeof model !== 'string' &&
+				model.provider.endsWith('.responses')
+			) {
+				aiTools = {
+					...aiTools,
+					read_file: {...aiTools.read_file, strict: false},
+				};
+			}
 
 			// AI SDK v6 wants the system prompt via the top-level `system` option
 			// rather than as a system-role entry in `messages` (it warns otherwise
