@@ -1932,3 +1932,22 @@ test.serial('ReadFileFormatter labels an image read without line or token counts
 		rmSync(testDir, {recursive: true, force: true});
 	}
 });
+
+test.serial('read_file rounds fractional line numbers and rejects a negative end_line', async t => {
+	const testDir = mkdtempSync(join(process.cwd(), 'test-read-fraction-temp-'));
+	try {
+		const path = join(testDir, 'a.txt');
+		writeFileSync(path, 'one\ntwo\nthree\n');
+		t.is(
+			await readFileTool.tool.execute!(
+				{path, start_line: 1.5, end_line: 2.5},
+				{toolCallId: 'test', messages: []},
+			),
+			'one\ntwo',
+		);
+		const negative = await readFileTool.validator!({path, end_line: -3});
+		t.false(negative.valid);
+	} finally {
+		rmSync(testDir, {recursive: true, force: true});
+	}
+});

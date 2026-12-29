@@ -63,6 +63,13 @@ interface ReadFileArgs extends NotebookRange {
  * `start_line`. Arguments that do not apply to the file are dropped.
  */
 function dropUnusedRangeArgs(args: ReadFileArgs): void {
+	// A fractional line number would index between two lines and read blanks.
+	if (typeof args.start_line === 'number') {
+		args.start_line = Math.floor(args.start_line);
+	}
+	if (typeof args.end_line === 'number') {
+		args.end_line = Math.floor(args.end_line);
+	}
 	if (!isNotebookPath(args.path)) {
 		delete args.start_cell;
 		delete args.end_cell;
@@ -623,6 +630,13 @@ const readFileValidator = async (
 			return {
 				valid: false,
 				error: 'start_line must be >= 1',
+			};
+		}
+
+		if (args.end_line !== undefined && args.end_line < 0) {
+			return {
+				valid: false,
+				error: 'end_line must be >= 1',
 			};
 		}
 
