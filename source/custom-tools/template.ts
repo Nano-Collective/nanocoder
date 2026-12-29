@@ -164,6 +164,8 @@ interface PosixFrame {
 	kind: 'code' | 'single' | 'ansi' | 'double' | 'param';
 	end?: ')' | '`';
 	depth: number;
+	/** Suspended arithmetic context while inside a nested command substitution. */
+	arith?: {kind: 'paren' | 'bracket'; depth: number};
 }
 
 const POSIX_REASON: Record<string, string> = {
@@ -181,9 +183,53 @@ const POSIX_REASON: Record<string, string> = {
 	backslash:
 		'follows a backslash, which escapes the opening quote added around the value',
 	dollar: "follows a $, which turns the value's quoting into $'...' escapes",
+	arithmetic:
+		'is inside an arithmetic expression or [[ ]] test, where an array subscript like a[$(cmd)] still runs a command even though the value is quoted',
 };
 
+/**
+ * `let` evaluates its arguments as arithmetic, so a placeholder anywhere in
+ * them reaches an evaluation context. Returns the first such placeholder.
+ *
+ * Only matches `let` at command position (start, or after newline/;/|/&/(/`)
+ * to avoid false positives like `echo let {{ n }}`.
+ */
+function letArithmeticName(tokens: BodyToken[]): string | undefined {
+	for (let i = 0; i + 2 < tokens.length; i++) {
+		const word = [0, 1, 2].map(k => tokens[i + k]);
+		if (!word.every((t, k) => t?.kind === 'char' && t.c === 'let'[k])) {
+			continue;
+		}
+
+		// Require command position: previous non-space char is a command boundary.
+		let p = i - 1;
+		while (p >= 0) {
+			const prev = tokens[p];
+			if (prev?.kind === 'char' && (prev.c === ' ' || prev.c === '\t')) {
+				p--;
+				continue;
+			}
+			break;
+		}
+		const prev = p >= 0 ? tokens[p] : undefined;
+		if (prev && !(prev.kind === 'char' && /[\n;|&(`]/.test(prev.c))) {
+			continue;
+		}
+
+		const after = tokens[i + 3];
+		if (after && (after.kind !== 'char' || !/\s/.test(after.c))) continue;
+
+		for (let j = i + 3; j < tokens.length; j++) {
+			const t = tokens[j] as BodyToken;
+			if (t.kind === 'value') return t.name;
+			if (t.kind === 'char' && /[;\n|&]/.test(t.c)) break;
+		}
+	}
+	return undefined;
+}
+
 function posixProblem(tokens: BodyToken[]): string | undefined {
+	const letName = letArithmeticName(tokens);
 	const stack: PosixFrame[] = [{kind: 'code', depth: 0}];
 	const sections: Array<{name: string; signature: string}> = [];
 	const pendingHeredocs: Array<{delimiter: string; stripTabs: boolean}> = [];
@@ -196,8 +242,20 @@ function posixProblem(tokens: BodyToken[]): string | undefined {
 		const token = tokens[index];
 		return token?.kind === 'char' ? token.c : undefined;
 	};
-	const fail = (name: string, reason: string) =>
-		`Placeholder {{ ${name} }} ${POSIX_REASON[reason]}. Values are already quoted for the shell, so don't wrap a placeholder in quotes. Use it bare, or assign it first (${name}={{ ${name} }}) and use "$${name}".`;
+	// `$(( … ))`, `(( … ))` and `[[ … ]]` evaluate what they contain: an
+	// array subscript such as `a[$(cmd)]` runs `cmd` even though the value
+	// would otherwise be quoted, so a placeholder inside one is rejected.
+	let arith: {kind: 'paren' | 'bracket'; depth: number} | undefined;
+
+	const fail = (name: string, reason: string) => {
+		const base = `Placeholder {{ ${name} }} ${POSIX_REASON[reason]}.`;
+		if (reason === 'arithmetic') {
+			return `${base} Assign the value to a variable first (${name}={{ ${name} }}), validate it is a plain number, then use "$${name}" inside the expression.`;
+		}
+		return `${base} Values are already quoted for the shell, so don't wrap a placeholder in quotes. Use it bare, or assign it first (${name}={{ ${name} }}) and use "$${name}".`;
+	};
+
+	if (letName) return fail(letName, 'arithmetic');
 
 	// Skip the bodies of here-documents that start on the line just ended.
 	const skipHeredocs = (): string | undefined => {
@@ -242,6 +300,7 @@ function posixProblem(tokens: BodyToken[]): string | undefined {
 
 		if (token.kind === 'value') {
 			if (frame.kind !== 'code') return fail(token.name, frame.kind);
+			if (arith) return fail(token.name, 'arithmetic');
 			if (prev === '$') return fail(token.name, 'dollar');
 			prev = "'";
 			i++;
@@ -287,6 +346,25 @@ function posixProblem(tokens: BodyToken[]): string | undefined {
 				prev = 'x';
 				continue;
 			}
+			if (arith) {
+				if (arith.kind === 'paren') {
+					if (c === '(') {
+						arith.depth++;
+					} else if (c === ')') {
+						if (arith.depth > 0) arith.depth--;
+						else if (next === ')') {
+							arith = undefined;
+							i++;
+						}
+					}
+				} else if (c === ']' && next === ']') {
+					arith = undefined;
+					i++;
+				}
+				prev = c;
+				i++;
+				continue;
+			}
 			if (c === "'") {
 				stack.push({kind: prev === '$' ? 'ansi' : 'single', depth: 0});
 			} else if (c === '"') {
@@ -294,6 +372,21 @@ function posixProblem(tokens: BodyToken[]): string | undefined {
 			} else if (c === '`') {
 				if (frame.end === '`') stack.pop();
 				else stack.push({kind: 'code', end: '`', depth: 0});
+			} else if (c === '$' && next === '(' && charAt(i + 2) === '(') {
+				arith = {kind: 'paren', depth: 0};
+				i += 3;
+				prev = '(';
+				continue;
+			} else if (c === '(' && next === '(' && WORD_BREAK.test(prev)) {
+				arith = {kind: 'paren', depth: 0};
+				i += 2;
+				prev = '(';
+				continue;
+			} else if (c === '[' && next === '[' && WORD_BREAK.test(prev)) {
+				arith = {kind: 'bracket', depth: 0};
+				i += 2;
+				prev = '[';
+				continue;
 			} else if (c === '$' && next === '(') {
 				stack.push({kind: 'code', end: ')', depth: 0});
 				i += 2;

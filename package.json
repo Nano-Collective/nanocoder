@@ -162,7 +162,8 @@
 			"!source/**/test-helpers.ts"
 		],
 		"require": [
-			"./source/test-utils/isolated-models-cache.ts"
+			"./source/test-utils/isolated-models-cache.ts",
+			"./source/test-utils/isolated-config-dir.ts"
 		],
 		"workerThreads": false,
 		"serial": true,

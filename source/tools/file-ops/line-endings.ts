@@ -37,6 +37,24 @@ export function fitContentToLineEndings(
 }
 
 /**
+ * Fit whole-file content to the text style of the file it replaces.
+ *
+ * In addition to line endings, keep an existing UTF-8 byte order mark unless
+ * the replacement already includes one. New files retain the content exactly
+ * as sent.
+ */
+export function fitContentToFileStyle(
+	existing: string | null,
+	content: string,
+): string {
+	const fitted = fitContentToLineEndings(existing, content);
+	if (existing?.startsWith('\uFEFF') && !fitted.startsWith('\uFEFF')) {
+		return `\uFEFF${fitted}`;
+	}
+	return fitted;
+}
+
+/**
  * Fit an edit's search and replacement text to the file's line endings.
  *
  * Models send LF. On a CRLF file that would miss any multi-line match and

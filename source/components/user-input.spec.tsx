@@ -1217,6 +1217,36 @@ test('UserInput up arrow returns from the first queued message to the input', as
 	unmount();
 });
 
+test('UserInput moves the selected queued message with Left and Right', async t => {
+	const moves: string[] = [];
+	const {stdin, unmount} = render(
+		<TestWrapper>
+			<UserInput
+				forceFocus={true}
+				isBusy={true}
+				queuedMessages={[
+					{id: 'queued-1', message: 'first', displayValue: 'first queued'},
+				]}
+				onMoveQueuedMessage={(id, direction) => {
+					moves.push(`${id} ${direction}`);
+				}}
+			/>
+		</TestWrapper>,
+	);
+
+	stdin.write('\u001B[D'); // nothing selected yet
+	await wait(50);
+	stdin.write('\u001B[B');
+	await wait(50);
+	stdin.write('\u001B[D');
+	await wait(50);
+	stdin.write('\u001B[C');
+	await waitForCondition(() => moves.length === 2);
+
+	t.deepEqual(moves, ['queued-1 earlier', 'queued-1 later']);
+	unmount();
+});
+
 test('UserInput removes selected queued message with Delete', async t => {
 	let removedId = '';
 	const QueueHarness = () => {

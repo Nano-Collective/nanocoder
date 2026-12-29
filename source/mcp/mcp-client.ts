@@ -928,18 +928,18 @@ export class MCPClient {
 				const output = (text: string): string | StructuredToolOutput =>
 					result.isError === true ? {llmContent: text, isError: true} : text;
 
-				// Convert result content to string
-				if (
-					result.content &&
-					Array.isArray(result.content) &&
-					result.content.length > 0
-				) {
-					const responseText = formatToolResultContent(result.content);
+				// Prefer content blocks when present, but preserve structured-only results.
+				const content = Array.isArray(result.content) ? result.content : [];
+				const responseText =
+					content.length > 0
+						? formatToolResultContent(content)
+						: JSON.stringify(result.structuredContent);
 
+				if (responseText !== undefined) {
 					const finalMetrics = endMetrics(metrics);
 					this.logger.info('MCP tool execution completed', {
 						toolName,
-						blockCount: result.content.length,
+						blockCount: content.length,
 						responseLength: responseText.length,
 						duration: `${finalMetrics.duration.toFixed(2)}ms`,
 						correlationId,

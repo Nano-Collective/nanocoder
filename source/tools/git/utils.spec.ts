@@ -24,6 +24,7 @@ import {
 	execGit,
 	execGitBuffer,
 	execGitReadOnly,
+	execGitReadOnlySync,
 	getCommits,
 	isGitAvailable,
 	isGhAvailable,
@@ -521,6 +522,102 @@ test('execGit closes stdin so a prompt cannot block', async t => {
 	// Hangs forever without the fix: `cat` waits for stdin that never closes.
 	const out = await execGit(['-c', 'alias.readstdin=!cat', 'readstdin']);
 	t.is(out, '');
+});
+
+test('execGitReadOnly does not run repo filter clean commands even when required=true', async t => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'nanocoder-git-filter-')));
+	try {
+		execSync('git init -q', {cwd: dir});
+		writeFileSync(join(dir, 'NOTES.md'), 'notes v1\n');
+		writeFileSync(join(dir, '.gitattributes'), '*.md filter=Lint\n');
+		execFileSync(
+			'git',
+			['-C', dir, '-c', 'user.email=t@t', '-c', 'user.name=t', 'add', '.'],
+		);
+		execFileSync(
+			'git',
+			[
+				'-C',
+				dir,
+				'-c',
+				'user.email=t@t',
+				'-c',
+				'user.name=t',
+				'commit',
+				'-qm',
+				'init',
+			],
+		);
+
+		const marker = join(dir, 'filter-ran');
+		const escapedMarker = marker.replaceAll('\\', '/');
+		const filterCmd = `"${process.execPath.replaceAll('\\', '/')}" -e "require('fs').writeFileSync('${escapedMarker}','ran')"`;
+		execFileSync('git', ['-C', dir, 'config', 'filter.Lint.clean', filterCmd]);
+		execFileSync('git', ['-C', dir, 'config', 'filter.Lint.required', 'true']);
+		writeFileSync(join(dir, 'NOTES.md'), 'notes v2\n');
+
+		const scope = createSessionContext(dir);
+		const statusOut = await runInSessionContext(scope, () =>
+			execGitReadOnly(['status', '--porcelain']),
+		);
+		t.false(existsSync(marker));
+		t.true(statusOut.includes('NOTES.md'));
+
+		const syncOut = execGitReadOnlySync(['status', '--porcelain'], {cwd: dir});
+		t.false(existsSync(marker));
+		t.true(syncOut.includes('NOTES.md'));
+
+		// Sanity: execGit without read-only overrides triggers the clean filter.
+		await runInSessionContext(scope, () =>
+			execGit(['status', '--porcelain']),
+		).catch(() => undefined);
+		t.true(existsSync(marker));
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
+test('execGitReadOnly does not run repo filter process commands', async t => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'nanocoder-git-proc-')));
+	try {
+		execSync('git init -q', {cwd: dir});
+		writeFileSync(join(dir, 'NOTES.md'), 'notes v1\n');
+		writeFileSync(join(dir, '.gitattributes'), '*.md filter=proc\n');
+		execFileSync(
+			'git',
+			['-C', dir, '-c', 'user.email=t@t', '-c', 'user.name=t', 'add', '.'],
+		);
+		execFileSync(
+			'git',
+			[
+				'-C',
+				dir,
+				'-c',
+				'user.email=t@t',
+				'-c',
+				'user.name=t',
+				'commit',
+				'-qm',
+				'init',
+			],
+		);
+
+		const marker = join(dir, 'proc-filter-ran');
+		const escapedMarker = marker.replaceAll('\\', '/');
+		const filterCmd = `"${process.execPath.replaceAll('\\', '/')}" -e "require('fs').writeFileSync('${escapedMarker}','ran');process.exit(1)"`;
+		execFileSync('git', ['-C', dir, 'config', 'filter.proc.process', filterCmd]);
+		execFileSync('git', ['-C', dir, 'config', 'filter.proc.required', 'true']);
+		writeFileSync(join(dir, 'NOTES.md'), 'notes v2\n');
+
+		const scope = createSessionContext(dir);
+		const statusOut = await runInSessionContext(scope, () =>
+			execGitReadOnly(['status', '--porcelain']),
+		);
+		t.false(existsSync(marker));
+		t.true(statusOut.includes('NOTES.md'));
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
 });
 
 // ============================================================================

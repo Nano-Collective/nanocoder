@@ -34,6 +34,7 @@ import {useTheme} from '@/hooks/useTheme';
 import {useUIStateContext} from '@/hooks/useUIState';
 import type {
 	QueuedUserMessage,
+	QueueMoveDirection,
 	UserMessageQueueDraft,
 } from '@/hooks/useUserMessageQueue';
 import {assemblePrompt} from '@/input/prompt-processor';
@@ -89,6 +90,7 @@ interface ChatProps {
 	onQueueMessage?: (message: UserMessageQueueDraft) => void;
 	queuedMessages?: QueuedUserMessage[];
 	onRemoveQueuedMessage?: (id: string) => void;
+	onMoveQueuedMessage?: (id: string, direction: QueueMoveDirection) => void;
 	placeholder?: string;
 	customCommands?: string[]; // List of custom command names and aliases
 	disabled?: boolean; // Disable input when AI is processing
@@ -141,6 +143,7 @@ export default function UserInput({
 	onQueueMessage,
 	queuedMessages = [],
 	onRemoveQueuedMessage,
+	onMoveQueuedMessage,
 	placeholder,
 	customCommands = [],
 	disabled = false,
@@ -372,6 +375,7 @@ export default function UserInput({
 		queuedMessages,
 		input,
 		onRemoveQueuedMessage,
+		onMoveQueuedMessage,
 		onLoadForEditing: loadQueuedForEditing,
 	});
 	// `@` file / MCP-resource mentions and the explorer's file handoff.
@@ -713,6 +717,18 @@ export default function UserInput({
 				setTextInputKey(prev => prev + 1);
 				focus('user-input');
 			}
+			return;
+		}
+
+		// ←/→ move the highlighted queued message. moveSelected no-ops without a
+		// selection, and TextInput has no cursor to move in the empty prompt.
+		if (
+			(key.leftArrow || key.rightArrow) &&
+			!key.ctrl &&
+			!key.meta &&
+			!key.shift &&
+			queue.moveSelected(key.leftArrow ? 'earlier' : 'later')
+		) {
 			return;
 		}
 

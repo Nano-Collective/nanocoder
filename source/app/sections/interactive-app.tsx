@@ -734,6 +734,7 @@ export function InteractiveApp({
 							queuedMessages={userMessageQueue.queuedMessages}
 							onQueueMessage={userMessageQueue.enqueueMessage}
 							onRemoveQueuedMessage={userMessageQueue.removeMessage}
+							onMoveQueuedMessage={userMessageQueue.moveMessage}
 							isBusy={cancellable}
 							developmentMode={appState.developmentMode}
 							contextPercentUsed={appState.contextPercentUsed}
