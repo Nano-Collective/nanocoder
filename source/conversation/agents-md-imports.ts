@@ -3,7 +3,7 @@ import {homedir} from 'node:os';
 import {dirname, isAbsolute, join, relative, resolve, sep} from 'node:path';
 import {MAX_TOOL_RESULT_CHARS} from '@/constants';
 import {truncateToolResult} from '@/tools/runtime/truncate-tool-result';
-import {loadGitignore} from '@/utils/fs/gitignore-loader';
+import {loadGitignore, prefixGitignoreLine} from '@/utils/fs/gitignore-loader';
 import {isPathInside} from '@/utils/fs/path-validation';
 
 /**
@@ -93,6 +93,8 @@ interface ExpandState {
 	chain: Set<string>;
 	/** Loaded on first import, so a file with no imports does no extra reads. */
 	ignore: ReturnType<typeof loadGitignore> | null;
+	/** Directories whose own .gitignore is already in `ignore`. */
+	ignoreDirs: Set<string>;
 	importedChars: number;
 	warnings: string[];
 }
@@ -122,6 +124,7 @@ export function expandAgentsMdImports(
 		maxChars: options.maxChars ?? MAX_IMPORTED_CHARS,
 		chain: new Set(),
 		ignore: null,
+		ignoreDirs: new Set(),
 		importedChars: 0,
 		warnings: [],
 	};
@@ -312,8 +315,28 @@ function isIgnored(target: string, state: ExpandState): boolean {
 	}
 
 	state.ignore ??= loadGitignore(state.projectRoot);
+	const posixPath = toPosix(relativePath);
+	// Git also reads a .gitignore in every directory on the way to the file.
+	const segments = posixPath.split('/').slice(0, -1);
+	for (let depth = 1; depth <= segments.length; depth++) {
+		const dir = segments.slice(0, depth).join('/');
+		if (state.ignoreDirs.has(dir)) continue;
+		state.ignoreDirs.add(dir);
+		let rules: string;
+		try {
+			rules = readFileSync(join(state.projectReal, dir, '.gitignore'), 'utf-8');
+		} catch {
+			continue;
+		}
+		state.ignore.add(
+			rules
+				.split('\n')
+				.map(rule => prefixGitignoreLine(rule, dir))
+				.filter((rule): rule is string => rule !== undefined),
+		);
+	}
 	try {
-		return state.ignore.ignores(toPosix(relativePath));
+		return state.ignore.ignores(posixPath);
 	} catch {
 		// An unparsable path is not evidence of an ignored file.
 		return false;
