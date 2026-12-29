@@ -1,3 +1,4 @@
+import {findCodeRanges, nextCodeRange} from '@/tool-calling/code-ranges';
 import {FORMAT_GUIDANCE_MESSAGE} from '@/tool-calling/format-guidance';
 import {normalizeWhitespace, removeRanges} from '@/tool-calling/whitespace';
 import type {ToolSchemas} from '@/tool-calling/xml-parser';
@@ -30,8 +31,22 @@ function containsIndex(ranges: Range[], index: number): boolean {
 	return ranges.some(([start, end]) => index >= start && index < end);
 }
 
+// An opener in the middle of a line that is followed by a space or closing
+// punctuation reads as a mention ("wrap it in <think> tags"). Reasoning starts
+// a line or runs straight on from the tag.
+const MENTION_FOLLOWER = /[ \t.,;:!?)\]"'/|]/;
+
+type ThinkScan = {
+	blocks: Range[];
+	/** `</think>` tags that close nothing and are not in code. */
+	orphans: Range[];
+	/** Where the first unclosed opener that reads as a mention is. */
+	mention: number | null;
+};
+
 /**
- * Where the reasoning blocks in `content` are.
+ * Where the reasoning blocks in `content` are. Tags in a code block or inline
+ * code are text, unless the code is itself part of the reasoning.
  *
  * A closer ends the block that has been open longest, so a reasoning block
  * that mentions the tag again stays one block instead of ending at the
@@ -39,55 +54,87 @@ function containsIndex(ranges: Range[], index: number): boolean {
  * the latest opener, keeping a prose mention from swallowing the real block
  * that follows it.
  *
- * An opener left with no closing tag suppresses the rest of the reply. A
- * cut-off stream looks exactly like an inline mention, and running a call out
- * of unfinished reasoning is worse than dropping prose that mentions the tag.
+ * An opener left with no closing tag suppresses the rest of the reply, because
+ * running a call out of unfinished reasoning is worse than dropping text. The
+ * exception is one that reads as a mention, which is reported instead.
  */
-function findThinkBlocks(content: string): Range[] {
-	const blocks: Range[] = [];
+function scanThink(content: string): ThinkScan {
+	const scan: ThinkScan = {blocks: [], orphans: [], mention: null};
 	const token = /<\/?think>/gi;
 	// Openers not yet closed, oldest first.
-	const openers: number[] = [];
+	const openers: Array<{index: number; startsLine: boolean; mention: boolean}> =
+		[];
+	let code = nextCodeRange(content, 0);
 	let match: RegExpExecArray | null;
 	while ((match = token.exec(content)) !== null) {
+		const index = match.index;
+		// Reasoning can hold a stray fence, so code only counts outside it.
+		if (openers.every(opener => opener.mention)) {
+			while (code && code[1] <= index) {
+				code = nextCodeRange(content, code[1]);
+			}
+			if (code && code[0] < index) {
+				token.lastIndex = code[1];
+				continue;
+			}
+		}
 		if (!match[0].startsWith('</')) {
-			openers.push(match.index);
+			const previousEnd = scan.blocks[scan.blocks.length - 1]?.[1] ?? 0;
+			const lineStart = Math.max(
+				content.lastIndexOf('\n', index) + 1,
+				previousEnd,
+			);
+			const startsLine = /^[ \t]*$/.test(content.slice(lineStart, index));
+			openers.push({
+				index,
+				startsLine,
+				mention:
+					!startsLine && MENTION_FOLLOWER.test(content[token.lastIndex] ?? ' '),
+			});
 			continue;
 		}
-		if (openers.length === 0) continue;
-		const bottom = openers[0] as number;
-		const lineStart = content.lastIndexOf('\n', bottom) + 1;
-		if (/^[ \t]*$/.test(content.slice(lineStart, bottom))) {
+		const bottom = openers[0];
+		if (!bottom) {
+			scan.orphans.push([index, token.lastIndex]);
+			continue;
+		}
+		if (bottom.startsLine) {
 			// A block that starts a line owns every opener inside it.
-			blocks.push([bottom, token.lastIndex]);
+			scan.blocks.push([bottom.index, token.lastIndex]);
 			openers.length = 0;
-			continue;
+		} else {
+			// Mid-sentence: bind the closer to the latest opener, so a mention in
+			// prose does not swallow the block that follows it.
+			const opener = openers.pop() as {index: number};
+			scan.blocks.push([opener.index, token.lastIndex]);
 		}
-		// Mid-sentence: bind the closer to the latest opener, so a mention in
-		// prose does not swallow the block that follows it.
-		const opener = openers.pop() as number;
-		blocks.push([opener, token.lastIndex]);
+		// Code found from here on starts after the block.
+		code = nextCodeRange(content, token.lastIndex);
 	}
-	if (openers.length > 0) {
-		// Unclosed openers suppress everything after the first one.
-		blocks.push([openers[0] as number, content.length]);
-	}
-	return blocks;
+	const unclosed = openers.find(opener => !opener.mention);
+	if (unclosed) scan.blocks.push([unclosed.index, content.length]);
+	scan.mention = openers.find(opener => opener.mention)?.index ?? null;
+	return scan;
 }
 
 /**
  * Strip `<think>` tags from content (some models output thinking that
- * shouldn't be shown). Complete pairs are reasoning wherever they appear, and
- * an opener with no closing tag suppresses the rest of the reply.
+ * shouldn't be shown). Complete pairs are reasoning wherever they appear
+ * outside code, and an opener with no closing tag suppresses the rest of the
+ * reply unless it reads as a mention of the tag.
+ *
+ * `partial` is for a reply still being streamed: a mention could yet turn out
+ * to be a block, so the text from it on is held back until the reply ends.
  */
-export function stripThinkTags(content: string): string {
-	const blocks = findThinkBlocks(content);
-	const removals: Range[] = [...blocks];
-	// Anything left over is an orphaned closing tag.
-	for (const match of content.matchAll(/<\/think>/gi)) {
-		const index = match.index ?? 0;
-		if (containsIndex(blocks, index)) continue;
-		removals.push([index, index + match[0].length]);
+export function stripThinkTags(
+	content: string,
+	options: {partial?: boolean} = {},
+): string {
+	if (!/<\/?think/i.test(content)) return content;
+	const {blocks, orphans, mention} = scanThink(content);
+	const removals: Range[] = [...blocks, ...orphans];
+	if (options.partial && mention !== null) {
+		removals.push([mention, content.length]);
 	}
 	return removeRanges(content, mergeRanges(removals));
 }
@@ -107,7 +154,12 @@ export function stripThinkTagsOutsideToolCalls(content: string): string {
 		...parseFunctionTagToolCalls(content).ranges,
 		...parseJSONToolCalls(content).ranges,
 	];
-	const blocks = findThinkBlocks(content);
+	const {blocks, orphans, mention} = scanThink(content);
+	// A call after an unclosed opener may be unfinished reasoning, so there the
+	// opener never gets the benefit of the doubt.
+	if (mention !== null && calls.some(([start]) => start > mention)) {
+		blocks.push([mention, content.length]);
+	}
 	// Order decides. A block that opens outside any call is reasoning, and
 	// everything in it goes, even call-shaped text. A block inside a call that
 	// opened first is argument content and stays, but the call has to close
@@ -119,12 +171,9 @@ export function stripThinkTagsOutsideToolCalls(content: string): string {
 	);
 	const keptCalls = calls.filter(([start]) => !containsIndex(reasoning, start));
 	const removals: Range[] = [...reasoning];
-	for (const match of content.matchAll(/<\/think>/gi)) {
-		const index = match.index ?? 0;
-		if (containsIndex(keptCalls, index) || containsIndex(reasoning, index)) {
-			continue;
-		}
-		removals.push([index, index + match[0].length]);
+	for (const orphan of orphans) {
+		if (containsIndex(keptCalls, orphan[0])) continue;
+		removals.push(orphan);
 	}
 	return removeRanges(content, mergeRanges(removals));
 }

@@ -255,8 +255,9 @@ function acpReadScope(sessionId: string): string {
 
 // `<think>` and `</think>` can arrive split across tokens. Hold back a suffix
 // that is still a prefix of either tag so a later token can complete it, and
-// let stripThinkTags drop a finished or unclosed block. Text already sent
-// stays a prefix of the stripped reply.
+// let stripThinkTags drop a finished or unclosed block, holding back text it
+// cannot place until the reply ends. Text already sent stays a prefix of the
+// stripped reply.
 const THINK_TAGS = ['<think>', '</think>'];
 
 function thinkTagHoldback(visible: string): number {
@@ -281,7 +282,7 @@ function createThinkTagStream(): {
 	let raw = '';
 	let emitted = '';
 	const take = (done: boolean): string => {
-		const visible = stripThinkTags(raw);
+		const visible = stripThinkTags(raw, {partial: !done});
 		const safe = done
 			? visible
 			: visible.slice(0, visible.length - thinkTagHoldback(visible));

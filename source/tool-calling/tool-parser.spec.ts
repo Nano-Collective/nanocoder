@@ -1292,11 +1292,38 @@ test('parseToolCalls: keeps <think> inside a tool call argument', t => {
 	}
 });
 
-test('stripThinkTags: cuts an unclosed opener and everything after it', t => {
-	// An unfinished stream looks like a mention. Keeping the text would expose
-	// unfinished reasoning, so the rest of the reply goes with it.
-	const content = 'Use the <think> tag to reason. Then done.';
-	t.is(stripThinkTags(content), 'Use the ');
+test('stripThinkTags: a mention of the tag in prose or code keeps the reply', t => {
+	const replies = [
+		'Use the <think> tag to reason. Then done.',
+		'Some models wrap reasoning in <think>.\n\nOthers do not.',
+		'Models emit `<think>` first.\n\nThen the answer.',
+		'Models emit `<think>` and then `</think>`.\n\nThen the answer.',
+		'Example:\n\n```\n<think>\nreasoning\n</think>\n```\n\nThat is all.',
+		'Example:\n\n~~~xml\n<think>\n~~~\n\nThat is all.',
+	];
+	for (const reply of replies) {
+		t.is(stripThinkTags(reply), reply);
+		t.is(stripThinkTagsOutsideToolCalls(reply), reply);
+		t.is(stripThinkTags(`<think>\nplan\n</think>\n${reply}`), `\n${reply}`);
+	}
+});
+
+test('stripThinkTags: a stray fence inside reasoning does not hide its end', t => {
+	t.is(
+		stripThinkTags('<think>\nmaybe\n```js\nfoo()\n</think>\nAnswer.'),
+		'\nAnswer.',
+	);
+	t.is(
+		stripThinkTags('<think>a ` b</think>Use `x`.<think>c</think> Done.'),
+		'Use `x`. Done.',
+	);
+});
+
+test('stripThinkTags: partial holds a mention back until the reply ends', t => {
+	const reply = 'Use the <think> tag. Then done.';
+	t.is(stripThinkTags(reply, {partial: true}), 'Use the ');
+	t.is(stripThinkTags(reply), reply);
+	t.is(stripThinkTags('Use `<think>` a', {partial: true}), 'Use `<think>` a');
 });
 
 test('stripThinkTags: still drops an unclosed block that starts a line', t => {
@@ -1318,18 +1345,14 @@ test('stripThinkTags: strips a complete pair that sits inside a sentence', t => 
 });
 
 test('stripThinkTags: a lone inline opener that never closes is cut', t => {
-	// Matches `main`: an unclosed opener anywhere suppresses the rest, because
-	// a truncated stream looks exactly like a mention.
+	// Text running straight on from the tag is a cut-off block, not a mention.
 	const content = 'Sure. <think>secret reasoning that never closes';
 	t.is(stripThinkTags(content), 'Sure. ');
 });
 
-test('stripThinkTags: an unclosed mention before a block suppresses the rest', t => {
-	// The mention is still open when the block closes, so item 2 of the review
-	// applies: everything after the mention goes, including the real block and
-	// the prose after it.
+test('stripThinkTags: a mention before a block leaves only the block out', t => {
 	const content = 'Use the <think> tag. <think>secret</think> Answer.';
-	t.is(stripThinkTags(content), 'Use the ');
+	t.is(stripThinkTags(content), 'Use the <think> tag.  Answer.');
 });
 
 test('stripThinkTags: strips adjacent pairs even when the second does not start a line', t => {
