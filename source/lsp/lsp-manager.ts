@@ -238,6 +238,7 @@ export class LSPManager extends EventEmitter {
 			client.on('diagnostics', (params: PublishDiagnosticsParams) => {
 				const uri = normalizeUri(params.uri);
 				this.diagnosticsCache.set(uri, params.diagnostics);
+				this.diagnosticsTimedOut.delete(uri);
 				this.emit('diagnostics', {...params, uri});
 			});
 
@@ -552,6 +553,14 @@ export class LSPManager extends EventEmitter {
 		if (published) return published;
 		this.diagnosticsTimedOut.add(uri);
 		return [];
+	}
+
+	/**
+	 * Whether the server never published diagnostics for the file's current
+	 * text, so an empty getDiagnostics() result does not mean the file is clean.
+	 */
+	diagnosticsUnanswered(filePath: string): boolean {
+		return this.diagnosticsTimedOut.has(this.fileToUri(filePath));
 	}
 
 	/** The next diagnostics published for `uri`, or undefined on timeout. */

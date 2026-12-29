@@ -3,7 +3,9 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import * as os from 'os';
+import { fileURLToPath } from 'url';
 import { SettingsManager } from './settings-manager';
+import { VALID_MODES } from '../../../source/app/types';
 
 // Create a mock output channel
 const mockOutputChannel = {
@@ -324,3 +326,81 @@ test.serial('SettingsManager - addProvider bails if agents.config.json is invali
 	fs.rmSync(tempDir, { recursive: true, force: true });
 });
 
+test.serial('SettingsManager - layers the project agents.config.json over the global one', (t) => {
+	withoutMcpEnv(() => {
+		const globalDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nanocoder-global-'));
+		const project = fs.mkdtempSync(path.join(os.tmpdir(), 'nanocoder-project-'));
+		const manager = makeManager(globalDir);
+		const write = (dir: string, nanocoder: unknown) =>
+			fs.writeFileSync(path.join(dir, 'agents.config.json'), JSON.stringify({ nanocoder }));
+
+		write(globalDir, {
+			providers: [
+				{ name: 'shared', baseUrl: 'https://global.example', models: ['g'], apiKey: 'k' },
+				{ name: 'global-only', models: ['x'] },
+			],
+			defaultMode: 'plan',
+			autoCompact: { enabled: false, threshold: 80 },
+		});
+		write(project, { alwaysAllow: ['read_file'] });
+
+		let settings = manager.readSettings(project);
+		t.deepEqual(settings.providers.map(p => p.name), ['shared', 'global-only']);
+		t.deepEqual(settings.alwaysAllow, ['read_file']);
+		t.is(settings.defaultMode, 'plan');
+		t.false(settings.autoCompact.enabled);
+
+		write(project, {
+			providers: [{ name: 'shared', baseUrl: 'https://project.example', models: ['p'] }],
+		});
+		settings = manager.readSettings(project);
+		t.deepEqual(settings.providers, [
+			{ name: 'shared', baseUrl: 'https://project.example', models: ['p'], apiKeySet: false },
+			{ name: 'global-only', baseUrl: undefined, models: ['x'], apiKeySet: false },
+		]);
+
+		t.true(manager.updateSetting(project, 'autoCompact.threshold', 70).success);
+		settings = manager.readSettings(project);
+		t.is(settings.autoCompact.threshold, 70);
+		t.false(settings.autoCompact.enabled, 'the rest of the global block still applies');
+
+		fs.rmSync(globalDir, { recursive: true, force: true });
+		fs.rmSync(project, { recursive: true, force: true });
+	});
+});
+
+test.serial('SettingsManager - defaultMode covers architect, and reads as not set when it has no valid value', (t) => {
+	const manager = new SettingsManager(mockOutputChannel);
+	const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nanocoder-test-'));
+	const globalDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nanocoder-test-'));
+	(manager as any).getGlobalConfigDir = () => globalDir;
+	const file = path.join(projectDir, 'agents.config.json');
+	const read = () => manager.readSettings(projectDir).defaultMode;
+	const write = (dir: string, defaultMode: unknown) =>
+		fs.writeFileSync(path.join(dir, 'agents.config.json'), JSON.stringify({nanocoder: {defaultMode}}));
+
+	write(projectDir, 'bogus');
+	t.is(read(), null);
+	write(globalDir, 'plan');
+	t.is(read(), 'plan', 'an unknown project value falls through to the global one, as in the CLI');
+
+	t.true(manager.updateSetting(projectDir, 'defaultMode', 'architect').success);
+	t.is(read(), 'architect');
+
+	t.true(manager.updateSetting(projectDir, 'defaultMode', null).success);
+	t.false('defaultMode' in JSON.parse(fs.readFileSync(file, 'utf8')).nanocoder);
+
+	fs.rmSync(projectDir, { recursive: true, force: true });
+	fs.rmSync(globalDir, { recursive: true, force: true });
+});
+
+test('Settings panel - offers every default mode the CLI accepts, plus not set', (t) => {
+	const media = fileURLToPath(new URL('../media', import.meta.url));
+	const html = fs.readFileSync(path.join(media, 'chat-panel.html'), 'utf8');
+	const select = /<select id="setting-defaultMode"[\s\S]*?<\/select>/.exec(html)?.[0] ?? '';
+	const values = [...select.matchAll(/value="([^"]*)"/g)].map(match => match[1]);
+	t.deepEqual(values.sort(), ['', ...VALID_MODES].sort());
+	t.true(
+		fs.readFileSync(path.join(media, 'chat-panel.js'), 'utf8').includes("modeSelect.value = settings.defaultMode ?? ''"),
+	);
+});

@@ -130,6 +130,8 @@ test('inferMemoryCategory maps durable facts to stable categories', t => {
 test('toCamelCaseCategory normalizes category names', t => {
 	t.is(toCamelCaseCategory('coding style'), 'codingStyle');
 	t.is(toCamelCaseCategory('BUG-FIX'), 'bugFix');
+	t.is(toCamelCaseCategory('codingStyle'), 'codingStyle');
+	t.is(toCamelCaseCategory('CodingStyle'), 'codingStyle');
 	t.is(toCamelCaseCategory(''), 'project');
 });
 

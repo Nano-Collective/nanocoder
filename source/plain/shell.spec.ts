@@ -172,6 +172,39 @@ test.serial("plain shell creates a session for artifact tools", async (t) => {
 	t.is(workingDirectory, process.cwd());
 });
 
+test.serial("plain shell asks initialization to start language servers", async (t) => {
+	const shutdown: CapturedShutdown = {code: null};
+	const stdout = capturingStdout();
+	let startLanguageServers: boolean | undefined;
+	const fakeInit = makeFakeInitializePlain();
+	try {
+		await runPlainShell({
+			prompt: "do the thing",
+			developmentMode: "yolo",
+			trustDirectory: true,
+			outputFormat: "json",
+			deps: baseDeps({
+				initializePlain: async options => {
+					startLanguageServers = options?.startLanguageServers;
+					return fakeInit();
+				},
+				runPlainConversation: makeFakeRunPlainConversation({
+					kind: "success",
+					finalText: "done",
+					reasoning: null,
+					steps: 1,
+					toolCalls: [],
+				}),
+				getShutdownManager: makeFakeShutdownManager(shutdown),
+			}),
+		});
+	} finally {
+		stdout.restore();
+	}
+
+	t.true(startLanguageServers);
+});
+
 test.serial("a run aborted by a signal still reports and exits with its own code", async (t) => {
 	// A real ShutdownManager, driven the way SIGTERM drives it: the signal
 	// starts a clean shutdown (code 0) while the conversation is in flight, and
@@ -458,6 +491,97 @@ test.serial("saved run resumes through the real session store", async t => {
 		t.deepEqual(stored?.messages.map(message => message.role), ["user", "assistant", "user", "assistant", "user", "assistant"]);
 	} finally {
 		rmSync(root, {recursive: true, force: true});
+	}
+});
+
+/** Two `run --continue` overlap: the second starts and ends inside the first. */
+async function overlappingRuns(
+	duringSecond: (manager: SessionManager, id: string) => Promise<void>,
+) {
+	const root = mkdtempSync(join(tmpdir(), "nanocoder-run-overlap-"));
+	const newManager = () => new SessionManager(join(root, "sessions"));
+	const run = async (prompt: string, sessionOptions: {saveSession?: boolean; continueRequested?: boolean}, during?: (id: string) => Promise<void>) => {
+		const stdout = capturingStdout();
+		try {
+			await runPlainShell({
+				prompt, developmentMode: "yolo", trustDirectory: true, outputFormat: "json",
+				...sessionOptions,
+				deps: baseDeps({
+					initializePlain: makeFakeInitializePlain(),
+					sessionManager: newManager(),
+					runPlainConversation: async options => {
+						await during?.(options.sessionId!);
+						return {kind: "success", finalText: `answer to ${prompt}`, reasoning: null, steps: 1, toolCalls: [],
+							messages: [...options.initialMessages, {role: "assistant", content: `answer to ${prompt}`}]};
+					},
+				}),
+			});
+			return JSON.parse(stdout.get()) as {sessionId: string; exitCode: number; finalText: string; warnings: string[]};
+		} finally {
+			stdout.restore();
+		}
+	};
+	try {
+		const first = await run("start", {saveSession: true});
+		const report = await run("from B", {continueRequested: true}, async id => {
+			const other = newManager();
+			await other.initialize();
+			await duringSecond(other, id);
+		});
+		const reader = newManager();
+		await reader.initialize();
+		const contents = async (id: string) => (await reader.readSession(id))?.messages.map(message => stripTurnContext(message.content));
+		return {
+			first, report,
+			original: await contents(first.sessionId),
+			own: await contents(report.sessionId),
+		};
+	} finally {
+		rmSync(root, {recursive: true, force: true});
+	}
+}
+
+test.serial("a run that overlaps another one on the same session keeps both turns", async t => {
+	const {first, report, original} = await overlappingRuns(async (manager, id) => {
+		const session = (await manager.readSession(id))!;
+		await manager.saveSession({...session, messages: [...session.messages, {role: "user", content: "from A"}, {role: "assistant", content: "answer to A"}]});
+	});
+	t.is(report.exitCode, 0);
+	t.is(report.finalText, "answer to from B");
+	t.is(report.sessionId, first.sessionId);
+	t.true(report.warnings.some(warning => warning.includes("also continued by another process")));
+	t.deepEqual(original, ["start", "answer to start", "from A", "answer to A", "from B", "answer to from B"]);
+});
+
+test.serial("a run whose session was rewritten meanwhile is saved as its own session", async t => {
+	const {first, report, original, own} = await overlappingRuns(async (manager, id) => {
+		await manager.saveSession({...(await manager.readSession(id))!, messages: [{role: "user", content: "a summary"}]});
+	});
+	t.is(report.exitCode, 0);
+	t.not(report.sessionId, first.sessionId);
+	t.true(report.warnings.some(warning => warning.includes(report.sessionId)));
+	t.deepEqual(original, ["a summary"]);
+	t.deepEqual(own, ["start", "answer to start", "from B", "answer to from B"]);
+});
+
+test.serial("--continue says so when the last session cannot be read", async t => {
+	const stdout = capturingStdout();
+	try {
+		await runPlainShell({
+			prompt: "next", developmentMode: "yolo", trustDirectory: true, outputFormat: "json",
+			continueRequested: true,
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				resolveSession: async () => ({ok: false, reason: "corrupt", message: "Session file is unreadable: /x.json"}),
+				runPlainConversation: makeFakeRunPlainConversation({kind: "success", finalText: "done", reasoning: null, steps: 1, toolCalls: []}),
+				sessionManager: {initialize: async () => undefined, createSession: async (data: Session) => data} as unknown as SessionManager,
+			}),
+		});
+		const report = JSON.parse(stdout.get());
+		t.is(report.exitCode, 0);
+		t.deepEqual(report.warnings, ["Session file is unreadable: /x.json. Starting a new session."]);
+	} finally {
+		stdout.restore();
 	}
 });
 
@@ -1671,6 +1795,20 @@ test.serial(
 			),
 		);
 		t.regex(stderr, /Tool approval required for: execute_bash, file_op\./);
+	},
+);
+
+test.serial(
+	"text tool-approval-required does not offer alwaysAllow where architect ignores it",
+	async (t) => {
+		const { stderr } = await runTextApprovalRequired(
+			"architect",
+			["write_file"],
+			true,
+		);
+
+		t.regex(stderr, /Re-run with --mode auto-accept or --mode yolo\.$/m);
+		t.false(stderr.includes("alwaysAllow"));
 	},
 );
 

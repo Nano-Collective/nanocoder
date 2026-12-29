@@ -22,6 +22,7 @@ export interface MessageSubmissionOptions {
 	onClearMessages: () => Promise<void>;
 	onClearCounterIncrement?: () => void;
 	onRenameSession: (name: string) => void;
+	onFlushSession?: () => Promise<string | null>;
 	commandArgs?: string[];
 	onEnterModelSelectionMode: () => void;
 	onEnterModelDatabaseMode: () => void;

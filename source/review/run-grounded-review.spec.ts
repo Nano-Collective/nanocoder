@@ -175,7 +175,7 @@ test('bad citations, rejections, and low-confidence confirmations are dropped', 
 		findingBlock({file: 'src/unchanged.ts', line: 1, issue: 'Not in scope'}),
 		'FINDING\nISSUE: no citation\nEND',
 	].join('\n');
-	const {result, calls} = await review(fixture, call => {
+	const {result, calls, report} = await review(fixture, call => {
 		if (call.role === 'finder') return {content: finderOutput};
 		const prompt = call.messages[1]!.content;
 		return prompt.includes('Rejected claim')
@@ -183,7 +183,12 @@ test('bad citations, rejections, and low-confidence confirmations are dropped', 
 			: {content: verdictBlock({id: 'F2', confidence: 60})};
 	});
 
-	t.is(result.status, 'completed');
+	// The finding that could not be read was never checked, so this is not a
+	// clean pass; its text has to reach the reader.
+	t.is(result.status, 'incomplete');
+	t.regex(result.incompleteReasons.join('\n'), /1 issue in a form that could not be read/);
+	t.true(report.includes('ISSUE: no citation'));
+	t.false(report.includes('No verified issues found'));
 	t.deepEqual(result.findings, []);
 	t.deepEqual(
 		result.dropped.map(entry => entry.reason).sort(),
@@ -191,6 +196,18 @@ test('bad citations, rejections, and low-confidence confirmations are dropped', 
 	);
 	t.is(calls.filter(call => call.role === 'verifier').length, 2);
 	t.regex(calls[1]!.messages[1]!.content, /Rejected claim/);
+});
+
+test('a finding that cites the diff header path is still verified', async t => {
+	const fixture = featureFixture(t);
+	const {result} = await review(fixture, call =>
+		call.role === 'finder'
+			? {content: findingBlock({file: 'b/src/file.ts', line: 3})}
+			: {content: verdictBlock({})},
+	);
+	t.is(result.status, 'completed');
+	t.deepEqual(result.dropped, []);
+	t.is(result.findings[0]?.file, 'src/file.ts');
 });
 
 test('a finder that hits its budget makes the review incomplete, never clean', async t => {

@@ -195,6 +195,7 @@ function makeProps(o: Overrides = {}) {
 				displayValue: '',
 			}),
 			removeMessage: noop,
+			moveMessage: noop,
 			drainNextMessage: o.drainNextMessage ?? (async () => false),
 		},
 		handleIdeSelect: noop,
@@ -382,6 +383,54 @@ test('does not immediately retry a failed queued dispatch', async t => {
 	t.is(dispatchAttempts, 1);
 });
 
+test('← reorders queued prompts during a turn, and they send in the new order', async t => {
+	const submitted: string[] = [];
+	let finishTurn = () => {};
+
+	const ReorderHarness = () => {
+		const userMessageQueue = useUserMessageQueue();
+		const [isConversationComplete, setIsConversationComplete] =
+			React.useState(false);
+		finishTurn = () => setIsConversationComplete(true);
+
+		React.useEffect(() => {
+			userMessageQueue.enqueueMessage({message: 'first', displayValue: 'first'});
+			userMessageQueue.enqueueMessage({message: 'second', displayValue: 'second'});
+		}, [userMessageQueue.enqueueMessage]);
+
+		return (
+			<InteractiveApp
+				{...makeProps({
+					startChat: true,
+					client: {},
+					toolManager: {},
+					isConversationComplete,
+					handleUserSubmit: async message => {
+						submitted.push(message);
+					},
+				})}
+				userMessageQueue={userMessageQueue}
+			/>
+		);
+	};
+
+	const {stdin, lastFrame, unmount} = renderWithTheme(<ReorderHarness />);
+	t.teardown(unmount);
+	const frame = () => stripAnsi(lastFrame() ?? '');
+	await waitForCondition(() => /second/.test(frame()));
+
+	stdin.write('\u001B[B');
+	await waitForCondition(() => /▸ first/.test(frame()));
+	stdin.write('\u001B[B');
+	await waitForCondition(() => /▸ second/.test(frame()));
+	stdin.write('\u001B[D');
+	await waitForCondition(() => /▸ second[\s\S]*first/.test(frame()));
+
+	finishTurn();
+	await waitForCondition(() => submitted.length === 2);
+	t.deepEqual(submitted, ['second', 'first']);
+});
+
 test('does not drain queued prompts while conversation is incomplete', async t => {
 	let dispatchAttempts = 0;
 	const {unmount} = renderWithTheme(
@@ -478,7 +527,7 @@ test('drains every queued prompt after each dispatched turn returns to idle', as
 	};
 
 	const {unmount} = renderWithTheme(<QueueDrainHarness />);
-	await new Promise(resolve => setTimeout(resolve, 100));
+	await waitForCondition(() => submitted.length === 2);
 	t.deepEqual(submitted, ['first', 'second']);
 	unmount();
 });
@@ -523,9 +572,7 @@ test('drains a prompt after delayed command completion when the app is idle', as
 	};
 
 	const {unmount} = renderWithTheme(<DelayedCommandHarness />);
-	await new Promise(resolve =>
-		setTimeout(resolve, DELAY_COMMAND_COMPLETE_MS + 40),
-	);
+	await waitForCondition(() => submitted.length === 1);
 	t.deepEqual(submitted, ['after compact']);
 	unmount();
 });
@@ -613,7 +660,8 @@ const pressEscape = async (stdin: {write: (s: string) => void}) => {
 
 const waitForCondition = async (
 	condition: () => boolean,
-	timeoutMs = 1000,
+	// Only a hang reaches this: a loaded machine can be far slower than usual.
+	timeoutMs = 20_000,
 ) => {
 	const startedAt = Date.now();
 
@@ -809,7 +857,7 @@ test('Escape recall in fullscreen mode pops the bubble from React (altScreenActi
 	// This test mounts the full fullscreen composer and is also run during the
 	// coverage suite, where React/Ink startup can be substantially slower than
 	// the lightweight inline-mode render above.
-	t.timeout(15000);
+	t.timeout(60_000);
 	let latestChatComponents: React.ReactNode[] = [];
 
 	const RecallHarness = () => {
@@ -857,12 +905,14 @@ test('Escape recall in fullscreen mode pops the bubble from React (altScreenActi
 	// Mount effects on alt-screen layouts land on later ticks; settle the
 	// initial render before sending keystrokes so ChatInput's useInput is
 	// attached and listening.
-	await new Promise(r => setTimeout(r, 50));
-
-	stdin.write('fix the typo');
-	await waitForCondition(() => /fix the typo/.test(lastFrame() ?? ''), 10000);
+	await waitForCondition(() => /Ask anything/.test(lastFrame() ?? ''));
+	// A key written before the listener is attached is lost, so type it again.
+	while (!/fix the typo/.test(lastFrame() ?? '')) {
+		stdin.write('fix the typo');
+		await new Promise(r => setTimeout(r, 250));
+	}
 	stdin.write('\r');
-	await waitForCondition(() => latestChatComponents.length === 1, 3000);
+	await waitForCondition(() => latestChatComponents.length === 1);
 
 	await pressEscape(stdin);
 
@@ -871,7 +921,7 @@ test('Escape recall in fullscreen mode pops the bubble from React (altScreenActi
 	// so it can be removed from the viewport). This is the path the inline
 	// test above intentionally does NOT exercise — it's the altScreenActive
 	// branch of the gated chatComponents pop.
-	await waitForCondition(() => latestChatComponents.length === 0, 3000);
+	await waitForCondition(() => latestChatComponents.length === 0);
 	t.is(latestChatComponents.length, 0);
 });
 
@@ -1174,7 +1224,7 @@ test('the exit hint expires, so a late second Ctrl+C is a first press again', as
 
 	await press(CTRL_C);
 	await waitForCondition(() => frameHas(EXIT_HINT));
-	await waitForCondition(() => !frameHas(EXIT_HINT), 3000);
+	await waitForCondition(() => !frameHas(EXIT_HINT));
 	await press(CTRL_C);
 	await waitForCondition(() => frameHas(EXIT_HINT));
 	t.is(exits(), 0);
@@ -1504,4 +1554,60 @@ test.serial('PgUp/PgDn scroll the shortcuts overlay but not the transcript behin
 // past test completion. Force-exit so the spec doesn't time out.
 test.after.always(() => {
 	setTimeout(() => process.exit(0), 100).unref();
+});
+
+// The first turn of a session becomes busy only after some async setup, and
+// text typed while waiting must survive the Escape that cancels it.
+test('Escape recalls a prompt whose turn was slow to start, but never over newer text', async t => {
+	let latestMessages: Message[] = [];
+	let cancelled = 0;
+
+	const SlowStartHarness = () => {
+		const [isGenerating, setIsGenerating] = React.useState(false);
+		const [messages, setMessages] = React.useState<Message[]>([]);
+		latestMessages = messages;
+		return (
+			<InteractiveApp
+				{...makeProps({
+					startChat: true,
+					client: {},
+					isGenerating,
+					messages,
+					updateMessages: setMessages,
+					handleCancel: () => {
+						cancelled++;
+						setIsGenerating(false);
+					},
+				})}
+				handleUserSubmit={async message => {
+					await new Promise(resolve => setTimeout(resolve, 80));
+					setMessages(previous => [...previous, {role: 'user', content: message}]);
+					setIsGenerating(true);
+				}}
+			/>
+		);
+	};
+
+	const {stdin, lastFrame} = renderWithTheme(<SlowStartHarness />);
+	const busy = () => /Press Esc to cancel/.test(lastFrame() ?? '');
+
+	stdin.write('first prompt');
+	await waitForCondition(() => /first prompt/.test(lastFrame() ?? ''));
+	stdin.write('\r');
+	await waitForCondition(() => latestMessages.length === 1 && busy());
+	await pressEscape(stdin);
+	await waitForCondition(
+		() => latestMessages.length === 0 && /first prompt/.test(lastFrame() ?? ''),
+	);
+
+	stdin.write('\r');
+	await waitForCondition(() => latestMessages.length === 1 && busy());
+	stdin.write('newer text');
+	await waitForCondition(() => /newer text/.test(lastFrame() ?? ''));
+	await pressEscape(stdin);
+	await waitForCondition(() => cancelled === 2 && !busy());
+
+	t.regex(lastFrame() ?? '', /newer text/);
+	t.notRegex(lastFrame() ?? '', /first prompt/);
+	t.is(latestMessages.length, 1, 'the sent prompt stays in the transcript');
 });

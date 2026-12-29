@@ -56,6 +56,11 @@ function parseLineWithPlaceholders(line: string) {
 	return segments;
 }
 
+// What compaction sends in place of the messages it summarised. It is stored as
+// a user message, so a resumed session replays it; the user never wrote it.
+const COMPACTION_SUMMARY =
+	/^<(?:conversation-summary|external_content source="compaction")>\n/;
+
 const COLLAPSE_WORD_LIMIT = 40;
 const COLLAPSE_CHAR_LIMIT = 300;
 
@@ -73,6 +78,17 @@ export default memo(function UserMessage({
 	// submitted — echoing it back as a "You:" block is pure noise.
 	if (nonInteractive) {
 		return null;
+	}
+
+	if (COMPACTION_SUMMARY.test(message)) {
+		return (
+			<Box marginBottom={1}>
+				<Text color={colors.secondary} wrap="truncate-end">
+					✻ Earlier conversation compacted into a summary (~
+					{tokens.toLocaleString('en-US')} tokens)
+				</Text>
+			</Box>
+		);
 	}
 
 	// Inner text width: the body is indented by 2.
@@ -131,7 +147,9 @@ export default memo(function UserMessage({
 						■ {imageCount} image{imageCount === 1 ? '' : 's'} attached
 					</Text>
 				)}
-				<Text color={colors.secondary}>~{tokens.toLocaleString()} tokens</Text>
+				<Text color={colors.secondary}>
+					~{tokens.toLocaleString('en-US')} tokens
+				</Text>
 			</Box>
 		</Box>
 	);

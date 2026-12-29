@@ -593,7 +593,7 @@ test('popnow template: uses default provider name and model default', t => {
 	t.truthy(template);
 
 	const modelField = template!.fields.find(f => f.name === 'model');
-	t.is(modelField?.default, 'deepseek/v4-flash/chat');
+	t.is(modelField?.default, 'deepseek/v4.1-flash/chat');
 
 	const config = template!.buildConfig({
 		providerName: '',
@@ -629,7 +629,7 @@ test('runcrate template: uses default provider name and model default', t => {
 	t.truthy(template);
 
 	const modelField = template!.fields.find(f => f.name === 'model');
-	t.is(modelField?.default, 'deepseek-ai/DeepSeek-V4.1-Flash');
+	t.is(modelField?.default, 'deepseek-ai/DeepSeek-V4.1-Flash-1214');
 
 	const config = template!.buildConfig({
 		providerName: '',
@@ -667,7 +667,7 @@ test('cloudgpu template: uses default provider name and model', t => {
 	t.truthy(template);
 
 	const modelField = template!.fields.find(f => f.name === 'model');
-	t.is(modelField?.default, 'kimi-k3');
+	t.is(modelField?.default, 'kimi-k3,deepseek-v4.1-flash');
 	const apiKeyField = template!.fields.find(f => f.name === 'apiKey');
 	t.is(apiKeyField?.prompt, 'API Key (from cloudgpu.app/api/console)');
 	t.is(
@@ -748,7 +748,7 @@ test('requesty template: uses default provider name and model default', t => {
 	t.truthy(template);
 
 	const modelField = template!.fields.find(f => f.name === 'model');
-	t.is(modelField?.default, 'openai/gpt-6.1-sol');
+	t.is(modelField?.default, 'openai/gpt-6.2-sol');
 
 	const config = template!.buildConfig({
 		providerName: '',
@@ -770,7 +770,7 @@ test('minimax-coding template: sets sdkProvider to anthropic with minimax baseUr
 	t.truthy(template);
 
 	const modelField = template!.fields.find(f => f.name === 'model');
-	t.is(modelField?.default, 'MiniMax-M3.1-Flash,MiniMax-M3');
+	t.is(modelField?.default, 'MiniMax-M4,MiniMax-M3.1-Flash');
 
 	const config = template!.buildConfig({
 		apiKey: 'test-key',
@@ -875,20 +875,26 @@ test('thesean template: sets sdkProvider to anthropic with thesean baseUrl', t =
 
 test('major providers have correct default models', t => {
 	const expectedDefaults: Record<string, string> = {
-		'ollama': 'qwen3.8',
-		'gemini': 'gemini-3.8-flash',
-		'openrouter': 'anthropic/claude-sonnet-5.5',
-		'openai': 'gpt-6.1-sol',
-		'anthropic': 'claude-sonnet-5-5',
-		'mistral': 'mistral-large-latest',
-		'z-ai': 'glm-5.3',
-		'z-ai-coding': 'glm-5.3',
+		'cloudgpu': 'kimi-k3,deepseek-v4.1-flash',
+		'popnow': 'deepseek/v4.1-flash/chat',
+		'minimax-coding': 'MiniMax-M4,MiniMax-M3.1-Flash',
+		'kimi-code': 'k3.1-pro,kimi-for-coding',
+		'runcrate': 'deepseek-ai/DeepSeek-V4.1-Flash-1214',
+		'requesty': 'openai/gpt-6.2-sol',
+		'ollama': 'qwen4',
+		'gemini': 'gemini-4-hydrogen,gemini-4-neon',
+		'openrouter': 'anthropic/claude-sonnet-5.5,openai/gpt-6.3-astra',
+		'openai': 'gpt-6.2-sol,gpt-6.3-astra',
+		'anthropic': 'claude-sonnet-5-5,claude-fable-5-2',
+		'mistral': 'mistral-5-flash',
+		'z-ai': 'glm-5.4',
+		'z-ai-coding': 'glm-5.4',
 		'github-models': 'openai/gpt-5.6-sol',
-		'chatgpt-codex': 'gpt-6.1-sol',
-		'github-copilot': 'gpt-6.1-sol',
-		'poe': 'claude-sonnet-5.5',
-		'atlas-cloud': 'openai/gpt-6.1-sol',
-		'together': 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
+		'chatgpt-codex': 'gpt-6.2-sol',
+		'github-copilot': 'gpt-6.2-sol,gpt-6.3-astra',
+		'poe': 'claude-sonnet-5.5,qwen4-max',
+		'atlas-cloud': 'openai/gpt-6.2-sol',
+		'together': 'deepseek-ai/DeepSeek-V4.1-Flash-1214',
 	};
 
 	for (const [providerId, expectedModel] of Object.entries(expectedDefaults)) {
@@ -899,7 +905,10 @@ test('major providers have correct default models', t => {
 		t.is(
 			modelField!.default,
 			expectedModel,
-			`Template ${providerId} default model should be ${expectedModel}`
+			`Template ${providerId} default model should be ${expectedModel}`,
 		);
+		const config = template!.buildConfig({model: modelField!.default!});
+		t.deepEqual(config.models, expectedModel.split(','), providerId);
+		t.is(new Set(config.models).size, config.models.length);
 	}
 });

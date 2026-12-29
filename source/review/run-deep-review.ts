@@ -6,7 +6,7 @@ import {
 	describeChangedFiles,
 } from './review-context';
 import {dedupeFindings, type SourcedFinding} from './review-dedupe';
-import {parseFindings} from './review-findings';
+import {malformedFindingsReason, parseFindings} from './review-findings';
 import {FINDER_LENSES} from './review-lenses';
 import {buildFinderPrompt, FINDER_SYSTEM_PROMPT} from './review-prompts';
 import {formatResolvedReviewScope, resolveReviewScope} from './review-resolver';
@@ -184,6 +184,14 @@ export async function runDeepReview(
 				detail: `${lens.label} finder: missing FILE, LINE, SEVERITY, ISSUE, or EVIDENCE`,
 				raw,
 			});
+		}
+		if (parsed.malformed.length > 0) {
+			result.incompleteReasons.push(
+				malformedFindingsReason(
+					`${lens.label} finder`,
+					parsed.malformed.length,
+				),
+			);
 		}
 		if (
 			parsed.findings.length === 0 &&

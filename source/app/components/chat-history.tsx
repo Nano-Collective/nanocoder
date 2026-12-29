@@ -74,7 +74,7 @@ export const ChatHistory = React.memo(function ChatHistory({
 
 	// New content or a vertical resize snaps the view back to the bottom
 	// (sticky scroll) — matching every chat TUI's behavior.
-	// biome-ignore lint/correctness/useExhaustiveDependencies: the deps are intentional TRIGGERS (new chat content / resize), not values read inside the effect.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: the deps are intentional TRIGGERS (new chat content / the banner mounting / resize), not values read inside the effect.
 	React.useEffect(() => {
 		setScrollOffset(0);
 		if (fullscreen && viewportRef.current && contentRef.current) {
@@ -84,7 +84,15 @@ export const ChatHistory = React.memo(function ChatHistory({
 		} else {
 			setIsOverflowing(false);
 		}
-	}, [queuedComponents, liveComponent, terminalRows, fullscreen]);
+	}, [
+		queuedComponents,
+		liveComponent,
+		terminalRows,
+		fullscreen,
+		startChat,
+		staticComponents,
+		welcomeModulesPending,
+	]);
 
 	// Scroll by `delta` rows (positive = towards older content), clamped to
 	// the measured content extent. Shared by PageUp/PageDown and the mouse

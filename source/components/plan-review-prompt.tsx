@@ -19,6 +19,7 @@ import {StyledSelectInput} from '@/components/ui/styled-select-input';
 import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
 import {useTerminalWidth} from '@/hooks/useTerminalWidth';
 import {useTheme} from '@/hooks/useTheme';
+import {TYPING_GUARD_HINT, useTypingGuard} from '@/hooks/useTypingGuard';
 import {createTerminalFileLink as createFileLink} from '@/terminal/terminal-file-link';
 
 export function createTerminalFileLink(filePath: string): string {
@@ -72,6 +73,7 @@ export default function PlanReviewPrompt({
 	onDismiss,
 }: PlanReviewPromptProps) {
 	const {colors} = useTheme();
+	const typingGuard = useTypingGuard();
 	const boxWidth = useTerminalWidth();
 	const [highlighted, setHighlighted] = useState<PlanAction>('proceed');
 
@@ -138,6 +140,7 @@ export default function PlanReviewPrompt({
 				<StyledSelectInput
 					items={OPTIONS}
 					onSelect={handleSelect}
+					typingGuard={typingGuard}
 					onHighlight={item => setHighlighted(item.value)}
 				/>
 
@@ -149,7 +152,10 @@ export default function PlanReviewPrompt({
 					</Text>
 				</Box>
 
-				<Box marginTop={1}>
+				<Box marginTop={1} flexDirection="column">
+					{typingGuard.isLocked && (
+						<Text color={colors.warning}>{TYPING_GUARD_HINT}</Text>
+					)}
 					<Text color={colors.secondary} dimColor>
 						↑/↓ to move · Enter to select · Esc to request changes
 					</Text>

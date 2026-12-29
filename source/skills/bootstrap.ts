@@ -78,6 +78,7 @@ export async function bootSkillPipeline(
 				bundlePath: opts.projectRoot,
 				filePath: e.filePath,
 				message: e.message,
+				reported: e.reported,
 			});
 		}
 	} catch (err) {

@@ -37,6 +37,9 @@ export const setGlobalToolApprovalHandler = approvalSlot.set;
  */
 export const signalToolApproval = approvalSlot.signal;
 
+/** Whether a user can answer a subagent's approval request at all. */
+export const canAskForToolApproval = approvalSlot.hasHandler;
+
 /**
  * How one ACP session surfaces its subagents' tool calls to its client. The
  * slot above has a single owner, so two sessions mid-turn would answer each

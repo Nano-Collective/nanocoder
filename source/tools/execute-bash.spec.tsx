@@ -810,6 +810,57 @@ for (const command of [
 	});
 }
 
+// Raw-disk writes destroy the disk whether they arrive through a redirect or a
+// `dd of=`, with or without `if=`, directly or behind a pipe. Recursive chmod
+// of `/` or `~` is just as destructive whatever the flag order or mode.
+for (const command of [
+	'echo hi | dd of=/dev/sda',
+	'dd of=/dev/nvme0n1 if=img',
+	'cat x > /dev/nvme0n1',
+	'cat x >> /dev/sdb',
+	'cat x > /dev/vda',
+	'cat x > /dev/hda',
+	'cat x > /dev/mmcblk0',
+	'dd if=/dev/zero of=/dev/disk2 bs=1m',
+	'cat x > /dev/rdisk0',
+	'chmod -R 0 /',
+	'chmod 000 -R ~',
+	'chmod 777 -R /',
+	'chmod -R 755 $HOME',
+	'chmod -R 644 /*',
+	'sudo chmod 0 -R ~/',
+]) {
+	test(`execute_bash validator blocks raw-device write ${JSON.stringify(command)}`, async t => {
+		const result = await executeBashTool.validator!({command});
+		t.false(result.valid);
+	});
+}
+
+// Ordinary redirects to pseudo-devices and ordinary chmod calls stay allowed,
+// and quoted text mentioning one of the patterns is still only text.
+for (const command of [
+	'echo ok > /dev/null',
+	'echo ok 2> /dev/null',
+	'cat x > /dev/stdout',
+	'echo hi | dd of=./out.img',
+	'dd if=/dev/zero of=./blank.img bs=1m count=4',
+	'dd if=input.bin of=output.bin',
+	'dd if=/dev/sda of=./disk-backup.img',
+	'chmod -R 755 ./src',
+	'chmod -R 755 /tmp/build',
+	'chmod 644 notes.txt',
+	'chmod +x ~/bin/tool',
+	'ls /dev/sda',
+	'echo "cat x > /dev/nvme0n1"',
+	'grep "chmod -R 0 /" notes.txt',
+	'git commit -m "block dd of=/dev/sda"',
+]) {
+	test(`execute_bash validator allows ${JSON.stringify(command)}`, async t => {
+		const result = await executeBashTool.validator!({command});
+		t.true(result.valid);
+	});
+}
+
 // ============================================================================
 // Tests for execute_bash Tool Handler - Failure Capsules
 // ============================================================================
@@ -931,4 +982,51 @@ test('execute_bash leaves short failing output untouched', async t => {
 
 	t.false(result.includes('FAILURE CAPSULE'));
 	t.true(result.includes('Expected: 1'));
+});
+
+test('the delete guard follows a cd inside a subshell or group', async t => {
+	const valid = async (command: string) =>
+		(await executeBashTool.validator!({command})).valid;
+
+	for (const command of [
+		'(cd ~ && rm -rf ..)',
+		'{ cd ~; rm -rf ..; }',
+		'(cd ~; (cd x; ls); rm -rf *)',
+	]) {
+		t.false(await valid(command), command);
+	}
+	// The cd ends with its subshell.
+	t.true(await valid('(cd ~ && ls); rm -rf ..'));
+});
+
+test('the guard allows commands that only mention a destructive one', async t => {
+	const valid = async (command: string) =>
+		(await executeBashTool.validator!({command})).valid;
+
+	for (const command of [
+		'man mkfs',
+		'which mkfs',
+		'grep -rn mkfs src',
+		'ls src/mkfs.ts',
+		'rm -rf dist # clean /',
+		'git log --grep="rm -rf /"',
+		'gh pr create --title "Block rm -rf /" --body "x"',
+		"grep -rn 'rm -rf /' docs | wc -l",
+	]) {
+		t.true(await valid(command), command);
+	}
+	for (const command of [
+		'which mkfs && sudo mkfs /dev/sda',
+		'ls | xargs mkfs',
+		'cat $(mkfs /dev/sda)',
+		'echo mkfs /dev/sda | sh',
+		'man -P "rm -rf /" ls',
+		'git push --exec="rm -rf /" .',
+		'rm -rf "a #" /',
+		'rm -rf dist # x\nrm -rf /',
+		'dd if=x of="/dev/sda"',
+		'cat x | tee /dev/sda',
+	]) {
+		t.false(await valid(command), command);
+	}
 });

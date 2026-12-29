@@ -1,3 +1,4 @@
+import {EventEmitter} from 'node:events';
 import test, {type ExecutionContext} from 'ava';
 import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -564,4 +565,15 @@ test.serial('AcpProcessManager - a real CLI that exits 3 is not retried, even th
 	t.is(readFileSync(grantLog, 'utf8'), FINGERPRINT);
 	t.is(restarts, 1, 'starts once more, after trust is granted');
 	t.deepEqual(errors, []);
+});
+
+test('AcpProcessManager - a failed write to the CLI stdin is logged, not thrown', async (t) => {
+	const manager = makeManager(new AcpStateManager());
+	(manager as any).acpClient.setConnection = () => {};
+	(manager as any).acpClient.initializeHandshake = async () => true;
+	const stdin = new EventEmitter();
+	await (manager as any)._installConnection({stdin, kill: () => true}, {}, () => {});
+
+	// An 'error' event with no listener throws from emit().
+	t.notThrows(() => stdin.emit('error', new Error('write EPIPE')));
 });

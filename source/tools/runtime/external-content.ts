@@ -26,6 +26,7 @@ import {truncateToolResult} from './truncate-tool-result.js';
 
 const OPEN_TAG = '<external_content';
 const CLOSE_TAG = '</external_content>';
+const CATALOG_SOURCE = 'mcp-catalog';
 
 /**
  * A URL long enough to be a payload rather than an address. The frame names
@@ -104,6 +105,7 @@ function escapeAttribute(value: string): string {
  */
 function sourceLabel(toolName: string, source?: ExternalContentSource): string {
 	if (source?.kind === 'mcp') {
+		if (source.catalog) return CATALOG_SOURCE;
 		return source.server ? `mcp:${source.server}` : 'mcp';
 	}
 	return toolName;
@@ -178,6 +180,13 @@ export function isExternalResult(result: ToolResult): boolean {
 	return result.externalSource !== undefined;
 }
 
+/** Whether reading this text should make later calls ask for approval. */
+export function marksExternalContent(
+	source: ExternalContentSource | undefined,
+): boolean {
+	return source !== undefined && !source.catalog;
+}
+
 /**
  * What the model's current view holds of outside text. The approval rule and
  * the confirmation prompt both read this, so they agree on what "tainted"
@@ -189,7 +198,7 @@ export interface ExternalContentPresence {
 	summary?: string;
 }
 
-const FRAME_PATTERN = /<external_content source="([^"]*)"(?: url="([^"]*)")?>/;
+const FRAME_PATTERN = /<external_content source="([^"]*)"(?: url="([^"]*)")?>/g;
 const MAX_SUMMARY_URL_CHARS = 80;
 
 /**
@@ -238,7 +247,9 @@ export function externalContentIn(
 		// MCP resources and prompts are delivered as user turns, and a
 		// compaction summary is a user message too. Any model-facing role can
 		// carry the frame, so none is skipped.
-		const match = FRAME_PATTERN.exec(message.content);
+		const match = [...message.content.matchAll(FRAME_PATTERN)].find(
+			([, frameSource]) => frameSource !== CATALOG_SOURCE,
+		);
 		const source = match?.[1];
 		if (!source) continue;
 		const url = match?.[2];
@@ -323,6 +334,9 @@ export function externalSourceFor(
 	const source: ExternalContentSource = {kind: declared.kind};
 	if (declared.server) {
 		source.server = declared.server;
+	}
+	if (declared.catalog) {
+		source.catalog = true;
 	}
 	if (declared.urlArg && isPlainObject(args)) {
 		const value = args[declared.urlArg];

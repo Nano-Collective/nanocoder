@@ -91,17 +91,20 @@ export async function saveMCPOAuthCredential(
 /**
  * Remove stored credentials for `serverUrl`. `scope` limits the removal to
  * the tokens (keeping the client registration) or the client registration.
- * Returns true when something was removed.
+ * Returns true when something was removed. `isStale` is asked, under the lock,
+ * whether the stored entry is still the one the caller wants gone: another
+ * process may have refreshed it or signed in again since.
  */
 export async function removeMCPOAuthCredential(
 	serverUrl: string,
 	scope: 'all' | 'tokens' | 'client' = 'all',
+	isStale: (entry: MCPOAuthCredential) => boolean = () => true,
 ): Promise<boolean> {
 	return mutateStore(() => {
 		const store = credentialStore.load();
 		const key = mcpOAuthCredentialKey(serverUrl);
 		const entry = store[key];
-		if (!entry) {
+		if (!entry || !isStale(entry)) {
 			return false;
 		}
 		if (scope === 'all') {

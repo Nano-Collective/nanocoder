@@ -1,5 +1,7 @@
 import crossSpawn from 'cross-spawn';
 
+const STOP_GRACE_MS = 2000;
+
 /**
  * Records audio from the default system microphone.
  *
@@ -45,9 +47,14 @@ export async function recordAudio(
 			}, durationMs + 1000);
 		}
 
+		let aborted = false;
+		let killId: NodeJS.Timeout | undefined;
+		// The caller reads the file next, so an abort settles only once the
+		// recorder has exited and finished writing it.
 		const abortHandler = () => {
+			aborted = true;
 			proc.kill('SIGINT');
-			reject(new Error('AbortError: Recording aborted'));
+			killId = setTimeout(() => proc.kill('SIGKILL'), STOP_GRACE_MS);
 		};
 
 		if (signal) {
@@ -56,8 +63,11 @@ export async function recordAudio(
 
 		proc.on('close', code => {
 			if (timeoutId) clearTimeout(timeoutId);
+			if (killId) clearTimeout(killId);
 			if (signal) signal.removeEventListener('abort', abortHandler);
-			if (code === 0) {
+			if (aborted) {
+				reject(new Error('AbortError: Recording aborted'));
+			} else if (code === 0) {
 				resolve();
 			} else {
 				reject(
@@ -70,6 +80,7 @@ export async function recordAudio(
 
 		proc.on('error', err => {
 			if (timeoutId) clearTimeout(timeoutId);
+			if (killId) clearTimeout(killId);
 			if (signal) signal.removeEventListener('abort', abortHandler);
 			reject(
 				new Error(

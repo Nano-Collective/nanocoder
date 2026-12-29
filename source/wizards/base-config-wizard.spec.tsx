@@ -11,7 +11,7 @@ import {
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
-import {Box, Text} from 'ink';
+import {Box, Text, useInput} from 'ink';
 import React from 'react';
 // CRITICAL: redirect config reads to a temp dir BEFORE any @/config import.
 // BaseConfigWizard calls getColors() -> loadPreferences() directly (not
@@ -27,6 +27,7 @@ resetPreferencesCache();
 
 import {renderWithTheme} from '../test-utils/render-with-theme.js';
 import {BaseConfigWizard} from './base-config-wizard.js';
+import {useWizardEscape} from './wizard-escape.js';
 
 console.log(`\nbase-config-wizard.spec.tsx – ${React.version}`);
 
@@ -521,3 +522,58 @@ test.serial(
 		);
 	},
 );
+
+test.serial('Esc belongs to a step that claims it, and to the wizard otherwise', async t => {
+	const testDir = mkdtempSync(join(tmpdir(), 'nanocoder-wizard-esc-'));
+	let cancelled = 0;
+	const ClaimingStep = () => {
+		const [claimed, setClaimed] = React.useState(true);
+		useWizardEscape(claimed ? 'Back' : null);
+		useInput((_input, key) => {
+			if (key.escape) setClaimed(false);
+		});
+		return <Text>{claimed ? 'inside a field' : 'step menu'}</Text>;
+	};
+	const {stdin, lastFrame, unmount} = renderWithTheme(
+		<BaseConfigWizard<FakeItems>
+			title="Title"
+			focusId="esc-wizard"
+			configFileName=".x.json"
+			initialItems={{entries: []}}
+			parseConfig={() => ({entries: []})}
+			buildConfig={items => items}
+			hasItems={items => items.entries.length > 0}
+			renderConfigureStep={() => <ClaimingStep />}
+			renderSummaryItems={noopRenderSummary}
+			projectDir={testDir}
+			onComplete={() => {}}
+			onCancel={() => {
+				cancelled++;
+			}}
+		/>,
+	);
+	const waitFor = async (text: string) => {
+		for (let i = 0; i < 100 && !lastFrame()?.includes(text); i++) {
+			await new Promise(r => setTimeout(r, 20));
+		}
+		t.true(lastFrame()?.includes(text), text);
+		await new Promise(r => setTimeout(r, 50));
+	};
+
+	await new Promise(r => setTimeout(r, 50));
+	stdin.write('\r');
+	await waitFor('inside a field');
+	t.true(lastFrame()?.includes('Esc: Back'));
+	stdin.write('\u001B');
+	await waitFor('step menu');
+	t.is(cancelled, 0);
+
+	await waitFor('Esc: Exit wizard');
+	stdin.write('\u001B');
+	for (let i = 0; i < 100 && cancelled === 0; i++) {
+		await new Promise(r => setTimeout(r, 20));
+	}
+	t.is(cancelled, 1);
+	unmount();
+	rmSync(testDir, {recursive: true, force: true});
+});

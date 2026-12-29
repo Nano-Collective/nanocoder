@@ -1,4 +1,4 @@
-﻿---
+---
 "@nanocollective/nanocoder": minor
 ---
 

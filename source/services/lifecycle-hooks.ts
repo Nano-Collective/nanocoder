@@ -8,9 +8,11 @@ import {matchGlob, toPosixPath} from '@/events/event-router';
 import {runPluginHooks} from '@/plugins/host';
 import {getActiveSessionContext} from '@/services/session-context';
 import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
+import {serialExploreStep} from '@/subagents/explore-batch';
 import {truncateToolResult} from '@/tools/runtime/truncate-tool-result';
 import type {HookDefinition, HookEvent} from '@/types/config';
 import type {ToolCall} from '@/types/core';
+import {realResolvedPrefix} from '@/utils/fs/path-validation';
 import {getKeyGeneratorSessionId} from '@/utils/key-generator';
 import {notifyError} from '@/utils/message-queue-core';
 import {signalProcessTree} from '@/utils/process-tree';
@@ -291,9 +293,9 @@ function hookLabel(hook: HookDefinition): string {
  * Whether a hook is in scope for the moment that fired.
  *
  * A tool-scoped hook with no `matchTools` applies to every tool; otherwise the
- * tool name must be listed. `matchPaths` then narrows by the file the tool
- * acted on. Non-tool events have neither a tool nor a file, so both filters are
- * ignored there — matching how `matchTools` has always behaved.
+ * tool name must be listed. `matchPaths` then narrows by the tool's relevant
+ * file paths. Non-tool events have neither a tool nor a file, so both filters
+ * are ignored there — matching how `matchTools` has always behaved.
  *
  * The asymmetry between the two is deliberate: a missing `matchTools` widens
  * to every tool, but a `matchPaths` that cannot be evaluated *excludes*. A hook
@@ -301,19 +303,44 @@ function hookLabel(hook: HookDefinition): string {
  * `execute_bash` — which has no file — would be the wrong answer, not a
  * permissive one.
  */
-function appliesTo(hook: HookDefinition, context: HookContext): boolean {
+function copyMoveDestination(context: HookContext): string | undefined {
+	const args = context.toolArgs;
+	if (
+		context.toolName !== 'file_op' ||
+		(args?.operation !== 'copy' && args?.operation !== 'move')
+	) {
+		return undefined;
+	}
+	const {destination} = args;
+	return typeof destination === 'string' && destination !== ''
+		? destination
+		: undefined;
+}
+
+function appliesTo(
+	hook: HookDefinition,
+	context: HookContext,
+	event: HookEvent,
+): boolean {
 	const {toolName} = context;
 	if (hook.matchTools && toolName && !hook.matchTools.includes(toolName)) {
 		return false;
 	}
 
 	// Non-tool event: no file exists to match, so path scoping does not apply.
-	if (!hook.matchPaths || !toolName) return true;
+	const {matchPaths} = hook;
+	if (!matchPaths || !toolName) return true;
 
 	const filePath = getToolFileArg(context.toolArgs);
-	if (!filePath) return false;
+	const paths = filePath ? [filePath] : [];
+	// Only a veto needs the destination. A post-tool-use hook still gets the
+	// source in NANOCODER_FILE, so matching it on the destination would run a
+	// formatter scoped to src/** on a file outside src/.
+	const destination =
+		event === 'pre-tool-use' ? copyMoveDestination(context) : undefined;
+	if (destination) paths.push(destination);
 
-	return matchesAnyPath(hook.matchPaths, filePath);
+	return paths.some(path => matchesAnyPath(matchPaths, path));
 }
 
 /**
@@ -325,23 +352,32 @@ function appliesTo(hook: HookDefinition, context: HookContext): boolean {
  * cwd) and matched as the project-relative path, plus the absolute one for
  * patterns written that way. Matching the raw string let a path-scoped
  * pre-tool-use veto on `src/**` silently miss `./src/a.ts` and, after `cd src`,
- * `a.ts`: the same file.
+ * `a.ts`: the same file. The real path is matched too, so a symlink into `src/`
+ * or, on a case-insensitive disk, `SRC/a.ts` does not slip past either.
  */
 function matchesAnyPath(patterns: string[], filePath: string): boolean {
 	const absPath = resolve(getSafeSessionCwd(), filePath);
-	const candidates = [toPosixPath(absPath)];
+	const spellings = [absPath];
+	try {
+		spellings.push(realResolvedPrefix(absPath));
+	} catch {
+		// A symlink loop: there is no real path, and the file tools refuse it.
+	}
+	const candidates = spellings.map(spelling => toPosixPath(spelling));
 	for (const root of projectRootSpellings()) {
-		const relativePath = relative(root, absPath);
-		// Skip a path that escapes the root: `../` segments cannot usefully be
-		// matched against project-relative globs. On Windows another drive gives
-		// back an absolute path.
-		if (
-			relativePath &&
-			relativePath !== '..' &&
-			!relativePath.startsWith(`..${sep}`) &&
-			!isAbsolute(relativePath)
-		) {
-			candidates.push(toPosixPath(relativePath));
+		for (const spelling of spellings) {
+			const relativePath = relative(root, spelling);
+			// Skip a path that escapes the root: `../` segments cannot usefully be
+			// matched against project-relative globs. On Windows another drive
+			// gives back an absolute path.
+			if (
+				relativePath &&
+				relativePath !== '..' &&
+				!relativePath.startsWith(`..${sep}`) &&
+				!isAbsolute(relativePath)
+			) {
+				candidates.push(toPosixPath(relativePath));
+			}
 		}
 	}
 
@@ -358,7 +394,7 @@ function matchesAnyPath(patterns: string[], filePath: string): boolean {
 function projectRootSpellings(): string[] {
 	const root = getProjectRoot();
 	try {
-		const real = realpathSync(root);
+		const real = realpathSync.native(root);
 		return real === root ? [root] : [root, real];
 	} catch {
 		return [root];
@@ -469,6 +505,7 @@ function buildEnv(
 		'NANOCODER_TOOL_NAME',
 		'NANOCODER_TOOL_ARGS',
 		'NANOCODER_FILE',
+		'NANOCODER_DESTINATION',
 		'NANOCODER_COMMAND',
 		'NANOCODER_TOOL_RESULT',
 		'NANOCODER_PROMPT',
@@ -497,6 +534,12 @@ function buildEnv(
 			contextTruncated =
 				contextTruncated || filePath.length > MAX_HOOK_ENV_VALUE_CHARS;
 			env.NANOCODER_FILE = truncateHookEnvValue(filePath);
+		}
+		const destination = copyMoveDestination(context);
+		if (destination) {
+			contextTruncated =
+				contextTruncated || destination.length > MAX_HOOK_ENV_VALUE_CHARS;
+			env.NANOCODER_DESTINATION = truncateHookEnvValue(destination);
 		}
 		const command = context.toolArgs.command;
 		if (typeof command === 'string') {
@@ -662,6 +705,7 @@ function makeHookCapture(): {
 const CMD_PATH_VARIABLES: ReadonlySet<string> = new Set([
 	'FILE',
 	'NANOCODER_FILE',
+	'NANOCODER_DESTINATION',
 	'NANOCODER_CWD',
 	'NANOCODER_SESSION_CWD',
 ]);
@@ -899,15 +943,17 @@ export async function runLifecycleHooks(
 	context: HookContext = {},
 	signal?: AbortSignal,
 ): Promise<HookOutcome> {
-	const shell = await runShellHooks(event, context, signal);
-	if (shell.blocked) return shell;
+	return serialExploreStep(async () => {
+		const shell = await runShellHooks(event, context, signal);
+		if (shell.blocked) return shell;
 
-	// A cancelled turn must not go on to run plugin hooks either.
-	const plugin = signal?.aborted
-		? {blocked: false, output: '', failures: []}
-		: await runPluginHooks(event, context);
-	const output = [shell.output, plugin.output].filter(Boolean).join('\n');
-	return {...plugin, output, failures: shell.failures};
+		// A cancelled turn must not go on to run plugin hooks either.
+		const plugin = signal?.aborted
+			? {blocked: false, output: '', failures: []}
+			: await runPluginHooks(event, context);
+		const output = [shell.output, plugin.output].filter(Boolean).join('\n');
+		return {...plugin, output, failures: shell.failures};
+	}, event === 'post-tool-use');
 }
 
 async function runShellHooks(
@@ -916,7 +962,7 @@ async function runShellHooks(
 	signal?: AbortSignal,
 ): Promise<HookOutcome> {
 	const hooks = getConfiguredHooks(event).filter(hook =>
-		appliesTo(hook, context),
+		appliesTo(hook, context, event),
 	);
 	if (hooks.length === 0) return {blocked: false, output: '', failures: []};
 

@@ -1,8 +1,9 @@
-import {Readable} from 'node:stream';
+import {PassThrough, Readable} from 'node:stream';
 import test from 'ava';
 import {
 	argsBeforeRun,
 	composePromptWithStdin,
+	findSessionFlags,
 	parseRunPrompt,
 	readStdinText,
 	STDIN_PROMPT_FILE,
@@ -104,6 +105,28 @@ test('session flags and resume id are stripped from the run prompt', t => {
 	t.is(parseRunPrompt(['run', '-r', 'abc123', 'next step']), 'next step');
 });
 
+test('short session flags inside the prompt are prompt text', t => {
+	for (const flag of ['-c', '-r']) {
+		const args = ['--plain', 'run', '--json', 'why', 'does', 'gcc', flag, 'fail'];
+		t.is(parseRunPrompt(args), `why does gcc ${flag} fail`);
+		t.deepEqual(findSessionFlags(args), {
+			continueRequested: false,
+			resumeIndex: -1,
+		});
+	}
+});
+
+test('session flags are found before the prompt, and long forms anywhere', t => {
+	t.true(findSessionFlags(['-c', 'run', 'next']).continueRequested);
+	t.true(
+		findSessionFlags(['run', '--mode', 'yolo', '-c', 'next']).continueRequested,
+	);
+	t.true(findSessionFlags(['run', 'next', '--continue']).continueRequested);
+	t.is(findSessionFlags(['run', '-r', 'last', 'next']).resumeIndex, 1);
+	t.is(findSessionFlags(['run', 'next', '--resume', 'last']).resumeIndex, 2);
+	t.is(findSessionFlags(['-r', '2']).resumeIndex, 0);
+});
+
 test('readStdinText joins chunks', async t => {
 	t.is(await readStdinText(Readable.from(['abc', 'def']), MAX), 'abcdef');
 });
@@ -131,6 +154,30 @@ test('readStdinText stops once past the cap instead of buffering everything', as
 
 test('readStdinText returns an empty string for an empty stream', async t => {
 	t.is(await readStdinText(Readable.from([]), MAX), '');
+});
+
+test('readStdinText says it is waiting when an open pipe stays silent', async t => {
+	const stream = new PassThrough();
+	let idleCalls = 0;
+	const reading = readStdinText(stream, MAX, {
+		afterMs: 20,
+		onIdle: () => idleCalls++,
+	});
+	await new Promise(resolve => setTimeout(resolve, 60));
+	t.is(idleCalls, 1);
+	stream.end('late input');
+	t.is(await reading, 'late input');
+});
+
+test('readStdinText stays quiet when input arrives in time', async t => {
+	let idleCalls = 0;
+	const text = await readStdinText(Readable.from(['abc']), MAX, {
+		afterMs: 20,
+		onIdle: () => idleCalls++,
+	});
+	await new Promise(resolve => setTimeout(resolve, 40));
+	t.is(text, 'abc');
+	t.is(idleCalls, 0);
 });
 
 test('argsBeforeRun keeps only the words before `run`', t => {

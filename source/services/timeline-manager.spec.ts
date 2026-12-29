@@ -208,6 +208,8 @@ test.serial('TimelineManager revert groups turns by turnId, not message index', 
 			files: filesMap([['b.ts', 'b-before']]),
 		});
 
+		await manager.recordAfter(second!.id);
+
 		// The picker and the confirmation dialog must agree on the same turn.
 		t.deepEqual((await manager.describeRevert(second!.id)).restore, ['b.ts']);
 

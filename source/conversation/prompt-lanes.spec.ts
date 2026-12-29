@@ -60,7 +60,7 @@ function project(
 }
 
 
-/** Pin the wall clock, since the prompt reads `new Date()`. */
+/** Pin the wall clock, since the prompt reads `new Date()`. Times are local (no `Z`), as the prompt shows the local date. */
 function pinClock(t: {teardown: (fn: () => void) => void}) {
 	const RealDate = globalThis.Date;
 	t.teardown(() => {
@@ -542,18 +542,18 @@ test('restateTurnContext is a no-op without the flag, and with nothing to say', 
 // The date, and the two points that are allowed to unfreeze
 // ============================================================================
 
-test('promptLanes freezes the date, which a session crossing UTC midnight needs', t => {
+test('promptLanes freezes the date, which a session crossing midnight needs', t => {
 	const p = project(t, true);
 	const setClock = pinClock(t);
 
-	setClock('2026-03-10T23:59:00.000Z');
+	setClock('2026-03-10T23:59:00');
 	p.session(() => {
 		const before = buildSystemPrompt('normal', TUNE_DEFAULTS, ['read_file']);
 		t.true(before.includes('2026-03-10'), 'the day the session started');
 
-		// A long session crossing UTC midnight would otherwise rewrite the
+		// A long session crossing midnight would otherwise rewrite the
 		// system block for a fact the model has no use for mid-conversation.
-		setClock('2026-03-11T00:01:00.000Z');
+		setClock('2026-03-11T00:01:00');
 		const after = buildSystemPrompt('normal', TUNE_DEFAULTS, ['read_file']);
 		t.is(after, before);
 		t.false(after.includes('2026-03-11'));
@@ -574,13 +574,13 @@ test('without promptLanes the date rolls over mid-session', t => {
 	const setClock = pinClock(t);
 
 	p.session(() => {
-		setClock('2026-03-10T23:59:00.000Z');
+		setClock('2026-03-10T23:59:00');
 		t.true(
 			buildSystemPrompt('normal', TUNE_DEFAULTS, ['read_file']).includes(
 				'2026-03-10',
 			),
 		);
-		setClock('2026-03-11T00:01:00.000Z');
+		setClock('2026-03-11T00:01:00');
 		t.true(
 			buildSystemPrompt('normal', TUNE_DEFAULTS, ['read_file']).includes(
 				'2026-03-11',

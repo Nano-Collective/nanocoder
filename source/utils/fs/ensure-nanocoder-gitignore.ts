@@ -1,5 +1,7 @@
+import {execFile} from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import {promisify} from 'node:util';
 import {notifyWarning} from '@/utils/message-queue-core';
 
 const RUNTIME_ENTRIES = [
@@ -11,7 +13,40 @@ const RUNTIME_ENTRIES = [
 	'/ci-watch-state.json*',
 ];
 
+const SELF_ENTRY = '/.gitignore';
+
+const execFileAsync = promisify(execFile);
+
 const pending = new Map<string, Promise<void>>();
+
+async function isTrackedByGit(
+	workspaceRoot: string,
+	filePath: string,
+): Promise<boolean> {
+	try {
+		await execFileAsync('git', ['ls-files', '--error-unmatch', filePath], {
+			cwd: workspaceRoot,
+		});
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * The file hides itself so that opening the app leaves `git status` clean. One
+ * the user wrote to, or committed, stays visible to Git.
+ */
+async function shouldIgnoreItself(
+	workspaceRoot: string,
+	gitignorePath: string,
+	lines: string[],
+): Promise<boolean> {
+	const isGenerated = lines.every(
+		line => line === '' || RUNTIME_ENTRIES.includes(line),
+	);
+	return isGenerated && !(await isTrackedByGit(workspaceRoot, gitignorePath));
+}
 
 async function updateGitignore(workspaceRoot: string): Promise<void> {
 	const nanocoderDir = path.join(workspaceRoot, '.nanocoder');
@@ -38,6 +73,10 @@ async function updateGitignore(workspaceRoot: string): Promise<void> {
 
 		return lastRelevantRule !== entry;
 	});
+
+	if (await shouldIgnoreItself(workspaceRoot, gitignorePath, existingLines)) {
+		missingEntries.unshift(SELF_ENTRY);
+	}
 
 	if (missingEntries.length === 0) {
 		return;

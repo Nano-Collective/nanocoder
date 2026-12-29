@@ -29,6 +29,7 @@ import {
 } from '@/config/trust/directory-trust';
 import {formatError} from '@/utils/error-formatter';
 import {ensureNanocoderGitignore} from '@/utils/fs/ensure-nanocoder-gitignore';
+import {getShutdownManager} from '@/utils/shutdown';
 import {
 	isTrustLevel,
 	resolveTrustLevel,
@@ -38,7 +39,12 @@ import {
 	isFullCommitTrustConfirmed,
 	recordFullCommitTrustConfirmed,
 } from './full-commit-trust';
-import {getLockfilePath, readLiveLockfile, readLockfile} from './lockfile';
+import {
+	type DaemonLock,
+	getLockfilePath,
+	readLiveLockfile,
+	readLockfile,
+} from './lockfile';
 
 function getLogPath(projectRoot: string): string {
 	return join(projectRoot, '.nanocoder', 'daemon.log');
@@ -47,10 +53,11 @@ function getLogPath(projectRoot: string): string {
 const TRUST_LEVEL_LIST = 'comment-only, auto-fix, full-commit';
 
 const START_USAGE =
-	'Usage: nanocoder daemon start [--trust <comment-only|auto-fix|full-commit>] [--trust-directory]';
+	'Usage: nanocoder daemon start [--trust <comment-only|auto-fix|full-commit>] [--trust-directory] [--foreground]';
 
 interface ParsedStartArgs {
 	trustLevel?: TrustLevel;
+	foreground: boolean;
 }
 
 function parseTrustValue(
@@ -77,6 +84,7 @@ function parseTrustValue(
  */
 function parseStartArgs(args: string[]): ParsedStartArgs | {error: string} {
 	let trustLevel: TrustLevel | undefined;
+	let foreground = false;
 
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i] ?? '';
@@ -94,12 +102,14 @@ function parseStartArgs(args: string[]): ParsedStartArgs | {error: string} {
 			trustLevel = parsed;
 		} else if (arg === '--trust-directory') {
 			// Handled by cli.tsx (passed as `trustDirectory`); not a start-arg here.
+		} else if (arg === '--foreground') {
+			foreground = true;
 		} else {
 			return {error: `Unknown flag: "${arg}".`};
 		}
 	}
 
-	return {trustLevel};
+	return {trustLevel, foreground};
 }
 
 const FULL_COMMIT_WARNING = (projectRoot: string) => `
@@ -194,13 +204,14 @@ export type DaemonCliCommand =
 export interface DaemonCliOptions {
 	projectRoot: string;
 	/**
-	 * Launch the detached daemon process. Tests pass a stub that records the
-	 * arguments without actually forking. Production uses
-	 * `defaultLaunchDaemon`.
+	 * Launch the daemon process, detached unless `foreground` is set. Tests
+	 * pass a stub that records the arguments without actually forking.
+	 * Production uses `defaultLaunchDaemon`.
 	 */
 	launchDaemon?: (
 		projectRoot: string,
 		trustLevel: TrustLevel,
+		foreground: boolean,
 	) => ChildProcess | null;
 	/** Raw argv after the subcommand — only `start` consumes this. */
 	args?: string[];
@@ -229,14 +240,15 @@ export interface DaemonCliOptions {
 }
 
 /**
- * Default launcher: spawns a detached `node <daemonEntry>` with the
- * project root in its environment. Stdio is redirected to the daemon log
+ * Default launcher: spawns `node <daemonEntry>` with the project root in its
+ * environment, detached unless the caller will wait for it. Stdio is redirected to the daemon log
  * file.
  */
 function defaultLaunchDaemon(
 	projectRoot: string,
 	daemonEntry: string,
 	trustLevel: TrustLevel,
+	foreground: boolean,
 ): ChildProcess {
 	const logPath = getLogPath(projectRoot);
 	mkdirSync(dirname(logPath), {recursive: true});
@@ -250,11 +262,11 @@ function defaultLaunchDaemon(
 			NANOCODER_DAEMON_PROCESS: '1',
 			NANOCODER_CI_TRUST_LEVEL: trustLevel,
 		},
-		detached: true,
+		detached: !foreground,
 		windowsHide: true,
 		stdio: ['ignore', logFd, logFd],
 	});
-	child.unref();
+	if (!foreground) child.unref();
 	return child;
 }
 
@@ -313,6 +325,22 @@ async function uninstallCommand(
 	return {exitCode: 0, output: result.message};
 }
 
+function alreadyRunning(
+	live: DaemonLock,
+	requestedTrust: TrustLevel | undefined,
+): DaemonCliResult {
+	const current = isTrustLevel(live.ciTrustLevel)
+		? ` CI trust level: ${live.ciTrustLevel}.`
+		: '';
+	const notApplied = requestedTrust
+		? ` --trust ${requestedTrust} was not applied; run \`nanocoder daemon stop\` and start it again to change the level.`
+		: '';
+	return {
+		exitCode: 0,
+		output: `Daemon already running (pid ${live.pid}).${current}${notApplied}`,
+	};
+}
+
 async function start(opts: DaemonCliOptions): Promise<DaemonCliResult> {
 	const parsed = parseStartArgs(opts.args ?? []);
 	if ('error' in parsed) {
@@ -321,16 +349,7 @@ async function start(opts: DaemonCliOptions): Promise<DaemonCliResult> {
 
 	const live = await readLiveLockfile(opts.projectRoot);
 	if (live) {
-		const current = isTrustLevel(live.ciTrustLevel)
-			? ` CI trust level: ${live.ciTrustLevel}.`
-			: '';
-		const notApplied = parsed.trustLevel
-			? ` --trust ${parsed.trustLevel} was not applied; run \`nanocoder daemon stop\` and start it again to change the level.`
-			: '';
-		return {
-			exitCode: 0,
-			output: `Daemon already running (pid ${live.pid}).${current}${notApplied}`,
-		};
+		return alreadyRunning(live, parsed.trustLevel);
 	}
 
 	// The daemon loads every .nanocoder/agents|commands|tools/*.md and
@@ -433,12 +452,19 @@ async function start(opts: DaemonCliOptions): Promise<DaemonCliResult> {
 
 	await ensureNanocoderGitignore(opts.projectRoot);
 	const launcher = opts.launchDaemon ?? launchSelfHosted;
-	const child = launcher(opts.projectRoot, trustLevel);
+	const child = launcher(opts.projectRoot, trustLevel, parsed.foreground);
 	if (!child) {
 		return {
 			exitCode: 1,
 			output: 'Failed to spawn daemon process.',
 		};
+	}
+
+	if (parsed.foreground) {
+		console.log(
+			`Daemon running in the foreground (pid ${child.pid}). CI trust level: ${trustLevel} (${trustSource}).`,
+		);
+		return waitForDaemonExit(child);
 	}
 
 	// Wait briefly for the daemon to write its lockfile, so `start` reports
@@ -452,10 +478,62 @@ async function start(opts: DaemonCliOptions): Promise<DaemonCliResult> {
 		};
 	}
 
+	// Another `daemon start` got there first and the process spawned here has
+	// bowed out: the running daemon is not this one, nor its trust level.
+	if (child.pid !== undefined && lock.pid !== child.pid) {
+		return alreadyRunning(lock, parsed.trustLevel);
+	}
+
 	return {
 		exitCode: 0,
 		output: `Daemon started (pid ${lock.pid}, socket ${lock.socketPath}). CI trust level: ${trustLevel} (${trustSource}).`,
 	};
+}
+
+/**
+ * Stay alive for as long as the daemon does, so a service manager that tracks
+ * this process tracks the daemon. A clean stop exits 0 and a crash exits 1,
+ * which is what the restart-on-failure policies in `install.ts` act on.
+ */
+async function waitForDaemonExit(
+	child: ChildProcess,
+): Promise<DaemonCliResult> {
+	const forwardTerminate = () => {
+		child.kill('SIGTERM');
+	};
+	// A terminal sends these to the daemon as well, so only keep this process
+	// alive until the daemon has stopped.
+	const ignore = () => {};
+	// The logger's shutdown manager would end this process on the first signal,
+	// before the daemon has finished its own cleanup.
+	getShutdownManager().removeSignalHandlers();
+	process.on('SIGTERM', forwardTerminate);
+	process.on('SIGINT', ignore);
+	process.on('SIGHUP', ignore);
+	try {
+		return await new Promise<DaemonCliResult>(resolveExit => {
+			child.once('error', err => {
+				resolveExit({
+					exitCode: 1,
+					output: `Failed to spawn daemon process: ${formatError(err)}`,
+				});
+			});
+			child.once('exit', (code, signal) => {
+				resolveExit(
+					code === 0
+						? {exitCode: 0, output: 'Daemon stopped.'}
+						: {
+								exitCode: 1,
+								output: `Daemon exited unexpectedly (${signal ?? `code ${code}`}). Check the daemon log.`,
+							},
+				);
+			});
+		});
+	} finally {
+		process.off('SIGTERM', forwardTerminate);
+		process.off('SIGINT', ignore);
+		process.off('SIGHUP', ignore);
+	}
 }
 
 async function stop(opts: DaemonCliOptions): Promise<DaemonCliResult> {
@@ -642,15 +720,16 @@ async function logs(opts: DaemonCliOptions): Promise<DaemonCliResult> {
 function launchSelfHosted(
 	projectRoot: string,
 	trustLevel: TrustLevel,
+	foreground: boolean,
 ): ChildProcess {
 	const daemonEntry = fileURLToPath(new URL('./entry.js', import.meta.url));
-	return defaultLaunchDaemon(projectRoot, daemonEntry, trustLevel);
+	return defaultLaunchDaemon(projectRoot, daemonEntry, trustLevel, foreground);
 }
 
 async function waitForLockfile(
 	projectRoot: string,
 	timeoutMs: number,
-): Promise<{pid: number; socketPath: string} | null> {
+): Promise<DaemonLock | null> {
 	const deadline = Date.now() + timeoutMs;
 	const path = getLockfilePath(projectRoot);
 	while (Date.now() < deadline) {
@@ -664,7 +743,7 @@ async function waitForLockfile(
 			// real path is written, or the caller would report success for a
 			// daemon whose socket does not exist.
 			if (live && live.socketPath !== '') {
-				return {pid: live.pid, socketPath: live.socketPath};
+				return live;
 			}
 		}
 		await new Promise(r => setTimeout(r, 50));

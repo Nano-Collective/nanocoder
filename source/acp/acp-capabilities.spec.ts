@@ -44,6 +44,8 @@ test('getAgentCapabilities - returns session capabilities with close', t => {
 					'_nanocoder/trust/grant',
 					'_nanocoder/trust/revoke',
 					'_nanocoder/models/list',
+					'_nanocoder/providers/add',
+					'_nanocoder/providers/setup',
 				],
 				extNotifications: [
 					'_nanocoder/sessionTitleChanged',

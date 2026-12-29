@@ -20,6 +20,11 @@ import {
 interface UseGlobalHandlerQueuesProps {
 	setPendingQuestion: (question: PendingQuestion | null) => void;
 	setIsQuestionMode: (mode: boolean) => void;
+	/**
+	 * A `run` renders no approval prompt, so a subagent's request must fall back
+	 * to the slot's denial instead of waiting for an answer that cannot come.
+	 */
+	nonInteractiveMode?: boolean;
 }
 
 interface GlobalHandlerQueues {
@@ -44,6 +49,9 @@ const ABANDONED_APPROVAL = (): ToolApprovalAnswer => false;
 const ABANDONED_CONFIRM = (): boolean => false;
 const ABANDONED_QUESTION = (): string =>
 	'Error: The question was cancelled before it was answered.';
+
+/** Leaves a slot without a handler, so its callers get the slot's fallback. */
+const noHandler = (): void => {};
 
 /** One waiting caller: what to put on screen, and the resolver that unblocks it. */
 interface QueuedRequest<TInput, TResult> {
@@ -147,6 +155,7 @@ function useHandlerQueue<TInput, TResult>(
 export function useGlobalHandlerQueues({
 	setPendingQuestion,
 	setIsQuestionMode,
+	nonInteractiveMode = false,
 }: UseGlobalHandlerQueuesProps): GlobalHandlerQueues {
 	const presentQuestion = useCallback(
 		(next: PendingQuestion | null) => {
@@ -168,7 +177,7 @@ export function useGlobalHandlerQueues({
 	const [pendingSubagentApproval, setPendingSubagentApproval] =
 		useState<PendingToolApproval | null>(null);
 	const handleSubagentToolApproval = useHandlerQueue(
-		setGlobalToolApprovalHandler,
+		nonInteractiveMode ? noHandler : setGlobalToolApprovalHandler,
 		setPendingSubagentApproval,
 		ABANDONED_APPROVAL,
 	);

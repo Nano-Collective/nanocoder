@@ -13,7 +13,11 @@ import {fileURLToPath} from 'node:url';
 import {getConfigPath} from '@/config/paths';
 import {getActiveSessionContext} from '@/services/session-context';
 import {formatError} from '@/utils/error-formatter';
-import {notifyError, notifyWarning} from '@/utils/message-queue-core';
+import {
+	isMessageQueueAttached,
+	notifyError,
+	notifyWarning,
+} from '@/utils/message-queue-core';
 import type {SubagentConfigWithSource, SubagentLoadPriority} from './types.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -40,6 +44,8 @@ function getBuiltInAgentsDir(): string {
 export interface SubagentLoadError {
 	filePath: string;
 	message: string;
+	/** Shown to the user when it happened, so a caller need not repeat it. */
+	reported: boolean;
 }
 
 export class SubagentLoader {
@@ -48,6 +54,8 @@ export class SubagentLoader {
 
 	/** Whether the cache has been initialized */
 	private initialized = false;
+
+	private initializing: Promise<void> | null = null;
 
 	/**
 	 * Built-in definitions only, loaded independently of `cache` so no
@@ -78,10 +86,17 @@ export class SubagentLoader {
 	 * Initialize the loader by loading all available subagents.
 	 */
 	async initialize(): Promise<void> {
-		if (this.initialized) {
-			return;
-		}
+		// Several callers ask for the list during startup. Sharing one load stops
+		// a second pass from reporting every agent as an override of itself.
+		if (this.initializing) return this.initializing;
+		if (this.initialized) return;
+		this.initializing = this.loadAll().finally(() => {
+			this.initializing = null;
+		});
+		return this.initializing;
+	}
 
+	private async loadAll(): Promise<void> {
 		// Load built-in subagents first (lowest priority)
 		const builtInDir = getBuiltInAgentsDir();
 		const builtInAgents = await this.loadFromDirectory(builtInDir, 0);
@@ -211,6 +226,7 @@ export class SubagentLoader {
 	 * Useful for picking up changes to custom agents.
 	 */
 	async reload(): Promise<void> {
+		await this.initializing?.catch(() => {});
 		this.cache.clear();
 		this.builtInCache = null;
 		this.initialized = false;
@@ -295,7 +311,11 @@ export class SubagentLoader {
 				});
 			} catch (error) {
 				const message = formatError(error);
-				this.loadErrors.push({filePath, message});
+				this.loadErrors.push({
+					filePath,
+					message,
+					reported: isMessageQueueAttached(),
+				});
 				notifyError(`Failed to load agent from ${filePath}: ${message}`);
 			}
 		}

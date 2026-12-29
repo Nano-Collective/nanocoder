@@ -333,3 +333,19 @@ test('ask_user formatter returns empty fragment for error results', t => {
 	const output = lastFrame();
 	t.is(output, '');
 });
+
+test.serial('cancelling the turn reaches the waiting question', async t => {
+	const controller = new AbortController();
+	let received: AbortSignal | undefined;
+	setGlobalQuestionHandler(async (_question, abortSignal) => {
+		received = abortSignal;
+		return 'answer';
+	});
+
+	await askQuestionTool.tool.execute!(
+		{question: 'Which?', options: ['a', 'b']},
+		{toolCallId: 'c1', messages: [], abortSignal: controller.signal},
+	);
+
+	t.is(received, controller.signal);
+});

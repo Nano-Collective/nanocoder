@@ -1,4 +1,5 @@
 import test from 'ava';
+import {pasteEvents} from '@/terminal/terminal-paste';
 import {renderWithTheme as render} from '@/test-utils/render-with-theme';
 import React from 'react';
 import stripAnsi from 'strip-ansi';
@@ -1115,7 +1116,7 @@ test('McpStep without initialEditName still opens the initial menu', t => {
 	t.regex(lastFrame()!, /Add MCP servers/);
 });
 
-test('McpStep lets Backspace edit the environment variables field', async t => {
+test.serial('McpStep lets Backspace and paste edit the environment variables field', async t => {
 	let saved: Record<string, {env?: Record<string, string>}> = {};
 	const existingServers = {
 		'my-server': {
@@ -1185,16 +1186,18 @@ test('McpStep lets Backspace edit the environment variables field', async t => {
 	await waitFor(/API_KEY=abc123XY/);
 	await type(['\u007F', '\u007F']);
 	await waitFor(/API_KEY=abc123(?!X)/);
+	pasteEvents.emit('paste', '\r\nREGION=eu');
+	await waitFor(/REGION=eu/);
 
 	// Esc submits the field. Done & Save is last in the list, and Up from the
 	// first item wraps to the last in ink-select-input.
-	await pressOnce('\u001B', /API_KEY=abc123(?!X)/, /Added: my-server/);
+	await pressOnce('\u001B', /REGION=eu/, /Added: my-server/);
 	await pressOnce('\u001B[A', /Added: my-server/, /> Done & Save/);
 	stdin.write('\r');
 	for (let i = 0; i < 50 && !saved['my-server']; i++) {
 		await sleep(100);
 	}
-	t.deepEqual(saved['my-server']?.env, {API_KEY: 'abc123'});
+	t.deepEqual(saved['my-server']?.env, {API_KEY: 'abc123', REGION: 'eu'});
 });
 
 // Regression: Serply and FXMacroData were removed from the wizard, so editing

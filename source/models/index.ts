@@ -4,6 +4,7 @@ export {
 	getModelPricing,
 	getSessionContextLimit,
 	isValidModelPricingOverride,
+	type PricedProvider,
 	resetSessionContextLimit,
 	resolveModelContextLimit,
 	setSessionContextLimit,

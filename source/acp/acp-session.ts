@@ -28,6 +28,11 @@ export class AcpSession {
 	readonly context: SessionContext;
 
 	messages: Message[] = [];
+	/**
+	 * Digest of the messages the session's file held when this copy last read or
+	 * wrote it. A different one on disk means another process added turns.
+	 */
+	savedHistory?: string;
 	systemMessage?: Message;
 	baseSystemMessage?: Message;
 	/** Whether the base prompt carries AGENTS.md; gates the nested layer too. */

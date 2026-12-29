@@ -10,6 +10,8 @@ export interface SkippedFile {
 export interface CaptureResult {
 	snapshots: Map<string, Buffer>;
 	skipped: SkippedFile[];
+	/** The captured paths that had their executable bit set. */
+	executable: string[];
 }
 
 export interface CheckpointMetadata {
@@ -34,6 +36,12 @@ export interface CheckpointMetadata {
 	// the failure this exists to prevent. Optional, so older checkpoints load.
 	skippedFiles?: SkippedFile[];
 	truncatedFileCount?: number;
+	// The untracked listing was too large to read, so no new file was captured
+	// and their number is unknown.
+	untrackedOmitted?: boolean;
+	// Captured files that had their executable bit set, so recreating a deleted
+	// script leaves it runnable.
+	executableFiles?: string[];
 }
 
 export interface CheckpointConversation {

@@ -1,3 +1,4 @@
+import {formatError} from '@/utils/error-formatter';
 import type {
 	ReviewActivitySpan,
 	ReviewActivityStore,
@@ -1042,27 +1043,49 @@ async function snapshotDefaultScope(
 		);
 	}
 
-	if (hasDirtyChanges) {
+	const current = localBranches.find(branch => branch.name === currentBranch);
+	if (!current) {
+		throw new Error('The current branch could not be matched to a local ref.');
+	}
+	const snapshotCurrentBranch = () =>
+		snapshotBranch(
+			{kind: 'local', ...current},
+			remotes,
+			tools,
+			activity,
+			signal,
+			now,
+		);
+	if (!hasDirtyChanges) return snapshotCurrentBranch();
+
+	let branchSnapshot: ReviewTargetSnapshot;
+	try {
+		branchSnapshot = await snapshotCurrentBranch();
+	} catch (error) {
+		throwIfReviewAborted(signal);
 		throw new ReviewClarification(
-			'The current branch has dirty worktree changes but no configured upstream, so its committed branch scope cannot be distinguished safely.',
+			`The current branch has dirty worktree changes but no configured upstream, and its base could not be determined: ${sanitizeReviewActivityText(
+				formatError(error),
+				180,
+			)}`,
 			[
 				'Review the dirty worktree with `/review working tree`.',
 				'Configure an upstream or pass an explicit branch/PR target.',
 			],
 		);
 	}
-
-	const current = localBranches.find(branch => branch.name === currentBranch);
-	if (!current) {
-		throw new Error('The current branch could not be matched to a local ref.');
+	if (branchSnapshot.baseOid !== branchSnapshot.headOid) {
+		throw new ReviewClarification(
+			'Both uncommitted worktree changes and commits on the current branch are present.',
+			[
+				'Review the dirty worktree with `/review working tree`.',
+				`Review the commits with \`/review branch ${currentBranch}\`.`,
+			],
+		);
 	}
-	return snapshotBranch(
-		{kind: 'local', ...current},
-		remotes,
-		tools,
-		activity,
-		signal,
-		now,
+	return createWorkingTreeSnapshot(
+		{scope: scope('working-tree', `dirty worktree on "${currentBranch}"`)},
+		{tools, activity, signal, now},
 	);
 }
 

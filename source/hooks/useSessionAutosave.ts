@@ -8,8 +8,10 @@ import {isCompactionSummary} from '@/conversation/compaction/llm-summariser';
 import {
 	formatCorruptSessionMessage,
 	type Session,
+	SessionSaveConflictError,
 	sessionManager,
 } from '@/session/session-manager';
+import {forkTitle, startsWithMessages} from '@/session/session-merge';
 import {deriveTitleFromFirstMessage} from '@/session/title-generator';
 import type {Message} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
@@ -22,9 +24,24 @@ interface UseSessionAutosaveProps {
 	currentModel: string;
 	currentSessionId: string | null;
 	setCurrentSessionId: (id: string | null) => void;
+	isTrusted?: boolean;
 }
 
 const SHUTDOWN_HANDLER_NAME = 'session-autosave-flush';
+const FORK_NOTICE_HANDLER_NAME = 'session-autosave-fork-notice';
+/** Saves retried when another process keeps writing the same session. */
+const MAX_SAVE_ATTEMPTS = 5;
+
+/** What this window last had in common with the session file. */
+interface SyncPoint {
+	sessionId: string;
+	/** The file's version then. Undefined when there was no file yet. */
+	version: string | undefined;
+	/** The messages on screen then, to recognise a window nobody typed in. */
+	live: Message[];
+	/** The messages the file held, once this window has written it. */
+	saved?: Message[];
+}
 
 export function shouldResetSessionId(
 	previousMessageCount: number,
@@ -103,6 +120,7 @@ export function useSessionAutosave({
 	currentModel,
 	currentSessionId,
 	setCurrentSessionId,
+	isTrusted = true,
 }: UseSessionAutosaveProps) {
 	const [isSaving, setIsSaving] = useState<boolean>(false);
 	const initPromiseRef = useRef<Promise<boolean> | null>(null);
@@ -112,6 +130,14 @@ export function useSessionAutosave({
 	// A transient read failure can repeat on every autosave tick. Warn once per
 	// session so the user knows saves are paused without flooding the chat.
 	const warnedUnreadableRef = useRef<Set<string>>(new Set());
+	// Where this window and the session file last agreed. Another window or a
+	// `run --continue` may write the same session: its turns must survive this
+	// window's saves, and this window's turns must survive too.
+	const syncRef = useRef<SyncPoint | null>(null);
+	// Set when closing the window had to save into a new session: the chat is
+	// gone by then, so the notice is printed after the screen is restored.
+	const flushingRef = useRef(false);
+	const exitNoticeRef = useRef<string | null>(null);
 
 	// Serialises saves: each new save is chained onto the tail of this promise.
 	const saveChainRef = useRef<Promise<void>>(Promise.resolve());
@@ -131,17 +157,6 @@ export function useSessionAutosave({
 	// does the full read, which is what catches a corrupt file and backs it up.
 	const verifiedSessionIdRef = useRef<string | null>(null);
 
-	useEffect(() => {
-		// runSave updates the ref before setting a session it created, so a
-		// mismatch here means /resume or /clear switched sessions. A rename
-		// meant for the old conversation must not land on the new one.
-		if (currentSessionIdRef.current !== currentSessionId) {
-			pendingTitleRef.current = null;
-			verifiedSessionIdRef.current = null;
-		}
-		currentSessionIdRef.current = currentSessionId;
-	}, [currentSessionId]);
-
 	// Live mirrors of messages/provider/model for flush(), which runs at exit
 	// time (not from the messages-changed effect below) and needs whatever was
 	// most recently rendered, not a value captured at some earlier effect fire.
@@ -158,6 +173,24 @@ export function useSessionAutosave({
 		modelRef.current = currentModel;
 	}, [currentModel]);
 
+	useEffect(() => {
+		// runSave updates the ref before setting a session it created, so a
+		// mismatch here means /resume or /clear switched sessions. A rename
+		// meant for the old conversation must not land on the new one.
+		if (currentSessionIdRef.current !== currentSessionId) {
+			pendingTitleRef.current = null;
+			verifiedSessionIdRef.current = null;
+		}
+		currentSessionIdRef.current = currentSessionId;
+		if (currentSessionId && syncRef.current?.sessionId !== currentSessionId) {
+			syncRef.current = {
+				sessionId: currentSessionId,
+				version: sessionManager.knownVersion(currentSessionId),
+				live: messagesRef.current,
+			};
+		}
+	}, [currentSessionId]);
+
 	// Clear the current session only on a non-empty -> empty transition. A
 	// slash-only session can have artifacts before it has chat messages, and its
 	// preallocated ID must survive subsequent slash commands.
@@ -173,10 +206,14 @@ export function useSessionAutosave({
 		}
 	}, [messages.length, currentSessionId, setCurrentSessionId]);
 
-	// Initialize session manager only when autosave is enabled (avoids creating
-	// sessions dir/index and running retention when user has autosave off).
+	// Initialize session manager only when the directory is trusted and autosave
+	// is enabled (avoids creating sessions dir/index and running retention
+	// before the trust prompt is answered or when user has autosave off).
 	// /resume initializes the manager when the user explicitly runs it.
 	useEffect(() => {
+		if (!isTrusted) {
+			return;
+		}
 		const config = getAppConfig();
 		const autoSave = config.sessions?.autoSave ?? true;
 		if (!autoSave) {
@@ -203,7 +240,7 @@ export function useSessionAutosave({
 				clearTimeout(hideTimerRef.current);
 			}
 		};
-	}, []);
+	}, [isTrusted]);
 
 	// Core save routine, shared by the debounced auto-save effect and flush().
 	const runSave = useCallback(
@@ -211,7 +248,8 @@ export function useSessionAutosave({
 			capturedMessages: Message[],
 			capturedProvider: string,
 			capturedModel: string,
-		) => {
+			attempt = 1,
+		): Promise<void> => {
 			let startTime: number | null = null;
 			try {
 				// Wait for initialization to complete before saving
@@ -255,9 +293,32 @@ export function useSessionAutosave({
 				const title = pendingTitle ?? deriveSessionTitle(persistedMessages);
 				const titleManuallySet = pendingTitle !== null ? true : undefined;
 
+				// Recorded after every write, so the next save can tell whether
+				// another process has written the session since.
+				const markSynced = (sessionId: string) => {
+					syncRef.current = {
+						sessionId,
+						version: sessionManager.knownVersion(sessionId),
+						live: capturedMessages,
+						saved: persistedMessages,
+					};
+					verifiedSessionIdRef.current = sessionId;
+				};
+
 				if (liveSessionId) {
+					const sync =
+						syncRef.current?.sessionId === liveSessionId
+							? syncRef.current
+							: null;
+					const basedOn = await sessionManager.versionOnDisk(liveSessionId);
+					const movedOn = basedOn !== null && basedOn !== sync?.version;
+
 					let session: Session | null = null;
-					if (verifiedSessionIdRef.current === liveSessionId) {
+					if (
+						verifiedSessionIdRef.current === liveSessionId &&
+						basedOn !== null &&
+						!movedOn
+					) {
 						// The index entry holds every field but the messages, and the
 						// messages come from memory, so there is no need to read and
 						// parse the session file, which can be tens of megabytes.
@@ -265,12 +326,71 @@ export function useSessionAutosave({
 							await sessionManager.getSessionMetadata(liveSessionId);
 						if (metadata) session = {...metadata, messages: []};
 					}
-					// First save after start or resume, or no index entry: read the
-					// whole file so a corrupt one is found and backed up below.
+					// First save after start or resume, another writer, or no index
+					// entry: read the whole file so a corrupt one is found and backed
+					// up below.
 					const read = session
 						? null
 						: await sessionManager.readSessionResult(liveSessionId);
 					if (read?.ok) session = read.session;
+
+					if (read?.ok && movedOn) {
+						const onDisk = read.session.messages;
+						const unchangedHere =
+							capturedMessages === sync?.live ||
+							startsWithMessages(onDisk, persistedMessages);
+						const unchangedThere =
+							startsWithMessages(persistedMessages, onDisk) ||
+							(sync?.saved !== undefined &&
+								onDisk.length === sync.saved.length &&
+								startsWithMessages(onDisk, sync.saved));
+
+						if (!unchangedThere && unchangedHere) {
+							// The file already holds everything this window has, and
+							// more. Writing would erase the other window's turns.
+							verifiedSessionIdRef.current = liveSessionId;
+							if (pendingTitle !== null) {
+								await sessionManager.saveSession(
+									{
+										...read.session,
+										title: pendingTitle,
+										titleManuallySet: true,
+									},
+									basedOn,
+								);
+								if (pendingTitleRef.current === pendingTitle) {
+									pendingTitleRef.current = null;
+								}
+							}
+							return;
+						}
+
+						if (!unchangedThere) {
+							// Both windows added turns. Keep both: the file stays with
+							// the other window and this conversation moves on as a fork.
+							const forked = await sessionManager.createSession({
+								title: pendingTitle ?? forkTitle(read.session.title),
+								titleManuallySet: true,
+								messageCount: persistedMessages.length,
+								provider: capturedProvider,
+								model: capturedModel,
+								workingDirectory: read.session.workingDirectory,
+								messages: persistedMessages,
+								parentId: liveSessionId,
+							});
+							currentSessionIdRef.current = forked.id;
+							markSynced(forked.id);
+							setCurrentSessionId(forked.id);
+							if (pendingTitleRef.current === pendingTitle) {
+								pendingTitleRef.current = null;
+							}
+							lastSaveRef.current = Date.now();
+							const notice = `This session was also changed by another Nanocoder process. Both versions are kept: this conversation is now saved as "${forked.title}", and the other one is still "${read.session.title}" in /resume.`;
+							if (flushingRef.current) exitNoticeRef.current = notice;
+							else notifyWarning(notice);
+							return;
+						}
+					}
 
 					if (session) {
 						// Write the full history — no truncation.
@@ -298,8 +418,8 @@ export function useSessionAutosave({
 						// Every autosave is real activity — bump it so "last used"
 						// reflects actual use, not just create/resume time.
 						session.lastAccessedAt = new Date().toISOString();
-						await sessionManager.saveSession(session);
-						verifiedSessionIdRef.current = liveSessionId;
+						await sessionManager.saveSession(session, basedOn ?? undefined);
+						markSynced(liveSessionId);
 					} else {
 						// Only a failed full read reaches here.
 						const failure = read && !read.ok ? read : null;
@@ -344,7 +464,7 @@ export function useSessionAutosave({
 						// Update the ref immediately so any subsequent save in this
 						// chain takes the update path, not another createSession().
 						currentSessionIdRef.current = newSession.id;
-						verifiedSessionIdRef.current = newSession.id;
+						markSynced(newSession.id);
 						setCurrentSessionId(newSession.id);
 						try {
 							const {recordSessionCreated} = await import('@/stats/record');
@@ -370,7 +490,7 @@ export function useSessionAutosave({
 					// Update the ref immediately so any subsequent save in this
 					// chain takes the update path, not another createSession().
 					currentSessionIdRef.current = newSession.id;
-					verifiedSessionIdRef.current = newSession.id;
+					markSynced(newSession.id);
 					setCurrentSessionId(newSession.id);
 					try {
 						const {recordSessionCreated} = await import('@/stats/record');
@@ -386,6 +506,19 @@ export function useSessionAutosave({
 				}
 				lastSaveRef.current = Date.now();
 			} catch (error) {
+				// Written by another process between the check above and the save.
+				// Look again: the next pass sees what it wrote.
+				if (
+					error instanceof SessionSaveConflictError &&
+					attempt < MAX_SAVE_ATTEMPTS
+				) {
+					return runSave(
+						capturedMessages,
+						capturedProvider,
+						capturedModel,
+						attempt + 1,
+					);
+				}
 				console.warn('Failed to auto-save session:', error);
 			} finally {
 				if (startTime !== null) {
@@ -450,8 +583,10 @@ export function useSessionAutosave({
 	// saveChainRef the debounced path uses, so it can't race a save already
 	// in flight. No-ops if autosave was never initialized (disabled) or there
 	// are no messages to persist.
-	const flush = useCallback(async () => {
-		if (!initPromiseRef.current) return;
+	// Resolves to the id of the session the conversation is saved in, or null
+	// when it was not saved.
+	const flush = useCallback(async (): Promise<string | null> => {
+		if (!initPromiseRef.current) return null;
 		if (timeoutRef.current) {
 			clearTimeout(timeoutRef.current);
 			timeoutRef.current = null;
@@ -463,6 +598,9 @@ export function useSessionAutosave({
 			runSave(capturedMessages, capturedProvider, capturedModel);
 		saveChainRef.current = saveChainRef.current.then(finalSave, finalSave);
 		await saveChainRef.current;
+		return verifiedSessionIdRef.current === currentSessionIdRef.current
+			? currentSessionIdRef.current
+			: null;
 	}, [runSave]);
 
 	// Register the flush as a shutdown handler once. Priority -10 runs it
@@ -473,9 +611,25 @@ export function useSessionAutosave({
 		manager.register({
 			name: SHUTDOWN_HANDLER_NAME,
 			priority: -10,
-			handler: flush,
+			handler: async () => {
+				flushingRef.current = true;
+				await flush();
+			},
 		});
-		return () => manager.unregister(SHUTDOWN_HANDLER_NAME);
+		// After cli.tsx has given the terminal back.
+		manager.register({
+			name: FORK_NOTICE_HANDLER_NAME,
+			priority: 1,
+			handler: async () => {
+				if (exitNoticeRef.current) {
+					process.stderr.write(`${exitNoticeRef.current}\n`);
+				}
+			},
+		});
+		return () => {
+			manager.unregister(SHUTDOWN_HANDLER_NAME);
+			manager.unregister(FORK_NOTICE_HANDLER_NAME);
+		};
 	}, [flush]);
 
 	// Stop pending autosave work. Deleting the live session must first cancel
@@ -502,5 +656,5 @@ export function useSessionAutosave({
 		[runSave],
 	);
 
-	return {isSaving, renameSession, cancelPending};
+	return {isSaving, renameSession, cancelPending, flush};
 }

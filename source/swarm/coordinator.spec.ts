@@ -516,3 +516,21 @@ test('a second run keeps the patches of the first', async t => {
 		}
 	}
 });
+
+test('a branch a worker created is named in the summary', async t => {
+	const dir = createRepo(t);
+	const result = await runSwarm(
+		config(),
+		dependencies(dir, {
+			...editBoth,
+			a: worktree => {
+				git(worktree, 'checkout', '-q', '-b', 'sneaky');
+				write(worktree, 'src/a/one.ts', 'export const one = 11;\n');
+			},
+		}),
+	);
+	t.is(result.status, 'complete', result.error);
+	t.deepEqual(result.newBranches, ['sneaky']);
+	t.regex(formatSwarmSummary(config(), result), /New branches.*sneaky/);
+	assertNoLeftovers(t, dir);
+});

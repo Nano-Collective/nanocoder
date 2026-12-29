@@ -1,9 +1,11 @@
 import {Box, Text} from 'ink';
 import React from 'react';
+import {describeBashOutcome, lastOutputLines} from '@/components/bash-outcome';
 import BashProgress from '@/components/bash-progress';
 import {ExternalContentNotice} from '@/components/external-content-notice';
 import {ErrorMessage} from '@/components/message-box';
 import ToolMessage, {ToolOutputContext} from '@/components/tool-message';
+import {useTerminalWidth} from '@/hooks/useTerminalWidth';
 import {useTheme} from '@/hooks/useTheme';
 import type {BashExecutionState} from '@/services/bash-executor';
 import {isExternalResult} from '@/tools/runtime/external-content';
@@ -54,6 +56,58 @@ function CompactToolError({toolName}: {toolName: string}) {
 		<Text color={colors.error}>
 			{'\u2692'} {toolName} failed
 		</Text>
+	);
+}
+
+const COMPACT_BASH_OUTPUT_LINES = 3;
+
+/**
+ * Compact line for a command that did not succeed: how it ended, the command,
+ * and the end of its output, which is where the reason usually is. A cancelled
+ * command is not a failure, and the user knows why it stopped.
+ */
+function CompactBashFailure({
+	state,
+	expandId,
+}: {
+	state: BashExecutionState;
+	expandId?: number;
+}) {
+	const {colors} = useTheme();
+	const width = useTerminalWidth() - 2;
+	const {status, detail} = describeBashOutcome(state);
+	const command = state.command.trim().split('\n')[0] ?? '';
+	const cancelled = status === 'cancelled';
+	const {lines, hiddenCount} = lastOutputLines(
+		state,
+		COMPACT_BASH_OUTPUT_LINES,
+	);
+	return (
+		<Box flexDirection="column" width={width}>
+			<Text
+				color={cancelled ? colors.secondary : colors.error}
+				wrap="truncate-end"
+			>
+				{'\u2692'} Command {cancelled ? 'cancelled' : `failed (${detail})`}
+				<Text color={colors.secondary}> · {command}</Text>
+			</Text>
+			{!cancelled && lines.length > 0 && (
+				<Box flexDirection="column" marginLeft={2}>
+					{hiddenCount > 0 && (
+						<Text color={colors.secondary} wrap="truncate-end">
+							{`… (+${hiddenCount} earlier line${hiddenCount === 1 ? '' : 's'}${
+								expandId === undefined ? '' : ` · /expand ${expandId}`
+							})`}
+						</Text>
+					)}
+					{lines.map((line, index) => (
+						<Text key={index} color={colors.secondary} wrap="truncate-end">
+							{line}
+						</Text>
+					))}
+				</Box>
+			)}
+		</Box>
 	);
 }
 
@@ -277,6 +331,7 @@ async function renderToolOutput(
  * @param addToChatQueue - Function to add components to chat queue
  * @param compact - When true, show one-liner instead of full formatter output
  * @param expandId - `/expand` number, shown in the "+N more lines" note
+ * @param bashState - The finished command, so a failure can say how it ended
  */
 /** A rendered result, with the external notice above it when it needs one. */
 function withExternalNotice(
@@ -299,6 +354,7 @@ export async function displayToolResult(
 	addToChatQueue: (component: React.ReactNode) => void,
 	compact?: boolean,
 	expandId?: number,
+	bashState?: BashExecutionState,
 ): Promise<void> {
 	const errorMessage = getToolErrorMessage(result);
 
@@ -318,7 +374,11 @@ export async function displayToolResult(
 			>
 				{withExternalNotice(
 					result,
-					<CompactToolError toolName={result.name} />,
+					bashState ? (
+						<CompactBashFailure state={bashState} expandId={expandId} />
+					) : (
+						<CompactToolError toolName={result.name} />
+					),
 				)}
 			</Box>,
 		);

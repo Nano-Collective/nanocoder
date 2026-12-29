@@ -17,6 +17,7 @@ import {
 } from './redaction.js';
 
 // Import types
+import {generateCorrelationId} from './correlation.js';
 import type {PiiRedactionRules} from './types.js';
 
 // Create a temporary test directory
@@ -487,4 +488,31 @@ test('redactLogEntry recognizes various PII patterns', t => {
 
 	// Non-PII should be preserved
 	t.is(redacted.regularField, 'not sensitive data', 'Should preserve non-PII');
+});
+
+test('keeps generated correlation IDs readable at any depth', t => {
+	const correlationId = generateCorrelationId();
+	const redacted = redactLogEntry(
+		{
+			correlationId,
+			context: {correlationId},
+			other: correlationId,
+			nested: {correlationId: 'sk-1234567890abcdef1234567890abcdef'},
+		},
+		createRedactionRules(),
+	);
+
+	t.is(redacted.correlationId, correlationId);
+	t.deepEqual(redacted.context, {correlationId});
+	t.not(redacted.other, correlationId);
+	t.notDeepEqual(redacted.nested, {
+		correlationId: 'sk-1234567890abcdef1234567890abcdef',
+	});
+	t.is(
+		redactLogEntry(
+			{correlationId},
+			createRedactionRules(['correlationId']),
+		).correlationId,
+		'[REDACTED]',
+	);
 });

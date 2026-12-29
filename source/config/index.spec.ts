@@ -239,6 +239,9 @@ test('getClosestConfigFile creates default config if none exists', t => {
 test('getClosestConfigFile prefers cwd config over home config', t => {
 	const fileName = 'test-priority.json';
 	const cwdConfig = join(process.cwd(), fileName);
+	// An explicit config dir skips the cwd lookup.
+	const previousConfigDir = process.env.NANOCODER_CONFIG_DIR;
+	delete process.env.NANOCODER_CONFIG_DIR;
 
 	// Create a config in cwd
 	writeFileSync(cwdConfig, JSON.stringify({test: 'cwd'}), 'utf-8');
@@ -252,6 +255,9 @@ test('getClosestConfigFile prefers cwd config over home config', t => {
 		const content = JSON.parse(readFileSync(configPath, 'utf-8'));
 		t.deepEqual(content, {test: 'cwd'});
 	} finally {
+		if (previousConfigDir !== undefined) {
+			process.env.NANOCODER_CONFIG_DIR = previousConfigDir;
+		}
 		// Clean up
 		if (existsSync(cwdConfig)) {
 			rmSync(cwdConfig, {force: true});
@@ -1122,6 +1128,26 @@ test.serial('modeProviders ignores unknown model for provider', async t => {
 	);
 });
 
+test.serial('modeProviders accepts a ChatGPT model that only discovery lists', async t => {
+	await withModeProvidersConfig(
+		'codex-discovered',
+		{
+			nanocoder: {
+				providers: [
+					{name: 'ChatGPT', sdkProvider: 'chatgpt-codex', models: ['listed']},
+				],
+				modeProviders: {plan: {provider: 'ChatGPT', model: 'discovered'}},
+			},
+		},
+		modeProviders => {
+			t.deepEqual(modeProviders?.plan, {
+				provider: 'ChatGPT',
+				model: 'discovered',
+			});
+		},
+	);
+});
+
 test.serial('modeProviders accepts model if provider has empty models list', async t => {
 	await withModeProvidersConfig(
 		'empty-models-list',
@@ -1386,7 +1412,7 @@ async function withPreferencesConfig(
 }
 
 test.serial(
-	'loadAppConfig reads sessions from nanocoder-preferences.json (namespaced)',
+	'loadAppConfig ignores sessions from project nanocoder-preferences.json (namespaced)',
 	async t => {
 		await withPreferencesConfig(
 			'sessions-namespaced',
@@ -1396,8 +1422,8 @@ test.serial(
 				},
 			},
 			appConfig => {
-				t.is(appConfig.sessions?.autoSave, false);
-				t.is(appConfig.sessions?.maxSessions, 5);
+				t.is(appConfig.sessions?.autoSave, true);
+				t.is(appConfig.sessions?.maxSessions, 100);
 			},
 		);
 	},
@@ -1539,8 +1565,8 @@ test.serial(
 			);
 			reload();
 
-			// Sessions from project file (cwd-first)
-			t.is(getAppConfig().sessions?.maxSessions, 50);
+			// Project sessions config is ignored (global-only); defaults apply
+			t.is(getAppConfig().sessions?.maxSessions, 100);
 			// Paste falls through to user file (project had no paste key)
 			t.is(getAppConfig().paste?.singleLineThreshold, 3000);
 		} finally {

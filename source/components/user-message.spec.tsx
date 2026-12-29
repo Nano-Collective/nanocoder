@@ -476,3 +476,19 @@ test('UserMessage ignores inline VS Code context when deciding to collapse', t =
 	t.false(output.includes('Full prompt: ↑ history'));
 	t.false(output.includes('x'.repeat(100)));
 });
+test('UserMessage shows a compaction summary as one line', t => {
+	for (const message of [
+		'<conversation-summary>\n## Context\nSECRETDETAIL\n</conversation-summary>\n\n(The above is an automated summary of earlier conversation. Continue from the most recent message.)',
+		'<external_content source="compaction">\nSECRETDETAIL\n</external_content>\n\n(The above is an automated summary.)',
+	]) {
+		const {lastFrame} = render(
+			<MockThemeProvider>
+				<UserMessage message={message} />
+			</MockThemeProvider>,
+		);
+		const output = lastFrame()!;
+		t.regex(output, /Earlier conversation compacted into a summary/);
+		t.notRegex(output, /You:|<|SECRETDETAIL/);
+		t.is(output.trim().split('\n').length, 1);
+	}
+});

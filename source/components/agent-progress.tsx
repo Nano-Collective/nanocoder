@@ -112,7 +112,9 @@ export default function AgentProgress({
 						<Text color={colors.secondary}>
 							{toolCallCount > 0 ? `${toolCallCount} tool calls` : ''}
 							{toolCallCount > 0 && tokenCount > 0 ? ' · ' : ''}
-							{tokenCount > 0 ? `~${tokenCount.toLocaleString()} tokens` : ''}
+							{tokenCount > 0
+								? `~${tokenCount.toLocaleString('en-US')} tokens`
+								: ''}
 						</Text>
 					</Box>
 					{agentId && (
@@ -134,7 +136,7 @@ export default function AgentProgress({
 					<Box>
 						<Text color={colors.secondary}>
 							{completedState.toolCallCount} tool calls · ~
-							{completedState.tokenCount.toLocaleString()} tokens
+							{completedState.tokenCount.toLocaleString('en-US')} tokens
 						</Text>
 					</Box>
 				</>

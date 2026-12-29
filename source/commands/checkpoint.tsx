@@ -12,7 +12,10 @@ import {
 	warningMsg,
 } from '@/components/message-factory';
 import {CheckpointManager} from '@/services/checkpoint-manager';
-import {describeGapsMessage} from '@/services/checkpoint-utils';
+import {
+	describeDeletedFiles,
+	describeGapsMessage,
+} from '@/services/checkpoint-utils';
 import type {
 	CommandCompletion,
 	CommandContext,
@@ -167,6 +170,7 @@ async function loadCheckpoint(
 				validateIntegrity: true,
 			});
 
+			const deleted = manager.filesToDelete(checkpointData);
 			const gaps = await manager.restoreFiles(checkpointData);
 
 			return React.createElement(
@@ -187,6 +191,13 @@ async function loadCheckpoint(
   • Created: ${new Date(checkpointData.metadata.timestamp).toLocaleString()}`,
 					hideBox: true,
 				}),
+				deleted.length > 0
+					? React.createElement(WarningMessage, {
+							key: 'deleted',
+							message: describeDeletedFiles(deleted),
+							hideBox: true,
+						})
+					: null,
 				gaps.length > 0
 					? React.createElement(WarningMessage, {
 							key: 'gaps',
@@ -249,6 +260,7 @@ async function loadCheckpoint(
 							validateIntegrity: true,
 						});
 
+						const deleted = manager.filesToDelete(checkpointData);
 						const gaps = await manager.restoreFiles(checkpointData);
 
 						addToMessageQueue(
@@ -257,6 +269,12 @@ async function loadCheckpoint(
 								'restore-success',
 							),
 						);
+
+						if (deleted.length > 0) {
+							addToMessageQueue(
+								warningMsg(describeDeletedFiles(deleted), 'restore-deleted'),
+							);
+						}
 
 						if (gaps.length > 0) {
 							addToMessageQueue(

@@ -55,7 +55,14 @@ import {
 import {convertAISDKToolCalls} from '../converters/tool-converter.js';
 import {extractRootError} from '../error-handling/error-extractor.js';
 import {parseAPIError} from '../error-handling/error-parser.js';
-import {isImageSupportError} from '../error-handling/image-error-detector.js';
+import {
+	isImageSupportError,
+	isInvalidImageError,
+} from '../error-handling/image-error-detector.js';
+import {
+	dropRejectedImages,
+	rejectNewestImages,
+} from '../error-handling/rejected-images.js';
 import {isToolSupportError} from '../error-handling/tool-error-detector.js';
 import {appendToolDefinitionsToPrompt} from '../tools/system-prompt-assembler.js';
 import type {PrefixTracker} from './prefix-tracker.js';
@@ -139,6 +146,7 @@ export async function handleChat(
 	const errorContext = {
 		providerName: providerConfig.name,
 		baseUrl: providerConfig.config.baseURL,
+		sdkProvider: providerConfig.sdkProvider,
 	};
 	// Check if already aborted before starting
 	if (signal?.aborted) {
@@ -205,12 +213,26 @@ export async function handleChat(
 	// Set once the request is built: whether it carried tool images, so a
 	// rejection can be retried once with them omitted.
 	let sentToolImages = false;
+	// The messages as sent, so a refused image can be found and left out.
+	let sentMessages: Message[] = [];
 
 	return await withNewCorrelationContext(async _context => {
 		try {
 			// Tools arrive with approval policy already resolved by ToolManager.
 			// No approval mutation needed here — chat handler is a pure SDK caller.
-			const aiTools = sendsNativeTools ? tools : undefined;
+			let aiTools = sendsNativeTools ? tools : undefined;
+			// Responses can otherwise require both notebook and text ranges on every read.
+			if (
+				aiTools?.read_file &&
+				aiTools.read_file.strict === undefined &&
+				typeof model !== 'string' &&
+				model.provider.endsWith('.responses')
+			) {
+				aiTools = {
+					...aiTools,
+					read_file: {...aiTools.read_file, strict: false},
+				};
+			}
 
 			// AI SDK v6 wants the system prompt via the top-level `system` option
 			// rather than as a system-role entry in `messages` (it warns otherwise
@@ -248,6 +270,11 @@ export async function handleChat(
 				}
 			}
 
+			finalNonSystemMessages = dropRejectedImages(
+				imageRejectionKey(providerConfig, currentModel),
+				finalNonSystemMessages,
+			);
+
 			// Convert messages to AI SDK v5 ModelMessage format
 			const promptCaching = isPromptCachingEnabled(providerConfig);
 			// `*.chat` is the SDK's Chat Completions model: openai-compatible
@@ -263,13 +290,16 @@ export async function handleChat(
 				(imageRejectingModels.has(
 					imageRejectionKey(providerConfig, currentModel),
 				) ||
-					(await getModelAcceptsImages(currentModel)) === false);
+					(await getModelAcceptsImages(currentModel, {wait: false})) === false);
 			sentToolImages = hasToolImages && !omitToolImages;
 			const toolImages: ToolImageDelivery = omitToolImages
 				? 'omit'
 				: typeof model !== 'string' && model.provider.endsWith('.chat')
 					? 'user-message'
 					: 'inline';
+			sentMessages = omitToolImages
+				? finalNonSystemMessages.filter(m => m.role !== 'tool')
+				: finalNonSystemMessages;
 			const convertedMessages = convertToModelMessages(
 				finalNonSystemMessages,
 				toolImages,
@@ -414,14 +444,30 @@ export async function handleChat(
 			// Tokens reach the UI in frames rather than one render per token, and
 			// the loop reading the stream is time-sliced, so neither rendering
 			// nor a backlog of buffered chunks starves input and paints.
+			let flushingOnAbort = false;
 			const frames = new StreamFramer({
-				onText: text => callbacks.onToken?.(text),
-				onReasoning: text => callbacks.onReasoningToken?.(text),
+				onText: text => {
+					if (!signal?.aborted || flushingOnAbort) callbacks.onToken?.(text);
+				},
+				onReasoning: text => {
+					if (!signal?.aborted || flushingOnAbort)
+						callbacks.onReasoningToken?.(text);
+				},
 			});
+			const flushOnAbort = () => {
+				flushingOnAbort = true;
+				try {
+					frames.flush();
+				} finally {
+					flushingOnAbort = false;
+				}
+			};
+			signal?.addEventListener('abort', flushOnAbort, {once: true});
 			const yieldIfDue = createStreamYielder();
 
 			try {
 				for await (const chunk of result.fullStream) {
+					if (signal?.aborted) break;
 					switch (chunk.type) {
 						// The delta type is the source of truth for routing (see
 						// StreamFramer.push).
@@ -446,12 +492,14 @@ export async function handleChat(
 					await yieldIfDue();
 				}
 			} finally {
-				// Hand over whatever is still buffered however the stream ended:
-				// without a matching text-end / reasoning-end, on abort or on
-				// error. Otherwise a pending frame would fire after the caller
-				// has already seen the failure, and the interrupted text it
-				// keeps would be missing that last frame.
-				frames.flush();
+				signal?.removeEventListener('abort', flushOnAbort);
+				if (signal?.aborted) {
+					frames.discard();
+				} else {
+					// Preserve buffered output when a stream fails without being
+					// cancelled, even if it never sent a matching end marker.
+					frames.flush();
+				}
 			}
 
 			// After streaming completes, collect final results.
@@ -584,6 +632,25 @@ export async function handleChat(
 					imageRejectionKey(providerConfig, currentModel),
 				);
 				logger.warn('Model rejected image input, retrying without images', {
+					model: currentModel,
+					error: error instanceof Error ? error.message : error,
+					correlationId,
+					provider: providerConfig.name,
+				});
+				return await handleChat(params);
+			}
+
+			// One image is damaged, too large or in the wrong format, but the model
+			// does take images. Leave the newest ones out and try again. Each retry
+			// drops at least one image and stops when none are left.
+			if (
+				isInvalidImageError(error, streamingErrors) &&
+				rejectNewestImages(
+					imageRejectionKey(providerConfig, currentModel),
+					sentMessages,
+				)
+			) {
+				logger.warn('Provider could not process an image, retrying without', {
 					model: currentModel,
 					error: error instanceof Error ? error.message : error,
 					correlationId,

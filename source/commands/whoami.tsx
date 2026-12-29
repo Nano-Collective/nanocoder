@@ -26,9 +26,14 @@ export function maskApiKey(key: string): string {
 	return `${key.slice(0, 3)}...${key.slice(-4)}`;
 }
 
-/** Drop `user:password@`, the query string and the fragment: any of them can carry a secret. */
+/**
+ * Drop `user:password@`, the query string and the fragment: any of them can
+ * carry a secret. A URL that does not parse may have an unescaped `/`, `?` or
+ * `#` in its password, so everything up to the last `@` goes.
+ */
 function cleanBaseURL(baseURL: string): string {
-	return baseURL.replace(/\/\/[^/@]*@/, '//').replace(/[?#].*$/, '');
+	const credentials = URL.canParse(baseURL) ? /\/\/[^/?#]*@/ : /\/\/.*@/;
+	return baseURL.replace(credentials, '//').replace(/[?#].*$/, '');
 }
 
 /** The active provider's identity. Only masked or descriptive values come back, never a raw key. */

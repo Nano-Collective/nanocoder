@@ -6,6 +6,8 @@ export interface ParsedInitArguments {
 	preset?: string;
 }
 
+const KNOWN_FLAGS = new Set(['--force', '-f', '--lean']);
+
 export class InitArgumentError extends Error {
 	constructor(message: string) {
 		super(message);
@@ -37,6 +39,10 @@ export function parseInitArguments(
 				);
 			}
 			preset = value;
+		} else if (argument.startsWith('-') && !KNOWN_FLAGS.has(argument)) {
+			throw new InitArgumentError(
+				`Unknown option: ${argument}. Supported options: --preset <name>, --force (-f), --lean.`,
+			);
 		}
 	}
 

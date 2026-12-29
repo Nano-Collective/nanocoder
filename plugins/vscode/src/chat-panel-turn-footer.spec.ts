@@ -531,3 +531,29 @@ test('footer is hidden while processing and revealed when finished', t => {
 	t.is(footer.style.display, '', 'footer should be revealed after processing');
 	t.false(footer.classList.contains('agent-footer-processing'), 'processing class should be removed');
 });
+
+test('a replayed message shows when it was sent, not when it was replayed', t => {
+	const panel = createPanel();
+	const replay = (sessionUpdate: string, text: string, sentAt: number | null) =>
+		panel.update({
+			sessionUpdate,
+			content: {type: 'text', text},
+			_meta: {'nanocoder/sentAt': sentAt},
+		});
+	const shown = (ms: number) =>
+		new Date(ms).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+	const asked = new Date(2020, 0, 1, 3, 4).getTime();
+	const answered = new Date(2020, 0, 1, 3, 9).getTime();
+
+	replay('user_message_chunk', 'question', asked);
+	replay('agent_message_chunk', 'answer', answered);
+	replay('user_message_chunk', 'older question', null);
+	replay('agent_message_chunk', 'older answer', null);
+
+	t.deepEqual(panel.footers().map(timestamp), [
+		shown(asked),
+		shown(answered),
+		'',
+		'',
+	]);
+});

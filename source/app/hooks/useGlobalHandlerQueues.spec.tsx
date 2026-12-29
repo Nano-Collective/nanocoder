@@ -6,7 +6,9 @@ import {
 	signalQuestion,
 } from '@/tools/runtime/question-queue';
 import {
+	canAskForToolApproval,
 	type PendingToolApproval,
+	setGlobalToolApprovalHandler,
 	signalToolApproval,
 } from '@/tools/runtime/tool-approval-queue';
 import {signalToolConfirm} from '@/tools/runtime/tool-confirm-queue';
@@ -29,7 +31,7 @@ function spy<T extends unknown[] = unknown[]>(): CallSpy<T> {
 
 let captured: ReturnType<typeof useGlobalHandlerQueues> | null = null;
 
-function setup() {
+function setup(nonInteractiveMode = false) {
 	const setPendingQuestion = spy<[PendingQuestion | null]>();
 	const setIsQuestionMode = spy<[boolean]>();
 
@@ -37,6 +39,7 @@ function setup() {
 		captured = useGlobalHandlerQueues({
 			setPendingQuestion,
 			setIsQuestionMode,
+			nonInteractiveMode,
 		});
 		return null;
 	}
@@ -62,6 +65,14 @@ test('returns the expected handler surface', t => {
 	t.is(typeof hook.handleQuestionAnswer, 'function');
 	t.is(typeof hook.handleSubagentToolApproval, 'function');
 	t.is(hook.pendingSubagentApproval, null);
+});
+
+test('a non-interactive run denies a subagent approval instead of waiting', async t => {
+	setGlobalToolApprovalHandler(null as never);
+	setup(true);
+
+	t.false(canAskForToolApproval());
+	t.false(await signalToolApproval(approvalFrom('agent-A')));
 });
 
 test('signalQuestion drives setPendingQuestion + setIsQuestionMode', async t => {

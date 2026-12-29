@@ -28,6 +28,8 @@ Run Nanocoder with the `--vscode` flag and it will prompt you to install the bun
 nanocoder --vscode
 ```
 
+Run it again after updating Nanocoder: it offers to update an extension older than the bundled one.
+
 ### Manual Installation
 
 #### From VSIX

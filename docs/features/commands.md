@@ -40,6 +40,7 @@ Type `/` in the chat input to see available commands. All commands start with `/
 | `/commit` | Generate a Conventional Commit message from staged Git changes. Add `--copy` (or `-c`) to also copy the message to the system clipboard (with the same OSC 52 fallback as `/copy`). A spinner shows while the model is working |
 | `/review` | Grounded review of the current branch or one target: a read-only agent investigates the pinned revision, every issue must cite `file:line` on or near a changed line (within three lines, or at a deletion boundary), and an independent verifier re-checks it. Targets: a branch, PR number or GitHub PR URL, `last N commits`, or `working tree` (e.g. `/review`, `/review main`, `/review 42`, `/review last 3 commits`). Bare PR numbers are resolved across configured GitHub remotes and their fork parents; ambiguous numbers require a full PR URL. `/review deep [target]` adds specialist finders; `/review quick [<target>]` runs the one-shot diff review; `/review activity` shows the latest review's activity trace. Press `d` for details and `Esc` to cancel while it runs. See [code review](review.md) |
 | `/doctor` | Show environment health report for bug reports; add `--probe` to check provider APIs, configured models, bundled `rg`, `git`, and Node support |
+| `/btw <question>` | Ask a quick side question about the current conversation, even while the agent is working. It runs as a separate request with no tools, shows the answer in a panel (`Esc` closes or cancels it) and never enters the conversation history. The tokens still count towards `/usage` and `/stats` |
 | `/whoami` | Show the active provider, model, base URL, and API key. The key keeps its first 3 and last 4 characters and hides the rest (keys under 20 characters are fully hidden), so the output is safe to screenshot |
 | `/update` | Update Nanocoder to the latest version |
 | `/usage` | Get current model context usage visually. Accepts `?context-max=<n>` to preview usage against a different limit (see [Inline Overrides](#inline-overrides)) |
@@ -123,7 +124,7 @@ JSON exports keep full message content and session metadata, for replay or evalu
 
 What is left out: the system prompt, and image data (an attached image is noted by its type only).
 
-Secrets are redacted by default: common token formats (GitHub, OpenAI/Anthropic-style `sk-` keys, AWS access key IDs, Slack tokens, private key blocks), the values of environment variables whose names contain `TOKEN`, `KEY`, `SECRET` or `PASSWORD`, and the `apiKey` of every configured provider. The message says how many were redacted. Only those known shapes are caught, and file paths, file contents and command output are kept as they are, so read the page before you send it.
+Secrets are redacted by default: common token formats (GitHub, OpenAI/Anthropic-style `sk-` keys, AWS access key IDs, Slack tokens, private key blocks), the values of environment variables whose names contain `TOKEN`, `KEY`, `SECRET` or `PASSWORD`, the `apiKey` of every configured provider, and values written next to a secret-looking name (`DB_PASSWORD=…`, `"password": "…"`, `Authorization: Basic …`, `X-Api-Key: …`). The message says how many were redacted. Only those known shapes are caught, and file paths, file contents and command output are kept as they are, so read the page before you send it.
 
 `--json` writes the same content as JSON: no timestamps, a fixed key order and sorted tool-argument keys, so sharing the same session twice gives the same bytes and two shares diff cleanly. File paths follow the same rules as `/export`: relative to the current directory, inside the project, a generated name never overwrites an earlier file, and a name you type does.
 
@@ -133,7 +134,7 @@ These shortcuts work directly in the chat input — no `/` prefix needed.
 | Syntax | Description |
 |--------|-------------|
 | `!command` | Execute bash commands directly without leaving Nanocoder (output becomes context for the LLM) |
-| `@file` / `@dir/` | Include file contents or directory structure in messages via fuzzy search — press Tab to select from suggestions |
+| `@file` / `@dir/` | Include file contents or directory structure in messages via fuzzy search — press Tab or Enter to select from suggestions |
 | `@file:10-20` | Include specific line range from a file (line 10 to 20) |
 | `@file:10` | Include a single line from a file |
 

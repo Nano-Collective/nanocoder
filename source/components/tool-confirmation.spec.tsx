@@ -704,3 +704,39 @@ test('Escape in the note goes back to the options without cancelling', async t =
 	await waitUntil(() => record.cancels.length > 0);
 	t.deepEqual(record.cancels, [1], 'a second Escape cancels as before');
 });
+
+test('a digit only moves the highlight; approving takes Enter', async t => {
+	const {stdin, lastFrame, record} = mountConfirmation(t, {}, {path: 'a.txt'});
+	await waitForPrompt(lastFrame);
+	await yieldToInputSubscription();
+
+	stdin.write('2');
+	await waitUntil(() => />\s+✗ No/.test(lastFrame() ?? ''));
+	t.deepEqual(record.confirmations, []);
+
+	stdin.write('1');
+	await waitUntil(() => />\s+✓ Yes/.test(lastFrame() ?? ''));
+	t.deepEqual(record.confirmations, []);
+
+	stdin.write('\r');
+	await waitUntil(() => record.confirmations.length > 0);
+	t.deepEqual(record.confirmations, [{kind: 'approve'}]);
+});
+
+test('text typed into the prompt never approves, an arrow then Enter does', async t => {
+	const {stdin, lastFrame, record} = mountConfirmation(t, {}, {path: 'a.txt'});
+	await waitForPrompt(lastFrame);
+	await yieldToInputSubscription();
+
+	for (const char of 'step 1 of 2') stdin.write(char);
+	stdin.write('\r');
+	await waitUntil(() => /You were typing/.test(lastFrame() ?? ''));
+	t.regex(lastFrame() ?? '', /You were typing/);
+	t.notRegex(lastFrame() ?? '', />\s+[✓✗]/, 'nothing is highlighted');
+	t.deepEqual(record.confirmations, []);
+
+	stdin.write('\u001B[A');
+	stdin.write('\r');
+	await waitUntil(() => record.confirmations.length > 0);
+	t.deepEqual(record.confirmations, [{kind: 'approve'}]);
+});

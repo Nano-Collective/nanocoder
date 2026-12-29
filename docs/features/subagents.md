@@ -18,11 +18,11 @@ Subagents are specialized AI agents that the main agent can delegate tasks to. E
 
 The main agent has access to an `agent` tool. When it decides a task would benefit from focused research, exploration, or specialized processing, it calls the `agent` tool with a subagent type and description. The subagent runs independently, executes tool calls as needed, and returns its findings.
 
-You don't need to explicitly ask for a subagent — the main agent decides when delegation is appropriate based on the task.
+For a short lookup, name the files you want checked. Nanocoder is prompted to read known files directly and request independent reads together. This saves a round trip through a subagent. For broader searches, a subagent can scan many files and return a summary without putting every result in the main conversation.
 
 ### Parallel Execution
 
-The main agent can call the `agent` tool multiple times in a single response. All agent calls execute in parallel for maximum efficiency. This is useful for independent research tasks — for example, exploring different parts of the codebase simultaneously.
+The main agent can call the `agent` tool multiple times in a single response. In an interactive chat all agent calls execute in parallel for maximum efficiency. Plain runs (`--plain`, or `nanocoder run` without a terminal) and ACP editors execute them one after another, except that ACP editors run calls to the built-in read-only `explore` agent in parallel. This is useful for independent research tasks, for example exploring different parts of the codebase simultaneously.
 
 A maximum of 5 agents can run concurrently. Excess calls receive an error and can be retried.
 

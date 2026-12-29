@@ -261,12 +261,13 @@ function validateStrategy(strategy: unknown): CompressionStrategy {
 	return 'llm';
 }
 
-// Load session configuration and Returns default config if not specified
-function loadSessionConfig(cwd: string): AppConfig['sessions'] {
+// Load session configuration from the global config directory only.
+// The session store is global across all projects, so a project-level
+// nanocoder-preferences.json must not override retention or store location.
+function loadSessionConfig(): AppConfig['sessions'] {
 	return (
-		loadHierarchicalConfig(
-			cwd,
-			'nanocoder-preferences.json',
+		tryLoadConfig(
+			join(getConfigPath(), 'nanocoder-preferences.json'), // nosemgrep
 			'session',
 			config => normalizeSessionConfig(config.nanocoder?.sessions),
 		) ?? {...DEFAULT_SESSION_CONFIG}
@@ -999,7 +1000,10 @@ function loadModeProvidersConfig(
 						continue;
 					}
 
+					// ChatGPT/Codex discovers more models than the config lists; the
+					// client checks those when it switches.
 					if (
+						matchedProvider.sdkProvider !== 'chatgpt-codex' &&
 						matchedProvider.models.length > 0 &&
 						!matchedProvider.models.includes(modelName)
 					) {
@@ -1121,7 +1125,7 @@ function loadAppConfig(cwd: string): AppConfig {
 	const autoCompact = loadAutoCompactConfig(cwd);
 
 	// Load session configuration
-	const sessions = loadSessionConfig(cwd);
+	const sessions = loadSessionConfig();
 
 	// Load headless conversation limits
 	const headless = loadHeadlessConfig(cwd);

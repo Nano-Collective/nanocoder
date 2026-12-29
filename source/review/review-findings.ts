@@ -181,7 +181,11 @@ export function parseFindings(output: string): ParsedFindings {
 		const issue = fieldValue(block, 'ISSUE');
 		const evidence = fieldValue(block, 'EVIDENCE');
 		if (!file || !line || !severity || !issue || !evidence) {
-			malformed.push(clip(block.join('\n').trim()));
+			// Some models wrap the sentinel in a block of its own.
+			const text = block.join('\n').trim();
+			if (cleanLine(text).toUpperCase() !== NO_FINDINGS_SENTINEL) {
+				malformed.push(clip(text));
+			}
 			continue;
 		}
 		findings.push({
@@ -227,6 +231,11 @@ export function parseVerdict(
 		return null;
 	}
 	return {id: expectedId, verdict, confidence, reason};
+}
+
+/** Why findings that could not be read leave a review incomplete. */
+export function malformedFindingsReason(finder: string, count: number): string {
+	return `The ${finder} reported ${count} issue${count === 1 ? '' : 's'} in a form that could not be read, so ${count === 1 ? 'it was' : 'they were'} never checked. The text is listed under Dropped.`;
 }
 
 export function severityRank(severity: ReviewSeverity): number {

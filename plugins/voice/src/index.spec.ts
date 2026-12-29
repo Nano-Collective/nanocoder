@@ -100,6 +100,36 @@ test.serial('recordAudio - aborts mid-execution', async (t) => {
 	await t.throwsAsync(() => recordAudio('test.wav', 0, controller.signal), { message: /AbortError/ });
 });
 
+test.serial('recordAudio - an abort waits for the recorder to finish the file', async (t) => {
+	if (isWin) {
+		t.pass('POSIX signals only');
+		return;
+	}
+	const script = join(tmpdir(), `mock-rec-${randomUUID()}.cjs`);
+	const wav = join(tmpdir(), `mock-rec-${randomUUID()}.wav`);
+	const ready = `${wav}.ready`;
+	writeFileSync(
+		script,
+		`#!${process.execPath}\nconst timer = setInterval(() => {}, 50);\nprocess.on('SIGINT', () => setTimeout(() => {require('node:fs').writeFileSync(process.argv[3], 'done'); clearInterval(timer);}, 300));\nrequire('node:fs').writeFileSync(${JSON.stringify(ready)}, '');\n`,
+	);
+	chmodSync(script, 0o755);
+	t.teardown(() => {
+		unlinkSync(script);
+		clearInterval(waiting);
+		if (existsSync(wav)) unlinkSync(wav);
+		if (existsSync(ready)) unlinkSync(ready);
+	});
+	process.env.REC_CMD = script;
+	const controller = new AbortController();
+	// Abort once the recorder is listening for the signal, however long it takes
+	// to start.
+	const waiting = setInterval(() => {
+		if (existsSync(ready)) controller.abort();
+	}, 20);
+	await t.throwsAsync(() => recordAudio(wav, 0, controller.signal), { message: /AbortError/ });
+	t.true(existsSync(wav));
+});
+
 test.serial('recordAudio - rejects on error', async (t) => {
 	process.env.REC_CMD = failScript;
 	await t.throwsAsync(() => recordAudio('test.wav'), { message: /exit code 1/ });

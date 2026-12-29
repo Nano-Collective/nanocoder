@@ -7,6 +7,10 @@ import {
 } from '@/config/profile';
 import type {CommandContext, StatefulCommand} from '@/types/index';
 
+// What was in use before the first profile switch, so clearing the profile
+// goes back to it rather than staying on the profile's model.
+let selectionBeforeProfile: {provider: string; model: string} | undefined;
+
 /**
  * /profile lists available profiles or switches to a named profile.
  *
@@ -70,8 +74,31 @@ export const profileCommand: StatefulCommand = {
 			targetName === 'clear' ||
 			targetName === '--reset'
 		) {
+			const base = selectionBeforeProfile;
+			selectionBeforeProfile = undefined;
 			setActiveProfile(undefined);
 			reloadAppConfig();
+			if (
+				base &&
+				context.switchModel &&
+				(base.provider !== context.provider || base.model !== context.model)
+			) {
+				let restored = false;
+				try {
+					restored = await context.switchModel(base.provider, base.model);
+				} catch {
+					restored = false;
+				}
+				if (!restored) {
+					context.addToChatQueue(
+						errorMsg(
+							`Profile cleared, but switching back to "${base.model}" failed.`,
+							'profile-clear-model-failed',
+						),
+					);
+					return 'done';
+				}
+			}
 			context.addToChatQueue(
 				successMsg(
 					'Profile cleared. Running without a configuration profile.',
@@ -95,6 +122,12 @@ export const profileCommand: StatefulCommand = {
 			return 'done';
 		}
 
+		if (getActiveProfileName() === undefined) {
+			selectionBeforeProfile = {
+				provider: context.provider,
+				model: context.model,
+			};
+		}
 		setActiveProfile(targetName);
 		reloadAppConfig();
 

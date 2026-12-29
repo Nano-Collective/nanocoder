@@ -8,6 +8,7 @@ import {
 import {getAppConfig} from '@/config/index';
 import {MAX_SESSION_NAME_LENGTH} from '@/constants';
 import {isValidSessionId} from '@/session/session-id';
+import {forkTitle} from '@/session/session-merge';
 import {getSessionsDirectory} from '@/session/session-paths';
 import {
 	isValidSession,
@@ -73,6 +74,42 @@ export function formatCorruptSessionMessage(filePath: string): string {
 	return `Session file is unreadable: ${filePath}`;
 }
 
+/**
+ * Thrown when a manager tries to save a session that another process changed
+ * after this manager last read it. Overwriting would silently discard the
+ * other process's messages, so the caller must reload or explicitly recover.
+ */
+export class SessionSaveConflictError extends Error {
+	constructor(readonly sessionId: string) {
+		super(
+			`Session "${sessionId}" changed on disk since it was read; refusing to overwrite the newer version.`,
+		);
+		this.name = 'SessionSaveConflictError';
+	}
+}
+
+function fileVersionFromStats(stats: {
+	dev: bigint;
+	ino: bigint;
+	size: bigint;
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+}): string {
+	return [stats.dev, stats.ino, stats.size, stats.mtimeNs, stats.ctimeNs].join(
+		':',
+	);
+}
+
+async function getFileVersion(filePath: string): Promise<string | null> {
+	try {
+		const stats = await fs.stat(filePath, {bigint: true});
+		return fileVersionFromStats(stats);
+	} catch (error) {
+		if (isEnoent(error)) return null;
+		throw error;
+	}
+}
+
 function isEnoent(error: unknown): boolean {
 	return error instanceof Error && 'code' in error && error.code === 'ENOENT';
 }
@@ -110,6 +147,12 @@ export class SessionManager {
 	private initialized = false;
 	/** Serializes read-modify-write of sessions.json within this process. Other processes are kept out by the lock file in withIndexLock. */
 	private indexWriteLock: Promise<void> = Promise.resolve();
+	/**
+	 * Version of each session file this manager last read, created or wrote.
+	 * The metadata fast path deliberately does not refresh it: an autosave
+	 * based on stale in-memory messages must still detect a concurrent writer.
+	 */
+	private knownFileVersions = new Map<string, string>();
 	/** Optional explicit directory override (used by tests). */
 	private readonly overrideDir?: string;
 
@@ -200,7 +243,11 @@ export class SessionManager {
 				parentId: sessionData.parentId ?? existing?.parentId,
 			};
 
-			await this.writeSessionLocked(created, sessions);
+			// createSession is also the intentional recovery path for a missing or
+			// quarantined file, so it replaces any version known to this manager.
+			await this.writeSessionLocked(created, sessions, {
+				allowOverwrite: true,
+			});
 			return created;
 		});
 
@@ -208,29 +255,70 @@ export class SessionManager {
 		return session;
 	}
 
-	async saveSession(session: Session): Promise<void> {
+	/**
+	 * The version of the session file this manager last read or wrote. A caller
+	 * that keeps the messages in memory remembers it as the version they are based
+	 * on, because any later read moves this one on.
+	 */
+	knownVersion(sessionId: string): string | undefined {
+		return this.knownFileVersions.get(sessionId);
+	}
+
+	/** The version of the session file on disk now, or null when it is gone. */
+	async versionOnDisk(sessionId: string): Promise<string | null> {
+		if (!isValidSessionId(sessionId)) return null;
+		return getFileVersion(path.join(this.sessionsDir, `${sessionId}.json`)); // nosemgrep
+	}
+
+	/**
+	 * Save a session. Throws SessionSaveConflictError when the file on disk is not
+	 * the version the save is based on: `basedOn`, or else the last one this
+	 * manager saw.
+	 */
+	async saveSession(session: Session, basedOn?: string): Promise<void> {
 		if (!isValidSessionId(session.id)) {
 			throw new Error(`Invalid session ID: ${session.id}`);
 		}
 
 		// File write and index update happen together under the lock
 		// to prevent orphaned files if the process dies between them.
-		await this.withIndexLock(async () =>
-			this.writeSessionLocked(session, await this.readIndex()),
-		);
+		await this.withIndexLock(async () => {
+			// Capture the version before reading/rebuilding the index: an index
+			// rebuild reads session files and must not refresh the base for this
+			// save. Same-process queued saves run one at a time and see the version
+			// written by the previous save.
+			const expectedVersion = basedOn ?? this.knownFileVersions.get(session.id);
+			const sessions = await this.readIndex();
+			await this.writeSessionLocked(session, sessions, {expectedVersion});
+		});
 	}
 
 	/** Write the session file and its index entry. Caller holds the index lock. */
 	private async writeSessionLocked(
 		session: Session,
 		sessions: SessionMetadata[],
+		options: {allowOverwrite?: boolean; expectedVersion?: string} = {},
 	): Promise<void> {
 		const sessionFilePath = path.join(this.sessionsDir, `${session.id}.json`);
+
+		if (!options.allowOverwrite && options.expectedVersion !== undefined) {
+			const currentVersion = await getFileVersion(sessionFilePath);
+			if (currentVersion !== options.expectedVersion) {
+				throw new SessionSaveConflictError(session.id);
+			}
+		}
 
 		// Write session file atomically
 		await atomicWriteFile(sessionFilePath, JSON.stringify(session, null, 2), {
 			mode: 0o600,
 		});
+
+		const savedVersion = await getFileVersion(sessionFilePath);
+		if (savedVersion) {
+			this.knownFileVersions.set(session.id, savedVersion);
+		} else {
+			this.knownFileVersions.delete(session.id);
+		}
 
 		await this.writeIndexEntryLocked(toSessionMetadata(session), sessions);
 	}
@@ -470,9 +558,24 @@ export class SessionManager {
 		if (!isValidSessionId(sessionId)) return {ok: false, reason: 'missing'};
 
 		const filePath = path.join(this.sessionsDir, `${sessionId}.json`);
-		let data: string;
+		let data = '';
+		let version: string | null = null;
 		try {
-			data = await fs.readFile(filePath, 'utf-8');
+			// A writer can atomically rename the file between readFile and stat.
+			// Retry when the version changes around the read so the recorded
+			// version always describes the bytes that were parsed.
+			for (let attempt = 0; attempt < 3; attempt++) {
+				const before = await getFileVersion(filePath);
+				data = await fs.readFile(filePath, 'utf-8');
+				const after = await getFileVersion(filePath);
+				if (before === after && after !== null) {
+					version = after;
+					break;
+				}
+			}
+			if (version === null) {
+				throw new Error('Session file kept changing while it was being read');
+			}
 		} catch (error) {
 			if (isEnoent(error)) return {ok: false, reason: 'missing'};
 			return {ok: false, reason: 'unreadable', filePath, error};
@@ -488,6 +591,7 @@ export class SessionManager {
 					error: new Error('Session file has invalid content'),
 				};
 			}
+			this.knownFileVersions.set(sessionId, version);
 			return {ok: true, session: parsed};
 		} catch (error) {
 			return {ok: false, reason: 'corrupt', filePath, error};
@@ -585,24 +689,29 @@ export class SessionManager {
 	 */
 	async forkSession(
 		sessionId: string,
-		options: {title?: string} = {},
+		options: {
+			title?: string;
+			/** Copy this conversation instead of the one on disk. */
+			messages?: Message[];
+		} = {},
 	): Promise<Session | null> {
 		const source = await this.readSession(sessionId);
 		if (!source) return null;
+		const messages = options.messages ?? source.messages;
 
 		const requestedTitle = options.title?.trim();
-		const title = requestedTitle || `${source.title} (fork)`;
+		const title = requestedTitle || forkTitle(source.title);
 
 		return this.createSession({
 			title:
 				title.length > MAX_SESSION_NAME_LENGTH
 					? title.slice(0, MAX_SESSION_NAME_LENGTH)
 					: title,
-			messageCount: source.messages.length,
+			messageCount: messages.length,
 			provider: source.provider,
 			model: source.model,
 			workingDirectory: source.workingDirectory,
-			messages: structuredClone(source.messages),
+			messages: structuredClone(messages),
 			titleManuallySet: true,
 			parentId: source.id,
 		});
@@ -623,6 +732,8 @@ export class SessionManager {
 				throw error;
 			}
 		}
+
+		this.knownFileVersions.delete(sessionId);
 
 		// Update index — let errors propagate
 		await this.withIndexLock(async () => {
@@ -656,6 +767,7 @@ export class SessionManager {
 		const backupPath = await this.nextCorruptBackupPath(filePath);
 		try {
 			await renameWithRetry(filePath, backupPath);
+			this.knownFileVersions.delete(sessionId);
 			return backupPath;
 		} catch {
 			return null;

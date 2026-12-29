@@ -92,7 +92,7 @@ Ctrl+V pulls an image off the system clipboard and adds it as an attachment. Cli
 | Copy last response to clipboard | `/copy` |
 | Select text (fullscreen) | Shift+drag (Option+drag in iTerm2) |
 
-Nanocoder enables **bracketed paste**, so the terminal hands over a pasted block in one piece rather than as a stream of keystrokes. Multi-line pastes no longer submit the prompt at the first line break. Pastes that are multi-line, or longer than the paste threshold, collapse into a placeholder to keep the input readable (`[Paste #1: 7 lines]` for a multi-line paste, `[Paste #1: 1234 chars]` for a single long line); the full text is still sent with your message. Adjust the threshold under `/settings`.
+Nanocoder enables **bracketed paste**, so the terminal hands over a pasted block in one piece rather than as a stream of keystrokes. Multi-line pastes no longer submit the prompt at the first line break. Pastes that are multi-line, or longer than the paste threshold, collapse into a placeholder to keep the input readable (`[Paste #1: 7 lines]` for a multi-line paste, `[Paste #1: 1234 chars]` for a single long line); the full text is still sent with your message. A single copied line goes in as it is, without its trailing line break. Adjust the threshold under `/settings`.
 
 Note that Ctrl+V is bound to *image* paste, not text. Use your terminal's paste shortcut for text.
 
@@ -108,12 +108,23 @@ Note that Ctrl+V is bound to *image* paste, not text. Use your terminal's paste 
 | Select a queued message (empty input) | Down / Up |
 | Load the selected queued message back into the input | Enter |
 | Remove the selected queued message | Backspace / Delete |
+| Move the selected queued message earlier / later | Left / Right |
 | Scroll transcript half a page up / down (fullscreen) | PgUp / PgDn |
 | Scroll transcript 3 rows per tick (fullscreen) | Mouse wheel |
 
-Messages you send while the agent is busy are queued below the input. With the input empty, Down moves into the queue and Up moves back out.
+Messages you send while the agent is busy are queued below the input. With the input empty, Down moves into the queue and Up moves back out. With a message selected, Left sends it one place earlier and Right one place later.
 
 Long prompts (more than 40 words or 300 characters) are shown collapsed in the transcript, ending in `...` with a `Full prompt: ↑ history` hint. The full text is still sent to the model; press Up to recall it into the input.
+
+## Approvals and Questions
+
+| Action | Shortcut |
+|--------|----------|
+| Move the highlight | Up / Down, or the option's number |
+| Choose the highlighted option | Enter |
+| Decline | Esc |
+
+You can keep typing while the agent works, so a tool approval, a plan review or a question can appear mid-sentence. What you type never answers it: while you have an unsent draft, or as soon as you type text into the prompt, nothing is highlighted and Enter does nothing until you press Up or Down. Your draft and its attachments come back when the prompt closes.
 
 ## During AI Response
 
@@ -122,7 +133,7 @@ Long prompts (more than 40 words or 300 characters) are shown collapsed in the t
 | Cancel response | Esc or Ctrl+C |
 | Take back the prompt you just sent (before any output arrives) | Esc or Ctrl+C |
 
-Pressing Esc before the model has produced any output, and before any tool has started, cancels the turn and puts your prompt back in the input so you can edit it.
+Pressing Esc before the model has produced any output, and before any tool has started, cancels the turn and puts your prompt back in the input so you can edit it. If you have already started typing something else, that text stays and the sent prompt is only in the history (Up).
 
 ## Exiting
 

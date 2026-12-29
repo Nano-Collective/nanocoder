@@ -6,6 +6,7 @@
  */
 
 import {NO_RESPONSE_MESSAGE, runTurnEngine} from '@/agent-loop/turn-engine';
+import {appendToolDefinitionsToPrompt} from '@/ai-sdk-client/tools/system-prompt-assembler';
 import {createLLMClient} from '@/client-factory';
 import {
 	getAppConfig,
@@ -59,6 +60,7 @@ import {
 	updateSubagentSessionStreaming,
 } from '@/services/subagent-session-store';
 import {formatWorkingDirectoriesContext} from '@/services/working-directories';
+import {inExploreBatch, serialExploreStep} from '@/subagents/explore-batch';
 import {
 	escalationExplainsApproval,
 	resolveToolApproval,
@@ -78,6 +80,7 @@ import {
 } from '@/tools/runtime/session-approval-rules';
 import {toApprovalDecision} from '@/tools/runtime/tool-approval-decision';
 import {
+	canAskForToolApproval,
 	getSubagentToolBridge,
 	signalToolApproval,
 } from '@/tools/runtime/tool-approval-queue';
@@ -89,12 +92,14 @@ import {
 	matchesAnyToolPattern,
 } from '@/tools/tool-access';
 import {SESSION_ARTIFACT_TOOLS, type ToolManager} from '@/tools/tool-manager';
+import {getTuneToolMode} from '@/types/config';
 import type {
 	AISDKCoreTool,
 	ApiCallRecord,
 	ApiUsage,
 	DevelopmentMode,
 	ExternalContentSource,
+	LLMChatResponse,
 	LLMClient,
 	Message,
 	ToolCall,
@@ -124,6 +129,31 @@ const MAX_SUBAGENT_DEPTH = 2;
 
 /** Maximum number of concurrent subagents */
 export const MAX_CONCURRENT_AGENTS = 5;
+
+function builtInReadOnly(manager: ToolManager, name: string): boolean {
+	const entry = manager.getToolEntry(name);
+	return (
+		entry?.readOnly === true &&
+		(entry.source ?? 'builtin') === 'builtin' &&
+		!entry.externalSource &&
+		!entry.approval
+	);
+}
+
+export function isReadOnlyExplore(
+	config: SubagentConfigWithSource | null,
+	manager: ToolManager,
+): boolean {
+	return (
+		config?.name === 'explore' &&
+		config.source.isBuiltIn &&
+		!config.ownerSkill &&
+		!!config.tools?.length &&
+		config.tools.every(
+			name => /^[a-z_]+$/.test(name) && builtInReadOnly(manager, name),
+		)
+	);
+}
 
 /** Receives provider-reported usage for one subagent model invocation. */
 export type SubagentApiCallHandler = (
@@ -361,6 +391,15 @@ export class SubagentExecutor {
 					error: `Subagent '${task.subagent_type}' not found`,
 					executionTimeMs: Date.now() - startTime,
 				};
+			}
+
+			if (
+				inExploreBatch() &&
+				!isReadOnlyExplore(loadedConfig, this.toolManager)
+			) {
+				throw new Error(
+					'The explore definition changed while the review was queued. Retry separately.',
+				);
 			}
 
 			const config: SubagentConfigWithSource = toolOverride
@@ -859,6 +898,40 @@ export class SubagentExecutor {
 			}
 		};
 
+		// Resolve preferences, tune and any system-prompt override file once per
+		// delegated run; the nested layer itself is still read per request.
+		const tune = resolveTune(
+			getAppConfig(),
+			client.getProviderConfig(),
+			loadPreferences(),
+		);
+		const includeAgentsMd = shouldIncludeAgentsMd(
+			tune,
+			client.getCurrentModel(),
+			getAppConfig().systemPrompt,
+		);
+
+		// Without native tool calling (tune's XML/JSON mode, or the provider's
+		// config) the definitions travel in the prompt, as in every other
+		// frontend; the client sends none and expects the caller to add them.
+		const toolMode = getTuneToolMode(tune);
+		const {disableTools, disableToolModels} = client.getProviderConfig();
+		const toolsDisabled =
+			toolMode !== 'native' ||
+			disableTools === true ||
+			(disableToolModels?.includes(client.getCurrentModel()) ?? false);
+		if (messages[0]?.role === 'system') {
+			messages[0] = {
+				...messages[0],
+				content: appendToolDefinitionsToPrompt(
+					messages[0].content,
+					toolsDisabled,
+					toolMode === 'json' ? 'json' : 'xml',
+					tools,
+				),
+			};
+		}
+
 		// The system prompt stays at the front of `messages`; the engine sees
 		// the conversation after it.
 		const systemMessage =
@@ -871,17 +944,28 @@ export class SubagentExecutor {
 		let model = 'unknown';
 		let finalAnswer = '';
 
-		// Resolve preferences, tune and any system-prompt override file once per
-		// delegated run; the nested layer itself is still read per request.
-		const includeAgentsMd = shouldIncludeAgentsMd(
-			resolveTune(
-				getAppConfig(),
-				client.getProviderConfig(),
-				loadPreferences(),
-			),
-			client.getCurrentModel(),
-			getAppConfig().systemPrompt,
-		);
+		const recordResponseUsage = (response: LLMChatResponse) => {
+			if (onApiCallComplete && hasReportedUsage(response.usage)) {
+				const providerConfig = client.getProviderConfig();
+				const {baseURL} = providerConfig.config;
+				onApiCallComplete({
+					provider,
+					model,
+					inputTokens: response.usage.inputTokens,
+					outputTokens: response.usage.outputTokens,
+					totalTokens: response.usage.totalTokens,
+					...(response.usage.cacheReadTokens !== undefined && {
+						cacheReadTokens: response.usage.cacheReadTokens,
+					}),
+					...(response.usage.cacheWriteTokens !== undefined && {
+						cacheWriteTokens: response.usage.cacheWriteTokens,
+					}),
+					...(baseURL !== undefined && {baseURL}),
+					pricingOverride: providerConfig.pricing?.[model],
+					timestamp: Date.now(),
+				});
+			}
+		};
 
 		const result = await runTurnEngine<never>({
 			client,
@@ -936,7 +1020,15 @@ export class SubagentExecutor {
 
 					provider = client.getProviderConfig().name || 'unknown';
 					model = client.getCurrentModel() || 'unknown';
-					return {tools, availableNames: Object.keys(tools)};
+					return {
+						tools,
+						availableNames: Object.keys(tools),
+						modeOverrides: {
+							nonInteractiveMode: false,
+							nonInteractiveAlwaysAllow: [],
+							nativeToolsDisabled: toolMode !== 'native',
+						},
+					};
 				},
 				beginModelCall: () => ({
 					callbacks: {
@@ -968,32 +1060,14 @@ export class SubagentExecutor {
 					reasoning: () => undefined,
 				}),
 				onModelResponse: response => {
-					if (onApiCallComplete && hasReportedUsage(response.usage)) {
-						const providerConfig = client.getProviderConfig();
-						const {baseURL} = providerConfig.config;
-						onApiCallComplete({
-							provider,
-							model,
-							inputTokens: response.usage.inputTokens,
-							outputTokens: response.usage.outputTokens,
-							totalTokens: response.usage.totalTokens,
-							...(response.usage.cacheReadTokens !== undefined && {
-								cacheReadTokens: response.usage.cacheReadTokens,
-							}),
-							...(response.usage.cacheWriteTokens !== undefined && {
-								cacheWriteTokens: response.usage.cacheWriteTokens,
-							}),
-							...(baseURL !== undefined && {baseURL}),
-							pricingOverride: providerConfig.pricing?.[model],
-							timestamp: Date.now(),
-						});
-					}
+					recordResponseUsage(response);
 
 					const responseContent = response.choices?.[0]?.message.content || '';
 					if (responseContent.trim()) {
 						assistantTranscript.push(responseContent);
 					}
 				},
+				onSummaryResponse: recordResponseUsage,
 				// Every call goes to executeToolCall, which refuses a tool this
 				// subagent cannot use with its own message.
 				partitionToolCalls: toolCalls => ({
@@ -1045,9 +1119,8 @@ export class SubagentExecutor {
 						emitProgress('tool_call', toolName);
 						await new Promise(resolve => setTimeout(resolve, 50));
 
-						const toolResult = await runWithReadContentScope(
-							agentId ?? 'subagent',
-							() =>
+						const toolResult = await serialExploreStep(() =>
+							runWithReadContentScope(agentId ?? 'subagent', () =>
 								this.executeToolCall(
 									toolName,
 									toolCall.function.arguments,
@@ -1064,6 +1137,7 @@ export class SubagentExecutor {
 									// view: either way the approval rule sees it.
 									context.externalContent.inContext,
 								),
+							),
 						);
 
 						// Count tokens from tool results
@@ -1076,6 +1150,8 @@ export class SubagentExecutor {
 						results.push({
 							role: 'tool',
 							content: toolResult.content,
+							// Read by the engine's repeated-failure guard.
+							...(toolResult.isError ? {isError: true} : {}),
 							...(toolResult.images ? {images: toolResult.images} : {}),
 							...(toolResult.externalSource
 								? {externalSource: toolResult.externalSource}
@@ -1149,6 +1225,7 @@ export class SubagentExecutor {
 		alwaysAllow?: string[],
 		mode: DevelopmentMode = this.currentMode(),
 		externalContentTouched = false,
+		canAsk = canAskForToolApproval(),
 	): Promise<boolean> {
 		const toolEntry = this.toolManager.getToolEntry(toolName);
 		return resolveToolApproval(toolName, toolEntry, rawArguments, {
@@ -1156,7 +1233,8 @@ export class SubagentExecutor {
 			alwaysAllow: alwaysAllow ?? getAppConfig().alwaysAllow ?? [],
 			externalContent: {
 				inContext: externalContentTouched,
-				escalate: isUntrustedContentEscalationEnabled(),
+				// Without a user to ask, an escalated call would only be denied.
+				escalate: canAsk && isUntrustedContentEscalationEnabled(),
 			},
 			sessionRules: getSessionApprovalRules(),
 		});
@@ -1177,6 +1255,7 @@ export class SubagentExecutor {
 		externalContentTouched = false,
 	): Promise<{
 		content: string;
+		isError: boolean;
 		images?: Message['images'];
 		externalSource?: ExternalContentSource;
 	}> {
@@ -1208,7 +1287,7 @@ export class SubagentExecutor {
 			failed: boolean,
 		) => {
 			await bridge?.end(toolCall, {content: result.content, failed});
-			return result;
+			return {...result, isError: failed};
 		};
 
 		if (signal?.aborted) {
@@ -1225,6 +1304,7 @@ export class SubagentExecutor {
 		// Checked against the session's mode as it is now, so a switch to plan
 		// mid-run stops a subagent writing.
 		if (
+			(inExploreBatch() && !builtInReadOnly(this.toolManager, toolName)) ||
 			!this.getAvailableToolNames(
 				config,
 				bridge?.getMode(),
@@ -1285,12 +1365,13 @@ export class SubagentExecutor {
 		// session's mode: the executor is shared, so its mode can't be right for
 		// every session at once.
 		const approvalMode = bridge?.getMode();
+		const canAsk = bridge !== undefined || canAskForToolApproval();
 		const approvalContext = {
 			mode: approvalMode ?? this.currentMode(),
 			alwaysAllow: alwaysAllow ?? getAppConfig().alwaysAllow ?? [],
 			externalContent: {
 				inContext: externalContentTouched,
-				escalate: isUntrustedContentEscalationEnabled(),
+				escalate: canAsk && isUntrustedContentEscalationEnabled(),
 			},
 			sessionRules: getSessionApprovalRules(),
 		};
@@ -1300,6 +1381,7 @@ export class SubagentExecutor {
 			alwaysAllow,
 			approvalMode,
 			externalContentTouched,
+			canAsk,
 		);
 		if (needsApproval) {
 			const vote = await consultPluginPermission(toolName, parsedArgs);

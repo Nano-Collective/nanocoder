@@ -4,6 +4,8 @@ import {
 	createWriteStream,
 	existsSync,
 	mkdirSync,
+	rmSync,
+	symlinkSync,
 	unlinkSync,
 } from 'node:fs';
 import https from 'node:https';
@@ -122,10 +124,6 @@ export function explainBrewFailure(
 export type CommandChecker = (cmd: string, args?: string[]) => Promise<boolean>;
 
 export const ASSET_CHECKSUMS: Record<string, string> = {
-	'piper_macos_aarch64.tar.gz':
-		'6b1eb03b3735946cb35216e063e7eebcc33a6bbf5dd96ec0217959bf1cdcb0cc',
-	'piper_macos_x64.tar.gz':
-		'ced85c0a3df13945b1e623b878a48fdc2854d5c485b4b67f62857cf551deaf8b',
 	'piper_linux_x86_64.tar.gz':
 		'a50cb45f355b7af1f6d758c1b360717877ba0a398cc8cbe6d2a7a3a26e225992',
 	'piper_linux_aarch64.tar.gz':
@@ -217,30 +215,84 @@ async function ensureWhisperModel(
  * Whether a tool runs, from PATH or from voice-bin (where the installer puts
  * its own copies). For whisper, older install names count too.
  */
+async function findCommand(
+	cmd: string,
+	args: string[],
+	check: CommandChecker,
+): Promise<string | undefined> {
+	if (await check(cmd, args)) return cmd;
+
+	const winExt = platform === 'win32' ? '.exe' : '';
+	const names = cmd === 'whisper-cli' ? [cmd, 'whisper-cpp', 'whisper'] : [cmd];
+	for (const name of names) {
+		const localBin = join(getVoiceBinDir(), `${name}${winExt}`);
+		if (existsSync(localBin) && (await check(localBin, args))) return localBin;
+	}
+	return undefined;
+}
+
 async function isCommandAvailable(
 	cmd: string,
-	defaultArgs: string[],
+	args: string[],
 	check: CommandChecker,
 ): Promise<boolean> {
-	const binDir = getVoiceBinDir();
-	const winExt = platform === 'win32' ? '.exe' : '';
-	if (await check(cmd, defaultArgs)) return true;
+	return (await findCommand(cmd, args, check)) !== undefined;
+}
 
-	const localBin = join(binDir, `${cmd}${winExt}`);
-	if (existsSync(localBin)) {
-		return check(localBin, defaultArgs);
+const resolvedCommands = new Map<string, string>();
+
+/**
+ * The copy of a tool to run: the same one the dependency check accepted, so a
+ * broken copy in voice-bin never hides a working one on PATH.
+ */
+export async function resolveCommand(cmd: string): Promise<string> {
+	const cached = resolvedCommands.get(cmd);
+	if (cached) return cached;
+	const found = await findCommand(cmd, ['--help'], defaultCheckCommand);
+	if (found) resolvedCommands.set(cmd, found);
+	return found ?? cmd;
+}
+
+const PIPER_PACKAGE = 'piper-tts==1.4.2';
+
+/**
+ * Piper's old macOS release archives are Intel-only and lack the libraries
+ * they link to, so install the maintained native build from PyPI instead.
+ */
+async function installMacPiper(
+	binDir: string,
+	run: ExecFunction,
+	check: CommandChecker,
+): Promise<void> {
+	const venv = join(binDir, 'piper-venv');
+	const piperBin = join(binDir, 'piper');
+	rmSync(venv, {recursive: true, force: true});
+	rmSync(piperBin, {recursive: true, force: true});
+	try {
+		await run('python3', ['-m', 'venv', venv]);
+		await run(join(venv, 'bin', 'python3'), [
+			'-m',
+			'pip',
+			'install',
+			'--disable-pip-version-check',
+			'--only-binary=:all:',
+			PIPER_PACKAGE,
+		]);
+		const installed = join(venv, 'bin', 'piper');
+		if (!(await check(installed, ['--help']))) {
+			throw new Error('The installed Piper does not run.');
+		}
+		symlinkSync(installed, piperBin);
+	} catch (err) {
+		rmSync(venv, {recursive: true, force: true});
+		throw new Error(
+			[
+				'Piper could not be installed.',
+				err instanceof Error ? err.message : String(err),
+				'Python 3.9 or newer is needed. You can also install Piper yourself (for example: pipx install piper-tts) or set PIPER_CMD, then run /voice again.',
+			].join('\n'),
+		);
 	}
-
-	if (cmd === 'whisper-cli') {
-		const fallback1 = join(binDir, `whisper-cpp${winExt}`);
-		const fallback2 = join(binDir, `whisper${winExt}`);
-		if (existsSync(fallback1) && (await check(fallback1, defaultArgs)))
-			return true;
-		if (existsSync(fallback2) && (await check(fallback2, defaultArgs)))
-			return true;
-	}
-
-	return false;
 }
 
 /**
@@ -472,6 +524,7 @@ export async function installDependencies(
 		const check = options.commandChecker ?? defaultCheckCommand;
 		const recCmd = process.env.REC_CMD || 'rec';
 		const whisperCmd = process.env.WHISPER_CMD || 'whisper-cli';
+		const piperCmd = process.env.PIPER_CMD || 'piper';
 		const [haveSox, haveWhisper] = await Promise.all([
 			isCommandAvailable(recCmd, ['--help'], check),
 			isCommandAvailable(whisperCmd, ['--help'], check),
@@ -508,17 +561,9 @@ export async function installDependencies(
 			);
 		}
 
-		onProgress?.('Fetching piper TTS binary & voice model...', 70);
-		const piperBin = join(binDir, 'piper');
+		onProgress?.('Installing Piper TTS & voice model...', 70);
 		const piperModel = join(binDir, 'en_US-lessac-medium.onnx');
 		const piperConfig = join(binDir, 'en_US-lessac-medium.onnx.json');
-
-		const isArm64 = process.arch === 'arm64';
-		const piperAsset = isArm64
-			? 'piper_macos_aarch64.tar.gz'
-			: 'piper_macos_x64.tar.gz';
-		const piperUrl = `https://github.com/rhasspy/piper/releases/download/2023.11.14-2/${piperAsset}`;
-		const piperChecksum = ASSET_CHECKSUMS[piperAsset];
 
 		const modelUrl =
 			'https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/lessac/medium/en_US-lessac-medium.onnx';
@@ -526,22 +571,8 @@ export async function installDependencies(
 			'https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json';
 
 		try {
-			if (!existsSync(piperBin)) {
-				const tarPath = join(binDir, 'piper.tar.gz');
-				await downloadFn(piperUrl, tarPath, piperChecksum);
-				await run('tar', [
-					'-xzf',
-					tarPath,
-					'-C',
-					binDir,
-					'--strip-components=1',
-				]);
-				try {
-					unlinkSync(tarPath);
-				} catch {}
-				if (existsSync(piperBin)) {
-					chmodSync(piperBin, 0o755);
-				}
+			if (!(await isCommandAvailable(piperCmd, ['--help'], check))) {
+				await installMacPiper(binDir, run, check);
 			}
 
 			if (!existsSync(piperModel)) {
@@ -560,7 +591,7 @@ export async function installDependencies(
 			}
 		} catch (err) {
 			throw new Error(
-				`macOS binary/model download failed: ${err instanceof Error ? err.message : String(err)}`,
+				`Text-to-speech setup failed: ${err instanceof Error ? err.message : String(err)}`,
 			);
 		}
 		onProgress?.('macOS voice setup complete.', 95);

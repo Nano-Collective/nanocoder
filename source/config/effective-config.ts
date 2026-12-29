@@ -189,8 +189,26 @@ function isEnvReference(value: unknown): boolean {
 export function redactValue(
 	value: unknown,
 	keyHint = '',
+	/** The same value as written in the file, before `$VAR` substitution. */
+	rawValue?: unknown,
 ): {value: unknown; redacted: boolean} {
-	return redactConfigValue(value, keyHint);
+	return redactConfigValue(value, keyHint, rawValue);
+}
+
+/** Keys holding an address: shown as written, so a reference stays readable. */
+const URL_KEYS = new Set(['url', 'baseUrl']);
+
+/**
+ * A credential inside one command-line argument, without the argument naming
+ * itself a secret flag: `Authorization: Bearer x`, `--header=X-Api-Key: x`,
+ * `API_TOKEN=x`.
+ */
+function redactInlineArgument(arg: string): string {
+	const match = /^((?:--?[\w-]+=)?([\w-]+)(?::\s*|=))(.+)$/s.exec(arg);
+	if (match && isSecretKey(match[2]) && !isEnvReference(match[3])) {
+		return `${match[1]}${REDACTED}`;
+	}
+	return arg.replace(/\b(Bearer|Basic)\s+(?!\$)\S+/gi, `$1 ${REDACTED}`);
 }
 
 function redactConfigValue(
@@ -202,6 +220,12 @@ function redactConfigValue(
 		typeof rawValue === 'string' &&
 		rawValue !== value &&
 		/\$\{?[A-Za-z_]/.test(rawValue);
+	if (resolvedReference && URL_KEYS.has(keyHint)) {
+		return {
+			value: redactConfigValue(rawValue, keyHint).value,
+			redacted: true,
+		};
+	}
 	if (resolvedReference || (isSecretKey(keyHint) && !isEnvReference(value))) {
 		if (value === undefined || value === null || value === '') {
 			return {value, redacted: false};
@@ -212,7 +236,8 @@ function redactConfigValue(
 	if (Array.isArray(value)) {
 		let redacted = false;
 		let secretArgument = false;
-		const mapped = value.map(item => {
+		const mapped = value.map((item, index) => {
+			const raw = Array.isArray(rawValue) ? rawValue[index] : undefined;
 			const hint = secretArgument ? 'secret' : keyHint;
 			secretArgument = false;
 			if (keyHint === 'args' && hint !== 'secret' && typeof item === 'string') {
@@ -227,8 +252,16 @@ function redactConfigValue(
 					redacted ||= result.redacted;
 					return `${flag}=${result.value}`;
 				}
+				// What the file says, minus literal secrets, is safe and shows
+				// which part came from the environment.
+				const written = typeof raw === 'string' ? raw : item;
+				const inline = redactInlineArgument(written);
+				if (inline !== item) {
+					redacted = true;
+					return redactConfigValue(inline, '').value;
+				}
 			}
-			const result = redactConfigValue(item, hint);
+			const result = redactConfigValue(item, hint, raw);
 			redacted ||= result.redacted;
 			return result.value;
 		});
@@ -239,13 +272,13 @@ function redactConfigValue(
 		let redacted = false;
 		const mapped: Record<string, unknown> = {};
 		for (const [key, item] of Object.entries(value)) {
-			const raw = isObject(rawValue)
-				? rawValue[key]
-				: key === 'env'
+			const raw =
+				(isObject(rawValue) ? rawValue[key] : undefined) ??
+				(key === 'env'
 					? value.rawEnv
 					: key === 'headers'
 						? value.rawHeaders
-						: undefined;
+						: undefined);
 			const result = redactConfigValue(item, key, raw);
 			redacted ||= result.redacted;
 			mapped[key] = result.value;
@@ -871,19 +904,24 @@ function resolveProviderEntries(layers: RawLayer[]): EffectiveConfigEntry[] {
 	};
 
 	const fileLayers = layers.filter(l => l.file === 'agents.config.json');
-	const envNames = readEnvProviderNames();
+	const envProviders = readEnvProviders();
 
 	return (getAppConfig().providers ?? []).map(provider => {
 		const name = provider.name;
 		const found = fileLayers
 			.filter(layer => rawProviders(layer).has(name))
 			.reverse();
-		const {value, redacted} = redactValue(provider, name);
-
 		// An env-provided provider outranks every file, so a same-named file
 		// entry is shadowed rather than winning.
-		const fromEnv = envNames.has(name);
+		const fromEnv = envProviders.has(name);
 		const winner = fromEnv ? undefined : found[0];
+		const {value, redacted} = redactValue(
+			provider,
+			name,
+			fromEnv
+				? envProviders.get(name)
+				: winner && rawProviders(winner).get(name),
+		);
 		const shadowedLayers = fromEnv ? found : found.slice(1);
 
 		const shadowed: ConfigValueAt[] = shadowedLayers.map(layer => {
@@ -916,21 +954,21 @@ function resolveProviderEntries(layers: RawLayer[]): EffectiveConfigEntry[] {
 /**
  * Names of providers supplied through `NANOCODER_PROVIDERS` /
  * `NANOCODER_PROVIDERS_FILE`. Mirrors the shapes `loadEnvProviderConfigs`
- * accepts; a value that fails to parse simply contributes no names, matching
+ * accepts; a value that fails to parse simply contributes none, matching
  * the loader's own behaviour of falling back to the files.
  */
-function readEnvProviderNames(): Set<string> {
-	const names = new Set<string>();
+function readEnvProviders(): Map<string, unknown> {
+	const providers = new Map<string, unknown>();
 	let rawData = process.env.NANOCODER_PROVIDERS;
 	const file = process.env.NANOCODER_PROVIDERS_FILE;
 	if (!rawData && file && existsSync(file)) {
 		try {
 			rawData = readFileSync(file, 'utf-8');
 		} catch {
-			return names;
+			return providers;
 		}
 	}
-	if (!rawData) return names;
+	if (!rawData) return providers;
 
 	try {
 		const parsed: unknown = JSON.parse(stripUtf8Bom(rawData));
@@ -938,16 +976,16 @@ function readEnvProviderNames(): Set<string> {
 			? parsed
 			: (getAt(isObject(parsed) ? parsed : null, ['nanocoder', 'providers']) ??
 				getAt(isObject(parsed) ? parsed : null, ['providers']));
-		if (!Array.isArray(list)) return names;
+		if (!Array.isArray(list)) return providers;
 		for (const provider of list) {
 			if (isObject(provider) && typeof provider.name === 'string') {
-				names.add(provider.name);
+				providers.set(provider.name, provider);
 			}
 		}
 	} catch {
 		// Unparseable env config: the loader ignores it too.
 	}
-	return names;
+	return providers;
 }
 
 /**
@@ -1053,7 +1091,11 @@ function resolveMcpEntries(
 		const name = server.name;
 		const winnerIndex = mcpLayers.findIndex(l => l.layer === source);
 		const winner = mcpLayers[winnerIndex];
-		const {value, redacted} = redactValue(server, name);
+		const {value, redacted} = redactValue(
+			server,
+			name,
+			winner?.servers.get(name),
+		);
 
 		// Everything below the winning layer that names the same server is set
 		// but unused — the same reporting providers already get.

@@ -385,7 +385,14 @@ test.serial('invalid env var falls back to default', (t) => {
 	resetShutdownManager();
 });
 
-test.serial('SIGHUP runs a graceful shutdown, and a second hangup does not cut it short', async (t) => {
+const bound = {
+	SIGTERM: 'boundSigterm',
+	SIGINT: 'boundSigint',
+	SIGHUP: 'boundSighup',
+} as const;
+
+for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
+test.serial(`${signal} runs a graceful shutdown, and a second one does not cut it short`, async (t) => {
 	const manager = getShutdownManager();
 	let runs = 0;
 	let finished = false;
@@ -399,17 +406,18 @@ test.serial('SIGHUP runs a graceful shutdown, and a second hangup does not cut i
 		},
 	});
 
-	process.emit('SIGHUP');
-	// A closed terminal often delivers two. With no listener left, the second
-	// would kill the process before the handlers finish.
-	t.true(process.listenerCount('SIGHUP') > 0, 'still listening after the first SIGHUP');
-	process.emit('SIGHUP');
+	process.emit(signal);
+	// With no listener left, a second signal (or Ink's exit hook re-raising the
+	// first) would kill the process before the handlers finish.
+	t.true(process.listeners(signal).includes(manager[bound[signal]]));
+	process.emit(signal);
 	await new Promise(resolve => setTimeout(resolve, 200));
 
 	t.is(runs, 1);
 	t.true(finished);
 	t.is(exitCalled, 0);
 });
+}
 
 test.serial('reset removes the SIGHUP listener', (t) => {
 	const before = process.listenerCount('SIGHUP');

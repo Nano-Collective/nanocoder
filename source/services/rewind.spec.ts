@@ -276,7 +276,7 @@ test.serial(
 			await writeFile(repo, 'notes.txt', 'N1');
 
 			// The agent edits src/a.ts. This is the per-tool before-image.
-			await manager.capture({
+			const entry = await manager.capture({
 				toolCallId: 'call-1',
 				toolName: 'write_file',
 				title: 'write_file: src/a.ts',
@@ -285,6 +285,7 @@ test.serial(
 				files: new Map([['src/a.ts', 'a0']]),
 			});
 			await writeFile(repo, 'src/a.ts', 'a1');
+			await manager.recordAfter(entry!.id);
 
 			// N2: the user edits notes.txt again while the turn is running.
 			await writeFile(repo, 'notes.txt', 'N2');
@@ -315,7 +316,7 @@ test.serial('rewind deletes files a tool created and lists them in the plan', as
 			turnId: 'turn-1',
 			messageId: 'm1',
 		});
-		await manager.capture({
+		const entry = await manager.capture({
 			toolCallId: 'call-1',
 			toolName: 'write_file',
 			title: 'write_file: src/new.ts',
@@ -324,6 +325,7 @@ test.serial('rewind deletes files a tool created and lists them in the plan', as
 			files: new Map([['src/new.ts', null]]),
 		});
 		await writeFile(repo, 'src/new.ts', 'created');
+		await manager.recordAfter(entry!.id);
 
 		const [point] = await listRewindPoints(manager);
 		const plan = await planRewind(manager, point!);
@@ -360,7 +362,7 @@ test.serial('a restore refuses to write through a symlink leaving the workspace'
 			turnId: 'turn-1',
 			messageId: 'm1',
 		});
-		await manager.capture({
+		const entry = await manager.capture({
 			toolCallId: 'call-1',
 			toolName: 'write_file',
 			title: 'write_file: src/a.ts',
@@ -368,6 +370,7 @@ test.serial('a restore refuses to write through a symlink leaving the workspace'
 			turnId: 'turn-1',
 			files: new Map([['src/a.ts', 'a0']]),
 		});
+		await manager.recordAfter(entry!.id);
 
 		const [point] = await listRewindPoints(manager);
 		const result = await restoreFiles(manager, point!);
@@ -395,7 +398,7 @@ test.serial('a partial restore reports the files it could not write', async t =>
 		// `blocked` is a file, so writing blocked/x.ts fails after src/a.ts
 		// has already been restored.
 		await writeFile(repo, 'blocked', 'not a directory');
-		await manager.capture({
+		const entry = await manager.capture({
 			toolCallId: 'call-1',
 			toolName: 'write_file',
 			title: 'write_file',
@@ -407,6 +410,7 @@ test.serial('a partial restore reports the files it could not write', async t =>
 			]),
 		});
 		await writeFile(repo, 'src/a.ts', 'a1');
+		await manager.recordAfter(entry!.id);
 
 		const [point] = await listRewindPoints(manager);
 		const result = await restoreFiles(manager, point!);
@@ -450,5 +454,207 @@ test.serial('restoreConversation drops the entries from the point onward', async
 		t.deepEqual(await manager.list(), []);
 	} finally {
 		await cleanupTempDir(tempDir);
+	}
+});
+
+/** One prompt whose tool call wrote `content` to `file`, fully recorded. */
+async function agentWrites(
+	manager: TimelineManager,
+	repo: string,
+	file: string,
+	content: string | null,
+): Promise<void> {
+	const files = await manager.snapshotPaths([file]);
+	const entry = await manager.capture({
+		toolCallId: 'call-1',
+		toolName: 'write_file',
+		title: 'write_file',
+		truncateToMessageIndex: 1,
+		turnId: 'turn-1',
+		files,
+	});
+	if (content === null) await fs.rm(path.join(repo, file));
+	else await writeFile(repo, file, content);
+	await manager.recordAfter(entry!.id);
+}
+
+async function startPrompt(
+	repo: string,
+	session: string,
+): Promise<TimelineManager> {
+	const manager = new TimelineManager(repo, session);
+	await recordPromptStart({
+		timeline: manager,
+		promptText: 'prompt',
+		messageIndex: 0,
+		turnId: 'turn-1',
+		messageId: 'm1',
+	});
+	return manager;
+}
+
+test.serial('rewind keeps files the user changed after the agent', async t => {
+	const repo = await createRepo();
+	try {
+		const manager = await startPrompt(repo, 'rewind-user-edits');
+		await agentWrites(manager, repo, 'src/a.ts', 'agent');
+		await agentWrites(manager, repo, 'src/new.ts', 'agent');
+		await agentWrites(manager, repo, 'notes.txt', 'agent');
+		await writeFile(repo, 'src/a.ts', 'agent plus user');
+		await writeFile(repo, 'src/new.ts', 'agent plus user');
+
+		// A second process, as after a restart: the record is on disk.
+		const reopened = new TimelineManager(repo, 'rewind-user-edits');
+		const [point] = await listRewindPoints(reopened);
+		const plan = await planRewind(reopened, point!);
+		t.deepEqual(plan, {
+			restore: ['notes.txt'],
+			remove: [],
+			keep: [
+				{path: 'src/a.ts', action: 'restore', reason: 'changed'},
+				{path: 'src/new.ts', action: 'delete', reason: 'changed'},
+			],
+		});
+
+		const result = await restoreFiles(reopened, point!);
+		t.deepEqual(result.filesRestored, ['notes.txt']);
+		t.deepEqual(result.filesKept, ['src/a.ts', 'src/new.ts']);
+		const read = (file: string) => fs.readFile(path.join(repo, file), 'utf-8');
+		t.is(await read('src/a.ts'), 'agent plus user');
+		t.is(await read('src/new.ts'), 'agent plus user');
+		t.is(await read('notes.txt'), 'n0');
+	} finally {
+		await cleanupTempDir(repo);
+	}
+});
+
+test.serial('rewind overwrites only the changed files the user named', async t => {
+	const repo = await createRepo();
+	try {
+		const manager = await startPrompt(repo, 'rewind-overwrite');
+		await agentWrites(manager, repo, 'src/a.ts', 'agent');
+		await agentWrites(manager, repo, 'notes.txt', 'agent');
+		await writeFile(repo, 'src/a.ts', 'user');
+		await writeFile(repo, 'notes.txt', 'user');
+
+		const [point] = await listRewindPoints(manager);
+		const result = await restoreFiles(manager, point!, ['src/a.ts']);
+		t.deepEqual(result.filesRestored, ['src/a.ts']);
+		t.deepEqual(result.filesKept, ['notes.txt']);
+		t.is(await fs.readFile(path.join(repo, 'src/a.ts'), 'utf-8'), 'a0');
+		t.is(await fs.readFile(path.join(repo, 'notes.txt'), 'utf-8'), 'user');
+	} finally {
+		await cleanupTempDir(repo);
+	}
+});
+
+test.serial('rewind notices a user edit between two agent edits', async t => {
+	const repo = await createRepo();
+	try {
+		const manager = await startPrompt(repo, 'rewind-between');
+		await agentWrites(manager, repo, 'src/a.ts', 'agent 1');
+		await writeFile(repo, 'src/a.ts', 'agent 1 plus user');
+		await agentWrites(manager, repo, 'src/a.ts', 'agent 2 plus user');
+
+		const [point] = await listRewindPoints(manager);
+		t.deepEqual((await planRewind(manager, point!)).keep, [
+			{path: 'src/a.ts', action: 'restore', reason: 'changed'},
+		]);
+	} finally {
+		await cleanupTempDir(repo);
+	}
+});
+
+test.serial('a file the user recreated after the agent deleted it is kept', async t => {
+	const repo = await createRepo();
+	try {
+		const manager = await startPrompt(repo, 'rewind-recreated');
+		await agentWrites(manager, repo, 'notes.txt', null);
+		const [point] = await listRewindPoints(manager);
+		t.deepEqual((await planRewind(manager, point!)).restore, ['notes.txt']);
+
+		await writeFile(repo, 'notes.txt', 'user');
+		t.deepEqual((await planRewind(manager, point!)).keep, [
+			{path: 'notes.txt', action: 'restore', reason: 'changed'},
+		]);
+	} finally {
+		await cleanupTempDir(repo);
+	}
+});
+
+// Checkpoints written before the after-state was recorded, or whose tool call
+// never finished: nothing says whether the bytes on disk are the agent's.
+test.serial('a checkpoint without an after-state is not trusted', async t => {
+	const repo = await createRepo();
+	try {
+		const manager = await startPrompt(repo, 'rewind-legacy');
+		await manager.capture({
+			toolCallId: 'call-1',
+			toolName: 'write_file',
+			title: 'write_file',
+			truncateToMessageIndex: 1,
+			turnId: 'turn-1',
+			files: new Map([
+				['src/a.ts', Buffer.from('a0')],
+				['nope.txt', null],
+				['gone.txt', null],
+			]),
+		});
+		await writeFile(repo, 'src/a.ts', 'whose?');
+		await writeFile(repo, 'nope.txt', 'whose?');
+
+		const [point] = await listRewindPoints(manager);
+		const plan = await planRewind(manager, point!);
+		t.deepEqual(plan.keep, [
+			{path: 'src/a.ts', action: 'restore', reason: 'unknown'},
+			{path: 'nope.txt', action: 'delete', reason: 'unknown'},
+		]);
+		// Already the way the rewind would leave it, so nothing can be lost.
+		t.deepEqual(plan.remove, ['gone.txt']);
+
+		await restoreFiles(manager, point!);
+		t.is(await fs.readFile(path.join(repo, 'nope.txt'), 'utf-8'), 'whose?');
+	} finally {
+		await cleanupTempDir(repo);
+	}
+});
+
+test.serial('rewind gives a deleted script its executable bit back', async t => {
+	if (process.platform === 'win32') {
+		t.pass('no executable bit on Windows');
+		return;
+	}
+	const repo = await createRepo();
+	try {
+		await fs.writeFile(path.join(repo, 'run.sh'), '#!/bin/sh', {mode: 0o755});
+		const manager = await startPrompt(repo, 'rewind-mode');
+		await agentWrites(manager, repo, 'run.sh', null);
+		const [point] = await listRewindPoints(manager);
+		await restoreFiles(manager, point!);
+		const {mode} = await fs.stat(path.join(repo, 'run.sh'));
+		t.true((mode & 0o100) !== 0);
+	} finally {
+		await cleanupTempDir(repo);
+	}
+});
+
+test.serial('an edit through a symlink is recorded on the file behind it', async t => {
+	const repo = await createRepo();
+	try {
+		try {
+			await fs.symlink('a.ts', path.join(repo, 'src/link.ts'));
+		} catch {
+			t.pass('symlinks unavailable on this platform');
+			return;
+		}
+		const manager = await startPrompt(repo, 'rewind-link');
+		await agentWrites(manager, repo, 'src/link.ts', 'agent');
+		const [point] = await listRewindPoints(manager);
+		const result = await restoreFiles(manager, point!);
+		t.deepEqual(result.filesRestored, ['src/a.ts']);
+		t.is(await fs.readFile(path.join(repo, 'src/a.ts'), 'utf-8'), 'a0');
+		t.true((await fs.lstat(path.join(repo, 'src/link.ts'))).isSymbolicLink());
+	} finally {
+		await cleanupTempDir(repo);
 	}
 });

@@ -13,6 +13,7 @@ import {VoiceInstallPrompt} from '@/components/voice-install-prompt';
 import {useTheme} from '@/hooks/useTheme';
 import type {
 	QueuedUserMessage,
+	QueueMoveDirection,
 	UserMessageQueueDraft,
 } from '@/hooks/useUserMessageQueue';
 import type {PendingQuestion} from '@/tools/runtime/question-queue';
@@ -58,18 +59,19 @@ export interface ChatInputProps {
 
 	// Client state
 	mcpInitialized: boolean;
-	client: unknown | null;
 
 	// Input state
 	customCommands: string[];
 	inputDisabled: boolean;
 	onSubmittedDraft?: (draft: SubmittedInputDraft) => void;
 	restoreSubmittedDraft?: RestoredInputDraft | null;
+	onRestoreSubmittedDraftApplied?: () => void;
 	// Set while UserInput is mounted, so Ctrl+C can clear the prompt.
 	composerRef?: React.Ref<ComposerHandle>;
 	queuedMessages?: QueuedUserMessage[];
 	onQueueMessage?: (message: UserMessageQueueDraft) => void;
 	onRemoveQueuedMessage?: (id: string) => void;
+	onMoveQueuedMessage?: (id: string, direction: QueueMoveDirection) => void;
 	// True when in-flight work makes Escape a cancel; lets UserInput defer to
 	// the section-level global cancel handler instead of clearing the input.
 	isBusy: boolean;
@@ -148,15 +150,16 @@ export function ChatInput({
 	onVoiceInstallConfirm,
 	onToolConfirmation,
 	mcpInitialized,
-	client,
 	customCommands,
 	inputDisabled,
 	onSubmittedDraft,
 	restoreSubmittedDraft,
+	onRestoreSubmittedDraftApplied,
 	composerRef,
 	queuedMessages = [],
 	onQueueMessage,
 	onRemoveQueuedMessage,
+	onMoveQueuedMessage,
 	isBusy,
 	developmentMode,
 	contextPercentUsed,
@@ -292,7 +295,7 @@ export function ChatInput({
 					/>
 				</Box>
 			) : /* User Input */
-			mcpInitialized && client ? (
+			mcpInitialized ? (
 				<UserInput
 					ref={composerRef}
 					// Inline puts the transcript at column 0 (Ink's <Static>), so the
@@ -305,9 +308,11 @@ export function ChatInput({
 					}
 					onSubmittedDraft={onSubmittedDraft}
 					restoreSubmittedDraft={restoreSubmittedDraft}
+					onRestoreSubmittedDraftApplied={onRestoreSubmittedDraftApplied}
 					onQueueMessage={onQueueMessage}
 					queuedMessages={queuedMessages}
 					onRemoveQueuedMessage={onRemoveQueuedMessage}
+					onMoveQueuedMessage={onMoveQueuedMessage}
 					disabled={inputDisabled && !isBusy}
 					isBusy={isBusy}
 					onToggleMode={onToggleMode}
@@ -330,9 +335,6 @@ export function ChatInput({
 					onDismissSuggestion={onDismissSuggestion}
 					onShortcutsOverlayChange={onShortcutsOverlayChange}
 				/>
-			) : /* Client Missing */
-			mcpInitialized && !client ? (
-				<></>
 			) : (
 				/* Loading */
 				<Text color={colors.secondary}>

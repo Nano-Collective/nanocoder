@@ -31,6 +31,10 @@ export function useWizardForm<T extends WizardFormTemplate>() {
 	const [selectedTemplate, setSelectedTemplate] = useState<T | null>(null);
 	const [currentFieldIndex, setCurrentFieldIndex] = useState(0);
 	const [fieldAnswers, setFieldAnswers] = useState<Record<string, string>>({});
+	// What the form opened with, so an edit can tell which answers changed.
+	const [startingAnswers, setStartingAnswers] = useState<
+		Record<string, string>
+	>({});
 	const [currentValue, setCurrentValue] = useState('');
 	const [error, setError] = useState<string | null>(null);
 	// Bumped to force the text input to remount and reset its cursor.
@@ -43,6 +47,7 @@ export function useWizardForm<T extends WizardFormTemplate>() {
 		setSelectedTemplate(template);
 		setCurrentFieldIndex(0);
 		setFieldAnswers(answers);
+		setStartingAnswers(answers);
 		setCurrentValue(valueForField(template.fields[0], answers));
 		setError(null);
 	};
@@ -75,6 +80,7 @@ export function useWizardForm<T extends WizardFormTemplate>() {
 		setCurrentFieldIndex,
 		fieldAnswers,
 		setFieldAnswers,
+		startingAnswers,
 		currentValue,
 		setCurrentValue,
 		error,

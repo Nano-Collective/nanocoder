@@ -105,7 +105,7 @@ export default memo(function StreamingMessage({
 					<Spinner type="dots" /> {model}
 				</Text>
 				<Text>
-					{'  '}~{tokens.toLocaleString()} tokens · {tokPerSec} tok/s
+					{'  '}~{tokens.toLocaleString('en-US')} tokens · {tokPerSec} tok/s
 				</Text>
 			</Box>
 			<AssistantMessageBox truncated={truncated} text={displayText} />

@@ -55,6 +55,12 @@ function statusText(job: JobStatus): string {
 	return `exited (${job.exitCode ?? '?'})`;
 }
 
+// The list keeps the reason out of its fixed-width column, where a cut-off
+// "stopped: Killed by" reads as unfinished; /jobs <id> shows it in full.
+function listStatusText(job: JobStatus): string {
+	return job.isComplete && job.error ? 'stopped' : statusText(job);
+}
+
 function listText(): string {
 	const jobs = bashExecutor.listJobs();
 	if (jobs.length === 0) {
@@ -77,7 +83,9 @@ function listText(): string {
 			job.command.replace(/\s+/g, ' ').trim(),
 			commandWidth,
 		);
-		return `  ${shortId(job.jobId).padEnd(SHORT_ID_LENGTH)}  ${statusText(job)
+		return `  ${shortId(job.jobId).padEnd(SHORT_ID_LENGTH)}  ${listStatusText(
+			job,
+		)
 			.slice(0, STATUS_WIDTH)
 			.padEnd(
 				STATUS_WIDTH,
