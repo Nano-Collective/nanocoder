@@ -92,7 +92,7 @@ const LEGACY_LEGEND: Array<[string, string]> = [
 	['Ctrl+Z / Ctrl+Y', 'Undo / redo the last edit'],
 	['Esc Esc', 'Clear input (one Esc dismisses a suggested command)'],
 	['Ctrl+V / Ctrl+X', 'Attach clipboard image / remove last image'],
-	['↓ then Enter / Delete', 'Pick a queued message, then edit it / remove it'],
+	['↓ then Enter / Delete / ← →', 'Edit / remove / move a queued message'],
 	['Shift+Tab', 'Cycle development mode'],
 	['Ctrl+O', 'Toggle compact tool output'],
 	['Ctrl+N', 'Toggle reasoning traces'],
