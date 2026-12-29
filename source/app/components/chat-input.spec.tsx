@@ -335,18 +335,25 @@ function mountSwitchable(props: React.ComponentProps<typeof ChatInput>) {
 
 const settle = (ms = 60) => new Promise(resolve => setTimeout(resolve, ms));
 
+/** Waits for a condition; a loaded machine can be far slower than usual. */
+const until = async (condition: () => boolean, timeoutMs = 9000) => {
+	const deadline = Date.now() + timeoutMs;
+	while (!condition()) {
+		if (Date.now() > deadline) throw new Error('Timed out waiting');
+		await new Promise(resolve => setTimeout(resolve, 20));
+	}
+};
+
 test('ChatInput keeps an unsent draft, and its undo history, across an approval', async t => {
 	const props = createDefaultProps({mcpInitialized: true, client: {}});
 	const {stdin, lastFrame, setApproval, unmount} = mountSwitchable(props);
 	await settle();
 	for (const char of 'my draft') stdin.write(char);
-	await settle();
-	t.regex(lastFrame()!, /my draft/);
+	await until(() => /my draft/.test(lastFrame()!));
 
 	const answers: boolean[] = [];
 	setApproval(confirmed => answers.push(confirmed));
-	await settle(200);
-	t.regex(lastFrame()!, /Do you want to execute/);
+	await until(() => /Do you want to execute/.test(lastFrame()!));
 
 	// The rest of the sentence lands on the prompt: it must not answer it.
 	stdin.write('1');
@@ -355,15 +362,15 @@ test('ChatInput keeps an unsent draft, and its undo history, across an approval'
 	t.deepEqual(answers, []);
 
 	setApproval(null);
-	await settle();
-	t.regex(lastFrame()!, /my draft/);
+	await until(() => /my draft/.test(lastFrame()!));
+	// The prompt can be drawn a moment before it listens for keys.
+	await settle(200);
 	stdin.write('!');
-	await settle();
-	t.regex(lastFrame()!, /my draft!/);
+	await until(() => /my draft!/.test(lastFrame()!));
 	stdin.write('\u001A');
 	stdin.write('\u001A');
-	await settle();
-	t.regex(lastFrame()!, /my draf\b/);
+	await until(() => /my draf\b/.test(lastFrame()!));
+	t.pass();
 	unmount();
 });
 

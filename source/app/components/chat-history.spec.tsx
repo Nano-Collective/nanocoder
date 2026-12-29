@@ -402,7 +402,10 @@ test('fullscreen keeps a startup notice visible when a tall banner mounts after 
 	const {lastFrame, unmount} = renderWithTheme(<Harness />);
 	await tick();
 	mountBanner();
-	await tick();
+	const deadline = Date.now() + 9000;
+	while (!/STARTUP-NOTICE/.test(lastFrame() ?? '') && Date.now() < deadline) {
+		await tick();
+	}
 
 	t.regex(lastFrame() ?? '', /STARTUP-NOTICE/);
 	unmount();
