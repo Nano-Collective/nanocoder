@@ -40,6 +40,17 @@ interface FindFilesArgs {
 }
 
 const executeFindFiles = async (args: FindFilesArgs): Promise<string> => {
+	// Entries never end in a slash, so `src/` would match nothing.
+	const pattern = args.pattern?.trim().replace(/(?<=[^/\\])[/\\]+$/, '');
+	if (!pattern) {
+		throw new Error('pattern is required, e.g. "*.ts" or "src/**/*.ts".');
+	}
+	if (path.isAbsolute(pattern)) {
+		throw new Error(
+			`Pattern "${args.pattern}" is absolute. Patterns are matched against paths relative to the project, e.g. "src/**/*.ts". To list one directory, use list_directory.`,
+		);
+	}
+
 	// Clamp to the project root: a bash `cd` outside the project must not turn a
 	// pathless find into a glob over the whole filesystem.
 	const cwd = getContainedSessionCwd();
@@ -60,11 +71,7 @@ const executeFindFiles = async (args: FindFilesArgs): Promise<string> => {
 				.map(directory => directory.path),
 		]) {
 			const ownsPath = createWorkingDirectoryFilter(root);
-			const result = await findFilesByPattern(
-				args.pattern,
-				root,
-				maxResults + 1,
-			);
+			const result = await findFilesByPattern(pattern, root, maxResults + 1);
 			truncated ||= result.truncated;
 			for (const file of result.files) {
 				const absolute = path.resolve(root, file);
