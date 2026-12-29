@@ -2830,7 +2830,11 @@ test('getToolNameConflicts is empty when tool names are unique', t => {
 // Tests for MCPClient - tool result content blocks
 // ============================================================================
 
-const contentClient = (content: unknown[]) =>
+const contentClient = (
+	content: unknown[],
+	structuredContent?: Record<string, unknown>,
+	isError?: boolean,
+) =>
 	new SeamMCPClient({
 		async connect() {},
 		async listTools() {
@@ -2838,13 +2842,17 @@ const contentClient = (content: unknown[]) =>
 		},
 		getServerCapabilities: () => undefined,
 		async callTool() {
-			return {content};
+			return {content, structuredContent, isError};
 		},
 		async close() {},
 	});
 
-const callWithContent = async (content: unknown[]) => {
-	const client = contentClient(content);
+const callWithContent = async (
+	content: unknown[],
+	structuredContent?: Record<string, unknown>,
+	isError?: boolean,
+) => {
+	const client = contentClient(content, structuredContent, isError);
 	try {
 		await client.connectToServer(httpServer);
 		return await client.callTool('blocks_tool', {});
@@ -2852,6 +2860,31 @@ const callWithContent = async (content: unknown[]) => {
 		await client.disconnect();
 	}
 };
+
+test('MCPClient.callTool: preserves structured-only results', async t => {
+	t.is(
+		await callWithContent([], {count: 2, items: ['a', 'b']}),
+		'{"count":2,"items":["a","b"]}',
+	);
+});
+
+test('MCPClient.callTool: preserves empty structured results', async t => {
+	t.is(await callWithContent([], {}), '{}');
+});
+
+test('MCPClient.callTool: preserves structured-only error results', async t => {
+	t.deepEqual(await callWithContent([], {message: 'failed'}, true), {
+		llmContent: '{"message":"failed"}',
+		isError: true,
+	});
+});
+
+test('MCPClient.callTool: prefers content blocks over structured content', async t => {
+	t.is(
+		await callWithContent([{type: 'text', text: 'existing output'}], {count: 2}),
+		'existing output',
+	);
+});
 
 test('MCPClient.callTool: joins every text block', async t => {
 	const out = await callWithContent([
