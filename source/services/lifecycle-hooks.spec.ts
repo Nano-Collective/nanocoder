@@ -4,6 +4,7 @@ import {
 	readFileSync,
 	realpathSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -207,6 +208,107 @@ test.serial('matchPaths accepts the file_path spelling too', async t => {
 	t.is(outcome.output, 'ran');
 });
 
+test.serial('matchPaths can veto file_op copy and move at either path', async t => {
+	withHooks({
+		'pre-tool-use': [
+			{matchPaths: ['config/**'], command: node('process.exit(2)')},
+		],
+	});
+
+	const cases = [
+		{
+			name: 'copy into protected path',
+			toolName: 'file_op',
+			toolArgs: {
+				operation: 'copy',
+				path: 'scratch.json',
+				destination: 'config/prod.json',
+			},
+			blocked: true,
+		},
+		{
+			name: 'move into protected path',
+			toolName: 'file_op',
+			toolArgs: {
+				operation: 'move',
+				path: 'scratch.json',
+				destination: './config/prod.json',
+			},
+			blocked: true,
+		},
+		{
+			name: 'copy to absolute protected path',
+			toolName: 'file_op',
+			toolArgs: {
+				operation: 'copy',
+				path: 'scratch.json',
+				destination: join(realpathSync(testDir), 'config', 'prod.json'),
+			},
+			blocked: true,
+		},
+		{
+			name: 'move out of protected path',
+			toolName: 'file_op',
+			toolArgs: {
+				operation: 'move',
+				path: 'config/prod.json',
+				destination: 'scratch.json',
+			},
+			blocked: true,
+		},
+		{
+			name: 'copy from protected path still matches',
+			toolName: 'file_op',
+			toolArgs: {
+				operation: 'copy',
+				path: 'config/prod.json',
+				destination: 'scratch.json',
+			},
+			blocked: true,
+		},
+		{
+			name: 'copy between unrelated paths',
+			toolName: 'file_op',
+			toolArgs: {
+				operation: 'copy',
+				path: 'scratch.json',
+				destination: 'other/copy.json',
+			},
+			blocked: false,
+		},
+		{
+			name: 'move between unrelated paths',
+			toolName: 'file_op',
+			toolArgs: {
+				operation: 'move',
+				path: 'scratch.json',
+				destination: 'other/moved.json',
+			},
+			blocked: false,
+		},
+		{
+			name: 'single-path write still matches',
+			toolName: 'write_file',
+			toolArgs: {path: 'config/prod.json'},
+			blocked: true,
+		},
+		{
+			name: 'legacy file_path still matches',
+			toolName: 'write_file',
+			toolArgs: {file_path: 'config/prod.json'},
+			blocked: true,
+		},
+	];
+
+	for (const {name, toolName, toolArgs, blocked} of cases) {
+		const outcome = await runLifecycleHooks('pre-tool-use', {
+			toolName,
+			toolArgs,
+		});
+		t.is(outcome.blocked, blocked, name);
+	}
+});
+
 test.serial('a root-anchored matchPaths matches an absolute path', async t => {
 	// The model may write either form for the same edit, so a pattern that is
 	// not `**`-prefixed must not fire only for the relative spelling.
@@ -245,6 +347,34 @@ test.serial('matchPaths matches a ./-prefixed path', async t => {
 	});
 
 	t.true(outcome.blocked, 'the same file as src/a.ts must hit the same veto');
+});
+
+test.serial('matchPaths sees through a symlink and a different case', async t => {
+	mkdirSync(join(testDir, 'src'), {recursive: true});
+	const link = join(testDir, 'src-link');
+	symlinkSync(join(testDir, 'src'), link, 'junction');
+	setProjectRoot(testDir);
+	setSessionCwd(testDir);
+	try {
+		withHooks({
+			'pre-tool-use': [
+				{matchPaths: ['src/**'], command: node('process.exit(2)')},
+			],
+		});
+		const blocked = async (path: string) =>
+			(
+				await runLifecycleHooks('pre-tool-use', {
+					toolName: 'write_file',
+					toolArgs: {path},
+				})
+			).blocked;
+
+		t.true(await blocked('src-link/a.ts'));
+		// Only the same folder where the disk ignores case.
+		t.is(await blocked('SRC/a.ts'), existsSync(join(testDir, 'SRC')));
+	} finally {
+		rmSync(link, {recursive: true, force: true});
+	}
 });
 
 test.serial(
@@ -744,6 +874,41 @@ test.serial('hook context reaches the command as NANOCODER_* env vars', async t 
 		outcome.output,
 		'post-tool-use|write_file|src/app.ts|{"path":"src/app.ts","content":"x"}',
 	);
+});
+
+test.serial('a post-tool-use hook does not match a copy by its destination', async t => {
+	withHooks({
+		'post-tool-use': [
+			{matchPaths: ['src/**'], command: node("process.stdout.write('ran')")},
+		],
+	});
+
+	const outcome = await runLifecycleHooks('post-tool-use', {
+		toolName: 'file_op',
+		toolArgs: {operation: 'copy', path: 'templates/a.ts', destination: 'src/a.ts'},
+	});
+
+	t.is(outcome.output, '');
+});
+
+test.serial('copy and move hooks receive the destination separately', async t => {
+	withHooks({
+		'post-tool-use': [
+			{
+				command: node(
+					"console.log([process.env.NANOCODER_FILE,process.env.NANOCODER_DESTINATION].join('|'))",
+				),
+			},
+		],
+	});
+
+	for (const operation of ['copy', 'move']) {
+		const outcome = await runLifecycleHooks('post-tool-use', {
+			toolName: 'file_op',
+			toolArgs: {operation, path: 'scratch.json', destination: 'config/prod.json'},
+		});
+		t.is(outcome.output, 'scratch.json|config/prod.json', operation);
+	}
 });
 
 test.serial('turn-end exposes the message count and changed files', async t => {
@@ -1593,6 +1758,7 @@ posixTest(
 const PATH_ENV: NodeJS.ProcessEnv = {
 	FILE: 'C:\\proj\\a&b c.ts',
 	NANOCODER_FILE: 'C:\\proj\\a&b c.ts',
+	NANOCODER_DESTINATION: 'C:\\proj\\config\\prod.json',
 	NANOCODER_CWD: 'C:\\proj',
 	NANOCODER_TOOL_ARGS: '{"path":"x"}',
 };
@@ -1611,6 +1777,8 @@ test('toPlatformHookCommand renames path references for cmd.exe', t => {
 		['npx biome format --write "$FILE"', 'npx biome format --write "%FILE%"'],
 		['gofmt -w "${FILE}"', 'gofmt -w "%FILE%"'],
 		['biome check --write "$NANOCODER_FILE"', 'biome check --write "%NANOCODER_FILE%"'],
+		['check "$NANOCODER_DESTINATION"', 'check "%NANOCODER_DESTINATION%"'],
+		['check ${NANOCODER_DESTINATION}', 'check "%NANOCODER_DESTINATION%"'],
 		['cd "$NANOCODER_CWD" && x', 'cd "%NANOCODER_CWD%" && x'],
 		// Unquoted references are quoted so `&` in a path stays literal.
 		['gofmt -w $FILE', 'gofmt -w "%FILE%"'],

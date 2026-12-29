@@ -145,7 +145,7 @@ Checkpoints save your conversation history, modified files, and model configurat
 
 ### Rewinding a Prompt
 
-When a turn goes the wrong way, `/rewind` takes you back to just before the prompt that started it. It lists this session's prompts, newest first, with how many files each one changed, and asks what to restore. Only files the agent actually edited are restored — your own uncommitted edits are left alone — and a confirmation step lists every file that will be overwritten or deleted before anything is written:
+When a turn goes the wrong way, `/rewind` takes you back to just before the prompt that started it. It lists this session's prompts, newest first, with how many files each one changed, and asks what to restore. Only files the agent actually edited are restored — your own uncommitted edits are left alone — and a confirmation step lists every file that will be overwritten or deleted before anything is written. A file that changed since the agent last touched it, because you edited it or another program did, is listed separately and left as it is unless you choose to overwrite it:
 
 - **Code and conversation**: put the files back and drop the prompt from the context.
 - **Conversation only**: forget the prompt and everything after it, leaving the files as they are.
@@ -191,11 +191,11 @@ persist its output as a dependency graph instead. The graph is written to
 
 Run `/init` or `nanocoder init` to analyze your project and generate an `AGENTS.md` file — a project-specific prompt that gives the AI context about your codebase, conventions, and tooling. Use `--preset react`, `--preset nextjs`, or `--preset rust` to add bundled stack guidance, a `.nanocoderignore`, and a `/check` command skill. Use `/init --force` to regenerate `AGENTS.md`; existing preset files are preserved.
 
-The `AGENTS.md` file is automatically loaded every session, so the AI always knows how your project works.
+`AGENTS.md` is loaded in layers. `<config dir>/AGENTS.md` applies machine-wide rules to every project (it follows `NANOCODER_CONFIG_DIR`), the project-root file describes the repository, and nested `AGENTS.md` files are picked up from directories the AI actually reads or edits during the session. Files are ordered from broadest to closest, so a nested file wins when rules conflict. Each file is capped at 32,000 characters after imports are expanded, so the project-root file and everything it imports share that total. Truncation adds a note for the model and a warning in the chat. All layers are controlled together by the [Tune](tune.md#include-agentsmd) **Include AGENTS.md** setting.
 
 A long `AGENTS.md` can be split into focused files and pulled back in with `@path` imports. A line that is only a reference, such as `@docs/testing.md` or `@.nanocoder/rules/style.md`, is replaced by that file's contents when the prompt is built, recursively, so the model receives the guidance itself rather than a path it has to go read.
 
-Imports resolve relative to the importing file and must stay inside the project root, checked again after resolving symlinks, so an `AGENTS.md` from a repository you cloned cannot pull in files from elsewhere on your machine, including your Nanocoder config directory (which holds `agents.config.json` and any provider credentials in it). A `@~/...` reference is home-relative but still subject to that check, so in practice it resolves only if the target is inside the project. Paths inside `.git` and files covered by the project's `.gitignore` or `.nanocoderignore` are refused as well, so a cloned repository cannot get a token from the origin URL or a local `.env` sent to the provider. The line must start at the beginning of the line and nothing else may be on it; indented lines, inline mentions and lines inside fenced code blocks are left untouched, so the syntax can be documented in place. Nesting stops after five levels and each import and the expansion as a whole are size-capped; a file imported from two unrelated places is expanded both times, while a repeat along the same chain is reported as a cycle. Anything that cannot be loaded is reported as a warning instead of failing silently.
+Imports resolve relative to the importing file and must stay inside the project root, checked again after resolving symlinks, so an `AGENTS.md` from a repository you cloned cannot pull in files from elsewhere on your machine, including your Nanocoder config directory (which holds `agents.config.json` and any provider credentials in it). A `@~/...` reference is home-relative but still subject to that check, so in practice it resolves only if the target is inside the project. Paths inside `.git` and files covered by the project's `.gitignore` or `.nanocoderignore` are refused as well, so a cloned repository cannot get a token from the origin URL or a local `.env` sent to the provider. The line must start at the beginning of the line and nothing else may be on it; indented lines, inline mentions and lines inside fenced code blocks are left untouched, so the syntax can be documented in place. Nesting stops after five levels and each import and the expansion as a whole are size-capped; a file imported from two unrelated places is expanded both times, while a repeat along the same chain is reported as a cycle. Anything that cannot be loaded is reported as a warning instead of failing silently. This also applies to the user-level `<config dir>/AGENTS.md`: its imports are bounded to the current project, so `@style.md` beside it in the config directory is refused.
 
 ### Skills: the unified extension model
 
@@ -216,7 +216,11 @@ These are the kinds of members a skill can contain. Each page covers its primiti
 - **[Custom Commands](custom-commands.md)** — reusable prompts invoked as `/command`. Support parameters, aliases, auto-injection, namespacing.
 - **[Subagents](subagents.md)** — specialized AI agents the main agent can delegate to. Isolated context, filtered tools, optionally a different model.
 - **[Custom Tools](custom-tools.md)** — model-callable shell scripts with declared input schemas and approval policy.
-- **Event subscriptions** - cron, `file.changed` and `ci.job.failed` triggers that fire skill members through the per-project daemon. See [Skills → Event subscriptions](skills.md#event-subscriptions).
+- **Event subscriptions** - cron, `file.changed`, `file.ai-comment` (`AI!` / `AI?` comments) and `ci.job.failed` triggers that fire skill members through the per-project daemon. See [Skills → Event subscriptions](skills.md#event-subscriptions).
+
+### Examples
+
+The **[examples/](https://github.com/Nano-Collective/nanocoder/tree/main/examples)** folder in the repository has small recipes you can copy: skill bundles with cron and `file.changed` triggers, a custom tool, a hook, a plugin, a CI workflow, an `AGENTS.md` for small models, and local provider configs. CI loads every one of them with the same code Nanocoder uses, so they stay current. From a checkout, install a bundle with `nanocoder skills add ./examples/pr-reviewer`.
 
 ### Lifecycle Hooks
 
@@ -267,7 +271,7 @@ Features include live diff previews of proposed changes, right-click "Ask Nanoco
 
 ### ACP (Zed and other editors)
 
-Run Nanocoder as an [Agent Client Protocol server](acp.md) so ACP-compatible editors like Zed can drive it as a native agent — with diffs, tool cards, permission prompts, and model switching rendered in the editor:
+Run Nanocoder as an [Agent Client Protocol server](acp.md) so ACP-compatible editors like Zed, JetBrains IDEs, Neovim (CodeCompanion) and Emacs (agent-shell) can drive it as a native agent — with diffs, tool cards, permission prompts, and model switching rendered in the editor:
 
 ```bash
 nanocoder --acp

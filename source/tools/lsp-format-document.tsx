@@ -81,10 +81,12 @@ export function positionToOffset(
 
 /**
  * Apply LSP TextEdit[] to a document string.
- * Edits are applied bottom-to-top so earlier ranges stay valid.
+ * Edits are applied bottom-to-top so earlier ranges stay valid. Inserts at the
+ * same position keep their order in the array, as the LSP spec requires, so the
+ * later one is applied first.
  */
 export function applyTextEdits(content: string, edits: TextEdit[]): string {
-	const sorted = [...edits].sort((a, b) => {
+	const sorted = [...edits].reverse().sort((a, b) => {
 		if (a.range.start.line !== b.range.start.line) {
 			return b.range.start.line - a.range.start.line;
 		}
@@ -337,19 +339,28 @@ export async function formatFileWithLsp(
 	}
 
 	const formatOptions = await resolveFormatOptions(absPath, options);
+	// The server's edits are positions in this exact text.
+	const original = await readFile(absPath, 'utf-8');
+	manager.updateDocument(absPath, original);
 	const edits = await manager.formatDocument(absPath, formatOptions);
 	if (edits.length === 0) {
 		return `No formatting changes needed for ${displayPath}.`;
 	}
 
-	const original = await readFile(absPath, 'utf-8');
 	const formatted = applyTextEdits(original, edits);
 
 	if (formatted === original) {
 		return `No formatting changes needed for ${displayPath}.`;
 	}
 
-	await atomicWriteUserFile(absPath, formatted);
+	await atomicWriteUserFile(absPath, formatted, async () => {
+		if ((await readFile(absPath, 'utf-8')) !== original) {
+			invalidateCache(absPath);
+			throw new Error(
+				`"${displayPath}" changed while it was being formatted. No changes were written; run the formatter again.`,
+			);
+		}
+	});
 	invalidateCache(absPath);
 	markFileSeen(absPath);
 	manager.updateDocument(absPath, formatted);

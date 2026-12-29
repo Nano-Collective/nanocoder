@@ -124,14 +124,21 @@ export function ReviewActivity({
 		recentCount > 0 ? summary.events.slice(-recentCount) : [];
 	const events = expanded ? expandedEvents : recentEvents;
 	const running = summary.status === 'running';
-	const status =
-		!running && outcome === 'incomplete' ? outcome : summary.status;
+	const status = running
+		? summary.status
+		: outcome === 'clarification'
+			? 'needs a target'
+			: outcome === 'incomplete'
+				? outcome
+				: summary.status;
 	const statusColor =
 		status === 'completed'
 			? colors.success
 			: status === 'failed'
 				? colors.error
-				: status === 'cancelled' || status === 'incomplete'
+				: status === 'cancelled' ||
+						status === 'incomplete' ||
+						status === 'needs a target'
 					? colors.warning
 					: colors.primary;
 	const agents = countBySource(summary.events, 'agent');

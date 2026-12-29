@@ -1,5 +1,5 @@
 import test from 'ava';
-import {Text} from 'ink';
+import {Box, Text} from 'ink';
 import React from 'react';
 import {wheelEvents} from '@/terminal/terminal-mouse';
 import {renderWithTheme} from '../../test-utils/render-with-theme';
@@ -372,3 +372,74 @@ test('inline mode is unaffected by terminal height - still keeps the flat 60-ite
 	}
 });
 
+
+test('fullscreen keeps a startup notice visible when a tall banner mounts after it', async t => {
+	const banner = [
+		<Box key="welcome" height={30} flexShrink={0}>
+			<Text>WELCOME-BANNER</Text>
+		</Box>,
+	];
+	const queuedComponents = [<Text key="notice">STARTUP-NOTICE</Text>];
+	const noBanner: React.ReactNode[] = [];
+	let mountBanner!: () => void;
+	const Harness = () => {
+		const [mounted, setMounted] = React.useState(false);
+		mountBanner = () => setMounted(true);
+		return (
+			<Box height={12} flexDirection="column">
+				<ChatHistory
+					{...createDefaultProps({
+						fullscreen: true,
+						staticComponents: mounted ? banner : noBanner,
+						queuedComponents,
+						welcomeModulesPending: !mounted,
+						hasConversationMessages: false,
+					})}
+				/>
+			</Box>
+		);
+	};
+	const {lastFrame, unmount} = renderWithTheme(<Harness />);
+	await tick();
+	mountBanner();
+	const deadline = Date.now() + 9000;
+	while (!/STARTUP-NOTICE/.test(lastFrame() ?? '') && Date.now() < deadline) {
+		await tick();
+	}
+
+	t.regex(lastFrame() ?? '', /STARTUP-NOTICE/);
+	unmount();
+});
+
+// The viewport also shrinks when something opens below it (an approval, a
+// picker), with no new message. The newest rows have to stay on screen.
+test('fullscreen keeps the newest rows when the footer grows', async t => {
+	const queuedComponents = Array.from({length: 6}, (_, i) => (
+		<Box key={`row-${i}`} marginBottom={i === 5 ? 1 : 0}>
+			<Text>row-{i}</Text>
+		</Box>
+	));
+	const props = createDefaultProps({fullscreen: true, queuedComponents});
+	let setFooter!: (rows: number) => void;
+	const Harness = () => {
+		const [rows, setRows] = React.useState(1);
+		setFooter = setRows;
+		return (
+			<Box height={12} flexDirection="column">
+				<ChatHistory {...props} />
+				<Box flexShrink={0} height={rows}>
+					<Text>FOOTER</Text>
+				</Box>
+			</Box>
+		);
+	};
+	const {lastFrame, unmount} = renderWithTheme(<Harness />);
+	await tick();
+	const lines = () => (lastFrame() ?? '').split('\n').map(line => line.trim());
+	t.is(lines()[0], 'row-0', 'a short transcript starts at the top');
+
+	setFooter(8);
+	await tick();
+	t.deepEqual(lines().slice(0, 5), ['row-3', 'row-4', 'row-5', '', 'FOOTER']);
+	unmount();
+});

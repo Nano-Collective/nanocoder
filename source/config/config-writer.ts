@@ -1,6 +1,7 @@
 import {existsSync, readFileSync} from 'node:fs';
 import path from 'node:path';
 import {getClosestConfigFile} from '@/config/index';
+import {getConfigPath} from '@/config/paths';
 import {notifyPreferencesChanged} from '@/config/preferences';
 import type {UserPreferences} from '@/types/config';
 import {atomicWriteJson} from '@/utils/fs/atomic-write';
@@ -67,11 +68,11 @@ export function updateConfigNestedValue<K extends string, V>(
 type PreferencesNanocoder = NonNullable<UserPreferences['nanocoder']>;
 
 /**
- * Resolve the active nanocoder-preferences.json, merge the given nested value
- * into the `nanocoder.<parentKey>.<childKey>` path, and write it back
- * atomically. Creates the file if missing. The write counterpart to the
- * `loadSessionConfig` / `loadPasteConfig` loaders, which read the same
- * namespaced shape from nanocoder-preferences.json.
+ * Merge the given nested value into the `nanocoder.<parentKey>.<childKey>`
+ * path of the global nanocoder-preferences.json and write it back atomically.
+ * Creates the file if missing. Always the global file, never a project one:
+ * `loadSessionConfig` reads sessions config only from there, so a write to a
+ * project file would be silently ignored.
  */
 export function updatePreferencesNestedValue<
 	K extends keyof PreferencesNanocoder,
@@ -82,7 +83,7 @@ export function updatePreferencesNestedValue<
 	value: NonNullable<PreferencesNanocoder[K]>[N],
 ): void {
 	updateNestedValue(
-		getClosestConfigFile('nanocoder-preferences.json'),
+		path.join(getConfigPath(), 'nanocoder-preferences.json'),
 		parentKey as string,
 		childKey as string,
 		value,

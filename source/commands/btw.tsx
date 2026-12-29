@@ -1,4 +1,4 @@
-﻿/**
+/**
  * /btw command — quick side question, never added to conversation history.
  *
  * Runs as a StatefulCommand live component so it can capture input (Esc to

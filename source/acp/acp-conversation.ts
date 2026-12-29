@@ -26,12 +26,14 @@ import {
 	getRetryLimits,
 } from '@/config/index';
 import {isUntrustedContentEscalationEnabled} from '@/config/untrusted-content';
+import {getNestedAgentsMdSection} from '@/conversation/agents-md';
 import {modeTurnContext} from '@/conversation/prompt-builder';
 import {partitionUnknownToolCalls} from '@/hooks/chat-handler/utils/tool-filters';
 import {processToolUse} from '@/message-handler';
 import {planTurnContext} from '@/plans/context';
 import {
 	consultPluginPermission,
+	hasToolPluginHooks,
 	withTrustedProjectPlugins,
 } from '@/plugins/host';
 import {
@@ -44,6 +46,13 @@ import {
 	onSubagentRunEvent,
 	type SubagentRunEvent,
 } from '@/services/subagent-events';
+import {runExploreBatch} from '@/subagents/explore-batch';
+import {
+	isReadOnlyExplore,
+	MAX_CONCURRENT_AGENTS,
+} from '@/subagents/subagent-executor';
+import {getSubagentLoader} from '@/subagents/subagent-loader';
+import {stripThinkTags} from '@/tool-calling/index';
 import {
 	type ExternalContentApproval,
 	escalationExplainsApproval,
@@ -244,12 +253,95 @@ function acpReadScope(sessionId: string): string {
 	return `acp:${sessionId}`;
 }
 
+// `<think>` and `</think>` can arrive split across tokens. Hold back a suffix
+// that is still a prefix of either tag so a later token can complete it, and
+// let stripThinkTags drop a finished or unclosed block, holding back text it
+// cannot place until the reply ends. Text already sent stays a prefix of the
+// stripped reply.
+const THINK_TAGS = ['<think>', '</think>'];
+
+function thinkTagHoldback(visible: string): number {
+	const lower = visible.toLowerCase();
+	let hold = 0;
+	for (const tag of THINK_TAGS) {
+		const max = Math.min(tag.length - 1, lower.length);
+		for (let size = max; size > hold; size--) {
+			if (lower.endsWith(tag.slice(0, size))) {
+				hold = size;
+				break;
+			}
+		}
+	}
+	return hold;
+}
+
+function createThinkTagStream(): {
+	push(token: string): string;
+	finish(): string;
+} {
+	let raw = '';
+	let emitted = '';
+	const take = (done: boolean): string => {
+		const visible = stripThinkTags(raw, {partial: !done});
+		const safe = done
+			? visible
+			: visible.slice(0, visible.length - thinkTagHoldback(visible));
+		if (!safe.startsWith(emitted)) return '';
+		const delta = safe.slice(emitted.length);
+		emitted = safe;
+		return delta;
+	};
+	return {
+		push(token: string) {
+			raw += token;
+			return take(false);
+		},
+		finish() {
+			return take(true);
+		},
+	};
+}
+
 /** Forget read stubs for a chat whose history was cut, swapped, or deleted. */
 export function clearAcpReadStubs(sessionId: string): void {
 	clearReadContentScope(acpReadScope(sessionId));
 }
 
 const SUBAGENT_TOOL_CALL_PREFIX = 'subagent:';
+
+async function canRunExploreBatch(
+	calls: ToolCall[],
+	manager: ToolManager,
+): Promise<boolean> {
+	const descriptions = new Set<string>();
+	const ids = new Set<string>();
+	for (const call of calls) {
+		const args = call.function.arguments;
+		if (
+			call.function.name !== 'agent' ||
+			call.argumentsError !== undefined ||
+			args?.subagent_type !== 'explore' ||
+			typeof args.description !== 'string'
+		)
+			return false;
+		const task = args.description.trim();
+		if (!task || descriptions.has(task) || !call.id || ids.has(call.id))
+			return false;
+		descriptions.add(task);
+		ids.add(call.id);
+	}
+	const agent = manager.getToolEntry('agent');
+	if (
+		agent?.approval !== false ||
+		(agent.source ?? 'builtin') !== 'builtin' ||
+		hasToolPluginHooks()
+	)
+		return false;
+	return isReadOnlyExplore(
+		await getSubagentLoader().getSubagent('explore'),
+		manager,
+	);
+}
 
 async function runTurn(
 	options: RunAcpConversationOptions,
@@ -329,6 +421,8 @@ async function runTurn(
 			client.getCurrentModel(),
 			{
 				baseURL: client.getProviderConfig().config.baseURL,
+				providerName: client.getProviderConfig().name,
+				wait: false,
 				pricingOverride:
 					client.getProviderConfig().pricing?.[client.getCurrentModel()],
 			},
@@ -390,6 +484,12 @@ async function runTurn(
 		// answering with nothing or emitting broken tool calls is stopped well
 		// short of maxTurns instead of spending a request on every one of them.
 		retryLimits: getRetryLimits(),
+		policy: {
+			// The TUI passes this so a provider that streams reasoning as raw
+			// <think> text does not leave it in history or in the plan fallback.
+			// Protocol reasoning never puts the tags in the message.
+			stripThinkTags: true,
+		},
 		adapter: {
 			// The turn writes straight to the session's history, so a throw part
 			// way through keeps the round-trips that already ran.
@@ -400,6 +500,13 @@ async function runTurn(
 				},
 			},
 			getSystemMessage: () => session.systemMessage,
+			// The tracker lives in this session's context, so concurrent editor
+			// sessions never inject each other's nested rules.
+			getTurnContextSections: () => {
+				if (!session.includeAgentsMd) return [];
+				const section = getNestedAgentsMdSection();
+				return section ? [section] : [];
+			},
 			prepareTurn: () => {
 				// The client's per-session list on top of the user's own
 				// disabledTools.
@@ -434,6 +541,17 @@ async function runTurn(
 			},
 			beginModelCall: () => {
 				let streamedReasoning = '';
+				const thinkStream = createThinkTagStream();
+				const emitMessageChunk = (text: string) => {
+					if (!text) return;
+					conn.sessionUpdate({
+						sessionId: session.sessionId,
+						update: {
+							sessionUpdate: 'agent_message_chunk',
+							content: {type: 'text', text},
+						},
+					});
+				};
 				return {
 					callbacks: {
 						onReasoningToken: (token: string) => {
@@ -457,20 +575,20 @@ async function runTurn(
 							});
 						},
 						onToken: (token: string) => {
-							conn.sessionUpdate({
-								sessionId: session.sessionId,
-								update: {
-									sessionUpdate: 'agent_message_chunk',
-									content: {type: 'text', text: token},
-								},
-							});
+							emitMessageChunk(thinkStream.push(token));
 						},
 					},
 					reasoning: () =>
 						streamedReasoning.trim() ? streamedReasoning : undefined,
+					// A token can end on a partial tag. Flush it when the call
+					// settles, and drop an unclosed <think> the same way history does.
+					end: () => {
+						emitMessageChunk(thinkStream.finish());
+					},
 				};
 			},
 			onModelResponse: response => recordUsage(response?.usage),
+			onSummaryResponse: response => recordUsage(response?.usage),
 			partitionToolCalls: toolCalls =>
 				partitionUnknownToolCalls(toolCalls, toolManager),
 			compactOptions: () => ({aggressiveCompact: session.aggressiveCompact}),
@@ -569,10 +687,13 @@ async function runTurn(
 					}
 				}
 
-				// Process tool calls
-				const toolResults: ToolResult[] = [];
-				for (let index = 0; index < validToolCalls.length; index++) {
-					const toolCall = validToolCalls[index];
+				const parallel =
+					announcedBatch &&
+					!externalContent.inContext &&
+					(await canRunExploreBatch(validToolCalls, toolManager));
+				const runCall = async (
+					toolCall: ToolCall,
+				): Promise<{result: ToolResult; executed?: boolean} | 'cancelled'> => {
 					// Stop was pressed: don't start any remaining queued tools. Record a
 					// cancelled result for each so the assistant's tool_calls keep matched
 					// results in history; the turn ends below instead of re-prompting.
@@ -586,13 +707,14 @@ async function runTurn(
 								'Cancelled by user',
 							);
 						}
-						toolResults.push({
-							tool_call_id: toolCall.id,
-							role: 'tool',
-							name: toolCall.function.name,
-							content: 'Error: cancelled by user',
-						});
-						continue;
+						return {
+							result: {
+								tool_call_id: toolCall.id,
+								role: 'tool',
+								name: toolCall.function.name,
+								content: 'Error: cancelled by user',
+							},
+						};
 					}
 
 					// A registered tool the session's current mode does not offer is refused
@@ -633,13 +755,14 @@ async function runTurn(
 							);
 						}
 						await emitToolCallUpdate(session, conn, toolCall, 'failed', reason);
-						toolResults.push({
-							tool_call_id: toolCall.id,
-							role: 'tool',
-							name: toolName,
-							content: reason,
-						});
-						continue;
+						return {
+							result: {
+								tool_call_id: toolCall.id,
+								role: 'tool',
+								name: toolName,
+								content: reason,
+							},
+						};
 					}
 
 					// Enrich the call with ACP metadata (kind, file locations, and a diff
@@ -669,8 +792,7 @@ async function runTurn(
 							toolCall,
 							abortController.signal,
 						);
-						toolResults.push(answer);
-						continue;
+						return {result: answer};
 					}
 
 					// Check if approval is needed. resolveToolApproval is the single
@@ -697,13 +819,14 @@ async function runTurn(
 								'failed',
 								vote.reason,
 							);
-							toolResults.push({
-								tool_call_id: toolCall.id,
-								role: 'tool',
-								name: toolCall.function.name,
-								content: `Tool call denied: ${vote.reason}`,
-							});
-							continue;
+							return {
+								result: {
+									tool_call_id: toolCall.id,
+									role: 'tool',
+									name: toolCall.function.name,
+									content: `Tool call denied: ${vote.reason}`,
+								},
+							};
 						}
 
 						const permission = await requestToolPermission(
@@ -727,30 +850,7 @@ async function runTurn(
 								: undefined,
 						);
 
-						if (permission === 'cancelled') {
-							await emitToolCallUpdate(
-								session,
-								conn,
-								toolCall,
-								'failed',
-								'Cancelled by user',
-							);
-							if (announcedBatch) {
-								for (const queued of validToolCalls.slice(index + 1)) {
-									await emitToolCallUpdate(
-										session,
-										conn,
-										queued,
-										'failed',
-										'Cancelled by user',
-									);
-								}
-							}
-							toolResults.push(
-								...createCancellationResults(validToolCalls.slice(index)),
-							);
-							return {kind: 'stop', payload: 'cancelled', results: toolResults};
-						}
+						if (permission === 'cancelled') return 'cancelled';
 
 						if (permission === 'denied') {
 							await emitToolCallUpdate(
@@ -760,27 +860,30 @@ async function runTurn(
 								'failed',
 								'Denied by user',
 							);
-							toolResults.push({
-								tool_call_id: toolCall.id,
-								role: 'tool',
-								name: toolCall.function.name,
-								content: 'Tool call denied by user',
-							});
-							continue;
+							return {
+								result: {
+									tool_call_id: toolCall.id,
+									role: 'tool',
+									name: toolCall.function.name,
+									content: 'Tool call denied by user',
+								},
+							};
 						}
 					}
 
 					// Execute tool
 					await emitToolCallUpdate(session, conn, toolCall, 'in_progress');
 
-					const timelineCapture = await beginTimelineCapture(
-						session,
-						toolManager,
-						toolCall,
-						session.messages,
-						meta.title,
-						turnId,
-					);
+					const timelineCapture = parallel
+						? null
+						: await beginTimelineCapture(
+								session,
+								toolManager,
+								toolCall,
+								session.messages,
+								meta.title,
+								turnId,
+							);
 
 					const toolResult = await processToolUse(toolCall, {
 						abortSignal: abortController.signal,
@@ -795,6 +898,10 @@ async function runTurn(
 					});
 					await finishTimelineCapture(session, timelineCapture);
 
+					return {result: toolResult, executed: true};
+				};
+
+				const settle = async (toolCall: ToolCall, toolResult: ToolResult) => {
 					// isError covers failures whose text doesn't start with "Error": a
 					// validation failure, or a command that exited non-zero.
 					const status: ToolCallStatus =
@@ -808,7 +915,6 @@ async function runTurn(
 						status,
 						toolResult.content,
 					);
-					toolResults.push(toolResult);
 					recordToolOutcome(walkthroughLifecycle.ledger, toolCall, toolResult);
 					if (status === 'completed') {
 						observeSuccessfulLifecycleTool(walkthroughLifecycle, toolCall);
@@ -825,8 +931,50 @@ async function runTurn(
 					) {
 						await emitPlanUpdate(session, conn, toolCall);
 					}
-				}
+				};
 
+				const toolResults: ToolResult[] = [];
+				const width = parallel ? MAX_CONCURRENT_AGENTS : 1;
+				for (let index = 0; index < validToolCalls.length; index += width) {
+					const batch = validToolCalls.slice(index, index + width);
+					// Read-only tools can have shell hooks that change files. One
+					// checkpoint covers the batch so siblings cannot overlap snapshots.
+					const capture =
+						parallel && !abortController.signal.aborted
+							? await beginTimelineCapture(
+									session,
+									toolManager,
+									batch[0],
+									session.messages,
+									'Explore',
+									turnId,
+								)
+							: null;
+					const outcomes = parallel
+						? await runExploreBatch(batch, runCall)
+						: await Promise.allSettled(batch.map(runCall));
+					if (capture) await finishTimelineCapture(session, capture);
+					for (const [offset, outcome] of outcomes.entries()) {
+						if (outcome.status === 'rejected') throw outcome.reason;
+						if (outcome.value === 'cancelled') {
+							const remaining = validToolCalls.slice(index + offset);
+							for (const call of remaining) {
+								await emitToolCallUpdate(
+									session,
+									conn,
+									call,
+									'failed',
+									'Cancelled by user',
+								);
+							}
+							toolResults.push(...createCancellationResults(remaining));
+							return {kind: 'stop', payload: 'cancelled', results: toolResults};
+						}
+						const {result, executed} = outcome.value;
+						if (executed) await settle(batch[offset], result);
+						toolResults.push(result);
+					}
+				}
 				return {kind: 'continue', results: toolResults};
 			},
 		},
@@ -875,7 +1023,9 @@ async function runTurn(
 			}
 			return stopWithNotice(
 				result.message,
-				result.guard === 'repeated-tool-calls'
+				result.guard === 'repeated-tool-calls' ||
+					result.guard === 'tool-cycle' ||
+					result.guard === 'tool-failure-cluster'
 					? 'max_turn_requests'
 					: 'end_turn',
 			);

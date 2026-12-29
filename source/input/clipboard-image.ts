@@ -1,5 +1,13 @@
 import {spawnSync} from 'node:child_process';
-import {existsSync, readFileSync, statSync, unlinkSync} from 'node:fs';
+import {
+	closeSync,
+	existsSync,
+	openSync,
+	readFileSync,
+	readSync,
+	statSync,
+	unlinkSync,
+} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import type {ImageAttachment} from '@/types/core';
@@ -31,6 +39,33 @@ export function mediaTypeForPath(path: string): string | undefined {
 	const dot = lower.lastIndexOf('.');
 	if (dot === -1) return undefined;
 	return EXTENSION_MEDIA_TYPES[lower.slice(dot)];
+}
+
+/**
+ * The image media type the bytes themselves declare, or `undefined` when they
+ * are not a supported image. The extension is not enough: a git-lfs pointer or
+ * an HTML error page saved as `.png` makes the provider reject the request, as
+ * does a JPEG labelled `image/png`.
+ */
+export function mediaTypeForBytes(bytes: Buffer): string | undefined {
+	const ascii = (start: number, end: number) =>
+		bytes.toString('latin1', start, end);
+	if (ascii(0, 4) === '\x89PNG') return 'image/png';
+	if (ascii(0, 3) === '\xff\xd8\xff') return 'image/jpeg';
+	if (ascii(0, 4) === 'GIF8') return 'image/gif';
+	if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') return 'image/webp';
+	return undefined;
+}
+
+function startsLikeImage(path: string): boolean {
+	const fd = openSync(path, 'r');
+	try {
+		const head = Buffer.alloc(12);
+		readSync(fd, head, 0, head.length, 0);
+		return mediaTypeForBytes(head) !== undefined;
+	} finally {
+		closeSync(fd);
+	}
 }
 
 /**
@@ -70,7 +105,11 @@ function resolveImagePath(raw: string): string | undefined {
 	if (!mediaTypeForPath(candidate)) return undefined;
 
 	try {
-		if (existsSync(candidate) && statSync(candidate).isFile()) {
+		if (
+			existsSync(candidate) &&
+			statSync(candidate).isFile() &&
+			startsLikeImage(candidate)
+		) {
 			return candidate;
 		}
 	} catch {
@@ -104,20 +143,18 @@ export function extractImageReferences(
 	text: string;
 	paths: string[];
 } {
-	const paths: string[] = [];
+	const found: string[] = [];
 	const imageExt = '(?:png|jpe?g|gif|webp)';
-	const placeholder = () => `[Image #${startIndex + paths.length}]`;
+	// The quoted pass runs over the whole text before the unquoted one, so the
+	// numbers are only given out at the end, in reading order.
+	const mark = (path: string) => `\u0000${found.push(path) - 1}\u0000`;
 
 	// Quoted tokens first — the terminal wraps paths containing spaces in quotes.
 	let result = text.replace(
 		new RegExp(`(['"])(.*?\\.${imageExt})\\1`, 'gi'),
 		(match, _quote, inner) => {
 			const resolved = resolveImagePath(inner);
-			if (resolved) {
-				paths.push(resolved);
-				return placeholder();
-			}
-			return match;
+			return resolved ? mark(resolved) : match;
 		},
 	);
 
@@ -131,31 +168,37 @@ export function extractImageReferences(
 		),
 		(match, lead, token) => {
 			const resolved = resolveImagePath(token);
-			if (resolved) {
-				paths.push(resolved);
-				return lead + placeholder();
-			}
-			return match;
+			return resolved ? lead + mark(resolved) : match;
 		},
 	);
+
+	const paths: string[] = [];
+	result = result.replace(/\u0000(\d+)\u0000/g, (_match, index) => {
+		paths.push(found[Number(index)]);
+		return `[Image #${startIndex + paths.length}]`;
+	});
 
 	// Collapse whitespace left behind by removed tokens.
 	const cleaned = result.replace(/[ \t]{2,}/g, ' ').trim();
 	return {text: cleaned, paths};
 }
 
-/** Read an image file from disk into an attachment, or `null` on failure. */
+/** Read an image file into an attachment, or `null` if it cannot be sent. */
 export function readImageFile(path: string): ImageAttachment | null {
-	const mediaType = mediaTypeForPath(path);
-	if (!mediaType) return null;
+	if (!mediaTypeForPath(path)) return null;
 	try {
 		const size = statSync(path).size;
 		if (size > MAX_IMAGE_BYTES) {
 			logger.warn(`Image ${path} exceeds ${MAX_IMAGE_BYTES} bytes; skipping`);
 			return null;
 		}
-		const data = readFileSync(path).toString('base64');
-		return {data, mediaType, source: basename(path)};
+		const bytes = readFileSync(path);
+		const mediaType = mediaTypeForBytes(bytes);
+		if (!mediaType) {
+			logger.warn(`${path} does not contain image data; skipping`);
+			return null;
+		}
+		return {data: bytes.toString('base64'), mediaType, source: basename(path)};
 	} catch (error) {
 		logger.warn(`Could not read image ${path}: ${String(error)}`);
 		return null;
@@ -167,11 +210,9 @@ function basename(path: string): string {
 	return parts[parts.length - 1] || path;
 }
 
-function toAttachment(
-	buffer: Buffer,
-	mediaType: string,
-): ImageAttachment | null {
-	if (buffer.length === 0) return null;
+function toAttachment(buffer: Buffer): ImageAttachment | null {
+	const mediaType = mediaTypeForBytes(buffer);
+	if (!mediaType) return null;
 	if (buffer.length > MAX_IMAGE_BYTES) {
 		logger.warn(`Clipboard image exceeds ${MAX_IMAGE_BYTES} bytes; skipping`);
 		return null;
@@ -244,7 +285,7 @@ function readClipboardImageMac(): ImageAttachment | null {
 			return null;
 		}
 		if (!existsSync(outFile)) return null;
-		return toAttachment(readFileSync(outFile), 'image/png');
+		return toAttachment(readFileSync(outFile));
 	} finally {
 		safeUnlink(outFile);
 	}
@@ -269,7 +310,7 @@ function readClipboardImageLinux(): ImageAttachment | null {
 		if (result.error || result.status !== 0) continue;
 		const stdout = result.stdout;
 		if (Buffer.isBuffer(stdout) && stdout.length > 0) {
-			return toAttachment(stdout, 'image/png');
+			return toAttachment(stdout);
 		}
 	}
 	if (missing.length === tools.length) {
@@ -302,7 +343,7 @@ function readClipboardImageWindows(): ImageAttachment | null {
 	if (result.error || result.status !== 0) return null;
 	const stdout = result.stdout;
 	if (Buffer.isBuffer(stdout) && stdout.length > 0) {
-		return toAttachment(stdout, 'image/png');
+		return toAttachment(stdout);
 	}
 	return null;
 }

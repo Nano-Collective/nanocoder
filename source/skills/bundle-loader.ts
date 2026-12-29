@@ -48,6 +48,8 @@ export interface SkillLoadError {
 	bundlePath: string;
 	filePath?: string;
 	message: string;
+	/** The loader already showed this one in the chat or on stderr. */
+	reported?: boolean;
 }
 
 export interface BundleLoadResult {

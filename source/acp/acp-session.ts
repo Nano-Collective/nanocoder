@@ -28,8 +28,15 @@ export class AcpSession {
 	readonly context: SessionContext;
 
 	messages: Message[] = [];
+	/**
+	 * Digest of the messages the session's file held when this copy last read or
+	 * wrote it. A different one on disk means another process added turns.
+	 */
+	savedHistory?: string;
 	systemMessage?: Message;
 	baseSystemMessage?: Message;
+	/** Whether the base prompt carries AGENTS.md; gates the nested layer too. */
+	includeAgentsMd = true;
 	abortController = new AbortController();
 	developmentMode: DevelopmentMode;
 	/** Tools the client turned off for this session. Not persisted: the client sends them on every new, load and resume. */

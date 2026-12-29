@@ -20,6 +20,17 @@ test('restrictedPathReason flags files that run code in CI, git or nanocoder', t
 		'pnpm-lock.yaml',
 		'packages/a/package-lock.json',
 		'.pre-commit-config.yaml',
+		'.npmrc',
+		'pnpm-workspace.yaml',
+		'.circleci/config.yml',
+		'Jenkinsfile',
+		'Makefile',
+		'docker/Dockerfile',
+		'Dockerfile.dev',
+		'compose.yaml',
+		'requirements-dev.txt',
+		'pyproject.toml',
+		'crates/a/build.rs',
 	]) {
 		t.truthy(restrictedPathReason(path), path);
 	}

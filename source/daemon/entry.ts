@@ -15,6 +15,7 @@ import {createLLMClient} from '@/client-factory';
 import {getAppConfig} from '@/config/index';
 import {bootstrapProjectDotenv} from '@/config/project-dotenv';
 import {validateProjectConfigSecurity} from '@/config/validation';
+import {MAX_TRIGGER_CHECKPOINTS} from '@/constants';
 import {runCiAutoFixFlow} from '@/daemon/ci-fix-orchestrator';
 import {CheckpointManager} from '@/services/checkpoint-manager';
 import {setNotificationsConfig} from '@/services/notifications';
@@ -27,14 +28,21 @@ import type {SubagentResult, SubagentTask} from '@/subagents/types';
 import {describeSkippedMCPTools, ToolManager} from '@/tools/tool-manager';
 import type {DevelopmentMode} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
+import {installProxyGlobalDispatcher} from '@/utils/proxy-dispatcher';
 import {getShutdownManager} from '@/utils/shutdown';
 import {
 	getAllowedToolNames,
 	getHeadlessAutoApproveToolNames,
 	isTrustLevel,
 } from '@/verify/trust-level';
-import {startDaemon} from './daemon';
-import {prepareDaemonSession} from './entry-setup';
+import {type DaemonHandle, startDaemon} from './daemon';
+import {logQueuedProblems, prepareDaemonSession} from './entry-setup';
+
+// The daemon saves its per-run checkpoints as `trigger-<timestamp>` under the
+// provider name `trigger`. Pruning matches both, since a user's own provider
+// can also be called `trigger`.
+const TRIGGER_CHECKPOINT_PROVIDER = 'trigger';
+const TRIGGER_CHECKPOINT_PREFIX = 'trigger-';
 
 // The daemon's own `verify-ci-investigator` subagent must be pinned to a
 // trust-level tool allowlist at execution time rather than trusting its
@@ -57,6 +65,9 @@ const ciInvestigatorOverride = {
 };
 
 async function main(): Promise<void> {
+	await installProxyGlobalDispatcher();
+	logQueuedProblems();
+
 	// The project .env, read from the directory the daemon was spawned in and
 	// before the chdir below, as importing config used to.
 	bootstrapProjectDotenv();
@@ -137,11 +148,24 @@ async function main(): Promise<void> {
 		async create(reason: string): Promise<string> {
 			try {
 				const meta = await checkpointManager.saveCheckpoint(
-					undefined,
+					`${TRIGGER_CHECKPOINT_PREFIX}${new Date().toISOString().replace(/[:.]/g, '-')}`,
 					[],
-					'trigger',
+					TRIGGER_CHECKPOINT_PROVIDER,
 					reason,
 				);
+				// One checkpoint per triggered run: keep only the newest ones.
+				// Failing to prune does not fail the run.
+				try {
+					await checkpointManager.pruneCheckpoints(
+						TRIGGER_CHECKPOINT_PROVIDER,
+						TRIGGER_CHECKPOINT_PREFIX,
+						MAX_TRIGGER_CHECKPOINTS,
+					);
+				} catch (pruneError) {
+					console.error(
+						`Pruning trigger checkpoints failed: ${formatError(pruneError)}`,
+					);
+				}
 				return meta.name;
 			} catch (err) {
 				// Log before re-throwing. The dispatcher's catch will swallow
@@ -155,7 +179,29 @@ async function main(): Promise<void> {
 		},
 	};
 
-	const handle = await startDaemon({
+	// Wire shutdown through the existing ShutdownManager rather than
+	// registering our own signal handler. Otherwise the SM's default
+	// SIGTERM handler (auto-registered when ToolManager / the
+	// shutdown manager initialize) calls process.exit(0) on its own
+	// 5s timeout - racing our cleanup and leaving the socket file behind.
+	//
+	// Registered before the daemon opens its socket: a stop can arrive as soon
+	// as it does, while MCP servers are still connecting below.
+	let starting: Promise<DaemonHandle> | undefined;
+	const shutdownManager = getShutdownManager({timeoutMs: 30_000});
+	shutdownManager.register({
+		name: 'skill-daemon',
+		priority: 10,
+		handler: async () => {
+			console.log('Daemon shutdown handler running...');
+			const t0 = Date.now();
+			const handle = await starting;
+			await handle?.stop();
+			console.log(`Daemon stop completed in ${Date.now() - t0}ms.`);
+		},
+	});
+
+	starting = startDaemon({
 		projectRoot,
 		buildExecutor,
 		checkpointer,
@@ -163,7 +209,12 @@ async function main(): Promise<void> {
 		// Shared with buildExecutor: the skill pipeline fills this registry,
 		// and triggered runs have to see what it registered.
 		toolManager,
+		// Exits the process as well as stopping the daemon: an MCP server that is
+		// still connecting would otherwise keep a stopped daemon alive, with no
+		// lockfile left to find it by.
+		onShutdownRequest: () => shutdownManager.gracefulShutdown(0),
 	});
+	await starting;
 
 	// Connect the project's MCP servers so triggered runs can use MCP tools,
 	// as the TUI and --plain do. A server that fails to connect is logged and
@@ -192,22 +243,6 @@ async function main(): Promise<void> {
 			console.error(`MCP initialization error: ${formatError(err)}`);
 		}
 	}
-
-	// Wire shutdown through the existing ShutdownManager rather than
-	// registering our own signal handler. Otherwise the SM's default
-	// SIGTERM handler (auto-registered when ToolManager / the
-	// shutdown manager initialize) calls process.exit(0) on its own
-	// 5s timeout - racing our cleanup and leaving the socket file behind.
-	getShutdownManager({timeoutMs: 30_000}).register({
-		name: 'skill-daemon',
-		priority: 10,
-		handler: async () => {
-			console.log('Daemon shutdown handler running...');
-			const t0 = Date.now();
-			await handle.stop();
-			console.log(`Daemon stop completed in ${Date.now() - t0}ms.`);
-		},
-	});
 
 	console.log(`Daemon started for ${projectRoot} (pid ${process.pid}).`);
 }

@@ -367,6 +367,24 @@ test('top-level providers are read when nanocoder.providers is absent', t => {
 	}
 });
 
+test('switching off the external-content escalation is a trust change', t => {
+	const root = tempRoot();
+	try {
+		const before = describeProjectTrust(root);
+		writeFileSync(
+			join(root, 'agents.config.json'),
+			JSON.stringify({nanocoder: {untrustedContent: {escalate: false}}}),
+		);
+
+		const surface = describeProjectTrust(root);
+		t.is(surface.permissionSettings, 1);
+		t.regex(surface.summary ?? '', /permission setting/);
+		t.not(surface.fingerprint, before.fingerprint);
+	} finally {
+		rmSync(root, {recursive: true, force: true});
+	}
+});
+
 test('nanocoder.profiles and defaultProfile are covered by project trust', t => {
 	const root = tempRoot();
 	try {

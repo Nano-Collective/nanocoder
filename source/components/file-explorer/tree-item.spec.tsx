@@ -1,4 +1,5 @@
 import test from 'ava';
+import chalk from 'chalk';
 import React from 'react';
 import {renderWithTheme} from '@/test-utils/render-with-theme';
 import type {FlatNode} from '@/utils/fs/file-tree';
@@ -348,4 +349,22 @@ test('TreeItem renders highlighted directory with selection correctly', t => {
 	t.truthy(output);
 	t.regex(output!, /src\//);
 	t.regex(output!, /✓/);
+});
+
+test('TreeItem marks the highlighted row without colour', t => {
+	const level = chalk.level;
+	chalk.level = 0;
+	t.teardown(() => {
+		chalk.level = level;
+	});
+	const {lastFrame} = renderWithTheme(
+		<TreeItem
+			item={createFlatNode('a.ts', 'a.ts', false)}
+			isHighlighted={true}
+			isSelected={false}
+			selectedFiles={new Set()}
+			colors={testColors}
+		/>,
+	);
+	t.true(lastFrame()!.includes('\u001B[7ma.ts\u001B[27m'));
 });

@@ -182,6 +182,17 @@ test('/jobs kill all stops every running job', async t => {
 	t.true(bashExecutor.getState(second)!.isComplete);
 });
 
+test('/jobs lists a killed job as stopped without a cut-off reason', async t => {
+	const id = await startJob();
+	await runJobs(['kill', id]);
+	const list = await runJobs([]);
+	const row = list.split('\n').find(line => line.includes(id.slice(0, 8)));
+	t.truthy(row);
+	t.regex(row!, /\bstopped\s/);
+	t.false(row!.includes('Killed'));
+	t.regex(await runJobs([id]), /STATUS: stopped: Killed by user/);
+});
+
 test('/jobs kill all is a no-op when nothing is running', async t => {
 	const output = await runJobs(['kill', 'all']);
 	t.true(output.includes('No running background jobs to stop'));

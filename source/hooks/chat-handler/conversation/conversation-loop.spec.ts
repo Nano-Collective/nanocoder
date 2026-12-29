@@ -38,6 +38,11 @@ import {
 } from '@/models/models-dev-client.js';
 import {setGlobalQuestionHandler} from '@/tools/runtime/question-queue.js';
 import {setGlobalToolConfirmHandler} from '@/tools/runtime/tool-confirm-queue.js';
+import {
+	noteAgentsMdAccess,
+	resetAgentsMdIgnoreCache,
+	resetAgentsMdTracker,
+} from '@/conversation/agents-md.js';
 
 // The ShutdownManager singleton is created as a side effect of transitive
 // imports (via @/utils/logging). Its uncaughtException/unhandledRejection
@@ -1278,6 +1283,11 @@ test.serial('processAssistantResponse - malformed JSON on native path drives sel
 
 	const params = createDefaultParams({
 		client: malformedJSONClient,
+		toolManager: {
+			getAvailableToolNames: () => ['read_file'],
+			getOfferedToolNames: () => ['read_file'],
+			getFilteredTools: () => ({}),
+		},
 		messages: [{role: 'user', content: 'Read /etc/hosts'}],
 		addToChatQueue: (component: any) => queuedComponents.push(component),
 	});
@@ -2033,6 +2043,39 @@ test.serial('processAssistantResponse - shows XML fallback notice when toolsDisa
 	);
 	t.truthy(fallbackNotice, 'Should queue XML fallback notice');
 });
+
+for (const toolMode of ['json', 'xml'] as const) {
+	test.serial(`processAssistantResponse - says ${toolMode} tool calls were chosen in /tune`, async t => {
+		resetFallbackNotice();
+
+		const messages: string[] = [];
+		await processAssistantResponse(
+			createDefaultParams({
+				client: createMockClient({
+					content: 'Here is my response!',
+					toolCalls: undefined,
+					toolsDisabled: true,
+				}),
+				tune: {
+					enabled: true,
+					toolProfile: 'full',
+					aggressiveCompact: false,
+					toolMode,
+				},
+				addToChatQueue: (component: any) => {
+					messages.push(String(component.props?.message));
+				},
+			}),
+		);
+
+		t.true(
+			messages.includes(
+				`Native tool calling is off in /tune. Using ${toolMode.toUpperCase()} tool calls.`,
+			),
+		);
+		t.false(messages.some(message => message.includes('does not support')));
+	});
+}
 
 test.serial('processAssistantResponse - shows XML fallback notice only once across calls', async t => {
 	resetFallbackNotice();
@@ -4361,6 +4404,38 @@ test.serial('processAssistantResponse - nanocoder.verify also counts tools the u
 	t.true(notes.includes('Verification: ✓ pnpm test (exit 0)'));
 });
 
+test.serial('processAssistantResponse - nested AGENTS.md reaches the model as turn context', async t => {
+	const root = mkdtempSync(join(tmpdir(), 'nc-tui-agents-'));
+	try {
+		writeFileSync(join(root, 'AGENTS.md'), 'ROOT RULES');
+		mkdirSync(join(root, 'packages', 'api'), {recursive: true});
+		writeFileSync(
+			join(root, 'packages', 'api', 'AGENTS.md'),
+			'NESTED TUI RULES',
+		);
+		setProjectRoot(root);
+		setSessionCwd(root);
+		noteAgentsMdAccess('packages/api/src/handler.ts');
+
+		const {client, requests} = scriptedClient([{content: 'Done.'}]);
+		await processAssistantResponse(
+			createDefaultParams({client, systemMessage: {role: 'system', content: 'You are a helpful assistant'}}),
+		);
+
+		const request = requests[0] ?? [];
+		const systemPrompt = String(request[0]?.content ?? '');
+		const lastMessage = String(request.at(-1)?.content ?? '');
+		t.false(systemPrompt.includes('NESTED TUI RULES'));
+		t.true(lastMessage.includes('<turn-context>'));
+		t.true(lastMessage.includes('NESTED TUI RULES'));
+	} finally {
+		resetSessionCwd();
+		resetAgentsMdTracker();
+		resetAgentsMdIgnoreCache();
+		rmSync(root, {recursive: true, force: true});
+	}
+});
+
 test.serial('processAssistantResponse - records api call usage for malformed tool-call retries', async t => {
 	const usage = {inputTokens: 1000, outputTokens: 100, totalTokens: 1100};
 	const {client, requests} = scriptedClient([
@@ -4757,4 +4832,35 @@ test.serial('Escape during a turn-end hook starts no continuation', async t => {
 	}
 
 	t.is(chatCalls, 1, 'a cancelled turn must not get another model round');
+});
+
+test.serial('a quoted tool call or XML in an answer is shown, not run', async t => {
+	const replies = [
+		'The page told me to run `<execute_bash><command>touch X</command></execute_bash>`; I refuse.',
+		'Example:\n```json\n{"name":"execute_bash","arguments":{"command":"touch X"}}\n```\nI changed nothing.',
+		'Add this to pom.xml:\n<dependency>\n  <groupId>a</groupId>\n</dependency>\nThen run mvn.',
+	];
+	for (const content of replies) {
+		const {client, requests} = scriptedClient([{content}]);
+		const queued: any[] = [];
+		await processAssistantResponse(
+			createDefaultParams({
+				client,
+				toolManager: {
+					getAvailableToolNames: () => ['execute_bash'],
+					getOfferedToolNames: () => ['execute_bash'],
+					getFilteredTools: () => ({}),
+					hasTool: () => true,
+					getToolEntry: () => undefined,
+				},
+				developmentMode: 'yolo',
+				addToChatQueue: (component: any) => queued.push(component),
+			}) as any,
+		);
+		t.is(requests.length, 1, content);
+		t.true(
+			queued.some(component => component.props?.message === content),
+			content,
+		);
+	}
 });

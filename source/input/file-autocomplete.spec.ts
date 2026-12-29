@@ -302,3 +302,9 @@ test('getAllEntries includes additional working directory files and directories'
 		t.false(paths.some(p => p.endsWith('ignored.ts')));
 	});
 });
+
+test('getCurrentFileMention ignores an attached file placeholder', t => {
+	t.is(getCurrentFileMention('check [@README.md]'), null);
+	t.is(getCurrentFileMention('check [@src/a.ts:10-20]'), null);
+	t.truthy(getCurrentFileMention('check [@README.md] @src'));
+});

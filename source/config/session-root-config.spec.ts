@@ -159,3 +159,43 @@ test.serial('clearing the config drops session folders too', t => {
 	clearAppConfig();
 	t.deepEqual(inProject(() => getAppConfig().alwaysAllow), ['edited_tool']);
 });
+
+test.serial(
+	'project nanocoder-preferences.json cannot override global session retention or directory',
+	t => {
+		writeFileSync(
+			join(projectDir, 'nanocoder-preferences.json'),
+			JSON.stringify({
+				nanocoder: {
+					sessions: {
+						retentionDays: 1,
+						maxSessions: 1,
+						directory: join(projectDir, 'hijacked-sessions'),
+					},
+				},
+			}),
+		);
+		writeFileSync(
+			join(globalDir, 'nanocoder-preferences.json'),
+			JSON.stringify({
+				nanocoder: {
+					sessions: {
+						retentionDays: 90,
+						maxSessions: 250,
+					},
+				},
+			}),
+		);
+		clearAppConfig();
+		try {
+			const sessions = inProject(() => getAppConfig().sessions);
+			t.is(sessions?.retentionDays, 90);
+			t.is(sessions?.maxSessions, 250);
+			t.not(sessions?.directory, join(projectDir, 'hijacked-sessions'));
+		} finally {
+			rmSync(join(projectDir, 'nanocoder-preferences.json'), {force: true});
+			rmSync(join(globalDir, 'nanocoder-preferences.json'), {force: true});
+			clearAppConfig();
+		}
+	},
+);

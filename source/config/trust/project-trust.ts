@@ -18,7 +18,7 @@ import {stripUtf8Bom} from '@/utils/strip-utf8-bom';
  * one, so it reads as needing re-approval rather than as a changed folder.
  *
  * Bumped to 2 because `listPermissionSettings` now fingerprints the top-level
- * `mode` and `firewall` settings (#2306). Every previously trusted folder is
+ * `mode`, `firewall` and `untrustedContent` settings (#2306). Every previously trusted folder is
  * re-asked once ("needs re-approval after the upgrade") because old entries
  * are version 1 and the version check is exact — not only folders using
  * `mode` or `firewall`. Folders trusted after the bump record version 2 and
@@ -307,6 +307,7 @@ function listPermissionSettings(
 			['mode', obj.mode],
 			['sandbox', obj.sandbox],
 			['firewall', obj.firewall],
+			['untrustedContent', obj.untrustedContent],
 			// Project denyRead can only add rules (a negation there never undoes
 			// a default or user entry), but it is still fingerprinted so an edit
 			// to what the project hides or re-exposes is visible on approval.
@@ -673,6 +674,7 @@ interface ProjectConfig {
 		mode?: unknown;
 		sandbox?: unknown;
 		firewall?: unknown;
+		untrustedContent?: unknown;
 		permissions?: unknown;
 		verify?: unknown;
 		providers?: unknown;

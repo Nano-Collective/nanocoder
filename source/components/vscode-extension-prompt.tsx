@@ -57,9 +57,13 @@ enum InstallOption {
 	Select = 'select',
 }
 
+const needsInstall = (status: VSCodeStatus) =>
+	!status.extensionInstalled || status.extensionOutdated === true;
+
 /**
  * Ink component that prompts the user to install the VS Code extension
- * when running with --vscode flag and the extension isn't installed
+ * when running with --vscode flag and the extension isn't installed, or is
+ * older than the bundled one
  */
 export function VSCodeExtensionPrompt({
 	onComplete,
@@ -86,7 +90,7 @@ export function VSCodeExtensionPrompt({
 			const currentStatuses = await installer.getExtensionStatus();
 			setStatuses(currentStatuses);
 
-			const missing = currentStatuses.filter(s => !s.extensionInstalled);
+			const missing = currentStatuses.filter(needsInstall);
 			if (missing.length === 0) {
 				onComplete();
 			} else {
@@ -133,7 +137,7 @@ export function VSCodeExtensionPrompt({
 		}
 	}, [state, onSkip, timers]);
 
-	const availableMissing = statuses.filter(s => !s.extensionInstalled);
+	const availableMissing = statuses.filter(needsInstall);
 
 	const items = [
 		{
@@ -266,16 +270,24 @@ export function VSCodeExtensionPrompt({
 					<Box marginTop={1} flexDirection="column">
 						<Text color={colors.secondary}>Detected editors:</Text>
 						{statuses.map(s => (
-							<Text key={s.cli} color={s.extensionInstalled ? 'gray' : 'white'}>
-								{s.extensionInstalled ? '  ✓' : '  !'} {s.cli}{' '}
-								{s.extensionInstalled ? '(Installed)' : '(Missing)'}
+							<Text key={s.cli} color={needsInstall(s) ? 'white' : 'gray'}>
+								{needsInstall(s) ? '  !' : '  ✓'} {s.cli}{' '}
+								{!s.extensionInstalled
+									? '(Missing)'
+									: s.extensionOutdated
+										? '(Update available)'
+										: '(Installed)'}
 							</Text>
 						))}
 					</Box>
 				)}
 
 				<Box marginTop={1}>
-					<Text color={colors.text}>Install the extension now?</Text>
+					<Text color={colors.text}>
+						{availableMissing.every(s => s.extensionInstalled)
+							? 'Update the extension now?'
+							: 'Install the extension now?'}
+					</Text>
 				</Box>
 				<Box marginTop={1}>
 					<StyledSelectInput items={items} onSelect={handleSelect} />

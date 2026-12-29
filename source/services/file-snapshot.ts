@@ -1,5 +1,5 @@
 import {execFileSync} from 'child_process';
-import {existsSync} from 'fs';
+import {existsSync, lstatSync, realpathSync} from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import {MAX_CHECKPOINT_FILES} from '@/constants';
@@ -127,6 +127,30 @@ export class FileSnapshotService {
 	}
 
 	/**
+	 * The key a tool really writes when it is given `relativePath`: the path
+	 * itself, or the file a symlink there leads to. Null for a link that does not
+	 * lead to a file inside the workspace.
+	 */
+	followSymlink(relativePath: string): string | null {
+		const absolutePath = path.resolve(this.workspaceRoot, relativePath); // nosemgrep
+		try {
+			if (!lstatSync(absolutePath).isSymbolicLink()) return relativePath;
+		} catch {
+			return relativePath; // Nothing there yet.
+		}
+		try {
+			const real = realpathSync(absolutePath);
+			if (!lstatSync(real).isFile()) return null;
+			const key = this.resolveWorkspaceKey(real);
+			return this.isInsideWorkspace(path.resolve(this.workspaceRoot, key)) // nosemgrep
+				? key
+				: null;
+		} catch {
+			return null;
+		}
+	}
+
+	/**
 	 * Resolve the nearest existing ancestor and confirm it is really inside the
 	 * workspace. A path that is lexically inside the root can still escape it
 	 * through a directory symlink; `path.relative` cannot see that, `realpath`
@@ -201,6 +225,7 @@ export class FileSnapshotService {
 	): Promise<CaptureResult> {
 		const snapshots = new Map<string, Buffer>();
 		const skipped: {path: string; reason: string}[] = [];
+		const executable: string[] = [];
 
 		for (const filePath of filePaths) {
 			// Normalized up front so a skipped file is keyed the same way a
@@ -214,7 +239,7 @@ export class FileSnapshotService {
 					reason: 'Outside the workspace',
 				});
 				notifyWarning(
-					'Refusing to capture a file outside the workspace',
+					`Refusing to capture a file outside the workspace: ${filePath}`,
 					true,
 					{
 						context: {filePath},
@@ -224,8 +249,18 @@ export class FileSnapshotService {
 			}
 
 			try {
+				// Never read through a symlink: its target is a different file, and a
+				// restore refuses to write through a link. A dangling one would also
+				// read as "missing", which a restore turns into a delete.
+				const stats = await fs.lstat(absolutePath);
+				if (stats.isSymbolicLink()) {
+					skipped.push({path: normalizedPath, reason: 'Symbolic link'});
+					getLogger().debug('Symlink not captured', {filePath});
+					continue;
+				}
 				const content = await fs.readFile(absolutePath);
 				snapshots.set(normalizedPath, content);
+				if ((stats.mode & 0o111) !== 0) executable.push(normalizedPath);
 			} catch (error) {
 				const reason = formatError(error);
 
@@ -244,7 +279,7 @@ export class FileSnapshotService {
 						path: normalizedPath,
 						reason,
 					});
-					notifyWarning('Could not capture file', true, {
+					notifyWarning(`Could not capture file: ${normalizedPath}`, true, {
 						context: {
 							filePath,
 							error: reason,
@@ -254,16 +289,20 @@ export class FileSnapshotService {
 			}
 		}
 
-		return {snapshots, skipped};
+		return {snapshots, skipped, executable};
 	}
 
 	/**
 	 * Restore files from snapshots, reporting each path that did not land
 	 * instead of only throwing once the loop is over. A bulk rewind needs to
 	 * tell the user exactly what it wrote when one file fails part way.
+	 *
+	 * `executable` lists the paths that had their executable bit set. It only
+	 * matters for a file that has to be recreated; an existing one keeps its mode.
 	 */
 	async restoreFilesDetailed(
 		snapshots: Map<string, Buffer>,
+		executable: readonly string[] = [],
 	): Promise<{restored: string[]; failed: string[]; errors: string[]}> {
 		const restored: string[] = [];
 		const failed: string[] = [];
@@ -286,7 +325,9 @@ export class FileSnapshotService {
 				const directory = path.dirname(absolutePath);
 
 				await fs.mkdir(directory, {recursive: true});
-				await fs.writeFile(absolutePath, snapshot);
+				await fs.writeFile(absolutePath, snapshot, {
+					mode: executable.includes(relativePath) ? 0o777 : 0o666,
+				});
 				restored.push(relativePath);
 			} catch (error) {
 				const reason = formatError(error);
@@ -305,8 +346,11 @@ export class FileSnapshotService {
 	 * Restore files from snapshots. Throws after attempting every file, matching
 	 * the historical all-or-error contract for checkpoint restores.
 	 */
-	async restoreFiles(snapshots: Map<string, Buffer>): Promise<void> {
-		const {errors} = await this.restoreFilesDetailed(snapshots);
+	async restoreFiles(
+		snapshots: Map<string, Buffer>,
+		executable?: readonly string[],
+	): Promise<void> {
+		const {errors} = await this.restoreFilesDetailed(snapshots, executable);
 		if (errors.length > 0) {
 			throw new Error(`Failed to restore some files:\n${errors.join('\n')}`);
 		}
@@ -396,11 +440,13 @@ export class FileSnapshotService {
 			// any fs call can open, so such files were silently dropped from
 			// every checkpoint. `-z` emits raw, unquoted, NUL-separated paths -
 			// the same idiom as the other git readers in this codebase.
+			// Match ls-files' workspace-relative paths when launched below the
+			// repo root, excluding changes outside this workspace.
 			let modifiedOutput = '';
 			try {
 				modifiedOutput = execFileSync(
 					'git',
-					['diff', '--name-only', '-z', 'HEAD'],
+					['diff', '--name-only', '-z', '--relative', 'HEAD'],
 					{
 						cwd: this.workspaceRoot,
 						encoding: 'utf-8',
@@ -408,7 +454,11 @@ export class FileSnapshotService {
 						maxBuffer,
 					},
 				);
-			} catch {
+			} catch (error) {
+				// Only an unborn HEAD may fall back to the index. Any other failure
+				// (buffer overflow, a broken repo) would silently drop unstaged
+				// changes there, so it must surface instead.
+				if (this.getHeadCommit() !== null) throw error;
 				// Unborn HEAD: nothing to diff against, but the index can still be
 				// full (`git init && git add .`, or `git checkout --orphan`, which
 				// starts fully populated), and `git ls-files --others` excludes
@@ -416,7 +466,7 @@ export class FileSnapshotService {
 				// captured rather than silently skipped.
 				modifiedOutput = execFileSync(
 					'git',
-					['diff', '--name-only', '-z', '--cached'],
+					['diff', '--name-only', '-z', '--relative', '--cached'],
 					{
 						cwd: this.workspaceRoot,
 						encoding: 'utf-8',
@@ -537,20 +587,40 @@ export class FileSnapshotService {
 	}
 
 	/**
-	 * Return HEAD contents of a tracked file, or null if git is unavailable
-	 * or the path is not in HEAD (untracked / unknown).
+	 * Read a tracked file from HEAD using a path relative to the workspace
+	 * root, matching the paths returned by getModifiedFilesResult(). Return
+	 * null if Git is unavailable or HEAD does not contain the path.
 	 *
 	 * Raw bytes, like `captureFiles`: the result is written back verbatim on
 	 * revert, and decoding it would corrupt a file that is not UTF-8.
 	 */
 	getHeadContent(relativePath: string): Buffer | null {
 		try {
-			return execFileSync('git', ['show', `HEAD:${relativePath}`], {
+			// The ./ prefix makes Git resolve the path from cwd, not the repo root.
+			return execFileSync('git', ['show', `HEAD:./${relativePath}`], {
 				cwd: this.workspaceRoot,
 				stdio: ['pipe', 'pipe', 'pipe'],
 			});
 		} catch {
 			return null;
+		}
+	}
+
+	/** Whether HEAD records the file as executable. */
+	isExecutableInHead(relativePath: string): boolean {
+		try {
+			const entry = execFileSync(
+				'git',
+				['--literal-pathspecs', 'ls-tree', 'HEAD', '--', relativePath],
+				{
+					cwd: this.workspaceRoot,
+					encoding: 'utf-8',
+					stdio: ['pipe', 'pipe', 'pipe'],
+				},
+			);
+			return entry.startsWith('100755');
+		} catch {
+			return false;
 		}
 	}
 
@@ -602,6 +672,12 @@ export class FileSnapshotService {
 				try {
 					const dirStats = await fs.stat(directory);
 					directoryExists = dirStats.isDirectory();
+					if (!directoryExists) {
+						dirWritable = false;
+						errors.push(
+							`Cannot restore "${relativePath}": "${directory}" is not a directory`,
+						);
+					}
 				} catch {
 					const parentDir = path.dirname(directory);
 					let parentWritable = true;
@@ -688,6 +764,12 @@ export class FileSnapshotService {
 					try {
 						const fileStats = await fs.stat(absolutePath);
 						const mode = fileStats.mode;
+						if (fileStats.isDirectory()) {
+							errors.push(
+								`Cannot restore "${relativePath}": a directory is in its place`,
+							);
+							continue;
+						}
 
 						const hasWritePermission =
 							(mode & 0o200) !== 0 ||

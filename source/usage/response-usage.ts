@@ -4,7 +4,11 @@
  */
 
 import {TIMEOUT_COST_LOOKUP_MS} from '@/constants';
-import {getModelPricing, isValidModelPricingOverride} from '@/models/index';
+import {
+	getModelPricing,
+	isValidModelPricingOverride,
+	type PricedProvider,
+} from '@/models/index';
 import type {ModelPricingConfig} from '@/types/config';
 import type {ApiUsage} from '@/types/core';
 import type {ResponseUsage} from '@/types/usage';
@@ -20,6 +24,7 @@ export interface TokenPricing {
 type PricingLookup = (
 	model: string,
 	pricingOverride?: ModelPricingConfig,
+	options?: {provider?: PricedProvider; wait?: boolean},
 ) => Promise<TokenPricing | null>;
 
 interface PricingOptions {
@@ -27,6 +32,10 @@ interface PricingOptions {
 	pricingOverride?: ModelPricingConfig;
 	/** The active provider's base URL; local servers are never priced. */
 	baseURL?: string;
+	/** The active provider's configured name, for its own price. */
+	providerName?: string;
+	/** False inside a turn: skip the cost while the prices are downloading. */
+	wait?: boolean;
 }
 
 function finiteTokenCount(value: number | undefined): number | undefined {
@@ -191,7 +200,13 @@ export function calculateUsageCost(
 export async function buildResponseUsage(
 	usage: ApiUsage | undefined,
 	model: string,
-	{getPricing = getModelPricing, pricingOverride, baseURL}: PricingOptions = {},
+	{
+		getPricing = getModelPricing,
+		pricingOverride,
+		baseURL,
+		providerName,
+		wait,
+	}: PricingOptions = {},
 ): Promise<ResponseUsage | undefined> {
 	const reported = toReportedUsage(usage);
 	if (!reported || !usage) {
@@ -209,7 +224,10 @@ export async function buildResponseUsage(
 
 	let cost: number | undefined;
 	try {
-		const pricing = await getPricing(model, pricingOverride);
+		const pricing = await getPricing(model, pricingOverride, {
+			provider: {name: providerName, baseURL},
+			wait,
+		});
 		if (pricing) {
 			cost = calculateUsageCost(usage, pricing);
 		}

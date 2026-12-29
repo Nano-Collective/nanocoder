@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import path from 'node:path';
 import type {
 	Agent,
@@ -50,6 +51,7 @@ import {
 	isVsCodeClient,
 	negotiateProtocolVersion,
 	parseDisabledTools,
+	parseStartSelection,
 } from '@/acp/acp-capabilities';
 import {acpContentToUserMessage} from '@/acp/acp-content';
 import {clearAcpReadStubs, runAcpConversation} from '@/acp/acp-conversation';
@@ -67,6 +69,7 @@ import {
 import {AcpSession} from '@/acp/acp-session';
 import {resolveTruncationPoint} from '@/acp/acp-timeline';
 import type {AcpInitContext, AcpPendingStart} from '@/acp/acp-types';
+import {appendProvider} from '@/acp/add-provider';
 import {appendToolDefinitionsToPrompt} from '@/ai-sdk-client/tools/system-prompt-assembler';
 import {artifactManager} from '@/artifacts/artifact-manager';
 import {isInternalWalkthroughMessage} from '@/artifacts/walkthrough-lifecycle';
@@ -75,7 +78,9 @@ import {
 	getAppConfig,
 	loadAdditionalDirectoriesConfig,
 	loadDefaultMode,
+	reloadAppConfig,
 } from '@/config/index';
+import {getConfigPath} from '@/config/paths';
 import {
 	getLastUsedModel,
 	getProjectContextPreferences,
@@ -94,6 +99,7 @@ import {
 	buildSystemPrompt,
 	modeTurnContext,
 	setLastBuiltPrompt,
+	shouldIncludeAgentsMd,
 } from '@/conversation/prompt-builder';
 import {settleUnansweredToolCalls} from '@/conversation/settle-tool-calls';
 import {resolveStartupProvider} from '@/hooks/startup-provider';
@@ -118,14 +124,15 @@ import {
 	setCliDirectories,
 } from '@/services/working-directories';
 import {maybeGenerateTitle} from '@/session/maybe-generate-title';
-import {sessionManager} from '@/session/session-manager';
+import {type Session, sessionManager} from '@/session/session-manager';
+import {forkTitle} from '@/session/session-merge';
 import {
 	ACTIVE_FILE_PREFIX,
 	deriveTitleFromFirstMessage,
 } from '@/session/title-generator';
 import type {ToolManager} from '@/tools/tool-manager';
 import {getTuneToolMode} from '@/types/config';
-import type {LLMClient} from '@/types/core';
+import type {LLMClient, Message} from '@/types/core';
 import {normalizeForCompare} from '@/utils/fs/path-validation';
 import {getLogger} from '@/utils/logging';
 import {appendTurnContext, stripTurnContext} from '@/utils/turn-context';
@@ -134,6 +141,12 @@ const logger = getLogger();
 
 // Stable id for the model selector config option (category `model`).
 const MODEL_CONFIG_ID = 'model';
+
+/**
+ * How long a shutdown waits for a cancelled turn to save. Leaves room for the
+ * session-end hooks (2 s) within the shutdown budget (5 s by default).
+ */
+const SHUTDOWN_TURN_TIMEOUT_MS = 2_000;
 
 async function listSessionArtifacts(sessionId: string) {
 	try {
@@ -162,6 +175,11 @@ export class AcpAgent implements Agent {
 	private initContext!: AcpInitContext;
 	private pendingStart?: AcpPendingStart;
 	private starting?: Promise<void>;
+	/**
+	 * The launch folder's trust was revoked over this connection, so its startup
+	 * check no longer counts and it is checked like any other folder.
+	 */
+	private launchTrustRevoked = false;
 	private conn: AgentSideConnection;
 	private appVersion: string;
 	private clientCapabilities?: ClientCapabilities;
@@ -244,6 +262,7 @@ export class AcpAgent implements Agent {
 			context,
 		);
 		await this.startOnFolderDefault(session);
+		await this.applyStartSelection(session, params._meta);
 		await this.attachFolderTools(session);
 		await this.applyMcpServers(session, params.mcpServers);
 
@@ -314,6 +333,7 @@ export class AcpAgent implements Agent {
 			await this.startOnFolderDefault(session);
 			clearAcpReadStubs(params.sessionId);
 			session.messages = persisted.messages;
+			session.savedHistory = historyDigest(persisted.messages);
 			modelFallback = await this.restoreSavedModel(session, persisted);
 		} else {
 			// The client sends the list on every load, so a live session takes the new one.
@@ -434,6 +454,7 @@ export class AcpAgent implements Agent {
 									role: 'user',
 									content: contextualUserText,
 									displayOnly: true,
+									sentAt: turnStart,
 								},
 								{role: 'assistant', content: msg, displayOnly: true},
 							];
@@ -495,7 +516,12 @@ export class AcpAgent implements Agent {
 					// Neither the prompt nor the reason ever reaches the model.
 					session.messages = [
 						...session.messages,
-						{role: 'user', content: userText, displayOnly: true},
+						{
+							role: 'user',
+							content: userText,
+							displayOnly: true,
+							sentAt: turnStart,
+						},
 						{role: 'assistant', content: reason, displayOnly: true},
 					];
 					this.conn.sessionUpdate({
@@ -559,6 +585,7 @@ export class AcpAgent implements Agent {
 				{
 					role: 'user',
 					content: contextualUserText,
+					sentAt: turnStart,
 					...(images.length > 0 ? {images} : {}),
 				},
 			];
@@ -598,15 +625,20 @@ export class AcpAgent implements Agent {
 				nonInteractiveAlwaysAllow,
 			});
 			const turnDurationMs = Date.now() - turnStart;
+			const cancelled = response.stopReason === 'cancelled';
 			this.attachResponseUsage(
 				session,
 				response,
 				previousAssistant,
-				turnDurationMs,
+				// The notice below carries a cancelled turn's duration and outcome.
+				cancelled ? undefined : turnDurationMs,
 			);
+			if (cancelled) {
+				this.addCancelNotice(session, turnDurationMs);
+			}
 			// A turn cancelled part way through returns rather than throws. It is
 			// still not a clean turn, so it must not be titled from.
-			turnSucceeded = response.stopReason !== 'cancelled';
+			turnSucceeded = !cancelled;
 			return response;
 		} catch (error) {
 			const errorMsg = error instanceof Error ? error.message : String(error);
@@ -625,21 +657,7 @@ export class AcpAgent implements Agent {
 			// the cancellation, and a timeout that happens to say "cancelled"
 			// is not.
 			if (session.abortController.signal.aborted) {
-				const cancelNotice = '\n\n_Cancelled by user._\n';
-				this.conn.sessionUpdate({
-					sessionId: params.sessionId,
-					update: {
-						sessionUpdate: 'agent_message_chunk',
-						content: {type: 'text', text: cancelNotice},
-					},
-				});
-				session.messages.push({
-					role: 'assistant',
-					content: cancelNotice,
-					displayOnly: true,
-					durationMs: Date.now() - turnStart,
-					outcome: 'cancelled',
-				});
+				this.addCancelNotice(session, Date.now() - turnStart);
 				return {stopReason: 'cancelled'};
 			}
 
@@ -666,6 +684,7 @@ export class AcpAgent implements Agent {
 
 			throw error;
 		} finally {
+			stampTurnReplies(session, turnStart);
 			await this.saveAcpSessionToDisk(session).catch(err => {
 				logger.error(`Failed to save ACP session ${session.sessionId}: ${err}`);
 			});
@@ -729,11 +748,13 @@ export class AcpAgent implements Agent {
 	 * Every path that retires a session goes through here. A turn left running
 	 * would save the session to disk from its finally after a delete, bringing
 	 * it back, or keep writing checkpoints after its timeline lock is gone.
-	 * Returns false when no live session had this id.
+	 * Returns false when no live session had this id. `runEndHooks` is false
+	 * when the folder has just lost its trust: its commands must not run again.
 	 */
 	private async evictSession(
 		sessionId: string,
 		whileIdle: (session: AcpSession) => Promise<void>,
+		{runEndHooks = true}: {runEndHooks?: boolean} = {},
 	): Promise<boolean> {
 		const session = this.sessions.get(sessionId);
 		if (!session) {
@@ -754,19 +775,26 @@ export class AcpAgent implements Agent {
 			session.releaseTurn();
 		}
 		// Close, delete and a resume that replaces the live copy all end it.
-		await this.endSession(session);
+		if (runEndHooks) await this.endSession(session);
 		return true;
 	}
 
 	/**
-	 * Runs `session-end` for every session still open, for a shutdown. The
-	 * hooks of each are bounded by their own short default timeout, and run
-	 * side by side so a few open chats still fit the shutdown budget.
+	 * Ends every session still open, for a shutdown: its turn is cancelled and
+	 * given a moment to save what it did, then `session-end` runs. The hooks of
+	 * each are bounded by their own short default timeout, and sessions end side
+	 * by side so a few open chats still fit the shutdown budget.
 	 */
 	async endAllSessions(): Promise<void> {
 		const open = [...this.sessions.values()];
 		this.sessions.clear();
-		await Promise.all(open.map(session => this.endSession(session)));
+		await Promise.all(
+			open.map(async session => {
+				session.close();
+				await this.waitForTurnToSave(session);
+				await this.endSession(session);
+			}),
+		);
 		// The MCP servers of the other folders sessions ran in.
 		const folders = [...this.folderTools.values()];
 		this.folderTools.clear();
@@ -780,6 +808,24 @@ export class AcpAgent implements Agent {
 				}
 			}),
 		);
+	}
+
+	/** Waits for a cancelled turn to save its history, up to a limit. */
+	private async waitForTurnToSave(session: AcpSession): Promise<void> {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const saved = session.acquireTurn().ready.then(() => {
+			session.releaseTurn();
+		});
+		const timedOut = new Promise<void>(resolve => {
+			timer = setTimeout(() => {
+				logger.warn(
+					`ACP session ${session.sessionId}: its turn did not stop in time for the shutdown`,
+				);
+				resolve();
+			}, SHUTDOWN_TURN_TIMEOUT_MS);
+		});
+		await Promise.race([saved, timedOut]);
+		clearTimeout(timer);
 	}
 
 	/** Runs `session-end` for a session that is going away. Never throws. */
@@ -849,15 +895,20 @@ export class AcpAgent implements Agent {
 		if (!session) {
 			throw new Error(`Session not found: ${params.sessionId}`);
 		}
-		return runInSessionContext(session.context, () =>
-			this.applySessionConfigOption(params, session),
-		);
+		return runInSessionContext(session.context, async () => {
+			await this.applySessionConfigOption(params, session);
+			return {configOptions: await this.buildConfigOptions(session)};
+		});
 	}
 
 	private async applySessionConfigOption(
 		params: SetSessionConfigOptionRequest,
 		session: AcpSession,
-	): Promise<SetSessionConfigOptionResponse> {
+		{
+			sessionOnly = false,
+			preferredModel,
+		}: {sessionOnly?: boolean; preferredModel?: string} = {},
+	): Promise<void> {
 		if (params.configId === 'provider') {
 			const providerId = params.value;
 			if (typeof providerId !== 'string') {
@@ -876,9 +927,11 @@ export class AcpAgent implements Agent {
 				{strictProvider: true},
 			);
 
-			// Keep the session's model when the new provider has it.
-			let model = session.model;
 			const availableModels = await newClient.getAvailableModels();
+			let model =
+				preferredModel && availableModels.includes(preferredModel)
+					? preferredModel
+					: session.model;
 			if (availableModels.includes(model)) {
 				newClient.setModel(model);
 			} else if (availableModels.length > 0) {
@@ -891,13 +944,13 @@ export class AcpAgent implements Agent {
 				// valid.
 				model = newClient.getCurrentModel();
 			}
-			this.selectModel(session, providerId, model, newClient);
+			this.selectModel(session, providerId, model, newClient, sessionOnly);
 			session.reasoningEffort = undefined;
 
 			logger.info(
 				`ACP setSessionConfigOption: session=${params.sessionId} configId=${params.configId} value=${providerId}`,
 			);
-			return {configOptions: await this.buildConfigOptions(session)};
+			return;
 		}
 
 		if (params.configId === REASONING_CONFIG_ID) {
@@ -909,7 +962,7 @@ export class AcpAgent implements Agent {
 				throw new Error(`Invalid reasoning effort: ${String(params.value)}`);
 			}
 			session.reasoningEffort = choice.effort;
-			return {configOptions: await this.buildConfigOptions(session)};
+			return;
 		}
 
 		if (params.configId !== MODEL_CONFIG_ID) {
@@ -937,19 +990,19 @@ export class AcpAgent implements Agent {
 			{strictProvider: true},
 		);
 		client.setModel(modelId);
-		this.selectModel(session, session.provider, modelId, client);
+		this.selectModel(session, session.provider, modelId, client, sessionOnly);
 		session.reasoningEffort = undefined;
 		logger.info(
 			`ACP setSessionConfigOption: session=${params.sessionId} configId=${params.configId} value=${modelId}`,
 		);
-
-		return {configOptions: await this.buildConfigOptions(session)};
 	}
 
 	/**
 	 * Moves one session to a provider, model and client of its own. The choice
-	 * also becomes what sessions created from now on start with, and the user's
-	 * last-used selection. Auto-commit in this session writes its messages with
+	 * also becomes what sessions created from now on start with, if the launch
+	 * folder configures that provider the same way, and the user's last-used
+	 * selection, unless `sessionOnly` (a choice the client made for one new
+	 * session). Auto-commit in this session writes its messages with
 	 * the session's client, which each turn passes to its tool calls, so it no
 	 * longer follows whichever session picked a model last.
 	 */
@@ -958,16 +1011,23 @@ export class AcpAgent implements Agent {
 		provider: string,
 		model: string,
 		client: LLMClient,
+		sessionOnly: boolean,
 	): void {
 		session.provider = provider;
 		session.model = model;
 		session.client = client;
-		this.initContext.provider = provider;
-		this.initContext.model = model;
-		this.initContext.client = client;
-		// A provider with no model is not a selection worth remembering.
-		if (model) {
-			updateLastUsed(provider, model);
+		if (!sessionOnly) {
+			// Another folder's provider, and its key, must not become the default
+			// of the launch folder, which may not configure it at all.
+			if (this.sharesLaunchProvider(session.cwd, provider)) {
+				this.initContext.provider = provider;
+				this.initContext.model = model;
+				this.initContext.client = client;
+			}
+			// A provider with no model is not a selection worth remembering.
+			if (model) {
+				updateLastUsed(provider, model);
+			}
 		}
 
 		// A running turn keeps the prompt and client it started with.
@@ -976,6 +1036,24 @@ export class AcpAgent implements Agent {
 		} else {
 			this.buildSystemPromptForSession(session);
 		}
+	}
+
+	/**
+	 * Whether `cwd` is the launch folder, or configures the provider exactly as
+	 * the launch folder does. Must run in the folder's session context.
+	 */
+	private sharesLaunchProvider(cwd: string, name: string): boolean {
+		const {launchDirectory} = this.initContext;
+		if (launchDirectory === undefined) return true;
+		if (path.resolve(cwd) === path.resolve(launchDirectory)) return true;
+		const find = () => getAppConfig().providers?.find(p => p.name === name);
+		const folder = find();
+		const launch = runOutsideSessionContext(find);
+		return (
+			folder !== undefined &&
+			launch !== undefined &&
+			JSON.stringify(folder) === JSON.stringify(launch)
+		);
 	}
 
 	private clientFor(session: AcpSession): LLMClient {
@@ -1129,6 +1207,7 @@ export class AcpAgent implements Agent {
 		await this.attachFolderTools(session);
 		await this.applyMcpServers(session, params.mcpServers);
 		session.messages = persisted.messages;
+		session.savedHistory = historyDigest(persisted.messages);
 		clearAcpReadStubs(params.sessionId);
 		const modelFallback = await this.restoreSavedModel(session, persisted);
 		logger.info(
@@ -1175,6 +1254,41 @@ export class AcpAgent implements Agent {
 			logger.warn(
 				`ACP extMethod "${method}" is deprecated; use "${ACP_EXT_PREFIX}${method}"`,
 			);
+		}
+
+		if (method === 'providers/setup') {
+			const {cwd, ...entry} = params;
+			if (typeof cwd !== 'string' || !path.isAbsolute(cwd))
+				throw new Error('Invalid folder');
+			await this.assertDirectoryTrusted(cwd, true);
+			return runInSessionContext(createSessionContext(cwd), async () => {
+				const {setupProvider} = await import('@/acp/provider-setup');
+				const result = await setupProvider(cwd, entry, {
+					beforeSave: () => this.assertDirectoryTrusted(cwd, true),
+				});
+				if (result.added) {
+					reloadAppConfig();
+					if (this.pendingStart?.needsProvider)
+						this.pendingStart.needsProvider = false;
+				}
+				return {...result};
+			});
+		}
+		if (method === 'providers/add') {
+			const {cwd, ...entry} = params;
+			if (typeof cwd !== 'string' || !path.isAbsolute(cwd))
+				throw new Error('Invalid folder');
+			await this.assertDirectoryTrusted(cwd);
+			return runInSessionContext(createSessionContext(cwd), async () => {
+				if (getAppConfig().providers?.some(p => p.name === entry.preset))
+					throw new Error('Provider already configured');
+				appendProvider(path.join(getConfigPath(), 'agents.config.json'), entry);
+				reloadAppConfig();
+				return {added: entry.preset};
+			});
+		}
+		if (method === 'models/list') {
+			return this.listModels(params);
 		}
 
 		if (method === 'renameSession') {
@@ -1251,7 +1365,10 @@ export class AcpAgent implements Agent {
 				);
 			}
 
-			const result = await session.timeline.revertTo(checkpointId);
+			const result = await session.timeline.revertKeepingChanges(
+				checkpointId,
+				params.overwriteChanged === true ? 'all' : [],
+			);
 			session.messages = session.messages.slice(
 				0,
 				resolveTruncationPoint(session.messages, result.revertedTo),
@@ -1262,8 +1379,13 @@ export class AcpAgent implements Agent {
 			// itself, so this must never come back as its own past turn.
 			session.messages.push({
 				role: 'assistant',
-				content: `Reverted to before step ${result.revertedTo.seq} (${result.revertedTo.toolName}). How should we proceed instead?`,
+				content: `Reverted to before step ${result.revertedTo.seq} (${result.revertedTo.toolName}). ${
+					result.filesKept.length > 0
+						? `Left as they are, because they may hold changes the agent did not make: ${result.filesKept.join(', ')}. `
+						: ''
+				}How should we proceed instead?`,
 				displayOnly: true,
+				sentAt: Date.now(),
 			});
 			await this.saveAcpSessionToDisk(session);
 			await this.replaySessionHistory(session);
@@ -1282,6 +1404,7 @@ export class AcpAgent implements Agent {
 				revertedTo: result.revertedTo,
 				filesRestored: result.filesRestored,
 				filesFailed: result.filesFailed,
+				filesKept: result.filesKept,
 			};
 		}
 
@@ -1416,13 +1539,23 @@ export class AcpAgent implements Agent {
 	 * its project plugins load from there. The server checked only the folder
 	 * it was started in, so any other folder must be trusted on its own.
 	 */
-	private async assertDirectoryTrusted(cwd: string): Promise<void> {
-		await this.startOnceTrusted();
-		const {launchDirectory} = this.initContext;
+	private async assertDirectoryTrusted(
+		cwd: string,
+		allowSetup = false,
+	): Promise<void> {
+		await this.startOnceTrusted(allowSetup);
+		if (this.pendingStart) {
+			if (path.resolve(cwd) !== path.resolve(this.pendingStart.launchDirectory))
+				throw new Error('Set up the launch folder first');
+			return;
+		}
+		const {launchDirectory, trustDirectory} = this.initContext;
 		if (launchDirectory === undefined) return;
 		const resolved = path.resolve(cwd);
-		if (resolved === path.resolve(launchDirectory)) return;
+		const isLaunch = resolved === path.resolve(launchDirectory);
+		if (isLaunch && (trustDirectory || !this.launchTrustRevoked)) return;
 		this.requireDirectoryTrust(resolved);
+		if (isLaunch) this.launchTrustRevoked = false;
 	}
 
 	/**
@@ -1431,21 +1564,30 @@ export class AcpAgent implements Agent {
 	 * the saved-session store - gets the trust-required error until the folder
 	 * is trusted, then the first one loads it. A failed load is tried again.
 	 */
-	private async startOnceTrusted(): Promise<void> {
+	private async startOnceTrusted(allowSetup = false): Promise<void> {
 		const pending = this.pendingStart;
 		if (!pending) return;
-		this.requireDirectoryTrust(pending.launchDirectory);
-		this.starting ??= pending.start().then(
-			context => {
-				this.initContext = context;
-				this.pendingStart = undefined;
-			},
-			error => {
-				this.starting = undefined;
-				throw error;
-			},
-		);
-		await this.starting;
+		this.requireDirectoryTrust(pending.launchDirectory, pending.trustDirectory);
+		if (!pending.needsProvider) {
+			this.starting ??= pending.start().then(
+				context => {
+					if (context) {
+						this.initContext = context;
+						this.pendingStart = undefined;
+					} else {
+						pending.needsProvider = true;
+						this.starting = undefined;
+					}
+				},
+				error => {
+					this.starting = undefined;
+					throw error;
+				},
+			);
+			await this.starting;
+		}
+		if (pending.needsProvider && !allowSetup)
+			throw new Error('Add a provider before starting a session');
 	}
 
 	/** Opens the saved-session store, whose settings come from the folder's config. */
@@ -1476,8 +1618,10 @@ export class AcpAgent implements Agent {
 	 * Directory trust for a client that stays connected: the same report,
 	 * fingerprint-checked grant and removal as `nanocoder trust`, for the folder
 	 * in `cwd`. Nothing the folder defines is loaded or run. A revoke ends the
-	 * sessions open in that folder and shuts down its MCP servers; a server
-	 * started in that folder keeps what it loaded at startup until it restarts.
+	 * sessions open in that folder, without running its hooks, and shuts down
+	 * its MCP servers. A server started in that folder opens no more sessions
+	 * there until it is trusted again (unless run with `--trust-directory`), and
+	 * keeps what it loaded at startup until it restarts.
 	 */
 	private async trustMethod(
 		method: 'trust/status' | 'trust/grant' | 'trust/revoke',
@@ -1513,20 +1657,34 @@ export class AcpAgent implements Agent {
 			throw new Error(`Could not remove trust for ${directory}.`);
 		}
 		const normalized = normalizeForCompare(directory); // nosemgrep
+		const {launchDirectory} = this.initContext ?? this.pendingStart;
+		if (
+			launchDirectory !== undefined &&
+			normalizeForCompare(launchDirectory) === normalized // nosemgrep
+		) {
+			this.launchTrustRevoked = true;
+		}
 		const closedSessions: string[] = [];
 		for (const session of [...this.sessions.values()]) {
 			if (normalizeForCompare(session.cwd) !== normalized) continue; // nosemgrep
 			closedSessions.push(session.sessionId);
-			await this.evictSession(session.sessionId, async closing => {
-				await closing.timeline.dispose();
-			});
+			await this.evictSession(
+				session.sessionId,
+				async closing => {
+					await closing.timeline.dispose();
+				},
+				{runEndHooks: false},
+			);
 		}
 		// Folder tools outlive the sessions that used them, MCP servers included.
 		for (const [root, tools] of [...this.folderTools]) {
 			if (normalizeForCompare(root) !== normalized) continue; // nosemgrep
 			this.folderTools.delete(root);
 			try {
-				await (await tools).toolManager.disconnectMCP();
+				const {toolManager, mcpConnecting} = await tools;
+				// A server still connecting would otherwise outlive the revoke.
+				await mcpConnecting;
+				await toolManager.disconnectMCP();
 			} catch (error) {
 				logger.warn(`ACP folder MCP disconnect failed: ${String(error)}`);
 			}
@@ -1571,7 +1729,13 @@ export class AcpAgent implements Agent {
 			tools = loadFolderTools(root);
 			this.folderTools.set(root, tools);
 		}
-		this.sessionFolders.set(session.sessionId, await tools);
+		const folder = await tools;
+		this.sessionFolders.set(session.sessionId, folder);
+		// Servers still connecting: their tools join the prompt from the first
+		// turn after they are up.
+		void folder.mcpConnecting?.then(() => {
+			session.promptStale = true;
+		});
 		// The prompt lists the tools the session has.
 		this.buildSystemPromptForSession(session);
 	}
@@ -1688,25 +1852,30 @@ export class AcpAgent implements Agent {
 	 * the same way, and when the folder's choice cannot be reached.
 	 */
 	private async startOnFolderDefault(session: AcpSession): Promise<void> {
-		const {launchDirectory} = this.initContext;
-		if (launchDirectory === undefined) return;
-		if (path.resolve(session.cwd) === path.resolve(launchDirectory)) return;
+		const start = await this.resolveFolderStart(session.cwd);
+		if (!start) return;
+		session.provider = start.provider;
+		session.model = start.model;
+		session.client = start.client;
+		this.buildSystemPromptForSession(session);
+		logger.info(
+			`ACP session ${session.sessionId} starts on ${session.provider}/${session.model} from ${session.cwd}`,
+		);
+	}
+
+	/**
+	 * The provider, model and client a new session in `cwd` starts on when that
+	 * is not the process default, or undefined when it is. Must run in the
+	 * folder's session context.
+	 */
+	private async resolveFolderStart(
+		cwd: string,
+	): Promise<{provider: string; model: string; client: LLMClient} | undefined> {
+		if (this.sharesLaunchProvider(cwd, this.initContext.provider)) {
+			return undefined;
+		}
 
 		const folderProviders = getAppConfig().providers ?? [];
-		const launchProviders = runOutsideSessionContext(
-			() => getAppConfig().providers ?? [],
-		);
-		const sameAsLaunch = (name: string) => {
-			const folder = folderProviders.find(p => p.name === name);
-			const launch = launchProviders.find(p => p.name === name);
-			return (
-				folder !== undefined &&
-				launch !== undefined &&
-				JSON.stringify(folder) === JSON.stringify(launch)
-			);
-		};
-		if (sameAsLaunch(session.provider)) return;
-
 		const {provider} = resolveStartupProvider(
 			undefined,
 			undefined,
@@ -1719,18 +1888,107 @@ export class AcpAgent implements Agent {
 			if (lastUsed && (await client.getAvailableModels()).includes(lastUsed)) {
 				client.setModel(lastUsed);
 			}
-			session.provider = actualProvider;
-			session.model = client.getCurrentModel();
-			session.client = client;
-			this.buildSystemPromptForSession(session);
-			logger.info(
-				`ACP session ${session.sessionId} starts on ${session.provider}/${session.model} from ${session.cwd}`,
-			);
+			return {
+				provider: actualProvider,
+				model: client.getCurrentModel(),
+				client,
+			};
 		} catch (error) {
 			logger.warn(
-				`ACP session ${session.sessionId} stays on ${session.provider}/${session.model}: no provider of ${session.cwd} could be used (${error instanceof Error ? error.message : String(error)})`,
+				`ACP: no provider of ${cwd} could be used, so sessions there stay on ${this.initContext.provider}/${this.initContext.model} (${error instanceof Error ? error.message : String(error)})`,
 			);
+			return undefined;
 		}
+	}
+
+	/**
+	 * Moves a new session to the provider and model its client asked for. A
+	 * choice Nanocoder does not offer is logged and skipped, never an error, so
+	 * the session still opens and the response shows what is in effect.
+	 */
+	private async applyStartSelection(
+		session: AcpSession,
+		meta: unknown,
+	): Promise<void> {
+		const {provider, model} = parseStartSelection(meta);
+		const requests: Array<[string, string]> = [];
+		if (provider && provider !== session.provider) {
+			requests.push(['provider', provider]);
+		}
+		if (model) {
+			requests.push([MODEL_CONFIG_ID, model]);
+		}
+		for (const [configId, value] of requests) {
+			if (configId === MODEL_CONFIG_ID && value === session.model) continue;
+			try {
+				await this.applySessionConfigOption(
+					{sessionId: session.sessionId, configId, value},
+					session,
+					{sessionOnly: true, preferredModel: model},
+				);
+			} catch (error) {
+				logger.warn(
+					`ACP session ${session.sessionId}: ignoring requested ${configId} "${value}" (${error instanceof Error ? error.message : String(error)})`,
+				);
+			}
+		}
+	}
+
+	/**
+	 * What a new session in `cwd` would start on, and the models on offer,
+	 * without opening a session: nothing is created, saved or started, so a
+	 * client can show the choice before the user has typed anything. Another
+	 * provider's models need a client for it, so they are read only when asked.
+	 */
+	private async listModels(
+		params: Record<string, unknown>,
+	): Promise<Record<string, unknown>> {
+		const {cwd, provider: requested} = params;
+		if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) {
+			throw new Error('models/list requires an absolute string cwd');
+		}
+		if (requested !== undefined && typeof requested !== 'string') {
+			throw new Error('models/list provider must be a string');
+		}
+		await this.assertDirectoryTrusted(cwd, true);
+		if (this.pendingStart?.needsProvider) return {needsProvider: true};
+		const context = createSessionContext(cwd);
+		return runInSessionContext(context, async () => {
+			const providers = (getAppConfig().providers ?? []).map(p => p.name);
+			const start = (await this.resolveFolderStart(cwd)) ?? {
+				provider: this.initContext.provider,
+				model: this.initContext.model,
+				client: this.initContext.client,
+			};
+			let {provider, model, client} = start;
+			if (requested !== undefined && requested !== start.provider) {
+				if (!providers.includes(requested)) {
+					throw new Error(`Unknown provider: ${requested}`);
+				}
+				({client} = await createLLMClient(requested, undefined, undefined, {
+					strictProvider: true,
+				}));
+				provider = requested;
+				const lastUsed = getLastUsedModel(requested);
+				if (
+					lastUsed &&
+					(await client.getAvailableModels()).includes(lastUsed)
+				) {
+					client.setModel(lastUsed);
+				}
+				model = client.getCurrentModel();
+			}
+			const models = [...(await client.getAvailableModels())];
+			if (model && !models.includes(model)) models.unshift(model);
+			return {
+				providers: providers.includes(provider)
+					? providers
+					: [provider, ...providers],
+				provider,
+				model,
+				models,
+			};
+		});
 	}
 
 	/**
@@ -1777,6 +2035,9 @@ export class AcpAgent implements Agent {
 	private async replaySessionHistory(session: AcpSession): Promise<void> {
 		for (const message of session.messages) {
 			if (isInternalWalkthroughMessage(message)) continue;
+			// null when the session was saved without times, so a client does not
+			// mistake the moment of the replay for them.
+			const _meta = {'nanocoder/sentAt': message.sentAt ?? null};
 			if (message.role === 'user') {
 				if (typeof message.content === 'string' && message.content.length > 0) {
 					await this.conn.sessionUpdate({
@@ -1790,6 +2051,7 @@ export class AcpAgent implements Agent {
 								type: 'text',
 								text: stripTurnContext(message.content),
 							},
+							_meta,
 						},
 					});
 				}
@@ -1812,6 +2074,7 @@ export class AcpAgent implements Agent {
 						update: {
 							sessionUpdate: 'agent_message_chunk',
 							content: {type: 'text', text: message.content},
+							_meta,
 						},
 					});
 				}
@@ -1852,6 +2115,24 @@ export class AcpAgent implements Agent {
 				}
 			}
 		}
+	}
+
+	private addCancelNotice(session: AcpSession, durationMs: number): void {
+		const text = '\n\n_Cancelled by user._\n';
+		this.conn.sessionUpdate({
+			sessionId: session.sessionId,
+			update: {
+				sessionUpdate: 'agent_message_chunk',
+				content: {type: 'text', text},
+			},
+		});
+		session.messages.push({
+			role: 'assistant',
+			content: text,
+			displayOnly: true,
+			durationMs,
+			outcome: 'cancelled',
+		});
 	}
 
 	private attachResponseUsage(
@@ -2039,6 +2320,11 @@ export class AcpAgent implements Agent {
 			toolsForPrompt,
 		);
 		setLastBuiltPrompt(systemContent);
+		session.includeAgentsMd = shouldIncludeAgentsMd(
+			tune,
+			model,
+			getAppConfig().systemPrompt,
+		);
 
 		session.baseSystemMessage = {role: 'system', content: systemContent};
 		session.systemMessage = session.baseSystemMessage;
@@ -2057,14 +2343,53 @@ export class AcpAgent implements Agent {
 		};
 	}
 
+	/**
+	 * The client owns this session's id, so its history has to stay under it.
+	 * When another process changed the saved copy since, that copy is kept as a
+	 * session of its own instead of being written over.
+	 */
+	private async keepOtherProcessTurns(
+		session: AcpSession,
+		saved: Session,
+	): Promise<void> {
+		if (
+			session.savedHistory === undefined ||
+			session.savedHistory === historyDigest(saved.messages)
+		) {
+			return;
+		}
+		const {id, createdAt: _createdAt, ...rest} = saved;
+		const kept = await sessionManager.createSession({
+			...rest,
+			title: forkTitle(saved.title),
+			titleManuallySet: true,
+			parentId: id,
+		});
+		logger.warn(
+			`ACP session ${id} was also changed by another process; its version is kept as session ${kept.id}`,
+		);
+	}
+
 	private async saveAcpSessionToDisk(session: AcpSession): Promise<void> {
 		try {
 			// First, see if it already exists to preserve createdAt/title
 			let existingSession = undefined;
 			try {
 				existingSession = await sessionManager.loadSession(session.sessionId);
+				if (!existingSession) {
+					const read = await sessionManager.readSessionResult(
+						session.sessionId,
+					);
+					if (!read.ok && read.reason === 'corrupt') {
+						await sessionManager.quarantineCorruptSession(session.sessionId);
+					}
+				}
 			} catch (_e) {
 				// Ignore if it doesn't exist yet
+			}
+
+			if (existingSession) {
+				await this.keepOtherProcessTurns(session, existingSession);
 			}
 
 			const timestamp = new Date().toISOString();
@@ -2089,6 +2414,7 @@ export class AcpAgent implements Agent {
 						workingDirectory: session.cwd,
 						messages: [],
 					});
+					session.savedHistory = historyDigest([]);
 				}
 				return;
 			}
@@ -2114,6 +2440,17 @@ export class AcpAgent implements Agent {
 						: null) ?? 'New Session';
 			}
 
+			const messages = session.messages.map(m => {
+				if (m.role === 'user' && typeof m.content === 'string') {
+					return {
+						...m,
+						content: m.content.replace(ACTIVE_FILE_PREFIX, ''),
+					};
+				}
+				return m;
+			}); // We save the raw AcpSession messages with UI prefix stripped
+			// Taken before the write: a turn can still be adding to the messages.
+			const digest = historyDigest(messages);
 			await sessionManager.saveSession({
 				...this.savedModelOf(session),
 				id: session.sessionId,
@@ -2125,19 +2462,27 @@ export class AcpAgent implements Agent {
 				lastAccessedAt: timestamp,
 				messageCount: saveableMessages.length,
 				workingDirectory: session.cwd,
-				messages: session.messages.map(m => {
-					if (m.role === 'user' && typeof m.content === 'string') {
-						return {
-							...m,
-							content: m.content.replace(ACTIVE_FILE_PREFIX, ''),
-						};
-					}
-					return m;
-				}), // We save the raw AcpSession messages with UI prefix stripped
+				messages,
 			});
+			session.savedHistory = digest;
 		} catch (error) {
 			logger.error(`Failed to save session to disk: ${error}`);
 		}
+	}
+}
+
+function historyDigest(messages: readonly Message[]): string {
+	return createHash('sha256').update(JSON.stringify(messages)).digest('hex');
+}
+
+function stampTurnReplies(session: AcpSession, turnStart: number): void {
+	const start = session.messages.findIndex(
+		message => message.sentAt === turnStart,
+	);
+	if (start === -1) return;
+	const now = Date.now();
+	for (const message of session.messages.slice(start)) {
+		if (message.role === 'assistant') message.sentAt ??= now;
 	}
 }
 

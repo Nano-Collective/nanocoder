@@ -1,0 +1,12 @@
+{
+	"$schema": "https://raw.githubusercontent.com/Nano-Collective/nanocoder/main/schemas/agents.config.schema.json",
+	"nanocoder": {
+		"providers": [
+			{
+				"name": "llama-cpp",
+				"baseUrl": "http://localhost:8080/v1",
+				"models": ["local-model"]
+			}
+		]
+	}
+}

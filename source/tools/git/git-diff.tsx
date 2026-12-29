@@ -46,8 +46,11 @@ function buildGitDiffArgs(
 		gitArgs.push('--end-of-options', args.base);
 	}
 
+	// Always close the revisions with `--`: a base that shares its name with a
+	// file or folder (a `docs` branch next to `docs/`) is otherwise ambiguous.
+	gitArgs.push('--');
 	if (args.file) {
-		gitArgs.push('--', args.file);
+		gitArgs.push(args.file);
 	}
 
 	return gitArgs;

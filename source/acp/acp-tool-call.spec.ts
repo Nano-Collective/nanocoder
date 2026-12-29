@@ -314,6 +314,22 @@ test('buildToolCallMeta - write_file diff keeps a CRLF file CRLF', async t => {
 	}
 });
 
+test('buildToolCallMeta - write_file diff keeps an existing UTF-8 BOM', async t => {
+	const dir = mkdtempSync(join(tmpdir(), 'acp-tc-'));
+	const file = join(dir, 'bom.cs');
+	writeFileSync(file, '\uFEFFclass A {}\r\n');
+	try {
+		const meta = await buildToolCallMeta(
+			makeCall('write_file', {path: file, content: 'class B {}\n'}),
+		);
+		const diff = meta.content[0] as any;
+		t.is(diff.oldText, '\uFEFFclass A {}\r\n');
+		t.is(diff.newText, '\uFEFFclass B {}\r\n');
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
 // ============================================================================
 // withDiff: false - the queued-batch announcement discards content, so it must
 // not pay to read the file off disk first.

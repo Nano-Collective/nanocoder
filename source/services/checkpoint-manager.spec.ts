@@ -32,6 +32,56 @@ async function cleanupTempDir(dir: string): Promise<void> {
 	}
 }
 
+test.serial(
+	'CheckpointManager restores uncommitted edits from a repository subfolder',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			execFileSync('git', ['init', '-q'], {cwd: tempDir});
+			const workspace = path.join(tempDir, 'packages/app');
+			await fs.mkdir(workspace, {recursive: true});
+			const file = path.join(workspace, 'index.ts');
+			await fs.writeFile(file, 'original');
+			execFileSync('git', ['add', '.'], {cwd: tempDir});
+			execFileSync(
+				'git',
+				[
+					'-c',
+					'user.name=Test',
+					'-c',
+					'user.email=test@example.com',
+					'-c',
+					'core.hooksPath=',
+					'commit',
+					'--no-gpg-sign',
+					'-qm',
+					'initial',
+				],
+				{cwd: tempDir},
+			);
+			await fs.writeFile(file, 'user work in progress');
+			const manager = new CheckpointManager(workspace);
+			const metadata = await manager.saveCheckpoint(
+				'before-agent',
+				[],
+				'provider',
+				'model',
+			);
+			t.true(metadata.filesChanged.includes('index.ts'));
+			t.false(
+				metadata.filesMissing?.includes('packages/app/index.ts') ?? false,
+			);
+			await fs.writeFile(file, 'agent broke it');
+			const checkpoint = await manager.loadCheckpoint('before-agent');
+			t.deepEqual(await manager.restoreFiles(checkpoint), []);
+			t.is(await fs.readFile(file, 'utf-8'), 'user work in progress');
+			t.false(existsSync(path.join(workspace, 'packages')));
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
 // Helper to create mock messages
 function createMockMessages(count: number): Message[] {
 	const messages: Message[] = [];
@@ -1133,10 +1183,9 @@ test.serial(
 				'Custom commands should remain trackable',
 			);
 
-			// The generated gitignore must be staged.
-			t.true(
+			t.false(
 				staged.includes('.nanocoder/.gitignore'),
-				'Generated .gitignore should be trackable',
+				'Generated .gitignore should ignore itself',
 			);
 
 			// Verify Git's ignore rules directly.
@@ -1369,6 +1418,154 @@ test.serial(
 			t.false(existsSync(newFile));
 		} finally {
 			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
+	'CheckpointManager prunes the oldest checkpoints of one provider and prefix',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			const manager = new CheckpointManager(tempDir);
+			await manager.saveCheckpoint('my-checkpoint', [], 'TestProvider', 'm');
+			for (let i = 1; i <= 5; i++) {
+				await manager.saveCheckpoint(`trigger-${i}`, [], 'trigger', `run ${i}`);
+			}
+
+			const deleted = await manager.pruneCheckpoints('trigger', 'trigger-', 2);
+
+			t.deepEqual(deleted.sort(), ['trigger-1', 'trigger-2', 'trigger-3']);
+			const left = (await manager.listCheckpoints()).map(c => c.name).sort();
+			t.deepEqual(left, ['my-checkpoint', 'trigger-4', 'trigger-5']);
+			// Pruning again keeps the same newest ones.
+			t.deepEqual(await manager.pruneCheckpoints('trigger', 'trigger-', 2), []);
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
+	'CheckpointManager does not prune a checkpoint that matches only the provider or only the prefix',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			const manager = new CheckpointManager(tempDir);
+			// A user whose own provider is called `trigger` saves a checkpoint.
+			await manager.saveCheckpoint('my-important', [], 'trigger', 'm');
+			// A user names a checkpoint with the prefix under another provider.
+			await manager.saveCheckpoint('trigger-mine', [], 'ollama', 'm');
+			for (let i = 1; i <= 3; i++) {
+				await manager.saveCheckpoint(`trigger-${i}`, [], 'trigger', `run ${i}`);
+			}
+
+			const deleted = await manager.pruneCheckpoints('trigger', 'trigger-', 1);
+
+			t.deepEqual(deleted.sort(), ['trigger-1', 'trigger-2']);
+			const left = (await manager.listCheckpoints()).map(c => c.name).sort();
+			t.deepEqual(left, ['my-important', 'trigger-3', 'trigger-mine']);
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+const saveArgs = [createMockMessages(1), 'TestProvider', 'test-model'] as const;
+
+function initRepo(dir: string): void {
+	for (const args of [
+		['init', '-q'],
+		['config', 'user.email', 'test@example.com'],
+		['config', 'user.name', 'Test'],
+		['add', '-A'],
+		['commit', '-q', '--allow-empty', '-m', 'init'],
+	]) {
+		execFileSync('git', args, {cwd: dir, stdio: 'ignore'});
+	}
+}
+
+test.serial(
+	'CheckpointManager reports symlinks as not captured and restores the rest',
+	async t => {
+		const dir = await createTempDir();
+		try {
+			await fs.writeFile(path.join(dir, 'a.txt'), 'a0');
+			initRepo(dir);
+			await fs.writeFile(path.join(dir, 'a.txt'), 'a1');
+			try {
+				await fs.symlink('a.txt', path.join(dir, 'link'));
+				await fs.symlink('nowhere', path.join(dir, 'dangling'));
+			} catch {
+				t.pass('symlinks unavailable on this platform');
+				return;
+			}
+
+			const manager = new CheckpointManager(dir);
+			const metadata = await manager.saveCheckpoint('links', ...saveArgs);
+			t.deepEqual(metadata.filesChanged, ['a.txt']);
+			t.deepEqual(metadata.filesMissing, []);
+
+			await fs.writeFile(path.join(dir, 'a.txt'), 'a2');
+			const gaps = await manager.restoreFiles(
+				await manager.loadCheckpoint('links'),
+			);
+			t.is(gaps.length, 1);
+			t.regex(gaps[0]!, /link \(Symbolic link\)/);
+			t.is(await fs.readFile(path.join(dir, 'a.txt'), 'utf-8'), 'a1');
+			t.true((await fs.lstat(path.join(dir, 'dangling'))).isSymbolicLink());
+		} finally {
+			await cleanupTempDir(dir);
+		}
+	},
+);
+
+test.serial(
+	'CheckpointManager restores a deleted script as executable',
+	async t => {
+		if (process.platform === 'win32') {
+			t.pass('no executable bit on Windows');
+			return;
+		}
+		const dir = await createTempDir();
+		try {
+			const script = path.join(dir, 'run.sh');
+			await fs.writeFile(script, '#!/bin/sh', {mode: 0o755});
+			const manager = new CheckpointManager(dir);
+			await manager.saveCheckpoint('mode', ...saveArgs, ['run.sh']);
+			await fs.rm(script);
+			await manager.restoreFiles(await manager.loadCheckpoint('mode'));
+			t.true(((await fs.stat(script)).mode & 0o100) !== 0);
+		} finally {
+			await cleanupTempDir(dir);
+		}
+	},
+);
+
+test.serial(
+	'CheckpointManager deletes nothing when the restore cannot go ahead',
+	async t => {
+		const dir = await createTempDir();
+		try {
+			await fs.mkdir(path.join(dir, 'a'));
+			await fs.writeFile(path.join(dir, 'a/x.txt'), 'x');
+			const manager = new CheckpointManager(dir);
+			await manager.saveCheckpoint('shape', ...saveArgs, [
+				'a/x.txt',
+				'later.txt',
+			]);
+			await fs.rm(path.join(dir, 'a'), {recursive: true});
+			await fs.writeFile(path.join(dir, 'a'), 'a file now');
+			await fs.writeFile(path.join(dir, 'later.txt'), 'user work');
+
+			const loaded = await manager.loadCheckpoint('shape');
+			t.deepEqual(manager.filesToDelete(loaded), ['later.txt']);
+			await t.throwsAsync(manager.restoreFiles(loaded), {
+				message: /is not a directory/,
+			});
+			t.is(await fs.readFile(path.join(dir, 'later.txt'), 'utf-8'), 'user work');
+		} finally {
+			await cleanupTempDir(dir);
 		}
 	},
 );

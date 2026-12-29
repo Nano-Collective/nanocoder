@@ -102,6 +102,9 @@ export function useFileMentions({
 	const [isActive, setIsActive] = useState(false);
 	const [completions, setCompletions] = useState<MentionCompletion[]>([]);
 	const [selectedIndex, setSelectedIndex] = useState(0);
+	// The input the list was computed for: it is filled in asynchronously, so it
+	// can still show matches for an older, shorter mention.
+	const [completionsInput, setCompletionsInput] = useState('');
 	const {pendingFileMentions, setPendingFileMentions} = useUIStateContext();
 
 	// Consume pending file mentions from the explorer and attach each one as a
@@ -165,6 +168,7 @@ export function useFileMentions({
 						.sort((a, b) => b.score - a.score)
 						.slice(0, 20),
 				);
+				setCompletionsInput(input);
 				setSelectedIndex(0); // Reset selection when completions change
 			} else {
 				setIsActive(false);
@@ -267,6 +271,25 @@ export function useFileMentions({
 		onInputReplaced,
 	]);
 
+	/**
+	 * Enter on an open list: attach the highlighted entry instead of sending
+	 * the fragment. False when Enter should submit: no list for this exact
+	 * input, or the path is already typed in full.
+	 */
+	const completeOnEnter = (latestInput: string): boolean => {
+		if (!isActive || completions.length === 0) return false;
+		if (latestInput !== input || completionsInput !== input) return false;
+		const mention = getCurrentFileMention(input, input.length);
+		if (!mention || completions.some(c => c.path === mention.mention)) {
+			return false;
+		}
+		// An entry that cannot be read closes the list, so Enter can still send.
+		void selectCurrent().then(attached => {
+			if (!attached) dismiss();
+		});
+		return true;
+	};
+
 	return {
 		isActive,
 		completions,
@@ -274,5 +297,6 @@ export function useFileMentions({
 		dismiss,
 		moveSelection,
 		selectCurrent,
+		completeOnEnter,
 	};
 }

@@ -238,3 +238,38 @@ test.serial('read_file resumes a long cell source at a UTF-16 offset', async t =
 	t.regex(continuation, /🙂tail/);
 	t.notRegex(continuation, /a{200}/);
 });
+
+test.serial('read_file ignores cell arguments a strict schema fills in for a text file', async t => {
+	const path = relative(process.cwd(), join(testDir, 'notes.txt'));
+	await writeFile(join(testDir, 'notes.txt'), 'secret-word: maple\n');
+	const args = {
+		path,
+		start_line: 1,
+		end_line: 100,
+		start_cell: 0,
+		end_cell: 0,
+		source_offset: 0,
+		metadata_only: false,
+	};
+
+	t.deepEqual(await readFileTool.validator!(args), {valid: true});
+	t.regex(await executeRead(args), /secret-word: maple/);
+});
+
+test.serial('read_file ignores line arguments a strict schema fills in for a notebook cell range', async t => {
+	const {path} = await createNotebook();
+	const args = {
+		path,
+		start_line: 1,
+		end_line: 100,
+		start_cell: 1,
+		end_cell: 2,
+		source_offset: 0,
+		metadata_only: false,
+	};
+
+	t.deepEqual(await readFileTool.validator!(args), {valid: true});
+	const result = await executeRead(args);
+	t.regex(result, /Heading/);
+	t.regex(result, /raw 🙂 text/);
+});

@@ -884,3 +884,76 @@ test('getNonce - comes from a CSPRNG, not Math.random', (t) => {
 	t.regex(first, /^[0-9a-f]{32}$/, '128 bits, safe inside a CSP nonce and an HTML attribute');
 	t.not(first, second, 'a predictable Math.random must not make the nonce predictable');
 });
+
+test('ChatWebviewProvider - New Chat during a reply shows nothing more of the old turn', async (t) => {
+	const {provider, acpClient, getPostedMessages, resetPostedMessages} = makeStubs();
+	(acpClient as any).sessionId = 'session-old';
+	const settle: Array<(response: unknown) => void> = [];
+	(acpClient as any).prompt = () => new Promise(resolve => settle.push(resolve));
+
+	(provider as any)._handleSubmit('msg-old', 'long task');
+	await new Promise(resolve => setImmediate(resolve));
+
+	// What nanocoder.newChat does.
+	(acpClient as any).sessionId = undefined;
+	provider.resetSessionState();
+	provider.postMessage({type: 'clear'} as any);
+	resetPostedMessages();
+
+	acpClient.onSessionUpdate?.({
+		sessionId: 'session-old',
+		update: {sessionUpdate: 'agent_message_chunk', content: {text: '_Cancelled by user._'}},
+	});
+	// Typed before the old turn has ended, so it waits for it.
+	(provider as any)._handleSubmit('msg-new', 'hello');
+	settle[0]({stopReason: 'cancelled'});
+	await new Promise(resolve => setImmediate(resolve));
+
+	const kinds = () =>
+		getPostedMessages()
+			.filter(m => m.type !== 'artifactsUpdated')
+			.map(m => m.update?.sessionUpdate ?? m.update?.type ?? m.type);
+	t.deepEqual(kinds(), ['promptQueued', 'promptStarted', 'agent_thought_chunk']);
+
+	settle[1]({stopReason: 'end_turn'});
+	await new Promise(resolve => setImmediate(resolve));
+	t.is(kinds().at(-1), 'prompt_response', 'the new turn reports its end as usual');
+	t.false((provider as any)._queue.turnActive);
+});
+
+test('ChatWebviewProvider - an editor request made during a resume is sent when it ends', async (t) => {
+	for (const resumed of [true, false]) {
+		const {provider, acpClient, getPostedMessages} = makeStubs();
+		(provider as any)._isWebviewReady = true;
+		let finish: (ok: boolean) => void = () => {};
+		(acpClient as any).resumeSession = () =>
+			new Promise<boolean>(resolve => {
+				finish = resolve;
+			});
+
+		const resuming = provider.resumeSession('session-other');
+		await provider.sendPrompt('explain this');
+		const sent = () => getPostedMessages().filter(m => m.type === 'runPrompt');
+		t.is(sent().length, 0, 'held back while the session loads');
+
+		await new Promise(resolve => setImmediate(resolve));
+		finish(resumed);
+		await resuming;
+		t.deepEqual(sent(), [{type: 'runPrompt', text: 'explain this'}]);
+		t.is((provider as any)._pendingPrompt, null);
+	}
+});
+
+test('ChatWebviewProvider - approving a plan does not save a mode to the settings', async (t) => {
+	const {provider, acpClient} = makeStubs();
+	const calls: unknown[][] = [];
+	(acpClient as any).setSessionMode = async (...args: unknown[]) => {
+		calls.push(args);
+		(acpClient as any).currentMode = args[0];
+	};
+	(provider as any)._planReview._pendingReview = {artifactPath: '/no/such/plan.md'};
+
+	await (provider as any)._approvePlan();
+
+	t.deepEqual(calls, [['normal', false]]);
+});

@@ -268,6 +268,7 @@ function defaultSpawnFixRunner(
 					resultPath,
 				}),
 				stdio: 'inherit',
+				windowsHide: true,
 			});
 		} catch (err) {
 			cleanupIoDir();

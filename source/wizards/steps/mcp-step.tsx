@@ -1,16 +1,20 @@
 import {Box, Text, useInput} from 'ink';
-import {Tab, Tabs} from 'ink-tab';
 import {useEffect, useState} from 'react';
 import TextInput from '@/components/text-input';
 import {StyledSelectInput} from '@/components/ui/styled-select-input';
+import {Tabs} from '@/components/ui/tabs';
 import {getColors} from '@/config/index';
+import {usePaste} from '@/hooks/usePaste';
 import {useResponsiveTerminal} from '@/hooks/useTerminalWidth';
+import {applyFormEdits} from '../edit-merge';
 import {
+	formatArgsField,
 	MCP_TEMPLATES,
 	type McpServerConfig,
 	type McpTemplate,
 	resolveMcpTemplateId,
 } from '../templates/mcp-templates';
+import {useWizardEscape} from '../wizard-escape';
 import {useListLimit} from './use-list-limit';
 import {useWizardForm} from './use-wizard-form';
 
@@ -104,6 +108,7 @@ export function McpStep({
 		currentFieldIndex,
 		fieldAnswers,
 		setFieldAnswers,
+		startingAnswers,
 		currentValue,
 		setCurrentValue,
 		error,
@@ -118,6 +123,15 @@ export function McpStep({
 	const [editingServerName, setEditingServerName] = useState<string | null>(
 		() => findServerName(existingServers, initialEditName),
 	);
+	const activeField =
+		mode === 'field-input'
+			? selectedTemplate?.fields[currentFieldIndex]
+			: undefined;
+	const isMultilineActive = MULTILINE_FIELDS.has(activeField?.name ?? '');
+	useWizardEscape(
+		activeField ? (isMultilineActive ? 'Submit field' : 'Back') : null,
+	);
+	usePaste(text => setMultilineBuffer(prev => prev + text), isMultilineActive);
 	const [activeTab, setActiveTab] = useState<'local' | 'remote'>('local');
 
 	const serverCount = Object.keys(servers).length;
@@ -287,7 +301,7 @@ export function McpStep({
 								answers.allowedDirs = dirs.join(', ');
 							}
 						} else if (field.name === 'args' && server.args) {
-							answers.args = server.args.join(' ');
+							answers.args = formatArgsField(server.args);
 						} else if (field.name === 'envVars' && server.env) {
 							answers.envVars = Object.entries(server.env)
 								.map(([key, value]) => `${key}=${value}`)
@@ -368,15 +382,32 @@ export function McpStep({
 		} else {
 			// Build config and add/update server
 			try {
-				const serverConfig = selectedTemplate.buildConfig(newAnswers);
-
 				if (editingServerName !== null) {
-					// Replace existing server (delete old, add new)
-					const newServers = {...servers};
-					delete newServers[editingServerName];
-					newServers[serverConfig.name] = serverConfig;
-					setServers(newServers);
+					// Keep every setting the form doesn't show, and the position.
+					const edited = applyFormEdits(
+						selectedTemplate,
+						servers[editingServerName],
+						startingAnswers,
+						newAnswers,
+					);
+					if (
+						edited.name !== editingServerName &&
+						Object.hasOwn(servers, edited.name)
+					) {
+						setError(`A server named '${edited.name}' already exists`);
+						return;
+					}
+					setServers(
+						Object.fromEntries(
+							Object.entries(servers).map(([key, server]) =>
+								key === editingServerName
+									? [edited.name, edited]
+									: [key, server],
+							),
+						),
+					);
 				} else {
+					const serverConfig = selectedTemplate.buildConfig(newAnswers);
 					// Add new server
 					setServers({...servers, [serverConfig.name]: serverConfig});
 				}
@@ -539,18 +570,13 @@ export function McpStep({
 					</Box>
 				)}
 				<Tabs
-					onChange={name => setActiveTab(name as 'local' | 'remote')}
-					defaultValue={activeTab}
-					flexDirection="row"
-					colors={{
-						activeTab: {
-							color: colors.success,
-						},
-					}}
-				>
-					<Tab name="local">Local Servers (STDIO)</Tab>
-					<Tab name="remote">Remote Servers (HTTP/WebSocket)</Tab>
-				</Tabs>
+					tabs={[
+						{name: 'local', label: 'Local Servers (STDIO)'},
+						{name: 'remote', label: 'Remote Servers (HTTP/WebSocket)'},
+					]}
+					active={activeTab}
+					onChange={setActiveTab}
+				/>
 				<Box marginTop={1} marginBottom={1}>
 					<Text>
 						{activeTab === 'local'

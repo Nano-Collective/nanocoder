@@ -1,4 +1,11 @@
-import {mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
+import {
+	mkdirSync,
+	mkdtempSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
@@ -245,7 +252,9 @@ test('walkDirectory sets isIgnored when target directory itself is ignored', asy
 });
 
 test('walkDirectory switches root and ignore rules via getContainingRoot', async t => {
-	const dir = mkdtempSync(join(tmpdir(), 'nanocoder-walker-multiroot-'));
+	const dir = realpathSync(
+		mkdtempSync(join(tmpdir(), 'nanocoder-walker-multiroot-')),
+	);
 	t.teardown(() => {
 		rmSync(dir, {recursive: true, force: true});
 	});
@@ -268,4 +277,39 @@ test('walkDirectory switches root and ignore rules via getContainingRoot', async
 	t.true(relPaths.includes('root.txt'));
 	t.true(relPaths.includes('nested/public.txt'));
 	t.false(relPaths.includes('nested/secret.txt'));
+});
+
+test('walkDirectory keeps .nanocoderignore above a nested .gitignore', async t => {
+	const dir = mkdtempSync(join(tmpdir(), 'nanocoder-walker-precedence-'));
+	t.teardown(() => {
+		rmSync(dir, {recursive: true, force: true});
+	});
+	mkdirSync(join(dir, 's', 'pkg', 'fixtures'), {recursive: true});
+	writeFileSync(join(dir, '.nanocoderignore'), 'fixtures/\n');
+	writeFileSync(join(dir, 's', 'pkg', '.gitignore'), '!fixtures/\n*.gen.ts\n');
+	writeFileSync(join(dir, 's', 'pkg', 'fixtures', 'big.json'), '{}');
+	writeFileSync(join(dir, 's', 'pkg', 'a.gen.ts'), '');
+	writeFileSync(join(dir, 's', 'pkg', 'a.ts'), '');
+
+	for (const dirPath of [dir, join(dir, 's', 'pkg')]) {
+		const {entries} = await walkDirectory({root: dir, dirPath, recursive: true});
+		const names = entries.map(entry => entry.name);
+		t.true(names.includes('a.ts'));
+		t.false(names.includes('fixtures'));
+		t.false(names.includes('a.gen.ts'));
+	}
+});
+
+test('walkDirectory counts what it left out of the listed directory', async t => {
+	const dir = mkdtempSync(join(tmpdir(), 'nanocoder-walker-omitted-'));
+	t.teardown(() => {
+		rmSync(dir, {recursive: true, force: true});
+	});
+	writeFileSync(join(dir, '.gitignore'), '*.log\n');
+	writeFileSync(join(dir, '.env'), '');
+	writeFileSync(join(dir, 'a.log'), '');
+
+	const result = await walkDirectory({root: dir, dirPath: dir});
+	t.deepEqual(result.entries, []);
+	t.deepEqual(result.omitted, {hidden: 2, ignored: 1});
 });

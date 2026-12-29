@@ -1,4 +1,5 @@
 import test from 'ava';
+import type {BashExecutionState} from '../services/bash-executor';
 import React from 'react';
 import {ErrorMessage} from './message-box.js';
 import ToolMessage from './tool-message.js';
@@ -807,4 +808,58 @@ test('displayToolResult - names the /expand number when raw output is capped', a
 	t.notRegex(output, /row 21/);
 	t.regex(output, /\+5 more lines · \/expand 4/);
 	unmount();
+});
+
+async function renderCompactBash(
+	state: Partial<BashExecutionState>,
+	expandId?: number,
+): Promise<string> {
+	const {addToChatQueue, queue} = createMockAddToChatQueue();
+	await displayToolResult(
+		createMockToolCall('call-1', 'execute_bash'),
+		{...createMockToolResult('call-1', 'execute_bash', 'EXIT_CODE: 1'), isError: true},
+		null,
+		addToChatQueue,
+		true,
+		expandId,
+		{
+			executionId: 'e1',
+			command: 'npm test',
+			outputPreview: '',
+			fullOutput: '',
+			stderr: '',
+			isComplete: true,
+			exitCode: null,
+			error: null,
+			...state,
+		},
+	);
+	const {lastFrame, unmount} = renderWithTheme(queue[0] as React.ReactElement);
+	const frame = lastFrame()!;
+	unmount();
+	return frame;
+}
+
+test('displayToolResult - a failed command shows its exit code and last lines', async t => {
+	const frame = await renderCompactBash(
+		{exitCode: 2, fullOutput: 'one\ntwo\n\nthree\n', stderr: '\u001B[31mboom\u001B[0m\n'},
+		7,
+	);
+	t.regex(frame, /Command failed \(exit code 2\) · npm test/);
+	t.regex(frame, /\+1 earlier line · \/expand 7/);
+	t.regex(frame, /two\n\s+three\n\s+boom/);
+	t.notRegex(frame, /one\n/);
+});
+
+test('displayToolResult - a timed-out command says so', async t => {
+	const frame = await renderCompactBash({error: 'Command timed out after 5 seconds'});
+	t.regex(frame, /Command failed \(Command timed out after 5 seconds\)/);
+});
+
+test('displayToolResult - a cancelled command is not shown as a failure', async t => {
+	for (const error of ['Cancelled by user', 'Cancelled via AbortSignal']) {
+		const frame = await renderCompactBash({error, fullOutput: 'partial\n'});
+		t.regex(frame, /Command cancelled · npm test/);
+		t.notRegex(frame, /failed|partial/);
+	}
 });

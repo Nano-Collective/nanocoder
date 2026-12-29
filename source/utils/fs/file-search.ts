@@ -10,6 +10,7 @@ import {
 	DEFAULT_IGNORE_DIRS,
 	findNanocoderIgnoreFile,
 	loadGitignore,
+	loadNanocoderIgnore,
 } from '@/utils/fs/gitignore-loader';
 import {globMatches, MAX_GLOB_PATTERN_LENGTH} from '@/utils/fs/glob-match';
 import {resolveRipgrepPath} from '@/utils/fs/ripgrep-path';
@@ -102,20 +103,26 @@ export function matchesGlob(
 	);
 }
 
+function directoryExclusionRules(
+	cwd: string,
+	directories: readonly string[],
+): string[] {
+	return directories.map(directory => {
+		const relative = normalizePathForMatch(path.relative(cwd, directory));
+		const escaped = relative.replace(/[\\*?{}[\]]/g, '\\$&');
+		return `/${escaped}/`;
+	});
+}
+
 /** Prune separately searched roots before they consume result or traversal budgets. */
 function excludeDirectories(
 	cwd: string,
 	directories: readonly string[],
 	projectIgnore: ReturnType<typeof loadGitignore>,
 ): string[] {
-	const args: string[] = [];
-	for (const directory of directories) {
-		const relative = normalizePathForMatch(path.relative(cwd, directory));
-		const escaped = relative.replace(/[\\*?{}[\]]/g, '\\$&');
-		projectIgnore.add(`/${escaped}/`);
-		args.push('-g', `!/${escaped}`);
-	}
-	return args;
+	const rules = directoryExclusionRules(cwd, directories);
+	projectIgnore.add(rules);
+	return rules.flatMap(rule => ['-g', `!${rule.slice(0, -1)}`]);
 }
 
 function defaultIgnoreGlobs(
@@ -150,7 +157,11 @@ function nanocoderIgnoreFileArgs(cwd: string): string[] {
 interface SearchIgnore {
 	/** Directory the rules in `ig` are relative to: the project root. */
 	root: string;
+	/** Every layer, with .nanocoderignore last. */
 	ig: ReturnType<typeof loadGitignore>;
+	/** Git's layers only, for walkers that add nested .gitignore files. */
+	gitIgnore: ReturnType<typeof loadGitignore>;
+	nanocoderIgnore: ReturnType<typeof loadNanocoderIgnore>;
 }
 
 /**
@@ -167,19 +178,21 @@ async function loadSearchIgnore(
 	ignoreRoot: string = cwd,
 ): Promise<SearchIgnore> {
 	const root = ancestorRoot(cwd, ignoreRoot) ?? cwd;
-	const ig = loadGitignore(root);
+	const gitIgnore = loadGitignore(root, {nanocoderIgnore: false});
 	if (root !== cwd) {
 		const segments = path.relative(root, cwd).split(/[/\\]/).filter(Boolean);
 		for (let depth = 1; depth <= segments.length; depth++) {
 			const ancestor = segments.slice(0, depth);
 			await addNestedGitignore(
-				ig,
+				gitIgnore,
 				path.join(root, ...ancestor),
 				ancestor.join('/'),
 			);
 		}
 	}
-	return {root, ig};
+	const nanocoderIgnore = loadNanocoderIgnore(root);
+	const ig = ignore().add(gitIgnore).add(nanocoderIgnore);
+	return {root, ig, gitIgnore, nanocoderIgnore};
 }
 
 /**
@@ -442,12 +455,18 @@ async function walkEmptyDirectories(
 	seenDirs: Set<string>,
 	onEntry: (entry: ProjectEntry) => boolean | Promise<boolean>,
 	searchIgnore: SearchIgnore,
+	excludedDirectories: readonly string[],
 	signal?: AbortSignal,
 	maxDirsWalked: number = MAX_RAW_FILES_SCANNED,
 ): Promise<{truncated: boolean}> {
-	// Seeded from the search's rules for correct rule order; nested .gitignore merges in with higher precedence, same as git.
-	const ig = ignore();
-	ig.add(searchIgnore.ig);
+	// Git's layers only; nested .gitignore files merge in with higher precedence, same as git.
+	const ig = ignore().add(searchIgnore.gitIgnore);
+	const excludedIgnore = ignore().add(
+		directoryExclusionRules(searchIgnore.root, excludedDirectories),
+	);
+	// .nanocoderignore goes last so a nested .gitignore cannot override it.
+	const layer = () => ignore().add(ig).add(searchIgnore.nanocoderIgnore);
+	let layered = layer();
 	let loggedDepthCap = false;
 	let dirsWalked = 0;
 	let hitDirCap = false;
@@ -484,7 +503,9 @@ async function walkEmptyDirectories(
 			const dirPrefix = normalizePathForMatch(
 				path.relative(searchIgnore.root, absolutePath),
 			);
-			await addNestedGitignore(ig, absolutePath, dirPrefix);
+			if (await addNestedGitignore(ig, absolutePath, dirPrefix)) {
+				layered = layer();
+			}
 		}
 
 		let children: Dirent[];
@@ -505,7 +526,15 @@ async function walkEmptyDirectories(
 			);
 
 			// child is a directory; ignore needs a trailing slash to match directory-only patterns like "dist/".
-			if (isIgnoredPath(ig, searchIgnore.root, childAbsolutePath, true)) {
+			if (
+				isIgnoredPath(
+					excludedIgnore,
+					searchIgnore.root,
+					childAbsolutePath,
+					true,
+				) ||
+				isIgnoredPath(layered, searchIgnore.root, childAbsolutePath, true)
+			) {
 				continue;
 			}
 
@@ -586,6 +615,7 @@ async function walkUnsortedFileStream(
 	onEntry: ProjectEntryVisitor,
 	includeDirectories: boolean,
 	searchIgnore: SearchIgnore,
+	excludedDirectories: readonly string[],
 	signal: AbortSignal | undefined,
 	maxRawFilesScanned: number,
 ): Promise<{truncated: boolean}> {
@@ -666,6 +696,7 @@ async function walkUnsortedFileStream(
 			seenDirs,
 			onEntry,
 			searchIgnore,
+			excludedDirectories,
 			signal,
 			maxRawFilesScanned,
 		));
@@ -752,6 +783,7 @@ export async function walkProjectEntries(
 			onEntry,
 			includeDirectories,
 			searchIgnore,
+			excludedDirectories,
 			signal,
 			maxRawFilesScanned,
 		);
@@ -821,6 +853,7 @@ export async function walkProjectEntries(
 			seenDirs,
 			onEntry,
 			searchIgnore,
+			excludedDirectories,
 			signal,
 			maxRawFilesScanned,
 		));
@@ -877,13 +910,25 @@ function formatMatchContent(content: string, maxLength: number): string {
 	return `${content.slice(0, maxLength)}…`;
 }
 
+/** rg sends text that is not valid UTF-8 as base64 `bytes`. */
+interface RgText {
+	text?: string;
+	bytes?: string;
+}
+
 interface RgJsonMatch {
 	type: string;
 	data: {
-		path?: {text?: string};
+		path?: RgText;
 		line_number?: number;
-		lines?: {text?: string};
+		lines?: RgText;
 	};
+}
+
+/** Decoded the way read_file decodes the file, with U+FFFD for bad bytes. */
+function rgText(value: RgText | undefined): string | undefined {
+	if (value?.bytes === undefined) return value?.text;
+	return Buffer.from(value.bytes, 'base64').toString('utf-8');
 }
 
 function parseRgJsonLines(stdout: string): Array<{
@@ -911,7 +956,7 @@ function parseRgJsonLines(stdout: string): Array<{
 		if (parsed.type !== 'match' && parsed.type !== 'context') {
 			continue;
 		}
-		const file = parsed.data.path?.text;
+		const file = rgText(parsed.data.path);
 		const lineNumber = parsed.data.line_number;
 		if (file === undefined || lineNumber === undefined) {
 			continue;
@@ -920,7 +965,7 @@ function parseRgJsonLines(stdout: string): Array<{
 			type: parsed.type,
 			file: normalizePathForMatch(file),
 			lineNumber,
-			text: parsed.data.lines?.text,
+			text: rgText(parsed.data.lines),
 		});
 	}
 	return results;
@@ -1036,6 +1081,22 @@ function buildMatchesWithContext(
 	return {matches, truncated};
 }
 
+/**
+ * rg arguments for the `include` filter.
+ *
+ * `-g` overrides every ignore file, nested .gitignore files included, so a
+ * file-name pattern goes in as a file type instead, which only narrows. Types
+ * match names, so a pattern with a directory in it still needs `-g`. That must
+ * precede the exclude globs: `-g` is last-wins, so an include after would
+ * re-include them.
+ */
+function includeArgs(include: string): string[] {
+	const name = include.replace(/^(?:\.\/)?(?:\*\*\/)*/, '');
+	return name === '' || name.startsWith('!') || name.includes('/')
+		? ['-g', include]
+		: ['--type-add', `include:${name}`, '--type', 'include'];
+}
+
 export async function searchProjectContents(
 	query: string,
 	cwd: string,
@@ -1085,9 +1146,8 @@ export async function searchProjectContents(
 		'--engine',
 		POSSESSIVE_QUANTIFIER_PATTERN.test(query) ? 'pcre2' : 'auto',
 	);
-	// Must precede the exclude globs: rg's `-g` is last-wins, so an include after would re-include them.
 	if (include) {
-		args.push('-g', include);
+		args.push(...includeArgs(include));
 	}
 	args.push(
 		...rgIgnoreFileArgs(searchIgnore.root, target),

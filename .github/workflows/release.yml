@@ -9,13 +9,18 @@ permissions:
   packages: write
   id-token: write
 
+# One release at a time. A push that lands while a release is running waits, so
+# it cannot see the version half published and start a second release.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   check-version:
     runs-on: ubuntu-latest
     outputs:
       should-publish: ${{ steps.version-check.outputs.should-publish }}
       package-version: ${{ steps.version-check.outputs.package-version }}
-      npm-version: ${{ steps.version-check.outputs.npm-version }}
     steps:
       - name: Checkout code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
@@ -25,30 +30,38 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Check version difference
+      - name: Check whether this version needs releasing
         id: version-check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Get current package.json version
-          PACKAGE_VERSION=$(node -p "require('./package.json').version")
-          echo "package-version=$PACKAGE_VERSION" >> $GITHUB_OUTPUT
+          VERSION=$(node -p "require('./package.json').version")
+          echo "package-version=$VERSION" >> "$GITHUB_OUTPUT"
 
-          # Get latest NPM version (handle case where package doesn't exist yet)
-          NPM_VERSION=$(npm view @nanocollective/nanocoder version 2>/dev/null || echo "0.0.0")
-          echo "npm-version=$NPM_VERSION" >> $GITHUB_OUTPUT
-
-          # Compare versions
-          if [ "$PACKAGE_VERSION" != "$NPM_VERSION" ]; then
-            echo "✅ New version detected: $PACKAGE_VERSION (current NPM: $NPM_VERSION)"
-            echo "should-publish=true" >> $GITHUB_OUTPUT
+          # Released means on npm AND on GitHub. Checking npm alone stranded a
+          # release that failed after npm publish: no later run picked it up.
+          PUBLISHED=$(npm view "@nanocollective/nanocoder@$VERSION" version 2>/dev/null || true)
+          if [ "$PUBLISHED" != "$VERSION" ]; then
+            echo "✅ New version detected: $VERSION is not on NPM"
+            SHOULD_PUBLISH=true
+          elif RELEASE_ERROR=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" 2>&1 >/dev/null); then
+            echo "ℹ️ $VERSION is already released"
+            SHOULD_PUBLISH=false
+          elif [ "$RELEASE_ERROR" = "release not found" ]; then
+            echo "⚠️ $VERSION is on NPM but has no GitHub release, finishing it"
+            SHOULD_PUBLISH=true
           else
-            echo "ℹ️ No version change detected: $PACKAGE_VERSION"
-            echo "should-publish=false" >> $GITHUB_OUTPUT
+            echo "::warning::Could not check the GitHub release for v$VERSION: $RELEASE_ERROR"
+            SHOULD_PUBLISH=false
           fi
+          echo "should-publish=$SHOULD_PUBLISH" >> "$GITHUB_OUTPUT"
 
   publish:
     needs: check-version
     if: needs.check-version.outputs.should-publish == 'true'
     runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.check-version.outputs.package-version }}
     steps:
       - name: Checkout code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
@@ -108,43 +121,66 @@ jobs:
           fi
           echo "✅ VS Code extension built: assets/nanocoder-vscode.vsix exists"
 
-      - name: Extract Changelog
-        id: changelog
+      - name: Resolve release range
+        id: range
         run: |
-          # Extract changelog for current version
-          CHANGELOG=$(node scripts/extract-changelog.js 2>&1)
-          if [ $? -eq 0 ]; then
-            echo "✅ Changelog extracted successfully"
-            # Use EOF to handle multi-line output
-            echo "CHANGELOG<<EOF" >> $GITHUB_OUTPUT
-            echo "$CHANGELOG" >> $GITHUB_OUTPUT
-            echo "EOF" >> $GITHUB_OUTPUT
-          else
-            echo "⚠️ No changelog entry found, using default message"
-            echo "CHANGELOG=No changelog available for this version." >> $GITHUB_OUTPUT
+          # When finishing a release that is already on NPM, tag the commit that
+          # was published rather than whatever main has moved on to.
+          TARGET=$(npm view "@nanocollective/nanocoder@$VERSION" gitHead 2>/dev/null || true)
+          if [ -z "$TARGET" ] || ! git cat-file -e "$TARGET^{commit}" 2>/dev/null; then
+            TARGET=$GITHUB_SHA
           fi
+          PREVIOUS_TAG=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$TARGET^")
+          echo "Releasing v$VERSION from $TARGET (previous: $PREVIOUS_TAG)"
+          echo "target=$TARGET" >> "$GITHUB_OUTPUT"
+          echo "previous-tag=$PREVIOUS_TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Build Contributors Section
-        id: contributors
+      # The notes are written to a file and never interpolated into a script.
+      # Anything wrong with them fails here, before NPM publish.
+      - name: Build release notes
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
+          TARGET: ${{ steps.range.outputs.target }}
+          PREVIOUS_TAG: ${{ steps.range.outputs.previous-tag }}
         run: |
+          NOTES="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "## What's Changed"
+            echo
+          } > "$NOTES"
+          node scripts/extract-changelog.js >> "$NOTES"
+          echo >> "$NOTES"
+
           # Credits every PR author in the range, not just the ones a changeset
           # happened to thank by hand. Never fails the release: the script exits 0
           # and prints nothing if the list can't be built.
-          CONTRIBUTORS=$(node scripts/generate-contributors.js \
-            --tag "v${{ needs.check-version.outputs.package-version }}" \
-            --previous-tag "v${{ needs.check-version.outputs.npm-version }}" \
-            --target "${{ github.sha }}")
-          if [ -n "$CONTRIBUTORS" ]; then
-            echo "✅ Contributors section built"
-          else
-            echo "ℹ️ No contributors section for this release"
+          node scripts/generate-contributors.js \
+            --tag "v$VERSION" \
+            --previous-tag "$PREVIOUS_TAG" \
+            --target "$TARGET" >> "$NOTES"
+
+          {
+            echo
+            echo '### Installation'
+            echo '```bash'
+            echo 'npm install -g @nanocollective/nanocoder'
+            echo '```'
+            echo
+            echo '### Usage'
+            echo '```bash'
+            echo 'nanocoder'
+            echo '```'
+            echo
+            echo "**Full Changelog**: https://github.com/$GITHUB_REPOSITORY/compare/$PREVIOUS_TAG...v$VERSION"
+          } >> "$NOTES"
+
+          # GitHub rejects a release body over 125,000 characters.
+          SIZE=$(wc -c < "$NOTES")
+          if [ "$SIZE" -gt 125000 ]; then
+            echo "❌ Release notes are $SIZE bytes, over GitHub's limit"
+            exit 1
           fi
-          echo "CONTRIBUTORS<<EOF" >> $GITHUB_OUTPUT
-          echo "$CONTRIBUTORS" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
+          echo "✅ Release notes built ($SIZE bytes)"
 
       # Workspace `test -f dist/cli.js` is not the publish tarball. Pack listing
       # must include bin.nanocoder, and that binary must print package.json's version.
@@ -152,40 +188,39 @@ jobs:
         run: ./scripts/release-smoke.sh
 
       - name: Publish to NPM
-        run: npm publish --access public
+        run: |
+          # Safe to re-run: a version that is already there is not published twice.
+          PUBLISHED=$(npm view "@nanocollective/nanocoder@$VERSION" version 2>/dev/null || true)
+          if [ "$PUBLISHED" = "$VERSION" ]; then
+            echo "ℹ️ $VERSION is already on NPM, skipping publish"
+          else
+            npm publish --access public
+          fi
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Create GitHub Release
-        uses: actions/create-release@0cb9c9b65d5d1901c1f53e5e66eaf4afd303e70e
+        id: release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tag_name: v${{ needs.check-version.outputs.package-version }}
-          release_name: nanocoder v${{ needs.check-version.outputs.package-version }}
-          body: |
-            ## What's Changed
-
-            ${{ steps.changelog.outputs.CHANGELOG }}
-
-            ${{ steps.contributors.outputs.CONTRIBUTORS }}
-
-            ### Installation
-            ```bash
-            npm install -g @nanocollective/nanocoder
-            ```
-
-            ### Usage
-            ```bash
-            nanocoder
-            ```
-
-            **Full Changelog**: https://github.com/Nano-Collective/nanocoder/compare/v${{ needs.check-version.outputs.npm-version }}...v${{ needs.check-version.outputs.package-version }}
-          draft: false
-          prerelease: false
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET: ${{ steps.range.outputs.target }}
+        run: |
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "ℹ️ GitHub release v$VERSION already exists"
+            exit 0
+          fi
+          gh release create "v$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "nanocoder v$VERSION" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            --target "$TARGET"
+          echo "created=true" >> "$GITHUB_OUTPUT"
 
       - name: Send Discord Notification
-        if: success()
+        # Only for a release this run created, and never a reason to skip the
+        # Nix and Homebrew updates that follow.
+        if: steps.release.outputs.created == 'true'
+        continue-on-error: true
         run: |
           curl -H "Content-Type: application/json" \
             -d '{

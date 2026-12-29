@@ -19,13 +19,17 @@ import {getAppConfig} from '@/config/index';
 import {loadPreferences} from '@/config/preferences';
 import {ARCHITECT_REVERT_NOTICE_PREFIX} from '@/constants';
 import {resolveAutoCompactSettings} from '@/conversation/compaction/auto-compact';
+import {resetConversationCompactState} from '@/conversation/compaction/auto-compact-session';
 import {getLastBuiltPrompt} from '@/conversation/prompt-builder';
 import {CustomCommandExecutor} from '@/custom-commands/executor';
 import {CustomCommandLoader} from '@/custom-commands/loader';
 import {getModelContextLimit} from '@/models/index';
 import {bashExecutor} from '@/services/bash-executor';
 import {CheckpointManager} from '@/services/checkpoint-manager';
-import {describeGapsMessage} from '@/services/checkpoint-utils';
+import {
+	describeDeletedFiles,
+	describeGapsMessage,
+} from '@/services/checkpoint-utils';
 import {
 	runLifecycleHooks,
 	takePendingHookContext,
@@ -90,6 +94,13 @@ interface UseAppHandlersProps {
 	onClearCounterIncrement?: () => void;
 	/** Cancel autosave for the live session before its file is deleted. */
 	cancelSessionAutosave?: () => Promise<void>;
+	/**
+	 * Save the live session's pending turns before the conversation on screen
+	 * is replaced. `/resume` and `/clear` switch away from the current session,
+	 * and the debounced save for its last turns is dropped by the switch, so
+	 * those turns were lost (#2540).
+	 */
+	flushSessionAutosave?: () => Promise<string | null>;
 
 	// State setters
 	updateMessages: (newMessages: Message[]) => void;
@@ -211,6 +222,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 		addToChatQueue,
 		apiCallHistory,
 		cancelSessionAutosave,
+		flushSessionAutosave,
 		architectReviewState,
 		client,
 		currentModel,
@@ -271,6 +283,10 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 	// Clear messages handler
 	const clearMessages = React.useMemo(
 		() => async () => {
+			// Save the conversation on screen before /clear empties it: the
+			// debounced save for its last turns is dropped by the switch, so
+			// those turns were lost (#2540).
+			await flushSessionAutosave?.();
 			const baseClear = createClearMessagesHandler(updateMessages, client);
 			await baseClear();
 			// Background jobs belong to the session being cleared; stop them so
@@ -291,6 +307,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			updateMessages,
 			client,
 			currentSessionId,
+			flushSessionAutosave,
 			setChatComponents,
 			setCurrentSessionId,
 			setLiveTaskList,
@@ -579,6 +596,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 					validateIntegrity: true,
 				});
 
+				const deleted = manager.filesToDelete(checkpointData);
 				const gaps = await manager.restoreFiles(checkpointData);
 
 				addToChatQueue(
@@ -588,6 +606,16 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 						hideBox={true}
 					/>,
 				);
+
+				if (deleted.length > 0) {
+					addToChatQueue(
+						<WarningMessage
+							key={generateKey('restore-deleted')}
+							message={describeDeletedFiles(deleted)}
+							hideBox={true}
+						/>,
+					);
+				}
 
 				// A restore that reports only success, when the checkpoint never held
 				// every file, leaves the user believing the workspace is back.
@@ -659,6 +687,13 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			updateMessages(messages);
 			// The resumed history has not seen this process's reads.
 			bumpReadContentGeneration();
+			// The /compact backup and overrides belong to the conversation being
+			// replaced; restoring that backup here would put its history under
+			// this session id (#2654). A fork continues the conversation on
+			// screen, so its backup is still its own history and stays.
+			if (action === 'resume') {
+				resetConversationCompactState();
+			}
 			setCurrentSessionId(session.id);
 			setKeyGeneratorSessionId(session.id);
 			void loadTasks(session.id).then(tasks => {
@@ -711,10 +746,16 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 	const resumeSession = React.useCallback(
 		async (session: Session, action: 'resume' | 'fork' = 'resume') => {
 			const messages = pairUnansweredToolCalls(session.messages);
+			// Save the conversation on screen before it is replaced. A fork
+			// continues it, so its turns are already part of the new session's
+			// history; only a resume leaves them behind.
+			if (action === 'resume') {
+				await flushSessionAutosave?.();
+			}
 			applySession({...session, messages}, action);
 			await handleModelSelect(session.provider, session.model, true, messages);
 		},
-		[applySession, handleModelSelect],
+		[applySession, handleModelSelect, flushSessionAutosave],
 	);
 
 	const handleSessionSelect = React.useCallback(
@@ -1136,6 +1177,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 					onClearMessages: clearMessages,
 					onClearCounterIncrement: onClearCounterIncrement,
 					onRenameSession: setSessionName,
+					onFlushSession: flushSessionAutosave,
 					commandArgs,
 					onEnterModelSelectionMode: enterModelSelectionMode,
 					onEnterModelDatabaseMode: enterModelDatabaseMode,
@@ -1221,6 +1263,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			enterSessionSelectorMode,
 			onClearCounterIncrement,
 			setLiveComponentCapturesInput,
+			flushSessionAutosave,
 			setSessionName,
 			handleModelSelect,
 			client,

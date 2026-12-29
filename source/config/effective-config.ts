@@ -189,8 +189,26 @@ function isEnvReference(value: unknown): boolean {
 export function redactValue(
 	value: unknown,
 	keyHint = '',
+	/** The same value as written in the file, before `$VAR` substitution. */
+	rawValue?: unknown,
 ): {value: unknown; redacted: boolean} {
-	return redactConfigValue(value, keyHint);
+	return redactConfigValue(value, keyHint, rawValue);
+}
+
+/** Keys holding an address: shown as written, so a reference stays readable. */
+const URL_KEYS = new Set(['url', 'baseUrl']);
+
+/**
+ * A credential inside one command-line argument, without the argument naming
+ * itself a secret flag: `Authorization: Bearer x`, `--header=X-Api-Key: x`,
+ * `API_TOKEN=x`.
+ */
+function redactInlineArgument(arg: string): string {
+	const match = /^((?:--?[\w-]+=)?([\w-]+)(?::\s*|=))(.+)$/s.exec(arg);
+	if (match && isSecretKey(match[2]) && !isEnvReference(match[3])) {
+		return `${match[1]}${REDACTED}`;
+	}
+	return arg.replace(/\b(Bearer|Basic)\s+(?!\$)\S+/gi, `$1 ${REDACTED}`);
 }
 
 function redactConfigValue(
@@ -202,6 +220,12 @@ function redactConfigValue(
 		typeof rawValue === 'string' &&
 		rawValue !== value &&
 		/\$\{?[A-Za-z_]/.test(rawValue);
+	if (resolvedReference && URL_KEYS.has(keyHint)) {
+		return {
+			value: redactConfigValue(rawValue, keyHint).value,
+			redacted: true,
+		};
+	}
 	if (resolvedReference || (isSecretKey(keyHint) && !isEnvReference(value))) {
 		if (value === undefined || value === null || value === '') {
 			return {value, redacted: false};
@@ -212,7 +236,8 @@ function redactConfigValue(
 	if (Array.isArray(value)) {
 		let redacted = false;
 		let secretArgument = false;
-		const mapped = value.map(item => {
+		const mapped = value.map((item, index) => {
+			const raw = Array.isArray(rawValue) ? rawValue[index] : undefined;
 			const hint = secretArgument ? 'secret' : keyHint;
 			secretArgument = false;
 			if (keyHint === 'args' && hint !== 'secret' && typeof item === 'string') {
@@ -227,8 +252,16 @@ function redactConfigValue(
 					redacted ||= result.redacted;
 					return `${flag}=${result.value}`;
 				}
+				// What the file says, minus literal secrets, is safe and shows
+				// which part came from the environment.
+				const written = typeof raw === 'string' ? raw : item;
+				const inline = redactInlineArgument(written);
+				if (inline !== item) {
+					redacted = true;
+					return redactConfigValue(inline, '').value;
+				}
 			}
-			const result = redactConfigValue(item, hint);
+			const result = redactConfigValue(item, hint, raw);
 			redacted ||= result.redacted;
 			return result.value;
 		});
@@ -239,13 +272,13 @@ function redactConfigValue(
 		let redacted = false;
 		const mapped: Record<string, unknown> = {};
 		for (const [key, item] of Object.entries(value)) {
-			const raw = isObject(rawValue)
-				? rawValue[key]
-				: key === 'env'
+			const raw =
+				(isObject(rawValue) ? rawValue[key] : undefined) ??
+				(key === 'env'
 					? value.rawEnv
 					: key === 'headers'
 						? value.rawHeaders
-						: undefined;
+						: undefined);
 			const result = redactConfigValue(item, key, raw);
 			redacted ||= result.redacted;
 			mapped[key] = result.value;
@@ -287,6 +320,7 @@ interface RawLayer {
 	layer: ConfigLayerId;
 	file: ConfigFileName;
 	path: string;
+	profileModeOrigin?: string;
 	exists: boolean;
 	data: Record<string, unknown> | null;
 	error?: string;
@@ -356,6 +390,10 @@ function readRawLayers(cwd: string, configDir: string): RawLayer[] {
 	try {
 		const active = resolveActiveProfile(cwd);
 		if (active) {
+			const modeKey =
+				active.profile.mode !== undefined && active.profile.mode !== null
+					? 'mode'
+					: 'defaultMode';
 			const profileOrigin = active.originFile
 				? `${active.originFile} (profile ${active.name})`
 				: `profile: ${active.name}`;
@@ -363,14 +401,11 @@ function readRawLayers(cwd: string, configDir: string): RawLayer[] {
 				layer: 'profile',
 				file: 'agents.config.json',
 				path: profileOrigin,
+				profileModeOrigin: active.originFile
+					? `${active.originFile} (nanocoder.profiles.${active.name}.${modeKey})`
+					: `profile: ${active.name} (nanocoder.profiles.${active.name}.${modeKey})`,
 				exists: true,
-				data: {
-					nanocoder: {
-						...active.profile,
-						// Match the synthetic layer used by loadHierarchicalConfig.
-						defaultMode: active.profile.mode ?? active.profile.defaultMode,
-					},
-				},
+				data: {nanocoder: active.profile},
 			});
 		}
 	} catch {
@@ -398,21 +433,6 @@ function getAt(
 				? current[segment]
 				: undefined,
 		data,
-	);
-}
-
-/** Whether `path` is an own property all the way down. See `getAt`. */
-function hasAt(
-	data: Record<string, unknown> | null,
-	path: readonly string[],
-): boolean {
-	if (path.length === 0) return data !== null;
-	const parent = getAt(data, path.slice(0, -1));
-	const last = path[path.length - 1] as string;
-	return (
-		isObject(parent) &&
-		Object.hasOwn(parent, last) &&
-		parent[last] !== undefined
 	);
 }
 
@@ -664,14 +684,35 @@ function winningLayer(
 	const candidates = candidateLayers(spec, layers);
 	for (let i = candidates.length - 1; i >= 0; i--) {
 		const layer = candidates[i] as RawLayer;
-		if (
-			hasAt(layer.data, spec.path) &&
-			(!spec.accept || spec.accept(getAt(layer.data, spec.path)))
-		) {
+		const raw = rawBlockValue(layer, spec.path);
+		if (raw !== undefined && (!spec.accept || spec.accept(raw))) {
 			return layer;
 		}
 	}
 	return undefined;
+}
+
+/** Resolve a profile's mode alias without fabricating it in raw config. */
+function rawBlockValue(layer: RawLayer, path: string[]): unknown {
+	if (
+		layer.layer === 'profile' &&
+		path.length === 2 &&
+		path[0] === 'nanocoder' &&
+		path[1] === 'defaultMode'
+	) {
+		const profile = getAt(layer.data, ['nanocoder']);
+		if (isObject(profile)) return profile.mode ?? profile.defaultMode;
+	}
+	return getAt(layer.data, path);
+}
+
+function rawBlockOrigin(layer: RawLayer, path: string[]): string {
+	return layer.layer === 'profile' &&
+		path.length === 2 &&
+		path[0] === 'nanocoder' &&
+		path[1] === 'defaultMode'
+		? (layer.profileModeOrigin ?? layer.path)
+		: layer.path;
 }
 
 function resolveBlockEntries(
@@ -682,7 +723,7 @@ function resolveBlockEntries(
 	const winner = winningLayer(spec, layers);
 	const candidates = candidateLayers(spec, layers);
 	const losers = candidates
-		.filter(l => hasAt(l.data, spec.path) && l !== winner)
+		.filter(l => rawBlockValue(l, spec.path) !== undefined && l !== winner)
 		.reverse();
 	const ignored =
 		spec.layers === undefined
@@ -691,7 +732,7 @@ function resolveBlockEntries(
 					layer =>
 						layer.file === spec.file &&
 						!spec.layers?.includes(layer.layer) &&
-						hasAt(layer.data, spec.path),
+						getAt(layer.data, spec.path) !== undefined,
 				);
 
 	const envRaw = spec.env ? process.env[spec.env.variable] : undefined;
@@ -712,7 +753,8 @@ function resolveBlockEntries(
 	};
 	collect(spec.effective);
 	for (const layer of candidates) {
-		if (hasAt(layer.data, spec.path)) collect(getAt(layer.data, spec.path));
+		const raw = rawBlockValue(layer, spec.path);
+		if (raw !== undefined) collect(raw);
 	}
 
 	const leaves = spec.leaf
@@ -738,12 +780,15 @@ function resolveBlockEntries(
 
 		const shadowed: ConfigValueAt[] = [];
 		const pushRaw = (layer: RawLayer) => {
-			const raw = getAt(layer.data, [...spec.path, ...leaf.path]);
+			const raw =
+				leaf.path.length === 0
+					? rawBlockValue(layer, spec.path)
+					: getAt(layer.data, [...spec.path, ...leaf.path]);
 			if (raw === undefined) return;
 			const {value, redacted} = redactValue(raw, keyHint);
 			shadowed.push({
 				layer: layer.layer,
-				origin: layer.path,
+				origin: rawBlockOrigin(layer, spec.path),
 				value,
 				redacted,
 			});
@@ -752,7 +797,10 @@ function resolveBlockEntries(
 		// Env wins outright; the winning file (if any) becomes shadowed too.
 		const winnerSuppliesLeaf =
 			winner !== undefined &&
-			getAt(winner.data, [...spec.path, ...leaf.path]) !== undefined;
+			(leaf.path.length === 0
+				? rawBlockValue(winner, spec.path)
+				: getAt(winner.data, [...spec.path, ...leaf.path])) !== undefined &&
+			(!spec.accept || spec.accept(rawBlockValue(winner, spec.path)));
 
 		if (envActive && spec.env?.leaf === leaf.path[0]) {
 			if (winner) pushRaw(winner);
@@ -787,7 +835,9 @@ function resolveBlockEntries(
 			value,
 			redacted,
 			layer: winnerSuppliesLeaf ? winner.layer : ('default' as const),
-			origin: winnerSuppliesLeaf ? winner.path : 'built-in',
+			origin: winnerSuppliesLeaf
+				? rawBlockOrigin(winner, spec.path)
+				: 'built-in',
 			hasDefault,
 			defaultValue,
 			shadowed,
@@ -871,19 +921,24 @@ function resolveProviderEntries(layers: RawLayer[]): EffectiveConfigEntry[] {
 	};
 
 	const fileLayers = layers.filter(l => l.file === 'agents.config.json');
-	const envNames = readEnvProviderNames();
+	const envProviders = readEnvProviders();
 
 	return (getAppConfig().providers ?? []).map(provider => {
 		const name = provider.name;
 		const found = fileLayers
 			.filter(layer => rawProviders(layer).has(name))
 			.reverse();
-		const {value, redacted} = redactValue(provider, name);
-
 		// An env-provided provider outranks every file, so a same-named file
 		// entry is shadowed rather than winning.
-		const fromEnv = envNames.has(name);
+		const fromEnv = envProviders.has(name);
 		const winner = fromEnv ? undefined : found[0];
+		const {value, redacted} = redactValue(
+			provider,
+			name,
+			fromEnv
+				? envProviders.get(name)
+				: winner && rawProviders(winner).get(name),
+		);
 		const shadowedLayers = fromEnv ? found : found.slice(1);
 
 		const shadowed: ConfigValueAt[] = shadowedLayers.map(layer => {
@@ -916,21 +971,21 @@ function resolveProviderEntries(layers: RawLayer[]): EffectiveConfigEntry[] {
 /**
  * Names of providers supplied through `NANOCODER_PROVIDERS` /
  * `NANOCODER_PROVIDERS_FILE`. Mirrors the shapes `loadEnvProviderConfigs`
- * accepts; a value that fails to parse simply contributes no names, matching
+ * accepts; a value that fails to parse simply contributes none, matching
  * the loader's own behaviour of falling back to the files.
  */
-function readEnvProviderNames(): Set<string> {
-	const names = new Set<string>();
+function readEnvProviders(): Map<string, unknown> {
+	const providers = new Map<string, unknown>();
 	let rawData = process.env.NANOCODER_PROVIDERS;
 	const file = process.env.NANOCODER_PROVIDERS_FILE;
 	if (!rawData && file && existsSync(file)) {
 		try {
 			rawData = readFileSync(file, 'utf-8');
 		} catch {
-			return names;
+			return providers;
 		}
 	}
-	if (!rawData) return names;
+	if (!rawData) return providers;
 
 	try {
 		const parsed: unknown = JSON.parse(stripUtf8Bom(rawData));
@@ -938,16 +993,16 @@ function readEnvProviderNames(): Set<string> {
 			? parsed
 			: (getAt(isObject(parsed) ? parsed : null, ['nanocoder', 'providers']) ??
 				getAt(isObject(parsed) ? parsed : null, ['providers']));
-		if (!Array.isArray(list)) return names;
+		if (!Array.isArray(list)) return providers;
 		for (const provider of list) {
 			if (isObject(provider) && typeof provider.name === 'string') {
-				names.add(provider.name);
+				providers.set(provider.name, provider);
 			}
 		}
 	} catch {
 		// Unparseable env config: the loader ignores it too.
 	}
-	return names;
+	return providers;
 }
 
 /**
@@ -1053,7 +1108,11 @@ function resolveMcpEntries(
 		const name = server.name;
 		const winnerIndex = mcpLayers.findIndex(l => l.layer === source);
 		const winner = mcpLayers[winnerIndex];
-		const {value, redacted} = redactValue(server, name);
+		const {value, redacted} = redactValue(
+			server,
+			name,
+			winner?.servers.get(name),
+		);
 
 		// Everything below the winning layer that names the same server is set
 		// but unused — the same reporting providers already get.

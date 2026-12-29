@@ -96,7 +96,6 @@ export function loadGitignore(
 	const {nanocoderIgnore = true} = options;
 	const ig = ignore();
 	const gitignorePath = join(workspaceRoot, '.gitignore');
-	const nanocoderignorePath = join(workspaceRoot, NANOCODER_IGNORE_FILENAME);
 
 	// Always ignore common directories
 	ig.add(DEFAULT_IGNORE_DIRS);
@@ -114,13 +113,23 @@ export function loadGitignore(
 
 	// Load .nanocoderignore if it exists. Added last so its patterns layer on top
 	// of .gitignore and the defaults, including `!` negations of either.
-	if (nanocoderIgnore && existsSync(nanocoderignorePath)) {
+	if (nanocoderIgnore) ig.add(loadNanocoderIgnore(workspaceRoot));
+
+	return ig;
+}
+
+/** Only the .nanocoderignore rules, so walkers can layer them after nested .gitignore files. */
+export function loadNanocoderIgnore(
+	workspaceRoot: string,
+): ReturnType<typeof ignore> {
+	const ig = ignore();
+	const nanocoderIgnorePath = findNanocoderIgnoreFile(workspaceRoot);
+
+	if (nanocoderIgnorePath) {
 		try {
-			const nanocoderignoreContent = readFileSync(nanocoderignorePath, 'utf-8');
-			ig.add(nanocoderignoreContent);
+			ig.add(readFileSync(nanocoderIgnorePath, 'utf-8'));
 		} catch {
-			// Silently fail if we can't read .nanocoderignore
-			// The gitignore + hardcoded ignores above will still apply
+			// Unreadable file: skip it, same as loadGitignore does.
 		}
 	}
 
@@ -177,29 +186,63 @@ export function prefixGitignoreLine(
  * @param ig - The ignore instance to extend
  * @param absoluteDir - Absolute path of the directory to read
  * @param dirPrefix - The same directory, root-relative, with forward slashes
+ * @returns Whether any patterns were added
  */
 export async function addNestedGitignore(
 	ig: ReturnType<typeof ignore>,
 	absoluteDir: string,
 	dirPrefix: string,
-): Promise<void> {
+): Promise<boolean> {
 	if (dirPrefix === '') {
-		return;
+		return false;
 	}
 	const content = await readFile(
 		join(absoluteDir, '.gitignore'),
 		'utf-8',
 	).catch(() => undefined);
 	if (content === undefined) {
-		return;
+		return false;
 	}
 	const patterns = content
 		.split('\n')
 		.map(line => prefixGitignoreLine(line, dirPrefix))
 		.filter((line): line is string => line !== undefined);
-	if (patterns.length > 0) {
-		ig.add(patterns);
+	if (patterns.length === 0) {
+		return false;
 	}
+	ig.add(patterns);
+	return true;
+}
+
+/** Ignore rules for a walk that picks up nested .gitignore files on the way. */
+export interface WalkIgnore {
+	/** Add the .gitignore of a directory below the root; see {@link addNestedGitignore}. */
+	enter(absoluteDir: string, dirPrefix: string): Promise<void>;
+	/** Whether a root-relative path (forward slashes) is ignored. */
+	ignores(relativePath: string, isDirectory: boolean): boolean;
+}
+
+/**
+ * {@link loadGitignore} for walkers. .nanocoderignore stays the last layer
+ * however many nested .gitignore files are added, so one of those cannot
+ * reveal what the user hid.
+ */
+export function loadWalkIgnore(workspaceRoot: string): WalkIgnore {
+	const git = loadGitignore(workspaceRoot, {nanocoderIgnore: false});
+	const nanocoder = loadNanocoderIgnore(workspaceRoot);
+	const layer = () => ignore().add(git).add(nanocoder);
+	let layered = layer();
+	return {
+		async enter(absoluteDir, dirPrefix) {
+			if (await addNestedGitignore(git, absoluteDir, dirPrefix)) {
+				layered = layer();
+			}
+		},
+		// Directory-only patterns (`dist/`) match only the trailing-slash form.
+		ignores: (relativePath, isDirectory) =>
+			layered.ignores(relativePath) ||
+			(isDirectory && layered.ignores(`${relativePath}/`)),
+	};
 }
 
 /**

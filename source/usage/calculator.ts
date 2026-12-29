@@ -144,5 +144,5 @@ export function getUsageStatusColor(
  * Format token count with thousands separator
  */
 export function formatTokenCount(tokens: number): string {
-	return tokens.toLocaleString();
+	return tokens.toLocaleString('en-US');
 }

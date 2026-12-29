@@ -130,7 +130,7 @@ test('unset keys resolve to the built-in default layer', t => {
 	});
 });
 
-test("a profile's mode is reported as nanocoder.defaultMode from the profile layer", t => {
+test("a profile's mode is reported from its actual mode key and profile layer", t => {
 	withFixture(
 		{
 			projectAgents: {
@@ -145,7 +145,49 @@ test("a profile's mode is reported as nanocoder.defaultMode from the profile lay
 			const mode = entry(config, 'nanocoder.defaultMode');
 			t.is(mode?.value, 'yolo');
 			t.is(mode?.layer, 'profile');
-			t.true(typeof mode?.origin === 'string' && mode.origin.includes('agents.config.json'));
+			t.true(
+				typeof mode?.origin === 'string' &&
+					mode.origin.includes('nanocoder.profiles.fast.mode'),
+			);
+		},
+	);
+});
+
+test('non-mode settings use the profile origin, not the profile mode origin', t => {
+	withFixture(
+		{
+			projectAgents: {
+				nanocoder: {
+					profiles: {fast: {autoCompact: {threshold: 75}}},
+					defaultProfile: 'fast',
+				},
+			},
+		},
+		() => {
+			const config = resolveEffectiveConfig();
+			const threshold = entry(config, 'nanocoder.autoCompact.threshold');
+			t.is(threshold?.layer, 'profile');
+			t.true(threshold?.origin.endsWith('(profile fast)'));
+		},
+	);
+});
+
+test("a profile's legacy defaultMode key is reported as the mode origin", t => {
+	withFixture(
+		{
+			projectAgents: {
+				nanocoder: {
+					profiles: {fast: {defaultMode: 'plan'}},
+					defaultProfile: 'fast',
+				},
+			},
+		},
+		() => {
+			const config = resolveEffectiveConfig();
+			const mode = entry(config, 'nanocoder.defaultMode');
+			t.is(mode?.value, 'plan');
+			t.is(mode?.layer, 'profile');
+			t.true(mode?.origin.endsWith('nanocoder.profiles.fast.defaultMode)'));
 		},
 	);
 });
@@ -193,6 +235,11 @@ test('an invalid profile mode falls back to the project defaultMode', t => {
 			t.deepEqual(
 				mode?.shadowed.map(({layer, value}) => ({layer, value})),
 				[{layer: 'profile', value: 'bogus'}],
+			);
+			t.true(
+				mode?.shadowed[0]?.origin.endsWith(
+					'nanocoder.profiles.fast.mode)',
+				),
 			);
 		},
 	);
@@ -533,6 +580,80 @@ test('redactValue removes separate and equals-form secret CLI arguments', t => {
 	});
 });
 
+test('header and assignment arguments hide their credential, and references stay readable', t => {
+	t.deepEqual(
+		redactValue(
+			[
+				'--header',
+				'Authorization: Bearer ghp_literal',
+				'--header=X-Api-Key: literal',
+				'-e',
+				'GITHUB_TOKEN=literal',
+				'--name=plain',
+				'https://example.test/mcp',
+			],
+			'args',
+		),
+		{
+			value: [
+				'--header',
+				'Authorization: <redacted>',
+				'--header=X-Api-Key: <redacted>',
+				'-e',
+				'GITHUB_TOKEN=<redacted>',
+				'--name=plain',
+				'https://example.test/mcp',
+			],
+			redacted: true,
+		},
+	);
+	const secret = 'SYNTHETIC_DIAGNOSTIC_SECRET';
+	withFixture(
+		{
+			env: {NANOCODER_REDACTION_TEST: secret},
+			projectAgents: {
+				nanocoder: {
+					providers: [
+						{
+							name: 'demo',
+							models: ['model'],
+							baseUrl: 'https://example.test/$NANOCODER_REDACTION_TEST/v1',
+							headers: {'X-Gateway-Id': '$NANOCODER_REDACTION_TEST', 'X-Team': 'a'},
+							extraBody: {nested: [{id: '$NANOCODER_REDACTION_TEST'}]},
+						},
+					],
+				},
+			},
+			projectMcp: {
+				mcpServers: {
+					bridge: {
+						command: 'npx',
+						args: ['mcp-remote', '--header', 'Authorization: Bearer $NANOCODER_REDACTION_TEST', 'id-$NANOCODER_REDACTION_TEST'],
+					},
+				},
+			},
+		},
+		() => {
+			const config = resolveEffectiveConfig();
+			t.false(JSON.stringify(config).includes(secret));
+			const provider = entry(config, 'nanocoder.providers.demo')?.value as {
+				baseUrl: string;
+				headers: Record<string, string>;
+			};
+			t.is(provider.baseUrl, 'https://example.test/$NANOCODER_REDACTION_TEST/v1');
+			t.deepEqual(provider.headers, {'X-Gateway-Id': '<redacted>', 'X-Team': 'a'});
+			const server = entry(config, 'mcpServers.bridge')?.value as {args: string[]};
+			t.is(server.args[3], 'id-$NANOCODER_REDACTION_TEST');
+		},
+	);
+});
+
+test('config refuses unknown options and an empty --profile=', t => {
+	t.regex(runConfigCli('list', ['--bogus']).output, /Unknown option "--bogus"/);
+	t.is(runConfigCli('show', ['--jsn']).exitCode, 1);
+	t.is(runConfigCli('list', ['--profile=']).exitCode, 1);
+});
+
 test('config diagnostics redact resolved MCP references and embedded secrets in every output mode', t => {
 	const secret = 'SYNTHETIC_DIAGNOSTIC_SECRET';
 	withFixture({
@@ -588,8 +709,8 @@ test('findEntries accepts exact keys, blocks, and the bare suffix', t => {
 
 		t.is(findEntries(config, 'nanocoder.autoCompact.threshold').length, 1);
 		t.is(findEntries(config, 'autoCompact.threshold').length, 1);
-		t.is(findEntries(config, 'nanocoder.autoCompact').length, 5);
-		t.is(findEntries(config, 'autoCompact').length, 5);
+		t.is(findEntries(config, 'nanocoder.autoCompact').length, 6);
+		t.is(findEntries(config, 'autoCompact').length, 6);
 		t.is(findEntries(config, 'no-such-key').length, 0);
 	});
 });
@@ -1052,6 +1173,26 @@ test('config show does not let a project instructionFiles list become effective'
 			t.is(files?.origin, 'built-in');
 			t.is(files?.shadowed.length, 1);
 			t.is(files?.shadowed[0]?.layer, 'project');
+		},
+	);
+});
+
+test('config list reports an invalid provider entry instead of dropping it silently', t => {
+	withFixture(
+		{
+			projectAgents: {
+				nanocoder: {providers: [{models: ['m']}, {name: 'ok', models: ['m']}]},
+			},
+		},
+		() => {
+			const list = runConfigCli('list');
+			t.is(list.exitCode, 0);
+			t.true(
+				list.warnings?.some(warning =>
+					/providers\[0\] in .*agents\.config\.json has no "name"/.test(warning),
+				),
+				JSON.stringify(list.warnings),
+			);
 		},
 	);
 });

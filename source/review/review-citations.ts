@@ -15,6 +15,22 @@ export function splitContentLines(content: string): string[] {
 }
 
 /**
+ * Models copy `a/src/x.ts` and `b/src/x.ts` out of diff headers. Drop the prefix
+ * when only the rest names a changed file.
+ */
+export function withoutDiffPrefix(
+	snapshot: ReviewTargetSnapshot,
+	finding: ReviewFinding,
+): ReviewFinding {
+	const isChanged = (path: string) =>
+		snapshot.files.some(file => file.path === path);
+	const path = finding.file.replace(/^[ab]\//, '');
+	return !isChanged(finding.file) && isChanged(path)
+		? {...finding, file: path}
+		: finding;
+}
+
+/**
  * Check a finding's `file:line` against the pinned snapshot. Citations must
  * point at an existing line of a changed text file in the reviewed head, in
  * or near a changed line, so a finding cannot be about unrelated code.

@@ -275,22 +275,19 @@ export class TransportFactory {
 		return new StdioClientTransport({
 			command: server.command,
 			args,
-			// Never hand the server the whole parent environment: the MCP
-			// SDK only inherits a small safe set (PATH, HOME, ...) when env
-			// is undefined, and merges that same set under an explicit env.
+			// Never hand the server the whole parent environment, only the
+			// MCP SDK's small safe set (PATH, HOME, ...).
 			// Spreading process.env here leaked every parent API key and
 			// token to the server as soon as any env entry was configured
 			// (issue #2329). Users who need a parent variable list it here.
 			// Proxy and certificate variables are passed through by
 			// default (see PASSTHROUGH_ENV_VARS); an explicit entry in
 			// server.env wins over a passed-through value.
-			env: server.env
-				? ({
-						...getDefaultEnvironment(),
-						...getPassthroughEnvironment(),
-						...server.env,
-					} as Record<string, string>)
-				: undefined,
+			env: {
+				...getDefaultEnvironment(),
+				...getPassthroughEnvironment(),
+				...server.env,
+			},
 			// Default 'inherit' lets server children write straight to the
 			// user's terminal — including crash dumps that land AFTER
 			// nanocoder exits (e.g. an EPIPE stack trace when a server dies

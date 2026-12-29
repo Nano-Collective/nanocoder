@@ -85,7 +85,9 @@ async function historyCost(
 				return [
 					key,
 					[
-						await getModelPricing(record.model, override),
+						await getModelPricing(record.model, override, {
+							provider: {name: record.provider, baseURL: record.baseURL},
+						}),
 						isValidModelPricingOverride(override),
 					],
 				] as const;
@@ -329,7 +331,9 @@ export const usageCommand: Command = {
 				isLocalURL(baseURL) &&
 				!isValidModelPricingOverride(activePricingOverride)
 					? null
-					: await getModelPricing(model, activePricingOverride);
+					: await getModelPricing(model, activePricingOverride, {
+							provider: {name: provider, baseURL},
+						});
 			let currentContext = NaN;
 			if (pricing) {
 				const snapshot = metadata.lastApiUsage;

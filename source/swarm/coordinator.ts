@@ -10,6 +10,7 @@ import {
 	createWorktree,
 	ensureCleanTree,
 	ensureSwarmExcludes,
+	listBranches,
 	removeWorktree,
 	runGit,
 } from './git-worktree';
@@ -109,6 +110,7 @@ export async function runSwarm(
 	let baseCommit = '';
 	let runDirectory: string | undefined;
 	let worktreeDirectory: string | undefined;
+	let branchesBefore: string[] | undefined;
 	const addWorktree = dependencies.createWorktree ?? createWorktree;
 
 	const collect = async ({task, directory}: Worktree) => {
@@ -132,6 +134,8 @@ export async function runSwarm(
 		baseCommit = await ensureRepositoryRoot(cwd);
 		await ensureSwarmExcludes(cwd);
 		await ensureCleanTree(cwd);
+
+		branchesBefore = await listBranches(cwd);
 
 		const tasks = await decomposeGoal({
 			client,
@@ -309,6 +313,16 @@ export async function runSwarm(
 					error: snapshot.error ? `${snapshot.error}\n${message}` : message,
 				});
 			}
+		}
+		if (branchesBefore && worktrees.length > 0) {
+			// Named, not deleted: the user may have made one of them meanwhile.
+			const known = new Set([
+				...branchesBefore,
+				...worktrees.map(worktree => worktree.branch),
+			]);
+			const branches = await listBranches(cwd).catch(() => []);
+			const newBranches = branches.filter(branch => !known.has(branch));
+			if (newBranches.length > 0) update({newBranches});
 		}
 		if (worktreeDirectory) {
 			await rmdir(worktreeDirectory).catch(() => undefined);

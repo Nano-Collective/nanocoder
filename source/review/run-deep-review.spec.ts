@@ -327,3 +327,13 @@ test('an unverified repeat stays unverified when its line has no verified findin
 	t.is(result.unverified[0]?.finding.line, 3);
 	t.is(result.status, 'incomplete');
 });
+
+test('a specialist finding that could not be read leaves the review incomplete', async t => {
+	const fixture = featureFixture(t);
+	const {result} = await review(fixture, () => ({
+		content: 'FINDING\nSEVERITY: blocker\nISSUE: SQL injection\nEND',
+	}));
+	t.is(result.status, 'incomplete');
+	t.regex(result.incompleteReasons.join('\n'), /could not be read/);
+	t.true(result.dropped.some(entry => entry.raw?.includes('SQL injection')));
+});

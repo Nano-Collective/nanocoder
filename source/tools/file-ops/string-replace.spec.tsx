@@ -1,4 +1,4 @@
-import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, rm, utimes, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
@@ -1755,6 +1755,41 @@ test.serial('string_replace: a file changed outside after the read is refused', 
 	}
 });
 
+test.serial('string_replace refuses same-size external edits with restored mtime', async t => {
+	const filePath = await createTestFile('same-metadata.txt', 'alpha\nvalue\n');
+	const originalCwd = process.cwd();
+	const fixedTime = new Date('2020-01-01T00:00:00.000Z');
+	try {
+		process.chdir(testDir);
+		await utimes(filePath, fixedTime, fixedTime);
+		await readFileTool.tool.execute!(
+			{path: 'same-metadata.txt'},
+			{toolCallId: 'test', messages: []},
+		);
+
+		await writeFile(filePath, 'omega\nvalue\n', 'utf-8');
+		await utimes(filePath, fixedTime, fixedTime);
+		const validation = await stringReplaceTool.validator!({
+			path: 'same-metadata.txt',
+			old_str: 'value',
+			new_str: 'VALUE',
+		});
+		t.true(validation.valid);
+
+		await t.throwsAsync(
+			executeStringReplace({
+				path: 'same-metadata.txt',
+				old_str: 'value',
+				new_str: 'VALUE',
+			}),
+			{message: /changed since it was read/i},
+		);
+		t.is(await readFile(filePath, 'utf-8'), 'omega\nvalue\n');
+	} finally {
+		process.chdir(originalCwd);
+	}
+});
+
 // ============================================================================
 // Overlapping matches (#2236)
 // ============================================================================
@@ -1828,4 +1863,19 @@ test('string_replace formatter: previews overlapping matches as ambiguous', asyn
 	const {lastFrame} = render(<TestThemeProvider>{element}</TestThemeProvider>);
 
 	t.regex(lastFrame() ?? '', /Found 2 matches/);
+});
+
+test('string_replace formatter: the approval preview shows long lines whole', async t => {
+	const filePath = await createTestFile('long.ts', 'const a = 1;\nconst z = 3;\n');
+	const longLine = `const url = "${'x'.repeat(200)}"; hiddenTail();`;
+	const args = {
+		path: filePath,
+		old_str: 'const a = 1;',
+		new_str: `const a = 1;\n${longLine}`,
+	};
+	const element = await stringReplaceTool.formatter!(args);
+	const {lastFrame} = render(<TestThemeProvider>{element}</TestThemeProvider>);
+	const output = lastFrame()!;
+	t.true(output.replace(/\s/g, '').includes(longLine.replace(/\s/g, '')), output);
+	t.regex(output, / 2 \+/, 'the added line keeps its marker');
 });

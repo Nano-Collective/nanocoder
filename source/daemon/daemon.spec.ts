@@ -51,6 +51,48 @@ test.serial('startDaemon registers skill tools into the tool manager it is given
 	}
 });
 
+// #2490: the "already running" check and the lockfile write used to sit on
+// either side of the watcher and IPC start, so two starts in one tick both
+// passed the check and the loser failed with a raw `listen EADDRINUSE`.
+test.serial(
+	'two starts in the same tick give one daemon and one "already running" error',
+	async t => {
+		t.timeout(20_000);
+		const root = await mkdtemp(join(tmpdir(), 'daemon-race-'));
+		const opts = {
+			projectRoot: root,
+			buildExecutor: () => ({
+				execute: async () =>
+					({success: true, output: '', toolCalls: 0}) as never,
+			}),
+		};
+
+		const results = await Promise.allSettled([
+			startDaemon(opts),
+			startDaemon(opts),
+		]);
+		const started = results.filter(
+			(r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof startDaemon>>> =>
+				r.status === 'fulfilled',
+		);
+		const failed = results.filter(r => r.status === 'rejected');
+
+		try {
+			t.is(started.length, 1, 'exactly one daemon should start');
+			t.is(failed.length, 1, 'the other start should be refused');
+			const reason = (failed[0] as PromiseRejectedResult).reason as Error;
+			// The whole point of the fix: the loser names the daemon that won,
+			// not the raw listen error the IPC server used to throw.
+			t.regex(reason.message, /Daemon already running/);
+			t.notRegex(reason.message, /EADDRINUSE/);
+			t.true(existsSync(getLockfilePath(root)));
+		} finally {
+			for (const result of started) await result.value.stop();
+			await rm(root, {recursive: true, force: true});
+		}
+	},
+);
+
 test.serial('stop cancels active runs and waits for cleanup before releasing resources', async t => {
 	t.timeout(10_000);
 	const root = await mkdtemp(join(tmpdir(), 'daemon-drain-'));
@@ -670,3 +712,33 @@ Watch CI.`,
 		}
 	},
 );
+
+test.serial('an IPC shutdown request is handed to onShutdownRequest', async t => {
+	const root = await tempProject();
+	try {
+		let requested!: () => void;
+		const request = new Promise<void>(resolve => {
+			requested = resolve;
+		});
+		const handle = await startDaemon({
+			projectRoot: root,
+			buildExecutor: stubBuildExecutor,
+			fileWatcherFactory: noopFileWatcherFactory(),
+			onShutdownRequest: async () => requested(),
+		});
+		try {
+			const client = new DaemonIpcClient(getSocketPath(root));
+			await client.connect();
+			await client.shutdown();
+			await request;
+			// Stopping is the callback's job, so the lock is still held here.
+			t.true(existsSync(getLockfilePath(root)));
+			await client.disconnect();
+		} finally {
+			await handle.stop();
+		}
+		t.false(existsSync(getLockfilePath(root)));
+	} finally {
+		await rm(root, {recursive: true, force: true});
+	}
+});

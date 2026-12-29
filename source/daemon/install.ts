@@ -7,7 +7,7 @@
  * each get their own agent without clobbering.
  *
  * Linux: writes a systemd user unit under `~/.config/systemd/user/` and
- * enables it via `systemctl --user enable --now`.
+ * enables and starts it via `systemctl --user`.
  *
  * Windows: registers a per-user Scheduled Task via `schtasks /Create`
  * with an ONLOGON trigger. The task name embeds the same project-path
@@ -22,10 +22,11 @@
 
 import {execFile} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {existsSync, mkdirSync} from 'node:fs';
+import {existsSync, mkdirSync, realpathSync} from 'node:fs';
 import {readFile, unlink, writeFile} from 'node:fs/promises';
 import {homedir} from 'node:os';
-import {dirname, join, resolve} from 'node:path';
+import {delimiter, dirname, join, resolve, sep} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {promisify} from 'node:util';
 import {loadPreferences} from '@/config/preferences';
 import {
@@ -41,8 +42,8 @@ export type AutoStartPlatform = 'darwin' | 'linux' | 'win32' | 'unsupported';
 
 export interface InstallOptions {
 	projectRoot: string;
-	/** Override the path to the daemon CLI entry. Defaults to the resolved bin. */
-	daemonCommand?: string;
+	/** Override the command words that run the CLI. Defaults to absolute paths. */
+	daemonCommand?: readonly string[];
 	/** Override the platform target. Tests pin this to get deterministic output. */
 	platform?: AutoStartPlatform;
 	/** Override `homedir()` for testing. */
@@ -115,12 +116,84 @@ export function scheduledTaskXmlPath(home: string, hash: string): string {
 	);
 }
 
+/**
+ * The command a service manager can run without the user's shell: launchd and
+ * systemd look executables up on a minimal PATH, so every word is absolute.
+ * An installed copy prefers the `nanocoder` command on PATH, because a package
+ * manager keeps that path across upgrades while the real file path can move.
+ */
+export function resolveDaemonCommand(
+	options: {
+		cliPath?: string;
+		pathVariable?: string;
+		platform?: AutoStartPlatform;
+	} = {},
+): string[] {
+	const cliPath =
+		options.cliPath ?? fileURLToPath(new URL('../cli.js', import.meta.url));
+	const direct = [process.execPath, cliPath];
+	// Task Scheduler cannot run npm's shell shims directly.
+	if (platformOf(options.platform) === 'win32') return direct;
+
+	const isInstalledPackage = cliPath.includes(`${sep}node_modules${sep}`);
+	for (const directory of (
+		options.pathVariable ??
+		process.env.PATH ??
+		''
+	).split(delimiter)) {
+		if (!directory) continue;
+		const candidate = resolve(directory, 'nanocoder');
+		if (!existsSync(candidate)) continue;
+		if (
+			isInstalledPackage ||
+			(existsSync(cliPath) && realpathSync(candidate) === realpathSync(cliPath))
+		) {
+			return [candidate];
+		}
+		break;
+	}
+	return direct;
+}
+
+const SERVICE_ENVIRONMENT_VARIABLES = [
+	'PATH',
+	'NANOCODER_CONFIG_DIR',
+	'NANOCODER_DATA_DIR',
+	'NANOCODER_LOG_DIR',
+] as const;
+
+/**
+ * The daemon needs the installing shell's PATH to find node, git, gh and MCP
+ * servers, and its directory overrides to read the same config and trust list.
+ * Nothing else is copied: the unit is a plain file, so secrets stay out of it.
+ */
+function serviceEnvironment(projectRoot: string): Record<string, string> {
+	const environment: Record<string, string> = {
+		NANOCODER_PROJECT_ROOT: projectRoot,
+	};
+	for (const name of SERVICE_ENVIRONMENT_VARIABLES) {
+		const value = process.env[name];
+		if (value) environment[name] = value;
+	}
+	return environment;
+}
+
 export function buildLaunchAgentPlist(
 	projectRoot: string,
 	hash: string,
-	daemonCommand: string,
+	daemonCommand: readonly string[],
+	environment: Record<string, string> = {NANOCODER_PROJECT_ROOT: projectRoot},
 ): string {
 	const root = xmlEscape(projectRoot);
+	const programArguments = [...daemonCommand, 'daemon', 'start', '--foreground']
+		.map(word => `\t\t<string>${xmlEscape(word)}</string>`)
+		.join('\n');
+	const variables = Object.entries(environment)
+		.map(
+			([name, value]) =>
+				`\t\t<key>${name}</key>\n\t\t<string>${xmlEscape(value)}</string>`,
+		)
+		.join('\n');
 	return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -129,21 +202,25 @@ export function buildLaunchAgentPlist(
 \t<string>com.nanocoder.daemon.${hash}</string>
 \t<key>ProgramArguments</key>
 \t<array>
-\t\t<string>${xmlEscape(daemonCommand)}</string>
-\t\t<string>daemon</string>
-\t\t<string>start</string>
+${programArguments}
 \t</array>
 \t<key>WorkingDirectory</key>
 \t<string>${root}</string>
 \t<key>EnvironmentVariables</key>
 \t<dict>
-\t\t<key>NANOCODER_PROJECT_ROOT</key>
-\t\t<string>${root}</string>
+${variables}
 \t</dict>
 \t<key>RunAtLoad</key>
 \t<true/>
 \t<key>KeepAlive</key>
-\t<true/>
+\t<dict>
+\t\t<key>SuccessfulExit</key>
+\t\t<false/>
+\t</dict>
+\t<key>ThrottleInterval</key>
+\t<integer>30</integer>
+\t<key>ExitTimeOut</key>
+\t<integer>40</integer>
 </dict>
 </plist>
 `;
@@ -159,12 +236,14 @@ function quoteSystemdWord(value: string): string {
 export function buildSystemdUnit(
 	projectRoot: string,
 	hash: string,
-	daemonCommand: string,
+	daemonCommand: readonly string[],
+	environment: Record<string, string> = {NANOCODER_PROJECT_ROOT: projectRoot},
 ): string {
 	for (const [name, value] of [
 		['The project path', projectRoot],
-		['The daemon command', daemonCommand],
-	] as const) {
+		...daemonCommand.map(word => ['The daemon command', word]),
+		...Object.entries(environment),
+	]) {
 		if (/\p{Cc}/u.test(value)) {
 			throw new Error(
 				`${name} cannot contain control characters in a systemd unit.`,
@@ -176,6 +255,11 @@ export function buildSystemdUnit(
 	// These directives do not decode C-style escapes. A trailing separator
 	// preserves the directory and keeps a final backslash from joining lines.
 	const pathRoot = root.endsWith('\\') ? `${root}/` : root;
+	const variables = Object.entries(environment)
+		.map(
+			([name, value]) => `Environment=${quoteSystemdWord(`${name}=${value}`)}`,
+		)
+		.join('\n');
 	return `[Unit]
 Description=nanocoder daemon for ${pathRoot}
 After=default.target
@@ -183,10 +267,11 @@ After=default.target
 [Service]
 Type=simple
 WorkingDirectory=${pathRoot}
-Environment=${quoteSystemdWord(`NANOCODER_PROJECT_ROOT=${projectRoot}`)}
-ExecStart=${quoteSystemdWord(daemonCommand)} daemon start
+${variables}
+ExecStart=${daemonCommand.map(quoteSystemdWord).join(' ')} daemon start --foreground
+KillMode=mixed
 Restart=on-failure
-RestartSec=5
+RestartSec=30
 
 [Install]
 WantedBy=default.target
@@ -209,15 +294,22 @@ function xmlEscape(value: string): string {
 
 /**
  * Build a Task Scheduler XML manifest for the daemon. ONLOGON trigger
- * runs the daemon at each user login; `RestartOnFailure` keeps it up
- * if it crashes (mirroring launchd `KeepAlive` and systemd `Restart`).
+ * runs the daemon at each user login; `RestartOnFailure` retries a start
+ * that failed. It starts the daemon detached rather than with `--foreground`,
+ * which would leave a console window open for as long as the daemon runs.
  */
 export function buildScheduledTaskXml(
 	projectRoot: string,
 	hash: string,
-	daemonCommand: string,
+	daemonCommand: readonly string[],
 ): string {
 	const root = xmlEscape(projectRoot);
+	const [executable = '', ...leading] = daemonCommand;
+	const taskArguments = [
+		...leading.map(word => `"${word}"`),
+		'daemon',
+		'start',
+	].join(' ');
 	return `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
 \t<RegistrationInfo>
@@ -251,8 +343,8 @@ export function buildScheduledTaskXml(
 \t</Settings>
 \t<Actions>
 \t\t<Exec>
-\t\t\t<Command>${xmlEscape(daemonCommand)}</Command>
-\t\t\t<Arguments>daemon start</Arguments>
+\t\t\t<Command>${xmlEscape(executable)}</Command>
+\t\t\t<Arguments>${xmlEscape(taskArguments)}</Arguments>
 \t\t\t<WorkingDirectory>${root}</WorkingDirectory>
 \t\t</Exec>
 \t</Actions>
@@ -265,7 +357,8 @@ export async function installAutoStart(
 ): Promise<InstallResult> {
 	const platform = platformOf(opts.platform);
 	const home = opts.home ?? homedir();
-	const daemonCommand = opts.daemonCommand ?? 'nanocoder';
+	const daemonCommand = opts.daemonCommand ?? resolveDaemonCommand({platform});
+	const environment = serviceEnvironment(opts.projectRoot);
 	const loadService = opts.loadService ?? true;
 	const hash = projectHash(opts.projectRoot);
 
@@ -294,6 +387,7 @@ export async function installAutoStart(
 			opts.projectRoot,
 			hash,
 			daemonCommand,
+			environment,
 		);
 		await writeFile(target, contents, 'utf-8');
 		if (loadService) {
@@ -320,17 +414,20 @@ export async function installAutoStart(
 	if (platform === 'linux') {
 		const target = systemdUnitPath(home, hash);
 		mkdirSync(dirname(target), {recursive: true});
-		const contents = buildSystemdUnit(opts.projectRoot, hash, daemonCommand);
+		const contents = buildSystemdUnit(
+			opts.projectRoot,
+			hash,
+			daemonCommand,
+			environment,
+		);
 		await writeFile(target, contents, 'utf-8');
 		if (loadService) {
 			try {
 				await execFileAsync('systemctl', ['--user', 'daemon-reload']);
-				await execFileAsync('systemctl', [
-					'--user',
-					'enable',
-					'--now',
-					`nanocoder-daemon-${hash}.service`,
-				]);
+				const unit = `nanocoder-daemon-${hash}.service`;
+				await execFileAsync('systemctl', ['--user', 'enable', unit]);
+				// `enable --now` leaves an already running unit on its old file.
+				await execFileAsync('systemctl', ['--user', 'restart', unit]);
 			} catch (err) {
 				return {
 					platform,

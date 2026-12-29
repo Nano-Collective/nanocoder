@@ -415,7 +415,9 @@ function rmArgumentLists(command: string, searchIn = command): string[][] {
 	let match = pattern.exec(searchIn);
 	while (match) {
 		const rest = command.slice(match.index + match[0].length);
-		const separator = rest.search(/[;&|\n]/);
+		// ` #` starts a comment, unless a quote or backslash before it could make
+		// it part of a word (`rm -rf "a #" /`).
+		const separator = rest.search(/[;&|\n]|(?<=^[^'"\\]*\s)#/);
 		lists.push(
 			(separator === -1 ? rest : rest.slice(0, separator))
 				.trim()
@@ -453,6 +455,8 @@ function rmArgumentListsAfterCd(
 	const lists: string[][] = [];
 	const separator = /&&|\|\||[;&|\n]/g;
 	let cwd: string | null = null;
+	// What `cwd` was outside each open `( ... )`, where a `cd` does not leak out.
+	const outer: Array<string | null> = [];
 	let start = 0;
 	for (;;) {
 		const match = separator.exec(searchIn);
@@ -460,12 +464,20 @@ function rmArgumentListsAfterCd(
 		const segment = command.slice(start, end);
 		const searchSegment = searchIn.slice(start, end);
 		if (match) start = match.index + match[0].length;
+		// `(cd ~` and `{ cd ~` run the `cd` too, and `..)` names `..`.
+		const opening = /^[\s({]*/.exec(searchSegment)?.[0] ?? '';
+		for (const char of opening) if (char === '(') outer.push(cwd);
 		const words = segment
+			.slice(opening.length)
 			.trim()
 			.split(/\s+/)
 			.filter(Boolean)
-			.map(word => word.replace(/['"]/g, ''));
-		const commandWord = searchSegment.trim().split(/\s+/)[0];
+			.map(word => word.replace(/['"]/g, '').replace(/\)+$/, ''));
+		const commandWord = searchSegment
+			.slice(opening.length)
+			.trim()
+			.split(/\s+/)[0]
+			?.replace(/\)+$/, '');
 		if (commandWord === 'cd' || commandWord === 'pushd') {
 			// `cd -P dir`, `cd -- dir`: options come before the directory.
 			const dir = words
@@ -479,13 +491,19 @@ function rmArgumentListsAfterCd(
 			const base = cwd;
 			for (const rmWords of rmArgumentLists(segment, searchSegment)) {
 				lists.push(
-					rmWords.map(word =>
-						word.startsWith('-') || /^(?:[/~$]|[A-Za-z]:\/)/.test(word)
-							? word
-							: resolveRmTarget(`${base}/${word}`),
-					),
+					rmWords
+						.map(word => word.replace(/\)+$/, ''))
+						.map(word =>
+							word.startsWith('-') || /^(?:[/~$]|[A-Za-z]:\/)/.test(word)
+								? word
+								: resolveRmTarget(`${base}/${word}`),
+						),
 				);
 			}
+		}
+		for (const _ of /\)*\s*$/.exec(searchSegment)?.[0].trim() ?? '') {
+			const restored = outer.pop();
+			if (restored !== undefined) cwd = restored;
 		}
 		if (!match) return lists;
 	}
@@ -582,19 +600,20 @@ function mayMisreadQuotes(command: string): boolean {
 
 /**
  * Whether the text before a quoted span puts it in command position or after
- * a redirect, where its text is what runs or what gets written.
+ * a redirect or `dd`'s `of=`, where its text is what runs or gets written.
  */
-const ENDS_IN_COMMAND_POSITION = /(?:^|[;&|(`\n>]|\bsudo)\s*$/;
+const ENDS_IN_COMMAND_POSITION = /(?:(?:^|[;&|(`\n>]|\bsudo)\s*|\sof=)$/;
 
 /**
  * Commands whose quoted arguments are only text: printed, searched for, stored
  * as a message, or a path. Matched against the start of each command on the
  * line, after its quoted spans are replaced by placeholders, so a quoted
  * command name (`"rm"`) never matches. `rg --pre` runs a program on each file,
- * so `rg` counts only without it.
+ * so `rg` counts only without it. `man` (`-P`) and `git push` (`--exec`) can
+ * run an argument too, so they count only with plain words.
  */
 const PASSES_QUOTED_TEXT_ONLY =
-	/^(?:echo|printf|grep|egrep|fgrep|cd|git\s+(?:add|commit)|rg(?!.*\s--pre\b))(?:\s|$)/;
+	/^(?:(?:echo|printf|grep|egrep|fgrep|cd|ls|cat|head|tail|wc|which|type|whereis|git\s+(?:add|commit|log|show|diff|status)|gh\s+(?:pr|issue)\s+(?:create|comment|edit|view|list)|rg(?!.*\s--pre\b))(?:\s|$)|(?:man|git\s+push)(?:\s+(?!-)[\w./:@+-]+)*$)/;
 
 /**
  * Syntax that runs or feeds text to a command: `$(`, backticks, `<<<`, `<(`,
@@ -604,31 +623,37 @@ const PASSES_QUOTED_TEXT_ONLY =
 const RUNS_OR_FEEDS_TEXT = /\$\(|`|<<<|[<>]\(/;
 
 /**
- * The command with the text of its quoted arguments replaced by spaces of the
- * same length, so offsets still line up with `command`. Only when every
- * command on the line is one that treats quoted text as text (see
+ * Whether every command on the line treats its arguments as text (see
  * `PASSES_QUOTED_TEXT_ONLY`), the line has nothing that runs or feeds the text
  * (see `RUNS_OR_FEEDS_TEXT`), and its quotes read the same to the shell (see
- * `mayMisreadQuotes`). Anything else - a pipe into a shell, a runner such as
- * `bash -c` or `su -c`, a prefix such as `env` or `sudo`, an assignment, a
+ * `mayMisreadQuotes`).
+ */
+function onlyPassesText(command: string): boolean {
+	if (RUNS_OR_FEEDS_TEXT.test(command) || mayMisreadQuotes(command)) {
+		return false;
+	}
+	return (
+		command
+			.replace(QUOTED_SPAN, span => 'Q'.repeat(span.length))
+			// `&` followed by a digit or `-` is a redirect (`2>&1`, `>&-`), not a
+			// separator.
+			.split(/[;|\n()]|&(?![\d-])/)
+			.map(segment => segment.trim())
+			.filter(Boolean)
+			.every(segment => PASSES_QUOTED_TEXT_ONLY.test(segment))
+	);
+}
+
+/**
+ * The command with the text of its quoted arguments replaced by spaces of the
+ * same length, so offsets still line up with `command`. Only when
+ * `onlyPassesText` says so. Anything else - a pipe into a shell, a runner such
+ * as `bash -c` or `su -c`, a prefix such as `env` or `sudo`, an assignment, a
  * keyword, a comment - returns the command unchanged, so it is checked as
  * before.
  */
 function maskQuotedText(command: string): string {
-	if (RUNS_OR_FEEDS_TEXT.test(command) || mayMisreadQuotes(command)) {
-		return command;
-	}
-	const placeholders = command.replace(QUOTED_SPAN, span =>
-		'Q'.repeat(span.length),
-	);
-	const passesTextOnly = placeholders
-		// `&` followed by a digit or `-` is a redirect (`2>&1`, `>&-`), not a
-		// separator.
-		.split(/[;|\n()]|&(?![\d-])/)
-		.map(segment => segment.trim())
-		.filter(Boolean)
-		.every(segment => PASSES_QUOTED_TEXT_ONLY.test(segment));
-	if (!passesTextOnly) return command;
+	if (!onlyPassesText(command)) return command;
 	return command.replace(QUOTED_SPAN, span => ' '.repeat(span.length));
 }
 
@@ -671,13 +696,25 @@ const executeBashValidator = (args: {
 	// to disk first). Approval prompts and the opt-in OS sandbox are what
 	// actually constrain execute_bash.
 	const dangerousPatterns = [
-		/\bmkfs\b/i, // Format filesystem
-		/\bdd\s+if=/i, // Direct disk write
+		// Format filesystem. `man mkfs` and `grep mkfs src` only mention it.
+		...(onlyPassesText(command) ? [] : [/\bmkfs\b/i]),
 		// Fork bomb: a function that pipes itself into itself in the background,
 		// then is called, e.g. `:(){ :|:& };:` (any name, any spacing).
 		/([^\s(){};|&]+)\s*\(\)\s*\{\s*\1\s*\|\s*\1\s*&\s*\}\s*;\s*\1/,
-		/>\s*\/dev\/sd[a-z]/i, // Writing to raw disk devices
+		// Writing to a raw disk device. Redirects to pseudo-devices such as
+		// /dev/null, /dev/stdout and /dev/zero stay allowed.
+		/>[>|]?\s*\/dev\/(?:sd[a-z]|hd[a-z]|vd[a-z]|xvd[a-z]|nvme\d|mmcblk\d|r?disk\d)/i,
+		// `dd` writing to a raw disk, whether or not it is behind a pipe and
+		// whatever the argument order. `if=` is not required: `echo hi | dd
+		// of=/dev/sda` destroys the disk just the same.
+		/\bdd\b[^;&|\n]*\bof=\/dev\/(?:sd[a-z]|hd[a-z]|vd[a-z]|xvd[a-z]|nvme\d|mmcblk\d|r?disk\d)/i,
+		/\btee\b[^;&|\n]*\s\/dev\/(?:sd[a-z]|hd[a-z]|vd[a-z]|xvd[a-z]|nvme\d|mmcblk\d|r?disk\d)/i,
 		/chmod\s+-R\s+000/i, // Remove all permissions recursively
+		// Recursive `chmod` of the filesystem root or the home directory,
+		// however the recursive flag is spelled (`-R`, `-Rf`, `-fR`,
+		// `--recursive`) and wherever it sits among the arguments. A named
+		// subdirectory (`chmod -R 755 ./src`, `/tmp/x`, `~/bin`) stays allowed.
+		/\bchmod\b(?=[^;&|\n]*\s(?:-\w*R\w*|--recursive)(?=[\s;&|\n]|$))(?=[^;&|\n]*\s['"]?(?:\/(?:\*)?|~\/?|\$HOME|\$\{HOME\})['"]?(?=[\s;&|\n]|$))/i,
 	];
 
 	// A recursive force delete of `/`, `~` or `$HOME` is destructive however its

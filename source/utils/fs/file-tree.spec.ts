@@ -317,3 +317,22 @@ test('buildFileTree scopes anchored and negated nested patterns to their directo
 		rmSync(root, {recursive: true, force: true});
 	}
 });
+
+test('buildFileTree keeps .nanocoderignore above a nested .gitignore', async t => {
+	const root = mkdtempSync(join(tmpdir(), 'filetree-precedence-'));
+	try {
+		mkdirSync(join(root, 'pkg', 'fixtures'), {recursive: true});
+		writeFileSync(join(root, '.nanocoderignore'), 'fixtures/\n');
+		writeFileSync(join(root, 'pkg', '.gitignore'), '!fixtures/\n');
+		writeFileSync(join(root, 'pkg', 'fixtures', 'big.json'), '{}');
+		writeFileSync(join(root, 'pkg', 'a.ts'), '');
+
+		const names = flattenTreeAll(await buildFileTree(root)).map(
+			flat => flat.node.name,
+		);
+		t.true(names.includes('a.ts'));
+		t.false(names.includes('fixtures'));
+	} finally {
+		rmSync(root, {recursive: true, force: true});
+	}
+});

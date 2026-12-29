@@ -1,4 +1,4 @@
-import {mkdirSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
@@ -613,3 +613,76 @@ test.serial(
 		t.regex(lastFrame()!, /plan: Groq \(llama-3\.3-70b\)/);
 	},
 );
+
+const RICH_CONFIG = {
+	$schema: './schema.json',
+	nanocoder: {
+		providers: [
+			{
+				name: 'mock',
+				baseUrl: 'https://mock.example/v1',
+				models: ['m'],
+				headers: {'X-Team': 'a'},
+				contextWindow: 64000,
+				unknownField: 1,
+			},
+		],
+		modeProviders: {plan: {provider: 'mock', model: 'm'}},
+		hooks: {'pre-tool-use': [{command: './guard.sh'}]},
+		disabledTools: ['execute_bash'],
+	},
+	other: true,
+};
+
+for (const manual of [false, true]) {
+	test.serial(
+		`${manual ? 'Ctrl+E' : 'Done & Save'} keeps every other setting in the file`,
+		async t => {
+			const dir = join(
+				tmpdir(),
+				`nanocoder-wizard-merge-${manual}-${process.pid}`,
+			);
+			mkdirSync(dir, {recursive: true});
+			const {VISUAL} = process.env;
+			process.env.VISUAL = 'true';
+			t.teardown(() => {
+				if (VISUAL === undefined) delete process.env.VISUAL;
+				else process.env.VISUAL = VISUAL;
+				rmSync(dir, {recursive: true, force: true});
+			});
+			const {stdin, settle, lastFrame} = await atProviderMenu(dir);
+			// Changed after the wizard loaded it: the save must build on this.
+			const file = join(dir, 'agents.config.json');
+			writeFileSync(file, JSON.stringify(RICH_CONFIG));
+			const groq = {
+				name: 'Groq',
+				baseUrl: 'https://api.groq.com/openai/v1',
+				apiKey: 'test-key',
+				models: ['openai/gpt-oss-120b', 'llama-3.3-70b'],
+			};
+
+			if (manual) {
+				stdin.write('\u0005');
+				await settle();
+				await settle();
+			} else {
+				for (let i = 0; i < 3; i++) {
+					stdin.write(DOWN);
+					await settle();
+				}
+				stdin.write('\r');
+				await settle();
+				await settle();
+				stdin.write('\r');
+				await settle();
+				t.regex(lastFrame()!, /Configuration saved/);
+			}
+
+			const {modeProviders: _, ...settings} = RICH_CONFIG.nanocoder;
+			t.deepEqual(JSON.parse(readFileSync(file, 'utf-8')), {
+				...RICH_CONFIG,
+				nanocoder: {...settings, providers: [groq]},
+			});
+		},
+	);
+}

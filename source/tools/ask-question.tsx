@@ -27,7 +27,10 @@ interface AskQuestionArgs {
 	questionType?: QuestionType;
 }
 
-const executeAskQuestion = async (args: AskQuestionArgs): Promise<string> => {
+const executeAskQuestion = async (
+	args: AskQuestionArgs,
+	abortSignal?: AbortSignal,
+): Promise<string> => {
 	const {allowFreeform = true, questionType} = args;
 	const question = ensureString(args.question);
 	const rawOptions = Array.isArray(args.options) ? args.options : [];
@@ -71,13 +74,16 @@ const executeAskQuestion = async (args: AskQuestionArgs): Promise<string> => {
 		return 'Error: options must contain 2-6 items.';
 	}
 
-	const answer = await signalQuestion({
-		question,
-		options,
-		allowFreeform,
-		questionType,
-		optionMeta: hasRichMeta ? optionMeta : undefined,
-	});
+	const answer = await signalQuestion(
+		{
+			question,
+			options,
+			allowFreeform,
+			questionType,
+			optionMeta: hasRichMeta ? optionMeta : undefined,
+		},
+		abortSignal,
+	);
 
 	return answer;
 };
@@ -114,8 +120,8 @@ const askQuestionCoreTool = tool({
 		},
 		required: ['question', 'options'],
 	}),
-	execute: async (args, _options) => {
-		return await executeAskQuestion(args);
+	execute: async (args, options) => {
+		return await executeAskQuestion(args, options?.abortSignal);
 	},
 });
 

@@ -18,7 +18,7 @@ sidebar_order: 23
 | `/review last 3 commits` | Recent commits on the current branch (`last 3 commits on branch <name>` for another branch) |
 | `/review working tree` | Uncommitted changes, including untracked files |
 | `/review deep [target]` | The same review with three specialist finders (bugs, standards and API misuse, intent and spec), then one shared verification pass |
-| `/review quick [<branch or PR>]` | The one-shot diff review |
+| `/review quick [<branch or PR>]` | The one-shot diff review. With no target: the current branch, or its uncommitted changes when it has no commits of its own |
 | `/review activity` | The detailed activity trace of the latest review in this session |
 
 When a target is ambiguous (for example a local and a remote branch with the same name) the review stops and lists the choices instead of guessing. Working-tree reviews read your changes through a scratch Git index, so staged changes and files are never modified.
@@ -47,7 +47,7 @@ Findings that cite the same line and describe the same issue are merged before v
 The report renders like a normal assistant reply, headed by the review status:
 
 - **completed**: the finder finished within budget, every changed text file was covered, and every cited issue was verified. Only a completed review says "No verified issues found".
-- **incomplete**: something limited coverage — the finder hit its budget, a file too large for the initial diff was never fully inspected, model output was cut off at its output limit, the finder's output could not be read, or some issues were not verified. An omitted file requires an untruncated whole-file diff or read; partial ranges and clipped tool output do not count as full coverage. Truncated verifier output cannot confirm an issue. The report lists why under **Why this review is incomplete**; treat it as partial.
+- **incomplete**: something limited coverage — the finder hit its budget, a file too large for the initial diff was never fully inspected, model output was cut off at its output limit, the finder's output or one of its findings could not be read, or some issues were not verified. An omitted file requires an untruncated whole-file diff or read; partial ranges and clipped tool output do not count as full coverage. Truncated verifier output cannot confirm an issue. The report lists why under **Why this review is incomplete**; treat it as partial.
 - **failed** or **cancelled**: the review stopped early; any partial results are labeled.
 
 While a review runs, a live activity view shows its agents, tool calls, and model calls. Press `d` to show details and `Esc` to cancel. The view only captures keys while the review is running.
@@ -73,6 +73,8 @@ The report and a bounded, sanitized activity summary are saved with the session,
 ## Quick review
 
 `/review quick [<branch or PR>]` sends one diff to the active model with a review prompt and shows the reply. The model does not read other files or run tools.
+
+With no target and no commits to review on the current branch, it reviews your staged and unstaged changes instead. Untracked files are left out, with a notice: add them with `git add`, or use `/review working tree`.
 
 A quick branch review diffs the branch against the branch it would merge into:
 

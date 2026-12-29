@@ -1499,6 +1499,51 @@ const httpServer = {
 	url: 'http://localhost:1/mcp',
 };
 
+test('MCPClient.connectToServers: remembers a failed server without its URL secrets', async t => {
+	let failing = true;
+	const client = new SeamMCPClient({
+		async connect() {
+			if (failing) {
+				throw new Error(
+					'request to http://user:pw@localhost:1/mcp?api_key=SECRET failed',
+				);
+			}
+		},
+		async listTools() {
+			return {tools: []};
+		},
+		getServerCapabilities: () => ({}),
+		async close() {},
+	});
+
+	const [result] = await client.connectToServers([httpServer]);
+	const error = 'request to http://localhost:1/mcp failed';
+	t.is(result?.error, error);
+	t.deepEqual(client.getFailedServers(), [
+		{name: 'seam-server', transport: 'http', error},
+	]);
+
+	failing = false;
+	await client.connectToServer(httpServer);
+	t.deepEqual(client.getFailedServers(), []);
+	await client.disconnect();
+});
+
+test('MCPClient.connectToServers: shortens a long failure to one line', async t => {
+	const client = new SeamMCPClient({
+		async connect() {
+			throw new Error('unexpected reply\n  '.repeat(100));
+		},
+		async close() {},
+	});
+
+	await client.connectToServers([httpServer]);
+	const error = client.getFailedServers()[0]?.error ?? '';
+	t.true(error.startsWith('unexpected reply unexpected reply'));
+	t.false(error.includes('\n'));
+	t.true(error.length <= 200);
+});
+
 test('MCPClient.connectToServer: does not leave the server registered when listTools fails', async t => {
 	let closed = false;
 	const failingClient = {
@@ -2771,6 +2816,37 @@ test('getToolNameConflicts names tools two servers share and which one handles t
 	t.is(client.getToolMapping().get('echo')?.serverName, 'beta');
 });
 
+test('the first configured server owns a shared tool name, whichever connects last', async t => {
+	for (const slow of ['alpha', 'beta']) {
+		class OrderedClient extends MCPClient {
+			protected createClient(): any {
+				let name = '';
+				return {
+					connect: async (transport: {_url?: URL}) => {
+						name = transport._url?.pathname.slice(1) ?? '';
+						await new Promise(resolve =>
+							setTimeout(resolve, name === slow ? 40 : 0),
+						);
+					},
+					listTools: async () => ({tools: [{name: 'echo', inputSchema: {}}]}),
+					getServerCapabilities: () => ({}),
+					close: async () => {},
+				};
+			}
+		}
+		const client = new OrderedClient();
+		const server = (name: string) => ({
+			name,
+			transport: 'http' as const,
+			url: `http://localhost:1/${name}`,
+		});
+		await client.connectToServers([server('alpha'), server('beta')]);
+		t.is(client.getToolMapping().get('echo')?.serverName, 'alpha');
+		t.is(client.getToolNameConflicts()[0]?.active, 'alpha');
+		await client.disconnect();
+	}
+});
+
 test('getToolNameConflicts is empty when tool names are unique', t => {
 	const client = new MCPClient();
 	const internal = client as unknown as {
@@ -2785,7 +2861,11 @@ test('getToolNameConflicts is empty when tool names are unique', t => {
 // Tests for MCPClient - tool result content blocks
 // ============================================================================
 
-const contentClient = (content: unknown[]) =>
+const contentClient = (
+	content: unknown[],
+	structuredContent?: Record<string, unknown>,
+	isError?: boolean,
+) =>
 	new SeamMCPClient({
 		async connect() {},
 		async listTools() {
@@ -2793,13 +2873,17 @@ const contentClient = (content: unknown[]) =>
 		},
 		getServerCapabilities: () => undefined,
 		async callTool() {
-			return {content};
+			return {content, structuredContent, isError};
 		},
 		async close() {},
 	});
 
-const callWithContent = async (content: unknown[]) => {
-	const client = contentClient(content);
+const callWithContent = async (
+	content: unknown[],
+	structuredContent?: Record<string, unknown>,
+	isError?: boolean,
+) => {
+	const client = contentClient(content, structuredContent, isError);
 	try {
 		await client.connectToServer(httpServer);
 		return await client.callTool('blocks_tool', {});
@@ -2807,6 +2891,31 @@ const callWithContent = async (content: unknown[]) => {
 		await client.disconnect();
 	}
 };
+
+test('MCPClient.callTool: preserves structured-only results', async t => {
+	t.is(
+		await callWithContent([], {count: 2, items: ['a', 'b']}),
+		'{"count":2,"items":["a","b"]}',
+	);
+});
+
+test('MCPClient.callTool: preserves empty structured results', async t => {
+	t.is(await callWithContent([], {}), '{}');
+});
+
+test('MCPClient.callTool: preserves structured-only error results', async t => {
+	t.deepEqual(await callWithContent([], {message: 'failed'}, true), {
+		llmContent: '{"message":"failed"}',
+		isError: true,
+	});
+});
+
+test('MCPClient.callTool: prefers content blocks over structured content', async t => {
+	t.is(
+		await callWithContent([{type: 'text', text: 'existing output'}], {count: 2}),
+		'existing output',
+	);
+});
 
 test('MCPClient.callTool: joins every text block', async t => {
 	const out = await callWithContent([

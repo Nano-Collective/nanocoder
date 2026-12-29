@@ -1,6 +1,7 @@
 import {mkdtempSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
 import test from 'ava';
 import {resetSessionCwd, setSessionCwd} from '@/services/session-cwd';
 import {getDiagnosticsTool} from '@/tools/lsp-get-diagnostics';
@@ -20,7 +21,7 @@ const send = msg => {
 	const body = JSON.stringify({jsonrpc: '2.0', ...msg});
 	process.stdout.write('Content-Length: ' + Buffer.byteLength(body) + '\\r\\n\\r\\n' + body);
 };
-const publish = uri => setTimeout(() => send({
+const publish = uri => process.env.FAKE_LSP_SILENT || setTimeout(() => send({
 	method: 'textDocument/publishDiagnostics',
 	params: {uri, diagnostics: [{
 		range: {start: {line: 0, character: 6}, end: {line: 0, character: 7}},
@@ -142,5 +143,27 @@ test.serial(
 		t.regex(result, /fake-lsp" failed to start/);
 		t.regex(result, /Could not find a valid TypeScript installation/);
 		t.notRegex(result, /No language server available for file type/);
+	},
+);
+
+test.serial(
+	'a server that never publishes is reported as not having answered',
+	async t => {
+		const manager = await getLSPManager({rootUri: `file://${fixtureDir}`});
+		await manager.initialize({
+			autoDiscover: false,
+			servers: [{...serverConfig, env: {FAKE_LSP_SILENT: '1'}}],
+		});
+		const path = join(fixtureDir, 'bad.fake');
+
+		const result = text(await execute({path}, {}));
+		t.regex(result, /has not reported on .*bad\.fake yet/);
+
+		// A late answer counts.
+		const uri = pathToFileURL(path).href;
+		(manager as any).clients
+			.get('fake-lsp')
+			.emit('diagnostics', {uri, diagnostics: []});
+		t.regex(text(await execute({path}, {})), /^No diagnostics found/);
 	},
 );

@@ -40,19 +40,26 @@ async function applyRewind(
 	mode: RewindMode,
 	messages: CommandContext['messages'],
 	context: CommandContext,
+	overwrite: string[] = [],
 ): Promise<void> {
 	let filesRestored: string[] = [];
 	let filesFailed: string[] = [];
+	let filesKept: string[] = [];
 
 	try {
 		if (mode !== 'conversation') {
-			const result = await restoreFiles(timeline, point);
+			const result = await restoreFiles(timeline, point, overwrite);
 			filesRestored = result.filesRestored;
 			filesFailed = result.filesFailed;
+			filesKept = result.filesKept;
 		}
 
 		if (mode !== 'files') {
 			const kept = messagesAfterRewind(messages, point);
+			// An empty conversation is a new one, so autosave never saves this
+			// session again. Without this the file keeps the last debounced save,
+			// which can be from the middle of a turn.
+			if (kept.length === 0) await context.flushSession?.();
 			context.setMessages(kept);
 			if (mode === 'conversation') {
 				await restoreConversation(timeline, point);
@@ -84,6 +91,15 @@ async function applyRewind(
 				warningMsg(
 					`Could not restore ${filesFailed.length} file(s): ${filesFailed.join(', ')}. The other restored files were written.`,
 					'rewind-partial',
+				),
+			);
+		}
+
+		if (filesKept.length > 0) {
+			context.addToChatQueue(
+				warningMsg(
+					`Left ${filesKept.length} file(s) as they are, because they may hold changes the agent did not make: ${filesKept.join(', ')}.`,
+					'rewind-kept',
 				),
 			);
 		}
@@ -177,7 +193,7 @@ export const rewindCommand: StatefulCommand = {
 						key: generateKey('rewind-confirm'),
 						point,
 						plan,
-						onConfirm: () => {
+						onConfirm: (overwrite: boolean) => {
 							void (async () => {
 								try {
 									await applyRewind(
@@ -186,6 +202,9 @@ export const rewindCommand: StatefulCommand = {
 										mode,
 										context.messages,
 										context,
+										// By name, from the list on screen: a file that
+										// changes after this is still left alone.
+										overwrite ? plan.keep.map(file => file.path) : [],
 									);
 								} finally {
 									close();
@@ -211,7 +230,12 @@ export const rewindCommand: StatefulCommand = {
 								// writing. Conversation-only touches no files.
 								if (mode !== 'conversation') {
 									const plan = await planRewind(timeline, point);
-									if (plan.restore.length + plan.remove.length > 0) {
+									if (
+										plan.restore.length +
+											plan.remove.length +
+											plan.keep.length >
+										0
+									) {
 										confirmAndApply(point, mode, plan);
 										delegatedToConfirm = true;
 										return;

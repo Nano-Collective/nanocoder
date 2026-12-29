@@ -171,6 +171,7 @@ export function createLoadToolSchemaTool(
 		// The result is the server's own description and parameter text, which
 		// sanitizeCatalogText only trims. Framed like any other MCP output; the
 		// catalog spans servers, so the frame names `mcp` rather than one server.
-		externalSource: {kind: 'mcp'},
+		externalSource: {kind: 'mcp', catalog: true},
+		escalateWithExternalContent: false,
 	};
 }

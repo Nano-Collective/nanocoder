@@ -45,23 +45,47 @@ export function classifyIncomingValue(
 	return {kind: 'unchanged', pending: [...pending]};
 }
 
-// Cursor offsets are UTF-16 code-unit indexes into the value. An astral
-// character (every emoji) is a surrogate pair, two units, so a key press has to
-// move over or delete it whole: stepping by one unit strands the caret inside
-// the pair and lets Backspace/Delete leave a lone surrogate behind.
+// Cursor offsets are UTF-16 code-unit indexes into the value, while a character
+// on screen can be several units: a surrogate pair, a letter plus combining
+// marks, a flag, or an emoji joined from several others. A key press moves over
+// or deletes it whole, or the caret is stranded inside it.
 
-/** Pulls an offset that falls inside a surrogate pair back to the pair's start. */
+const graphemes = new Intl.Segmenter();
+// Longer than any real character, so a key press never segments a whole prompt.
+const GRAPHEME_WINDOW = 64;
+
+/** Bounds of the on-screen character that `index` falls in. */
+function graphemeAt(
+	value: string,
+	index: number,
+): {start: number; end: number} {
+	const from = Math.max(0, index - GRAPHEME_WINDOW);
+	const segment = graphemes
+		.segment(value.slice(from, index + GRAPHEME_WINDOW))
+		.containing(index - from);
+	if (!segment) return {start: index, end: index};
+	const start = from + segment.index;
+	return {start, end: start + segment.segment.length};
+}
+
+/** Pulls an offset that falls inside a character back to its start. */
 function snapToCharBoundary(value: string, offset: number): number {
-	return (value.codePointAt(offset - 1) ?? 0) > 0xffff ? offset - 1 : offset;
+	return offset >= value.length ? offset : graphemeAt(value, offset).start;
 }
 
 function stepBack(value: string, offset: number): number {
-	return snapToCharBoundary(value, Math.max(0, offset - 1));
+	return offset <= 0 ? 0 : graphemeAt(value, offset - 1).start;
 }
 
 function stepForward(value: string, offset: number): number {
-	const width = (value.codePointAt(offset) ?? 0) > 0xffff ? 2 : 1;
-	return Math.min(value.length, offset + width);
+	return offset >= value.length ? value.length : graphemeAt(value, offset).end;
+}
+
+/** The value's on-screen characters. Plain ASCII needs no segmenter. */
+function splitCharacters(value: string): Iterable<string> {
+	return /^[\x00-\x7f]*$/.test(value)
+		? value
+		: Array.from(graphemes.segment(value), ({segment}) => segment);
 }
 
 export type Props = {
@@ -335,12 +359,12 @@ const TextInput = forwardRef<TextInputHandle, Props>(function TextInput(
 
 		renderedValue = value.length > 0 ? '' : caret(' ');
 
-		// for...of yields code points but cursorOffset counts UTF-16 units, so
-		// advance by each character's unit length. A character is highlighted
+		// cursorOffset counts UTF-16 units, so advance by each character's unit
+		// length. A character is highlighted
 		// when any of its units falls in the caret range.
 		let i = 0;
 
-		for (const char of value) {
+		for (const char of splitCharacters(value)) {
 			if (
 				i + char.length > cursorOffset - cursorActualWidth &&
 				i <= cursorOffset

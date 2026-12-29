@@ -1,4 +1,5 @@
 import {TIMEOUT_MCP_DEFAULT_MS} from '@/constants';
+import {parseCustomCommandArgs} from '@/custom-commands/args';
 import type {TemplateField} from './provider-templates';
 
 export type McpTransportType = 'stdio' | 'websocket' | 'http';
@@ -38,6 +39,18 @@ export interface McpTemplate {
 	buildConfig: (answers: Record<string, string>) => McpServerConfig;
 	category?: 'local' | 'remote';
 	transportType: McpTransportType;
+}
+
+/** Server arguments as one editable line, quoted so they split back the same. */
+export function formatArgsField(args: string[]): string {
+	return args
+		.map(arg => {
+			const parsed = parseCustomCommandArgs(arg);
+			return parsed.length === 1 && parsed[0] === arg
+				? arg
+				: `"${arg.replace(/["\\]/g, '\\$&')}"`;
+		})
+		.join(' ');
 }
 
 /**
@@ -500,7 +513,8 @@ export const MCP_TEMPLATES: McpTemplate[] = [
 			},
 			{
 				name: 'args',
-				prompt: 'Arguments (space-separated, for stdio transport)',
+				prompt:
+					'Arguments (space-separated, "quote one with spaces", for stdio transport)',
 				required: false,
 			},
 			{
@@ -524,12 +538,7 @@ export const MCP_TEMPLATES: McpTemplate[] = [
 					throw new Error('Command is required for stdio transport');
 				}
 				config.command = answers.command;
-				config.args = answers.args
-					? answers.args
-							.split(' ')
-							.map(arg => arg.trim())
-							.filter(Boolean)
-					: [];
+				config.args = parseCustomCommandArgs(answers.args ?? '');
 			} else if (transport === 'http' || transport === 'websocket') {
 				if (!answers.url) {
 					throw new Error('URL is required for http/websocket transports');

@@ -70,21 +70,21 @@ export const ChatHistory = React.memo(function ChatHistory({
 	const viewportRef = React.useRef(null);
 	const contentRef = React.useRef(null);
 	const [scrollOffset, setScrollOffset] = React.useState(0);
-	const [isOverflowing, setIsOverflowing] = React.useState(false);
 
 	// New content or a vertical resize snaps the view back to the bottom
 	// (sticky scroll) — matching every chat TUI's behavior.
-	// biome-ignore lint/correctness/useExhaustiveDependencies: the deps are intentional TRIGGERS (new chat content / resize), not values read inside the effect.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: the deps are intentional TRIGGERS (new chat content / the banner mounting / resize), not values read inside the effect.
 	React.useEffect(() => {
 		setScrollOffset(0);
-		if (fullscreen && viewportRef.current && contentRef.current) {
-			const vHeight = measureElement(viewportRef.current).height;
-			const cHeight = measureElement(contentRef.current).height;
-			setIsOverflowing(vHeight > 0 && cHeight > vHeight);
-		} else {
-			setIsOverflowing(false);
-		}
-	}, [queuedComponents, liveComponent, terminalRows, fullscreen]);
+	}, [
+		queuedComponents,
+		liveComponent,
+		terminalRows,
+		fullscreen,
+		startChat,
+		staticComponents,
+		welcomeModulesPending,
+	]);
 
 	// Scroll by `delta` rows (positive = towards older content), clamped to
 	// the measured content extent. Shared by PageUp/PageDown and the mouse
@@ -257,14 +257,17 @@ export const ChatHistory = React.memo(function ChatHistory({
 				flexDirection="column"
 				minHeight={0}
 				overflow="hidden"
-				justifyContent={
-					isWelcomeOnly ? 'center' : isOverflowing ? 'flex-end' : 'flex-start'
-				}
+				justifyContent={isWelcomeOnly ? 'center' : 'flex-end'}
 			>
+				{/* Bottom-anchored, and at least as tall as the viewport so a short
+				    transcript still starts at the top. Layout alone decides, because
+				    the viewport also shrinks when an approval opens below it, with no
+				    new message to trigger a measurement. */}
 				<Box
 					ref={contentRef}
 					flexDirection="column"
 					flexShrink={0}
+					minHeight={isWelcomeOnly ? undefined : '100%'}
 					marginBottom={-scrollOffset}
 					paddingLeft={fullscreen && !isWelcomeOnly ? 2 : 0}
 				>

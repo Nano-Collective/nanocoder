@@ -9,6 +9,7 @@ import {
 } from 'react';
 
 import {useTheme} from '@/hooks/useTheme';
+import type {TypingGuard} from '@/hooks/useTypingGuard';
 
 interface Item<V> {
 	key?: string;
@@ -23,6 +24,11 @@ interface StyledSelectInputProps<V, I extends Item<V> = Item<V>> {
 	limit?: number;
 	onSelect?: (item: I) => void;
 	onHighlight?: (item: I) => void;
+	/**
+	 * For prompts that can appear while the user is typing elsewhere. Digits
+	 * then only move the highlight: selecting always takes Enter.
+	 */
+	typingGuard?: TypingGuard;
 	itemComponent?: (props: I & {isSelected?: boolean}) => ReactElement;
 }
 
@@ -53,6 +59,7 @@ export function StyledSelectInput<V, I extends Item<V> = Item<V>>({
 	limit: customLimit,
 	onSelect,
 	onHighlight,
+	typingGuard,
 	itemComponent: CustomItem,
 }: StyledSelectInputProps<V, I>) {
 	const {colors} = useTheme();
@@ -101,6 +108,7 @@ export function StyledSelectInput<V, I extends Item<V> = Item<V>>({
 	useInput(
 		(input, key) => {
 			if (items.length === 0) return;
+			if (typingGuard && !typingGuard.accepts(input, key)) return;
 
 			if (input === 'k' || key.upArrow) {
 				const currentSelected = Math.min(selectedIndexRef.current, lastIndex);
@@ -152,7 +160,11 @@ export function StyledSelectInput<V, I extends Item<V> = Item<V>>({
 				const targetIndex = Number.parseInt(input, 10) - 1;
 				const visibleItems = getVisibleItems(rotateIndexRef.current);
 				const selectedItem = visibleItems[targetIndex];
-				if (selectedItem && typeof onSelect === 'function') {
+				if (selectedItem && typingGuard) {
+					selectedIndexRef.current = targetIndex;
+					setSelectedIndex(targetIndex);
+					onHighlight?.(selectedItem);
+				} else if (selectedItem && typeof onSelect === 'function') {
 					onSelect(selectedItem);
 				}
 			}
@@ -175,7 +187,7 @@ export function StyledSelectInput<V, I extends Item<V> = Item<V>>({
 	return (
 		<Box flexDirection="column">
 			{visibleItems.map((item, index) => {
-				const isSelected = index === activeIndex;
+				const isSelected = index === activeIndex && !typingGuard?.isLocked;
 				const itemKey =
 					item.key ??
 					(typeof item.value === 'string' || typeof item.value === 'number'

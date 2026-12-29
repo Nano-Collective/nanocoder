@@ -2,18 +2,22 @@ import {Box, Text, useInput} from 'ink';
 import Spinner from 'ink-spinner';
 import {useEffect, useRef, useState} from 'react';
 import {StyledSelectInput} from '@/components/ui/styled-select-input';
+import {substituteEnvVars} from '@/config/env-substitution';
 import {getColors} from '@/config/index';
 import {useResponsiveTerminal} from '@/hooks/useTerminalWidth';
 import type {ProviderConfig} from '../../types/config';
+import {applyFormEdits} from '../edit-merge';
 import {
 	PROVIDER_TEMPLATES,
 	type ProviderTemplate,
+	providerAnswers,
 } from '../templates/provider-templates';
 import {
 	type ApiCompatibility,
 	type FetchedModel,
 	fetchModels,
 } from '../utils/fetch-models';
+import {useWizardEscape} from '../wizard-escape';
 import {FieldInputView} from './field-input-view';
 import {ModelSelectionList} from './model-selection-list';
 import {useListLimit} from './use-list-limit';
@@ -133,6 +137,7 @@ export function ProviderStep({
 		currentFieldIndex,
 		fieldAnswers,
 		setFieldAnswers,
+		startingAnswers,
 		currentValue,
 		setCurrentValue,
 		error,
@@ -271,19 +276,25 @@ export function ProviderStep({
 				const template = findTemplateForProvider(provider);
 
 				if (template) {
-					const answers: Record<string, string> = {};
-					if (provider.name) answers.providerName = provider.name;
-					if (provider.baseUrl) answers.baseUrl = provider.baseUrl;
-					if (provider.apiKey) answers.apiKey = provider.apiKey;
-					if (provider.models) answers.model = provider.models.join(', ');
-
-					beginTemplate(template, answers);
+					beginTemplate(template, providerAnswers(provider));
 					setMode('field-input');
 					setCameFromCustom(false);
 				}
 			}
 		}
 	};
+
+	const editedProvider =
+		editingIndex === null ? undefined : providers[editingIndex];
+
+	// Editing keeps every setting the form doesn't show.
+	const buildProvider = (
+		template: ProviderTemplate,
+		answers: Record<string, string>,
+	): ProviderConfig =>
+		editedProvider
+			? applyFormEdits(template, editedProvider, startingAnswers, answers)
+			: template.buildConfig(answers);
 
 	// `overrideValue` lets boolean SelectInput pass its chosen value straight
 	// in — the state update for `currentValue` is async, so reading from state
@@ -357,7 +368,7 @@ export function ProviderStep({
 
 			// Build config and add/update provider
 			try {
-				const providerConfig = selectedTemplate.buildConfig(newAnswers);
+				const providerConfig = buildProvider(selectedTemplate, newAnswers);
 
 				if (editingIndex !== null) {
 					// Replace existing provider
@@ -408,10 +419,9 @@ export function ProviderStep({
 		if (!selectedTemplate) return;
 
 		// Build a partial config to get the baseUrl, apiKey, and sdkProvider
-		const partialConfig = selectedTemplate.buildConfig({
-			...answers,
-			model: '_',
-		});
+		const partialConfig = substituteEnvVars(
+			buildProvider(selectedTemplate, {...answers, model: '_'}),
+		);
 		const baseUrl = partialConfig.baseUrl;
 		const apiKey = partialConfig.apiKey;
 		const sdkProvider = partialConfig.sdkProvider;
@@ -439,13 +449,28 @@ export function ProviderStep({
 		setMode('fetching-models');
 
 		try {
-			const result = await fetchModels(baseUrl, apiCompatibility, apiKey);
+			const result = await fetchModels(
+				baseUrl,
+				apiCompatibility,
+				apiKey,
+				partialConfig.headers ? {headers: partialConfig.headers} : {},
+			);
 
 			if (!isMountedRef.current) return;
 
 			if (result.success && result.models.length > 0) {
-				setFetchedModels(result.models);
-				setSelectedModelIds(new Set());
+				// An edited provider starts with its own models selected, in their
+				// order (the first is the default), including any the server
+				// doesn't list.
+				const configured = editedProvider?.models ?? [];
+				const listed = new Set(result.models.map(model => model.id));
+				setFetchedModels([
+					...configured
+						.filter(id => !listed.has(id))
+						.map(id => ({id, name: id})),
+					...result.models,
+				]);
+				setSelectedModelIds(new Set(configured));
 				setError(null);
 				setMode('model-selection');
 				return;
@@ -516,7 +541,7 @@ export function ProviderStep({
 		} else {
 			// Model was the last field - build config
 			try {
-				const providerConfig = selectedTemplate.buildConfig(newAnswers);
+				const providerConfig = buildProvider(selectedTemplate, newAnswers);
 
 				if (editingIndex !== null) {
 					const newProviders = [...providers];
@@ -557,6 +582,22 @@ export function ProviderStep({
 		setMode('field-input');
 	};
 
+	useWizardEscape(
+		mode === 'field-input' || mode === 'model-selection' ? 'Back' : null,
+	);
+
+	// Leave the form for the screen it was opened from.
+	const leaveForm = () => {
+		if (editingIndex !== null) {
+			setMode('edit-or-delete');
+		} else if (cameFromCustom) {
+			setMode('select-template-or-custom');
+		} else {
+			setMode('template-selection');
+		}
+		resetForm();
+	};
+
 	useInput((_input, key) => {
 		// Handle Shift+Tab for going back
 		if (key.shift && key.tab) {
@@ -570,18 +611,7 @@ export function ProviderStep({
 					bumpInputKey(); // Force remount to reset cursor position
 					setError(null);
 				} else {
-					// At first field, go back based on where we came from
-					if (editingIndex !== null) {
-						// Was editing, go back to edit-or-delete choice
-						setMode('edit-or-delete');
-					} else if (cameFromCustom) {
-						// Came from custom selection, go back to initial choice
-						setMode('select-template-or-custom');
-					} else {
-						// Came from template selection, go back there
-						setMode('template-selection');
-					}
-					resetForm();
+					leaveForm();
 				}
 			} else if (mode === 'template-selection') {
 				// In template selection, go back to initial choice
@@ -610,9 +640,7 @@ export function ProviderStep({
 			if (key.return && currentField?.type !== 'boolean') {
 				handleFieldSubmit();
 			} else if (key.escape) {
-				// Go back to template selection
-				setMode('template-selection');
-				resetForm();
+				leaveForm();
 			}
 		}
 	});

@@ -622,3 +622,27 @@ test('source never reads key.raw, which stock Ink does not provide', t => {
 		.filter(file => /\bkey\.raw\b/.test(readFileSync(join(sourceDir, file), 'utf8')));
 	t.deepEqual(offenders, []);
 });
+
+for (const [name, char] of [
+	['a joined emoji', '👨‍👩‍👧'],
+	['a flag', '🇬🇧'],
+	['a skin-toned emoji', '👍🏽'],
+	['a combining accent', 'e\u0301'],
+] as const) {
+	test(`component Backspace and Delete remove ${name} whole`, async t => {
+		const valueRef: ValueRef = {current: ''};
+		const {stdin, unmount} = render(
+			<ControlledTextInput valueRef={valueRef} initialValue={`a${char}${char}`} />,
+		);
+		t.teardown(unmount);
+
+		await press(stdin, BACKSPACE);
+		await waitForValue(valueRef, v => v === `a${char}`);
+		t.is(valueRef.current, `a${char}`);
+
+		await press(stdin, LEFT);
+		await press(stdin, DELETE);
+		await waitForValue(valueRef, v => v === 'a');
+		t.is(valueRef.current, 'a');
+	});
+}

@@ -15,11 +15,14 @@ import {
 	resolveEffectiveConfig,
 	selectOverrides,
 } from '@/config/effective-config';
+import {getInvalidProviderWarnings} from '@/config/mcp-config-loader';
 import {resolveActiveProfile, setCliProfile} from '@/config/profile';
 
 export interface ConfigCliResult {
 	exitCode: 0 | 1;
 	output: string;
+	/** Problems found while resolving the config, for stderr. */
+	warnings?: string[];
 }
 
 export type ConfigCliCommand = 'show' | 'diff' | 'list';
@@ -330,9 +333,20 @@ export function runConfigCli(
 			setCliProfile(value);
 			i++;
 		} else if (arg.startsWith('--profile=')) {
-			setCliProfile(arg.slice('--profile='.length));
+			const value = arg.slice('--profile='.length);
+			if (!value) {
+				return {exitCode: 1, output: '--profile requires a profile name.'};
+			}
+			setCliProfile(value);
 		} else if (!arg.startsWith('-')) {
 			positional.push(arg);
+		} else if (arg === '--help' || arg === '-h') {
+			return {exitCode: 0, output: CONFIG_CLI_USAGE};
+		} else if (arg !== '--json' && arg !== '--no-color') {
+			return {
+				exitCode: 1,
+				output: `Unknown option "${arg}".\n\n${CONFIG_CLI_USAGE}`,
+			};
 		}
 	}
 
@@ -347,7 +361,17 @@ export function runConfigCli(
 
 	const json = args.includes('--json');
 	const config = resolveEffectiveConfig(options);
+	const result = renderCommand(command, positional[0], json, config);
+	const warnings = getInvalidProviderWarnings();
+	return warnings.length > 0 ? {...result, warnings} : result;
+}
 
+function renderCommand(
+	command: string,
+	positionalKey: string | undefined,
+	json: boolean,
+	config: EffectiveConfig,
+): ConfigCliResult {
 	if (command === 'diff') {
 		if (json) {
 			return {
@@ -362,7 +386,7 @@ export function runConfigCli(
 		return {exitCode: 0, output: renderDiff(config)};
 	}
 
-	const key = command === 'show' ? positional[0] : undefined;
+	const key = command === 'show' ? positionalKey : undefined;
 	if (key !== undefined) {
 		const matches = findEntries(config, key);
 		if (json) {

@@ -1,7 +1,7 @@
 import React from 'react';
 import {appendToolDefinitionsToPrompt} from '@/ai-sdk-client/tools/system-prompt-assembler';
 import {ConversationStateManager} from '@/app/utils/conversation-state';
-import {infoMsg} from '@/components/message-factory';
+import {errorMsg, infoMsg} from '@/components/message-factory';
 import UserMessage from '@/components/user-message';
 import {getAppConfig} from '@/config/index';
 import {
@@ -10,6 +10,7 @@ import {
 	getProjectContextPreferences,
 	subscribeToPreferences,
 } from '@/config/preferences';
+import {resetAgentsMdTracker} from '@/conversation/agents-md';
 import {MessageBuilder} from '@/conversation/message-builder';
 import {
 	buildSystemPrompt,
@@ -266,6 +267,7 @@ export function useChatHandler({
 	React.useEffect(() => {
 		if (messages.length === 0) {
 			conversationStateManager.current.reset();
+			resetAgentsMdTracker();
 			if (privacySessionMapRef) {
 				privacySessionMapRef.current = {};
 			}
@@ -395,6 +397,12 @@ export function useChatHandler({
 			// handleMessageSubmit marks a turn as incomplete before reaching this
 			// hook. Signal completion here as well so an unavailable setup cannot
 			// leave the queue blocked forever.
+			addToChatQueue(
+				errorMsg(
+					'No provider is active, so the message was not sent. Choose one with /model, or fix the current one with /settings providers.',
+					'no-provider',
+				),
+			);
 			onConversationComplete?.();
 			return;
 		}
@@ -680,8 +688,22 @@ export function useChatHandler({
 		}
 	};
 
+	// `/retry --model` switches the model and submits in one command, holding the
+	// handler from the render before the switch. Let that render commit and use
+	// its handler, or the turn runs with the old client, model and prompt.
+	const latestHandlerRef = React.useRef(handleChatMessage);
+	React.useLayoutEffect(() => {
+		latestHandlerRef.current = handleChatMessage;
+	});
+	const submitChatMessage: typeof handleChatMessage = async (...args) => {
+		const isRetry = args[4] !== undefined;
+		if (!isRetry) return handleChatMessage(...args);
+		await new Promise(resolve => setTimeout(resolve, 0));
+		return latestHandlerRef.current(...args);
+	};
+
 	return {
-		handleChatMessage,
+		handleChatMessage: submitChatMessage,
 		processAssistantResponse: processAssistantResponseWithErrorHandling,
 		isGenerating,
 		streamingReasoning,

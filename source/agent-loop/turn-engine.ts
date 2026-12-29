@@ -63,6 +63,8 @@ import {capMessagesForModel} from '@/conversation/message-capping';
 import {
 	createHeadlessRetryGuards,
 	EMPTY_TURN_NUDGE,
+	type LoopGuard,
+	loopSteeringNudge,
 	malformedToolCallNudge,
 	TRUNCATED_TURN_INSTRUCTION,
 } from '@/hooks/chat-handler/utils/headless-retry-guards';
@@ -71,9 +73,10 @@ import {
 	type PartitionedToolCalls,
 } from '@/hooks/chat-handler/utils/tool-filters';
 import {
+	parseNativeTurnToolCalls,
 	parseToolCalls,
 	stripEmbeddedToolCallText,
-	stripThinkTags,
+	stripThinkTagsOutsideToolCalls,
 } from '@/tool-calling/index';
 import type {ToolSchemas} from '@/tool-calling/xml-parser';
 import type {ExternalContentPresence} from '@/tools/runtime/external-content';
@@ -95,7 +98,7 @@ import type {
 	ToolCall,
 	ToolResult,
 } from '@/types/core';
-import {restateTurnContext} from '@/utils/turn-context';
+import {appendTurnContext, restateTurnContext} from '@/utils/turn-context';
 
 // On the last allowed turn we strip tools and inject this so the model
 // finalizes cleanly instead of the loop bailing out with a hard error and
@@ -131,6 +134,12 @@ export interface TurnContext {
 	 * refreshed every iteration because the frame is what marks it.
 	 */
 	externalContent: ExternalContentPresence;
+	/**
+	 * Set for `executeTools` when the calls were read out of a native-tools
+	 * reply that holds more than the calls. The model may only be quoting them,
+	 * so they must not run without the user's approval, whatever the mode.
+	 */
+	mayBeQuotedCalls?: boolean;
 }
 
 export interface PreparedTurn {
@@ -181,6 +190,8 @@ export type FinalAnswerDecision =
 export interface RepeatedToolCallsInfo {
 	/** The stop message for a run with nobody to ask. */
 	message: string;
+	/** Which loop was seen. */
+	guard: LoopGuard;
 	/** Consecutive identical turns, across windows already granted. */
 	total: number;
 	/** Valid calls this turn that will not run if the answer is stop. */
@@ -195,6 +206,13 @@ export interface FinalAnswerContext extends TurnContext {
 export interface TurnEngineAdapter<S> {
 	history: {get(): Message[]; set(messages: Message[]): void};
 	getSystemMessage(): Message | undefined;
+	/**
+	 * Context discovered mid-turn (nested AGENTS.md, for example), carried in
+	 * a user message after the capped history instead of in the system prompt.
+	 * That keeps the system block byte-identical across requests, which is
+	 * what local prompt caches key on (#1957/#1972).
+	 */
+	getTurnContextSections?(): readonly (string | undefined)[];
 	prepareTurn(context: TurnContext): PreparedTurn | Promise<PreparedTurn>;
 	beginModelCall(context: TurnContext): ModelCallSink;
 	onModelResponse?(response: LLMChatResponse): Promise<void> | void;
@@ -202,11 +220,16 @@ export interface TurnEngineAdapter<S> {
 		toolCalls: ToolCall[],
 		prepared: PreparedTurn,
 	): PartitionedToolCalls;
-	/** Options for auto-compaction besides the signal, read each turn. */
+	/** Options for auto-compaction the engine does not set, read each turn. */
 	compactOptions?(): Omit<
 		NonNullable<Parameters<typeof maybeAutoCompact>[4]>,
-		'signal'
+		'signal' | 'countOnlyMessages' | 'fullHistory' | 'onSummaryCall'
 	>;
+	/**
+	 * Auto-compaction asked the model for a summary. Not a turn, but a billed
+	 * request, so a frontend adds it to its usage.
+	 */
+	onSummaryResponse?(response: LLMChatResponse): Promise<void> | void;
 	/**
 	 * A turn-context section to re-state when a compaction rewrote history.
 	 *
@@ -272,6 +295,12 @@ export interface TurnEngineAdapter<S> {
 	onRepeatedToolCalls?(
 		info: RepeatedToolCallsInfo,
 	): Promise<'continue' | 'stop'>;
+	/**
+	 * A loop guard tripped for the first time and the model has been told, in
+	 * its history, what it is doing wrong. The run only pauses or stops if it
+	 * keeps going, so a frontend can say so without asking anything.
+	 */
+	onLoopNudge?(guard: LoopGuard): void;
 	onTruncatedRetry?(attempt: number): void;
 	/** The truncated-turn cap was hit; the fragment stands as the answer. */
 	onTruncatedGiveUp?(message: string): void;
@@ -284,7 +313,10 @@ export interface TurnEnginePolicy {
 	 * on the no-native-tools path; `whenever-no-native` also when a native
 	 * turn came back with no native calls (models that regress to text), and
 	 * strips echoed tool-call text from a turn that has native calls; `off`
-	 * never.
+	 * never. An ordinary answer can quote a call, so on a native turn code
+	 * blocks are left alone, only offered tools count, and the calls can come
+	 * with `mayBeQuotedCalls`: only for a frontend that can ask the user, or
+	 * whose tools are all read-only.
 	 */
 	textToolCalls?: 'off' | 'fallback' | 'whenever-no-native';
 	/** Drop `<think>` blocks a provider streamed as plain text. */
@@ -362,7 +394,7 @@ export type TurnEngineStop<S> =
 	| {kind: 'no-system-message'}
 	| {
 			kind: 'guard-stop';
-			guard: 'malformed' | 'empty' | 'repeated-tool-calls';
+			guard: LoopGuard | 'malformed' | 'empty';
 			message: string;
 			/** Valid calls recorded in history that were never run. */
 			unrunToolCalls: ToolCall[];
@@ -443,16 +475,73 @@ export async function runTurnEngine<S>(
 	// Whether to go on past the repeated-call cap.
 	const continuePastRepeat = async (
 		message: string,
+		guard: LoopGuard,
 		unrunToolCalls: ToolCall[],
 	): Promise<boolean> => {
 		const decision = await adapter.onRepeatedToolCalls?.({
 			message,
+			guard,
 			total: guards.repeatedToolCallTotal(),
 			unrunToolCalls,
 		});
 		if (decision !== 'continue') return false;
 		guards.grantRepeatWindow();
 		return true;
+	};
+	// The guards that have already had their one nudge this run. A second trip
+	// of the same guard means the model did not take the advice, so the run is
+	// paused (interactive) or stopped instead of nudged again.
+	const nudgedGuards = new Set<LoopGuard>();
+	// A repeated call stops before it runs, as it always has; the cycle and the
+	// failure cluster are the ones that get a steering turn first.
+	const NUDGEABLE_GUARDS = new Set<LoopGuard>([
+		'tool-cycle',
+		'tool-failure-cluster',
+	]);
+	// Results for calls the guard held back: the assistant message carrying
+	// them is already in history, so each one needs an answer or the provider
+	// drops the turn as an unmatched tool call.
+	const skippedToolResults = (calls: ToolCall[]): ToolResult[] =>
+		calls
+			.filter(toolCall => Boolean(toolCall.id))
+			.map(toolCall => ({
+				tool_call_id: toolCall.id as string,
+				role: 'tool' as const,
+				name: toolCall.function?.name ?? '',
+				content:
+					'Not run. This call repeats one that has just been made several times with the same result; read what you already have before calling it again.',
+			}));
+	/**
+	 * What to do when a loop guard trips: `skip` carries on without the calls
+	 * (they have just been nudged on), `run` carries on and runs them (the
+	 * user granted another window), `stop` ends the run.
+	 */
+	const handleLoop = async (
+		guard: LoopGuard,
+		message: string,
+		unrunToolCalls: ToolCall[],
+		skipFromText = false,
+	): Promise<'skip' | 'run' | 'stop'> => {
+		// Only the two guards added for #2713 nudge first. The repeat cap keeps
+		// its documented shape: the repeat that hits it is not run at all.
+		if (NUDGEABLE_GUARDS.has(guard) && !nudgedGuards.has(guard)) {
+			nudgedGuards.add(guard);
+			if (unrunToolCalls.length > 0) {
+				append(
+					...resultMessages(skippedToolResults(unrunToolCalls), skipFromText),
+				);
+			}
+			append({
+				role: 'user',
+				content: loopSteeringNudge(guard),
+				synthetic: true,
+			});
+			adapter.onLoopNudge?.(guard);
+			return 'skip';
+		}
+		return (await continuePastRepeat(message, guard, unrunToolCalls))
+			? 'run'
+			: 'stop';
 	};
 
 	for (let turn = 0; turn < maxTurns; turn++) {
@@ -499,6 +588,15 @@ export async function runTurnEngine<S>(
 			return stop({kind: 'no-system-message'});
 		}
 
+		// Read per request, not per run: a file read earlier in this turn can
+		// discover a new nested AGENTS.md that the very next call must see.
+		const turnContext = appendTurnContext(
+			'',
+			adapter.getTurnContextSections?.() ?? [],
+		);
+		const turnContextMessages: Message[] = turnContext
+			? [{role: 'user', content: turnContext}]
+			: [];
 		const finalTurnNotice: Message[] = finalTurn
 			? [{role: 'user', content: finalTurnInstruction}]
 			: [];
@@ -507,7 +605,12 @@ export async function runTurnEngine<S>(
 		let result: LLMChatResponse;
 		try {
 			result = await client.chat(
-				[systemMessage, ...requestView, ...finalTurnNotice],
+				[
+					systemMessage,
+					...requestView,
+					...turnContextMessages,
+					...finalTurnNotice,
+				],
 				tools,
 				sink.callbacks,
 				signal,
@@ -532,8 +635,11 @@ export async function runTurnEngine<S>(
 
 		const message = result.choices[0].message;
 		const nativeToolCalls = message.tool_calls || [];
+		// Strip through the tool-call-aware helper: a `<think>` inside a
+		// `write_file` argument is file content, not reasoning, and the
+		// interactive frontend turns this pre-strip on.
 		const fullContent = stripThink
-			? stripThinkTags(message.content || '')
+			? stripThinkTagsOutsideToolCalls(message.content || '')
 			: message.content || '';
 		const unparsed = (cleanedContent: string) => ({
 			success: true as const,
@@ -548,6 +654,7 @@ export async function runTurnEngine<S>(
 			result.finishReason === 'length' ? undefined : shownToolNames;
 		const toolSchemas = getToolSchemas(prepared.tools);
 		let parsed: ReturnType<typeof parseToolCalls>;
+		let mayBeQuotedCalls = false;
 		if (textToolCalls === 'off' || finalTurn) {
 			parsed = unparsed(fullContent);
 		} else if (result.toolsDisabled) {
@@ -559,7 +666,14 @@ export async function runTurnEngine<S>(
 			// echoed alongside them so it does not leak into history.
 			parsed = unparsed(stripEmbeddedToolCallText(fullContent, shownToolNames));
 		} else {
-			parsed = parseToolCalls(fullContent, offeredNames, toolSchemas);
+			const nativeTurn = parseNativeTurnToolCalls(
+				fullContent,
+				shownToolNames,
+				offeredNames,
+				toolSchemas,
+			);
+			parsed = nativeTurn;
+			mayBeQuotedCalls = nativeTurn.mayBeQuoted;
 		}
 
 		if (!parsed.success) {
@@ -642,16 +756,30 @@ export async function runTurnEngine<S>(
 		let compactionRan = false;
 		if (autoCompact) {
 			// Gate on the same view the next turn will send, so the threshold is not
-			// measured against rows the cap already drops from the request.
+			// measured against rows the cap already drops from the request. The
+			// turn-context message is also in that request, but it is ephemeral:
+			// compaction counts its tokens without rewriting it into history.
+			const fullHistory = history.get();
 			const compactGateInput = capHistory
-				? capMessagesForModel(history.get(), maxMessages, capOptions)
-				: history.get();
+				? capMessagesForModel(fullHistory, maxMessages, capOptions)
+				: fullHistory;
 			const compacted = await maybeAutoCompact(
 				compactGateInput,
 				systemMessage,
 				client,
 				result.toolsDisabled ? undefined : tools,
-				{...adapter.compactOptions?.(), signal},
+				{
+					...adapter.compactOptions?.(),
+					signal,
+					countOnlyMessages: turnContextMessages,
+					// What is compacted, backed up and written back: the cap only
+					// hides old rows, it must not decide what gets lost.
+					fullHistory,
+					onSummaryCall: async response => {
+						modelCalls++;
+						if (response) await adapter.onSummaryResponse?.(response);
+					},
+				},
 			);
 			// Only adopt the result when compaction actually ran — otherwise
 			// maybeAutoCompact returns the capped view it was handed, and taking it
@@ -679,17 +807,31 @@ export async function runTurnEngine<S>(
 			// not be parsed) count toward the repeated-call streak, so a model
 			// stuck on a bad call trips the same cap instead of draining tokens
 			// until maxTurns. The signature covers every call the model emitted.
-			const repeated = repeatedToolCallGuard
+			const repeatStop = repeatedToolCallGuard
 				? guards.toolCalls(signatureCalls)
 				: null;
+			const cycleStop =
+				repeatedToolCallGuard && !repeatStop
+					? guards.cycleToolCalls(signatureCalls, resultsForAbandonedTurn)
+					: null;
 			append(...resultMessages(resultsForAbandonedTurn, fromTextToolCalls));
-			if (repeated && !(await continuePastRepeat(repeated, []))) {
-				return stop({
-					kind: 'guard-stop',
-					guard: 'repeated-tool-calls',
-					message: repeated,
-					unrunToolCalls: [],
-				});
+			if (repeatStop || cycleStop) {
+				const guard: LoopGuard = cycleStop
+					? 'tool-cycle'
+					: 'repeated-tool-calls';
+				const decision = await handleLoop(
+					guard,
+					cycleStop ?? repeatStop ?? '',
+					[],
+				);
+				if (decision === 'stop') {
+					return stop({
+						kind: 'guard-stop',
+						guard,
+						message: cycleStop ?? repeatStop ?? '',
+						unrunToolCalls: [],
+					});
+				}
 			}
 			continue;
 		}
@@ -760,26 +902,79 @@ export async function runTurnEngine<S>(
 		// Loop detection, checked before anything runs: the repeat that hits
 		// the cap is not executed. Keyed on every emitted call, matching the
 		// rejected-call branch above, so a turn mixing a valid call with an
-		// unknown one does not break the streak.
-		const repeated = repeatedToolCallGuard
+		// unknown one does not break the streak. Cycles are checked after the
+		// calls run, because they need their results to be told apart from a
+		// poll that is moving along.
+		const repeatStop = repeatedToolCallGuard
 			? guards.toolCalls(signatureCalls)
 			: null;
-		if (repeated && !(await continuePastRepeat(repeated, validToolCalls))) {
-			return stop({
-				kind: 'guard-stop',
-				guard: 'repeated-tool-calls',
-				message: repeated,
-				unrunToolCalls: validToolCalls,
-			});
+		if (repeatStop) {
+			const decision = await handleLoop(
+				'repeated-tool-calls',
+				repeatStop,
+				validToolCalls,
+				fromTextToolCalls,
+			);
+			if (decision === 'stop') {
+				return stop({
+					kind: 'guard-stop',
+					guard: 'repeated-tool-calls',
+					message: repeatStop,
+					unrunToolCalls: validToolCalls,
+				});
+			}
+			if (decision === 'skip') continue;
 		}
 
-		const execution = await adapter.executeTools(validToolCalls, context);
+		const execution = await adapter.executeTools(
+			validToolCalls,
+			mayBeQuotedCalls ? {...context, mayBeQuotedCalls} : context,
+		);
 		append(
 			...resultMessages(execution.results ?? [], fromTextToolCalls),
 			...(execution.messages ?? []),
 		);
 		if (execution.kind === 'stop') {
 			return stop({kind: 'adapter-stop', payload: execution.payload});
+		}
+
+		// The same few calls coming round again with the same results: the
+		// model is not reading what it already has. Checked after the run so a
+		// rotation whose output changes between rounds is left alone.
+		const cycleStop = repeatedToolCallGuard
+			? guards.cycleToolCalls(validToolCalls, execution.results ?? [])
+			: null;
+		if (cycleStop) {
+			const decision = await handleLoop('tool-cycle', cycleStop, []);
+			if (decision === 'stop') {
+				return stop({
+					kind: 'guard-stop',
+					guard: 'tool-cycle',
+					message: cycleStop,
+					unrunToolCalls: [],
+				});
+			}
+		}
+
+		// Same tool, same file, same error, several turns running: the model is
+		// rewriting its arguments instead of re-reading what it already has.
+		const failureCluster = repeatedToolCallGuard
+			? guards.failedToolResults(validToolCalls, execution.results ?? [])
+			: null;
+		if (failureCluster) {
+			const decision = await handleLoop(
+				'tool-failure-cluster',
+				failureCluster,
+				[],
+			);
+			if (decision === 'stop') {
+				return stop({
+					kind: 'guard-stop',
+					guard: 'tool-failure-cluster',
+					message: failureCluster,
+					unrunToolCalls: [],
+				});
+			}
 		}
 
 		// End the run here when cancelled: without this the loop would issue

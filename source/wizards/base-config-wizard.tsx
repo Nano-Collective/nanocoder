@@ -14,6 +14,7 @@ import {atomicWritePrivateJson} from '@/utils/fs/atomic-write';
 import {notifyError, notifyInfo} from '@/utils/message-queue-core';
 import {stripUtf8Bom} from '@/utils/strip-utf8-bom';
 import {type ConfigLocation, LocationStep} from './steps/location-step';
+import {WizardEscapeContext} from './wizard-escape';
 
 export type BaseWizardStep =
 	| 'location'
@@ -47,8 +48,12 @@ export interface BaseConfigWizardProps<T> {
 	 * its slice from a larger config object.
 	 */
 	parseConfig: (raw: unknown) => T;
-	/** Build the JSON object to write to disk from the current items. */
-	buildConfig: (items: T) => unknown;
+	/**
+	 * Build the JSON object to write to disk from the current items and the
+	 * file's present contents (undefined for a new file), whose other settings
+	 * must survive.
+	 */
+	buildConfig: (items: T, current?: unknown) => unknown;
 	/** Whether the items value carries any actual entries to save. */
 	hasItems: (items: T) => boolean;
 	/** Render the wizard-specific configure step. */
@@ -84,6 +89,7 @@ export function BaseConfigWizard<T>({
 	const [items, setItems] = useState<T>(initialItems);
 	const [error, setError] = useState<string | null>(null);
 	const [configCorrupted, setConfigCorrupted] = useState(false);
+	const [escapeHint, setEscapeHint] = useState<string | null>(null);
 	const {boxWidth, isNarrow} = useResponsiveTerminal();
 
 	useFocus({autoFocus: true, id: focusId});
@@ -131,14 +137,23 @@ export function BaseConfigWizard<T>({
 	}, [configPath, loadExistingConfig]);
 
 	const writeConfigToDisk = (data: T): void => {
-		if (!hasItems(data)) return;
+		const exists = existsSync(configPath);
+		if (!hasItems(data) && !exists) return;
 		if (configCorrupted) {
 			throw new Error(
 				'Cannot save: the existing configuration file contains invalid JSON. ' +
 					'Fix the syntax error or delete the file before saving.',
 			);
 		}
-		const config = buildConfig(data);
+		// Read again rather than reuse what was loaded: the file may have changed
+		// while the wizard was open. The first run leaves an empty placeholder.
+		const content = exists
+			? stripUtf8Bom(readFileSync(configPath, 'utf-8')).trim()
+			: '';
+		const config = buildConfig(
+			data,
+			content ? (JSON.parse(content) as unknown) : undefined,
+		);
 		// Config files can contain plaintext API keys and bearer tokens, so new
 		// files are created owner-only (0600) and existing modes are preserved.
 		// Atomic so an interrupted save cannot truncate the file.
@@ -241,7 +256,7 @@ export function BaseConfigWizard<T>({
 		}
 
 		if (key.escape) {
-			onCancel?.();
+			if (escapeHint === null) onCancel?.();
 			return;
 		}
 
@@ -390,12 +405,16 @@ export function BaseConfigWizard<T>({
 				</Box>
 			)}
 
-			{renderStep()}
+			<WizardEscapeContext.Provider value={setEscapeHint}>
+				{renderStep()}
+			</WizardEscapeContext.Provider>
 
 			{(step === 'location' || step === 'configure' || step === 'summary') &&
 				(isNarrow ? (
 					<Box marginTop={1} flexDirection="column">
-						<Text color={colors.secondary}>Esc: Exit wizard</Text>
+						<Text color={colors.secondary}>
+							Esc: {escapeHint ?? 'Exit wizard'}
+						</Text>
 						<Text color={colors.secondary}>Shift+Tab: Go back</Text>
 						{configPath && (
 							<Text color={colors.secondary}>Ctrl+E: Edit manually</Text>
@@ -404,7 +423,7 @@ export function BaseConfigWizard<T>({
 				) : (
 					<Box marginTop={1}>
 						<Text color={colors.secondary}>
-							Esc: Exit wizard | Shift+Tab: Go back
+							Esc: {escapeHint ?? 'Exit wizard'} | Shift+Tab: Go back
 							{configPath && ' | Ctrl+E: Edit manually'}
 						</Text>
 					</Box>

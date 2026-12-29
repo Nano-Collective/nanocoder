@@ -1,5 +1,5 @@
 import {lookup} from 'node:dns/promises';
-import {isIP} from 'node:net';
+import {isIP, type LookupFunction} from 'node:net';
 
 /**
  * Reject fetch_url targets that are loopback, private, link-local, or cloud
@@ -15,10 +15,10 @@ import {isIP} from 'node:net';
  * validator, so a `http://attacker.example/r` -> `http://169.254.169.254/`
  * chain is rejected at the hop rather than followed (#1089).
  *
- * Known gap: DNS rebinding. The address is checked, not pinned, and the final
- * download is made by `@nanocollective/get-md`, which resolves the name again
- * and offers no way to supply a resolver. Closing it needs that package to
- * accept a lookup or dispatcher.
+ * A name can also change its answer between that check and the connection (DNS
+ * rebinding), so `fetch-url.tsx` connects through `publicOnlyLookup`, which
+ * judges the very addresses the socket is about to use. The exception is a
+ * configured HTTP(S)_PROXY: there the proxy resolves the name, out of reach.
  */
 
 function parseIpv4(host: string): number | null {
@@ -51,7 +51,8 @@ function isNonPublicIpv4(ip: number): boolean {
 		ipv4InCidr(ip, 0xc0a80000, 16) || // 192.168.0.0/16
 		ipv4InCidr(ip, 0xc6120000, 15) || // 198.18.0.0/15 benchmarking
 		ipv4InCidr(ip, 0xe0000000, 4) || // 224.0.0.0/4 multicast
-		ipv4InCidr(ip, 0xf0000000, 4) // 240.0.0.0/4 reserved, incl. 255.255.255.255
+		ipv4InCidr(ip, 0xf0000000, 4) || // 240.0.0.0/4 reserved, incl. 255.255.255.255
+		ip === 0xa83f8110 // 168.63.129.16 Azure wire server
 	);
 }
 
@@ -98,6 +99,15 @@ function ipv4FromIpv6(groups: number[]): number | null {
 	return null;
 }
 
+/** IPv6 prefixes that are blocked outright, whatever IPv4 they embed. */
+function isReservedIpv6(groups: number[]): boolean {
+	const [a, b, c] = groups;
+	// 64:ff9b:1::/48 NAT64 local-use prefix (RFC 8215)
+	if (a === 0x64 && b === 0xff9b && c === 1) return true;
+	// 2001::/32 Teredo, narrower than 2001::/16 so 2001:db8::/32 stays usable
+	return a === 0x2001 && b === 0;
+}
+
 function isBlockedIpv6(host: string): boolean {
 	if (!host.includes(':')) return false;
 	if (host === '::1' || host === '::') return true;
@@ -126,6 +136,7 @@ export function isBlockedFetchHost(hostname: string): boolean {
 
 	const bare = host.replace(/^\[|\]$/g, '');
 	const v6 = parseIpv6(bare);
+	if (v6 && isReservedIpv6(v6)) return true;
 	const v4 = parseIpv4(bare) ?? (v6 ? ipv4FromIpv6(v6) : null);
 	if (v4 !== null) return isNonPublicIpv4(v4);
 	return isBlockedIpv6(bare);
@@ -176,10 +187,44 @@ export async function assertResolvedPublicHttpUrl(
 	// An IP literal needs no lookup; the check above already judged it.
 	if (isIP(host)) return;
 
-	const blocked = (await hostResolver.resolve(host)).find(isBlockedFetchHost);
+	await resolvePublicAddresses(host);
+}
+
+/** A name that led to an internal address, before or while connecting. */
+export class BlockedAddressError extends Error {}
+
+async function resolvePublicAddresses(host: string): Promise<string[]> {
+	const addresses = await hostResolver.resolve(host);
+	const blocked = addresses.find(isBlockedFetchHost);
 	if (blocked !== undefined) {
-		throw new Error(
+		throw new BlockedAddressError(
 			`Cannot fetch from internal/private network address: ${host} resolves to ${blocked}`,
 		);
 	}
+	return addresses;
 }
+
+/** A socket `lookup` that fails when the name has an internal address. */
+export const publicOnlyLookup: LookupFunction = (
+	hostname,
+	options,
+	callback,
+) => {
+	resolvePublicAddresses(hostname).then(
+		addresses => {
+			const entries = addresses
+				.map(address => ({address, family: isIP(address)}))
+				.filter(
+					({family}) => !options.family || family === Number(options.family),
+				);
+			if (options.all) {
+				callback(null, entries);
+			} else if (entries[0]) {
+				callback(null, entries[0].address, entries[0].family);
+			} else {
+				callback(new Error(`No address found for ${hostname}`), '');
+			}
+		},
+		error => callback(error, ''),
+	);
+};

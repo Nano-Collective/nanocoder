@@ -153,10 +153,12 @@ export class CheckpointManager {
 			if (!filePath) {
 				continue;
 			}
-			const key = this.fileSnapshotService.resolveWorkspaceKey(
+			const resolved = this.fileSnapshotService.resolveWorkspaceKey(
 				filePath,
 				baseCwd,
 			);
+			// A tool given a symlink edits the file behind it.
+			const key = this.fileSnapshotService.followSymlink(resolved) ?? resolved;
 			if (!seen.has(key)) {
 				seen.add(key);
 				normalized.push(key);
@@ -193,16 +195,24 @@ export class CheckpointManager {
 		// against the session cwd so keys match captureFiles and filesMissing
 		// stays consistent across path spellings.
 		const baseCwd = this.resolveBaseCwd(cwd);
-		const {files: filesToSnapshot, truncatedCount} = modifiedFiles
+		const {
+			files: filesToSnapshot,
+			truncated,
+			truncatedCount,
+		} = modifiedFiles
 			? {
 					files: this.normalizeModifiedPaths(modifiedFiles, baseCwd),
+					truncated: false,
 					truncatedCount: 0,
 				}
 			: this.fileSnapshotService.getModifiedFilesResult();
 
 		// Capture file snapshots
-		const {snapshots: fileSnapshots, skipped} =
-			await this.fileSnapshotService.captureFiles(filesToSnapshot);
+		const {
+			snapshots: fileSnapshots,
+			skipped,
+			executable,
+		} = await this.fileSnapshotService.captureFiles(filesToSnapshot);
 
 		// Create metadata
 		const metadata: CheckpointMetadata = {
@@ -221,6 +231,9 @@ export class CheckpointManager {
 			// capture writes the same metadata it always did.
 			...(skipped.length > 0 && {skippedFiles: skipped}),
 			...(truncatedCount > 0 && {truncatedFileCount: truncatedCount}),
+			// Truncated without a count: the untracked listing itself overflowed.
+			...(truncated && truncatedCount === 0 && {untrackedOmitted: true}),
+			...(executable.length > 0 && {executableFiles: executable}),
 		};
 
 		// Create conversation data
@@ -307,8 +320,11 @@ export class CheckpointManager {
 		}
 
 		// Capture the new paths BEFORE their mutations execute.
-		const {snapshots: fileSnapshots, skipped} =
-			await this.fileSnapshotService.captureFiles(newFiles);
+		const {
+			snapshots: fileSnapshots,
+			skipped,
+			executable,
+		} = await this.fileSnapshotService.captureFiles(newFiles);
 		const filesDir = path.join(checkpointDir, 'files'); // nosemgrep
 		await fs.mkdir(filesDir, {recursive: true});
 
@@ -329,6 +345,12 @@ export class CheckpointManager {
 		// Extend metadata while preserving the original checkpoint
 		// timestamp and conversation information.
 		metadata.filesChanged = [...metadata.filesChanged, ...newlyCapturedKeys];
+		if (executable.length > 0) {
+			metadata.executableFiles = [
+				...(metadata.executableFiles ?? []),
+				...executable,
+			];
+		}
 
 		for (const normalizedPath of newFiles) {
 			if (
@@ -483,6 +505,39 @@ export class CheckpointManager {
 	}
 
 	/**
+	 * Delete the checkpoints whose name starts with `namePrefix` and that were
+	 * saved for `provider`, beyond the newest `keep`, and return their names.
+	 * A checkpoint that matches only one of the two is kept: a user can name
+	 * their own provider anything, including the one the daemon uses.
+	 */
+	async pruneCheckpoints(
+		provider: string,
+		namePrefix: string,
+		keep: number,
+	): Promise<string[]> {
+		const stale = (await this.listCheckpoints())
+			.filter(
+				checkpoint =>
+					checkpoint.name.startsWith(namePrefix) &&
+					checkpoint.metadata.provider.name === provider,
+			)
+			// Newest first; names break timestamp ties, since generated names
+			// sort by time too.
+			.sort(
+				(a, b) =>
+					new Date(b.metadata.timestamp).getTime() -
+						new Date(a.metadata.timestamp).getTime() ||
+					b.name.localeCompare(a.name),
+			)
+			.slice(keep);
+
+		for (const checkpoint of stale) {
+			await this.deleteCheckpoint(checkpoint.name);
+		}
+		return stale.map(checkpoint => checkpoint.name);
+	}
+
+	/**
 	 * Delete a checkpoint
 	 */
 	async deleteCheckpoint(name: string): Promise<void> {
@@ -581,30 +636,40 @@ export class CheckpointManager {
 		// but gaps.
 		const gaps = describeCheckpointGaps(checkpointData);
 
-		// Files absent at capture are restored by being absent again. Runs
-		// before the early return below: a turn that only created files has no
-		// snapshots to write back, and skipping the delete there is exactly the
-		// case where revert silently left the new files on disk.
+		if (checkpointData.fileSnapshots.size > 0) {
+			const validation = await this.fileSnapshotService.validateRestorePath(
+				checkpointData.fileSnapshots,
+			);
+			if (!validation.valid) {
+				throw new Error(
+					`Cannot restore files: ${validation.errors.join(', ')}`,
+				);
+			}
+
+			await this.fileSnapshotService.restoreFiles(
+				checkpointData.fileSnapshots,
+				checkpointData.metadata.executableFiles,
+			);
+		}
+
+		// Files absent at capture are restored by being absent again, also when
+		// there was nothing to write back: a turn that only created files has no
+		// snapshots. Last, so a restore that cannot go ahead deletes nothing.
 		await this.fileSnapshotService.removeFiles(
 			checkpointData.metadata.filesMissing ?? [],
 		);
 
-		if (checkpointData.fileSnapshots.size === 0) {
-			return gaps; // No files to restore
-		}
-
-		// Validate restore paths
-		const validation = await this.fileSnapshotService.validateRestorePath(
-			checkpointData.fileSnapshots,
-		);
-		if (!validation.valid) {
-			throw new Error(`Cannot restore files: ${validation.errors.join(', ')}`);
-		}
-
-		// Restore files
-		await this.fileSnapshotService.restoreFiles(checkpointData.fileSnapshots);
-
 		return gaps;
+	}
+
+	/**
+	 * The files restoring this checkpoint deletes: absent when it was taken and
+	 * present now. Ask before restoring.
+	 */
+	filesToDelete(checkpointData: CheckpointData): string[] {
+		return (checkpointData.metadata.filesMissing ?? []).filter(
+			relativePath => existsSync(path.join(this.workspaceRoot, relativePath)), // nosemgrep
+		);
 	}
 
 	/**

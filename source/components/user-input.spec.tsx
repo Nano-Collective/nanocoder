@@ -846,6 +846,31 @@ test('UserInput reports and restores submitted drafts with attachments', async t
 	unmount();
 });
 
+test('UserInput reports a restored draft as applied so a remount cannot apply it again', async t => {
+	let applied = 0;
+	const {lastFrame, unmount} = render(
+		<TestWrapper>
+			<UserInput
+				forceFocus={true}
+				onSubmit={() => {}}
+				restoreSubmittedDraft={{
+					id: 1,
+					inputState: {displayValue: 'cancelled prompt', placeholderContent: {}},
+					attachments: [],
+				}}
+				onRestoreSubmittedDraftApplied={() => {
+					applied++;
+				}}
+			/>
+		</TestWrapper>,
+	);
+	await waitForFrame(lastFrame, /cancelled prompt/);
+	await waitForCondition(() => applied > 0);
+
+	t.is(applied, 1);
+	unmount();
+});
+
 test('UserInput queues submitted messages while busy', async t => {
 	let submittedMessage = '';
 	let queuedMessage = '';
@@ -1189,6 +1214,36 @@ test('UserInput up arrow returns from the first queued message to the input', as
 	const output = lastFrame()!;
 	t.notRegex(output, /▸ first queued/);
 	t.notRegex(output, /▸ second queued/);
+	unmount();
+});
+
+test('UserInput moves the selected queued message with Left and Right', async t => {
+	const moves: string[] = [];
+	const {stdin, unmount} = render(
+		<TestWrapper>
+			<UserInput
+				forceFocus={true}
+				isBusy={true}
+				queuedMessages={[
+					{id: 'queued-1', message: 'first', displayValue: 'first queued'},
+				]}
+				onMoveQueuedMessage={(id, direction) => {
+					moves.push(`${id} ${direction}`);
+				}}
+			/>
+		</TestWrapper>,
+	);
+
+	stdin.write('\u001B[D'); // nothing selected yet
+	await wait(50);
+	stdin.write('\u001B[B');
+	await wait(50);
+	stdin.write('\u001B[D');
+	await wait(50);
+	stdin.write('\u001B[C');
+	await waitForCondition(() => moves.length === 2);
+
+	t.deepEqual(moves, ['queued-1 earlier', 'queued-1 later']);
 	unmount();
 });
 

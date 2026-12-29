@@ -16,14 +16,20 @@ import type {AISDKCoreTool, LLMClient, Message} from '@/types/core';
 import type {Tokenizer} from '@/types/tokenization';
 import {calculateToolDefinitionsTokensFromDefs} from '@/usage/calculator';
 import {getLogger} from '@/utils/logging';
+import {forgetDroppedReadBodies} from '../message-capping';
 import {filterModelFacing} from '../message-visibility';
 import {
 	autoCompactSessionOverrides,
 	resetAutoCompactSession as resetAutoCompactSessionOverrides,
 } from './auto-compact-session';
 import {compressionBackup} from './compression-backup';
-import {type SummariseSkipReason, summariseWithLLM} from './llm-summariser';
+import {
+	type SummariseSkipReason,
+	type SummariseWithLLMParams,
+	summariseWithLLM,
+} from './llm-summariser';
 import {COMPRESSION_CONSTANTS, compressMessages} from './message-compression';
+import {clearOldToolResults} from './tool-result-clearing';
 
 export {
 	autoCompactSessionOverrides,
@@ -59,6 +65,15 @@ const warnedFixedOverheadKey = defineSessionValue<string>();
  * full prefill rather than letting them grow without bound.
  */
 const SUMMARY_ANCHOR_BUDGET_FRACTION = 0.1;
+
+/**
+ * Tool-result clearing (#2715) replaces the summary only when it brings usage
+ * below this share of the threshold. Stopping just under the threshold would
+ * leave the next turn over it again, and each later pass would clear the few
+ * results that have just aged out: a prefix-cache break on every turn instead
+ * of one per compaction.
+ */
+const CLEARING_TARGET_FRACTION = 0.8;
 
 /**
  * The `anchorTokenBudget` both automatic compaction and `/compact` pass to the
@@ -134,9 +149,17 @@ export function resolveAutoCompactSettings(
  *
  * `nativeTools` are the tool definitions sent to the model out-of-band (native
  * tool calling). They occupy context but live outside the message list, so the
- * trigger would under-count without them and fire late — mirror the context
+ * trigger would under-count without them and fire late, mirror the context
  * indicator by adding their token cost to the gate. Pass `{}`/undefined under
  * XML/JSON fallback, where the definitions are already inside `systemMessage`.
+ *
+ * `countOnlyMessages` are ephemeral request messages (a turn-context block,
+ * for example). They count toward the trigger but are never compressed or
+ * written into history, so compaction cannot persist per-request context.
+ *
+ * `fullHistory` is the conversation `messages` was capped from. The trigger
+ * measures `messages` (what the model is sent); everything after it backs up,
+ * compacts and returns the full history, so rows the cap hid are not lost.
  */
 export async function performAutoCompact(
 	messages: Message[],
@@ -149,12 +172,16 @@ export async function performAutoCompact(
 		mode: CompressionMode;
 		strategy?: CompressionStrategy;
 		notifyUser: boolean;
+		clearToolResults?: boolean;
 	},
 	onNotify?: (message: string) => void,
 	client?: LLMClient,
 	nativeTools?: Record<string, AISDKCoreTool>,
 	signal?: AbortSignal,
 	tuneAggressive?: boolean,
+	countOnlyMessages: readonly Message[] = [],
+	fullHistory: Message[] = messages,
+	onSummaryCall?: SummariseWithLLMParams['onCall'],
 ): Promise<Message[] | null> {
 	if (signal?.aborted) {
 		return null;
@@ -178,6 +205,8 @@ export async function performAutoCompact(
 		try {
 			contextLimit = await getModelContextLimit(model, {
 				providerConfig: client?.getProviderConfig(),
+				// Runs inside a turn, which must not wait for a download.
+				wait: false,
 			});
 		} catch {
 			return null;
@@ -208,7 +237,10 @@ export async function performAutoCompact(
 		const allMessages = [systemMessage, ...messages];
 		let systemTokens = 0;
 		let conversationTokens = 0;
-		for (const msg of filterModelFacing(allMessages)) {
+		for (const msg of filterModelFacing([
+			...allMessages,
+			...countOnlyMessages,
+		])) {
 			const tokens = tokenizer.countTokens(msg);
 			if (msg.role === 'system') {
 				systemTokens += tokens;
@@ -216,7 +248,6 @@ export async function performAutoCompact(
 				conversationTokens += tokens;
 			}
 		}
-
 		// Native tool definitions occupy context but aren't in the message list
 		// (under XML/JSON fallback callers pass nothing because the definitions are
 		// already baked into systemMessage). Adding them keeps the trigger aligned
@@ -264,9 +295,54 @@ export async function performAutoCompact(
 		// Last chance for a hook to see the pre-compaction conversation (e.g.
 		// archive it). Observe-only: pre-compact cannot veto compaction, since
 		// refusing it would leave the context over the model's limit.
-		await runLifecycleHooks('pre-compact', {messageCount: messages.length});
+		await runLifecycleHooks('pre-compact', {
+			messageCount: fullHistory.length,
+		});
 
-		compressionBackup.storeBackup(messages);
+		compressionBackup.storeBackup(fullHistory);
+
+		// Cheap first tier: stub out old tool-result bodies. When that alone
+		// brings usage well under the threshold, skip the summary round trip and
+		// keep the conversation text and every tool call intact.
+		let clearingNotice = '';
+		if (config.clearToolResults !== false) {
+			const clearing = clearOldToolResults(messages);
+			if (clearing.cleared.length > 0) {
+				const clearedTokens =
+					fixedTokens +
+					filterModelFacing([
+						...clearing.messages,
+						...countOnlyMessages,
+					]).reduce((sum, msg) => sum + tokenizer.countTokens(msg), 0);
+				const clearedPercentage = (clearedTokens / contextLimit) * 100;
+				if (clearedPercentage < threshold * CLEARING_TARGET_FRACTION) {
+					if (config.notifyUser && onNotify) {
+						const reduction =
+							totalTokens > 0
+								? Math.round(
+										((totalTokens - clearedTokens) / totalTokens) * 100,
+									)
+								: 0;
+						onNotify(
+							`Context at ${Math.round(usagePercentage)}% capacity - cleared ${clearing.cleared.length} old tool result${clearing.cleared.length === 1 ? '' : 's'} (no summary needed; set autoCompact.clearToolResults to false to always summarise)\n\nContext Compacted: ${totalTokens.toLocaleString()} tokens → ${clearedTokens.toLocaleString()} tokens (${reduction}% reduction)`,
+						);
+					}
+					// Only the cleared bodies left the context: forget their read
+					// stubs and receipts, and keep the rest (no generation bump).
+					forgetDroppedReadBodies(clearing.cleared, clearing.messages);
+					// Clearing keeps one message per message, so put the stubs back
+					// in their places in the full history.
+					const stubs = new Map(
+						messages.map((message, index) => [
+							message,
+							clearing.messages[index] ?? message,
+						]),
+					);
+					return fullHistory.map(message => stubs.get(message) ?? message);
+				}
+				clearingNotice = ` (clearing ${clearing.cleared.length} old tool results was not enough)`;
+			}
+		}
 
 		// LLM strategy: ask the model to summarise the compressible segment into
 		// a single synthetic message. Falls back to mechanical on any failure
@@ -282,12 +358,13 @@ export async function performAutoCompact(
 			}
 			try {
 				const summary = await summariseWithLLM({
-					messages,
+					messages: fullHistory,
 					systemMessage,
 					client,
 					tokenizer,
 					signal,
 					anchorTokenBudget: summaryAnchorBudget(contextLimit),
+					onCall: onSummaryCall,
 				});
 
 				if (signal?.aborted) {
@@ -300,10 +377,12 @@ export async function performAutoCompact(
 					// both sides — otherwise the reduction % is inflated by tokens that
 					// never get removed.
 					const compressedTokenCount =
-						[systemMessage, ...filterModelFacing(llmCompressed)].reduce(
-							(sum, msg) => sum + tokenizer.countTokens(msg),
-							0,
-						) + toolDefTokens;
+						[
+							systemMessage,
+							...filterModelFacing(llmCompressed),
+							...filterModelFacing([...countOnlyMessages]),
+						].reduce((sum, msg) => sum + tokenizer.countTokens(msg), 0) +
+						toolDefTokens;
 					const reductionPercentage =
 						totalTokens > 0
 							? ((totalTokens - compressedTokenCount) / totalTokens) * 100
@@ -312,7 +391,7 @@ export async function performAutoCompact(
 					if (config.notifyUser && onNotify) {
 						const reduction = Math.round(reductionPercentage);
 						onNotify(
-							`Context at ${Math.round(usagePercentage)}% capacity - auto-compacting (LLM summary)...\n\nContext Compacted: ${totalTokens.toLocaleString()} tokens → ${compressedTokenCount.toLocaleString()} tokens (${reduction}% reduction)`,
+							`Context at ${Math.round(usagePercentage)}% capacity - auto-compacting (LLM summary)${clearingNotice}...\n\nContext Compacted: ${totalTokens.toLocaleString()} tokens → ${compressedTokenCount.toLocaleString()} tokens (${reduction}% reduction)`,
 						);
 					}
 
@@ -337,7 +416,11 @@ export async function performAutoCompact(
 		// Include system message in compression input so compressMessages()
 		// preserves it and only compresses user/assistant/tool messages — matching
 		// the behaviour of manual `/compact`.
-		const result = compressMessages(allMessages, tokenizer, {mode});
+		const result = compressMessages(
+			[systemMessage, ...fullHistory],
+			tokenizer,
+			{mode},
+		);
 
 		// Filter out system messages from the compressed output (they are re-injected
 		// by the chat handler on each LLM call)
@@ -352,7 +435,7 @@ export async function performAutoCompact(
 				? LLM_SKIP_NOTICES[llmSkipReason]
 				: '';
 			onNotify(
-				`Context at ${Math.round(usagePercentage)}% capacity - auto-compacting${fallbackNotice}...\n\nContext Compacted: ${result.originalTokenCount.toLocaleString()} tokens → ${result.compressedTokenCount.toLocaleString()} tokens (${reduction}% reduction)`,
+				`Context at ${Math.round(usagePercentage)}% capacity - auto-compacting${fallbackNotice}${clearingNotice}...\n\nContext Compacted: ${result.originalTokenCount.toLocaleString()} tokens → ${result.compressedTokenCount.toLocaleString()} tokens (${reduction}% reduction)`,
 			);
 		}
 
@@ -384,6 +467,12 @@ export async function maybeAutoCompact(
 		// A caller with its own tune (an ACP session) passes its aggressive-compact
 		// preset here instead of relying on the process-wide one.
 		aggressiveCompact?: boolean;
+		// Ephemeral request messages to include in the token count only.
+		countOnlyMessages?: readonly Message[];
+		// The conversation `messages` was capped from, when a cap applied.
+		fullHistory?: Message[];
+		// Called once per summary request, with its response unless it threw.
+		onSummaryCall?: SummariseWithLLMParams['onCall'];
 	},
 ): Promise<Message[]> {
 	if (options?.signal?.aborted) {
@@ -407,6 +496,9 @@ export async function maybeAutoCompact(
 			nativeTools,
 			options?.signal,
 			options?.aggressiveCompact,
+			options?.countOnlyMessages,
+			options?.fullHistory,
+			options?.onSummaryCall,
 		);
 		return compressed ?? messages;
 	} catch (error) {
