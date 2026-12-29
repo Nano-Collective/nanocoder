@@ -1,6 +1,6 @@
 import {mkdtemp, readFile, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {join, sep} from 'node:path';
 import test from 'ava';
 import {ArtifactManager} from './artifact-manager';
 
@@ -62,7 +62,7 @@ test('artifact paths accept every UUID accepted by session storage', t => {
 	const manager = new ArtifactManager('/tmp/nanocoder-artifacts-unused');
 	const sessionId = '11111111-1111-0111-0111-111111111111';
 
-	t.true(manager.getArtifactPath(sessionId, 'tasks').endsWith('/tasks.json'));
+	t.true(manager.getArtifactPath(sessionId, 'tasks').endsWith(`${sep}tasks.json`));
 });
 
 test('artifact cleanup ignores invalid external session identifiers', async t => {
@@ -81,7 +81,7 @@ test('safe artifact path lookup omits invalid external session identifiers', t =
 				'11111111-1111-4111-8111-111111111111',
 				'task',
 			)
-			?.endsWith('/task.md'),
+			?.endsWith(`${sep}task.md`),
 	);
 });
 

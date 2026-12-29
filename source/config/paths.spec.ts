@@ -54,6 +54,11 @@ function testPathGetter(
 		if (value === undefined) delete process.env[key];
 		else process.env[key] = value;
 	}
+	// os.homedir() reads USERPROFILE on Windows and HOME on POSIX.
+	if ('HOME' in env && !('USERPROFILE' in env)) {
+		if (env.HOME === undefined) delete process.env.USERPROFILE;
+		else process.env.USERPROFILE = env.HOME;
+	}
 	t.is(getter(), expected);
 }
 
