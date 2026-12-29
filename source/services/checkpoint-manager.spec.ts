@@ -1099,6 +1099,53 @@ test.serial(
 );
 
 test.serial(
+	'saveCheckpointWithSnapshots and extendCheckpointWithSnapshots keep the earliest before-image',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			const manager = new CheckpointManager(tempDir);
+			const metadata = await manager.saveCheckpointWithSnapshots(
+				'opaque-turn',
+				createMockMessages(1),
+				'Provider',
+				'model',
+				new Map<string, Buffer | null>([
+					['nested/a.txt', Buffer.from('original')],
+					['created.txt', null],
+					['../escape.txt', Buffer.from('outside')],
+				]),
+			);
+			t.deepEqual(metadata.filesChanged, ['nested/a.txt']);
+			t.deepEqual(metadata.filesMissing, ['created.txt']);
+
+			const extended = await manager.extendCheckpointWithSnapshots(
+				'opaque-turn',
+				new Map<string, Buffer | null>([
+					['nested/a.txt', Buffer.from('second-before-should-not-win')],
+					['created.txt', null],
+					['later.txt', Buffer.from('later-original')],
+				]),
+			);
+			t.deepEqual(extended.filesChanged, ['nested/a.txt', 'later.txt']);
+			t.deepEqual(extended.filesMissing, ['created.txt']);
+
+			const loaded = await manager.loadCheckpoint('opaque-turn');
+			t.is(
+				loaded.fileSnapshots.get('nested/a.txt')?.toString('utf-8'),
+				'original',
+			);
+			t.is(
+				loaded.fileSnapshots.get('later.txt')?.toString('utf-8'),
+				'later-original',
+			);
+			t.false(loaded.fileSnapshots.has('../escape.txt'));
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
 	'CheckpointManager prevents checkpoint secrets from being staged by git add -A',
 	async t => {
 		const tempDir = await createTempDir();

@@ -85,7 +85,7 @@ export default function RewindPicker({
 							↑/↓ to choose • Enter to restore • Esc to go back
 						</Text>
 						<Text color={colors.warning}>
-							Bash side effects are not undone.
+							Bash changes outside the project root are not undone.
 						</Text>
 					</Box>
 				</Box>

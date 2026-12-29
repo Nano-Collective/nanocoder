@@ -22,7 +22,7 @@ import {notifyWarning} from '@/utils/message-queue-core';
 const NANOCODER_STATE_PATH =
 	/^\.nanocoder\/(?:checkpoints\/|timeline\/|timeline\.|plans\/|daemon\.)/;
 
-function isNanocoderStatePath(file: string): boolean {
+export function isNanocoderStatePath(file: string): boolean {
 	return NANOCODER_STATE_PATH.test(file.replace(/\\/g, '/'));
 }
 
@@ -62,6 +62,33 @@ function isMaxBufferError(error: unknown): boolean {
 		error !== null &&
 		(error as NodeJS.ErrnoException).code === 'ENOBUFS'
 	);
+}
+
+/** An `execFileSync` call that hit its `timeout` option. */
+function isTimeoutError(error: unknown): boolean {
+	return (
+		typeof error === 'object' &&
+		error !== null &&
+		(error as NodeJS.ErrnoException).code === 'ETIMEDOUT'
+	);
+}
+
+/**
+ * A directory outside any git repository makes `git diff` fail with this
+ * message. That is the ordinary non-git case, not a broken tool install.
+ */
+function isNotGitRepositoryError(error: unknown): boolean {
+	if (typeof error !== 'object' || error === null) return false;
+	const stderr = (error as {stderr?: unknown}).stderr;
+	const text = [
+		typeof stderr === 'string'
+			? stderr
+			: Buffer.isBuffer(stderr)
+				? stderr.toString('utf-8')
+				: '',
+		error instanceof Error ? error.message : '',
+	].join('\n');
+	return /not a git repository/i.test(text);
 }
 
 /**
@@ -378,13 +405,29 @@ export class FileSnapshotService {
 	 * lowered limit instead of a 64 MB fixture; production callers pass
 	 * nothing and get the raised default.
 	 */
-	getModifiedFilesResult(options?: {maxBuffer?: number}): {
+	getModifiedFilesResult(options?: {
+		maxBuffer?: number;
+		timeoutMs?: number;
+		maxFiles?: number;
+		warnOnTruncation?: boolean;
+	}): {
 		files: string[];
 		truncated: boolean;
 		truncatedCount: number;
 		available: boolean;
+		/** Present only when the scan could not answer; lets callers tell a timeout from a non-git directory. */
+		failure?: 'timeout' | 'not-a-repository' | 'error';
 	} {
 		const maxBuffer = options?.maxBuffer ?? GIT_OUTPUT_MAX_BUFFER;
+		const maxFiles = options?.maxFiles ?? MAX_CHECKPOINT_FILES;
+		const timeout = options?.timeoutMs;
+		const execOptions = {
+			cwd: this.workspaceRoot,
+			encoding: 'utf-8' as const,
+			stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'],
+			maxBuffer,
+			...(timeout !== undefined ? {timeout} : {}),
+		};
 		try {
 			// This scan runs on every checkpoint and twice per ACP tool call, so
 			// the common path - HEAD exists - must cost a single spawn. Rather
@@ -403,18 +446,19 @@ export class FileSnapshotService {
 				modifiedOutput = execFileSync(
 					'git',
 					['diff', '--name-only', '-z', '--relative', 'HEAD'],
-					{
-						cwd: this.workspaceRoot,
-						encoding: 'utf-8',
-						stdio: ['pipe', 'pipe', 'pipe'],
-						maxBuffer,
-					},
+					execOptions,
 				);
 			} catch (error) {
 				// Only an unborn HEAD may fall back to the index. Any other failure
-				// (buffer overflow, a broken repo) would silently drop unstaged
-				// changes there, so it must surface instead.
-				if (this.getHeadCommit() !== null) throw error;
+				// (buffer overflow, a broken repo, not a git repository at all) would
+				// silently drop unstaged changes there, so it must surface instead.
+				// Rethrow the first error for a non-repo: the fallback command can
+				// fail for a different reason (git on Windows reports `--cached` as
+				// an unknown no-index option), losing the "not a git repository"
+				// diagnosis that tells callers to use the workspace scan.
+				if (isNotGitRepositoryError(error) || this.getHeadCommit() !== null) {
+					throw error;
+				}
 				// Unborn HEAD: nothing to diff against, but the index can still be
 				// full (`git init && git add .`, or `git checkout --orphan`, which
 				// starts fully populated), and `git ls-files --others` excludes
@@ -423,12 +467,7 @@ export class FileSnapshotService {
 				modifiedOutput = execFileSync(
 					'git',
 					['diff', '--name-only', '-z', '--relative', '--cached'],
-					{
-						cwd: this.workspaceRoot,
-						encoding: 'utf-8',
-						stdio: ['pipe', 'pipe', 'pipe'],
-						maxBuffer,
-					},
+					execOptions,
 				);
 			}
 
@@ -442,12 +481,7 @@ export class FileSnapshotService {
 				const untrackedOutput = execFileSync(
 					'git',
 					['ls-files', '--others', '--exclude-standard', '-z'],
-					{
-						cwd: this.workspaceRoot,
-						encoding: 'utf-8',
-						stdio: ['pipe', 'pipe', 'pipe'],
-						maxBuffer,
-					},
+					execOptions,
 				);
 				untrackedFiles = untrackedOutput
 					? untrackedOutput.split('\0').filter(Boolean)
@@ -483,21 +517,23 @@ export class FileSnapshotService {
 				file => !ig.ignores(file) && !isNanocoderStatePath(file),
 			);
 
-			if (filtered.length > MAX_CHECKPOINT_FILES) {
-				notifyWarning(
-					'Too many modified files detected, limiting to maximum',
-					true,
-					{
-						context: {
-							fileCount: filtered.length,
-							maxFiles: MAX_CHECKPOINT_FILES,
+			if (filtered.length > maxFiles) {
+				if (options?.warnOnTruncation !== false) {
+					notifyWarning(
+						'Too many modified files detected, limiting to maximum',
+						true,
+						{
+							context: {
+								fileCount: filtered.length,
+								maxFiles,
+							},
 						},
-					},
-				);
+					);
+				}
 				return {
-					files: filtered.slice(0, MAX_CHECKPOINT_FILES),
+					files: filtered.slice(0, maxFiles),
 					truncated: true,
-					truncatedCount: filtered.length - MAX_CHECKPOINT_FILES,
+					truncatedCount: filtered.length - maxFiles,
 					available: true,
 				};
 			}
@@ -508,7 +544,25 @@ export class FileSnapshotService {
 				truncatedCount: 0,
 				available: true,
 			};
-		} catch {
+		} catch (error) {
+			if (isTimeoutError(error)) {
+				return {
+					files: [],
+					truncated: false,
+					truncatedCount: 0,
+					available: false,
+					failure: 'timeout',
+				};
+			}
+			if (isNotGitRepositoryError(error)) {
+				return {
+					files: [],
+					truncated: false,
+					truncatedCount: 0,
+					available: false,
+					failure: 'not-a-repository',
+				};
+			}
 			notifyWarning('Git not available for file tracking', true, {
 				context: {
 					workspaceRoot: this.workspaceRoot,
@@ -519,6 +573,7 @@ export class FileSnapshotService {
 				truncated: false,
 				truncatedCount: 0,
 				available: false,
+				failure: 'error',
 			};
 		}
 	}
@@ -529,12 +584,15 @@ export class FileSnapshotService {
 	 * moved HEAD (commit, reset, checkout) and so whether HEAD still describes
 	 * the state the command started from.
 	 */
-	getHeadCommit(): string | null {
+	getHeadCommit(options?: {timeoutMs?: number}): string | null {
 		try {
 			const output = execFileSync('git', ['rev-parse', 'HEAD'], {
 				cwd: this.workspaceRoot,
 				encoding: 'utf-8',
 				stdio: ['pipe', 'pipe', 'pipe'],
+				...(options?.timeoutMs !== undefined
+					? {timeout: options.timeoutMs}
+					: {}),
 			});
 			return output.trim() || null;
 		} catch {
@@ -551,14 +609,66 @@ export class FileSnapshotService {
 	 * revert, and decoding it would corrupt a file that is not UTF-8.
 	 */
 	getHeadContent(relativePath: string): Buffer | null {
+		const result = this.getHeadContentResult(relativePath);
+		return result.kind === 'content' ? result.content : null;
+	}
+
+	/**
+	 * Read a tracked file from HEAD and say why it could not be read.
+	 *
+	 * `absent` is only returned when Git reports the path is not in HEAD; an
+	 * unreadable blob or a read that outgrows `maxBuffer` is `too-large` or
+	 * `error`. Callers that turn `absent` into "the tool created this file"
+	 * must not collapse those into `absent`: a revert would delete a tracked
+	 * file the tool only edited.
+	 */
+	getHeadContentResult(
+		relativePath: string,
+		options?: {maxBuffer?: number; timeoutMs?: number},
+	):
+		| {kind: 'content'; content: Buffer}
+		| {kind: 'absent'}
+		| {kind: 'too-large'}
+		| {kind: 'error'} {
 		try {
 			// The ./ prefix makes Git resolve the path from cwd, not the repo root.
-			return execFileSync('git', ['show', `HEAD:./${relativePath}`], {
+			const content = execFileSync('git', ['show', `HEAD:./${relativePath}`], {
 				cwd: this.workspaceRoot,
 				stdio: ['pipe', 'pipe', 'pipe'],
+				...(options?.maxBuffer !== undefined
+					? {maxBuffer: options.maxBuffer}
+					: {}),
+				...(options?.timeoutMs !== undefined
+					? {timeout: options.timeoutMs}
+					: {}),
 			});
-		} catch {
-			return null;
+			return {kind: 'content', content};
+		} catch (error) {
+			if (isMaxBufferError(error)) {
+				return {kind: 'too-large'};
+			}
+			if (isTimeoutError(error)) {
+				return {kind: 'error'};
+			}
+			const stderr = (error as {stderr?: unknown})?.stderr;
+			const stderrText =
+				typeof stderr === 'string'
+					? stderr
+					: Buffer.isBuffer(stderr)
+						? stderr.toString('utf-8')
+						: '';
+			const message = [
+				stderrText,
+				error instanceof Error ? error.message : '',
+			].join('\n');
+			if (
+				/does not exist|not in ['\"]?HEAD|invalid object name|unknown revision|bad revision|ambiguous argument|path .* exists on disk, but not in/i.test(
+					message,
+				)
+			) {
+				return {kind: 'absent'};
+			}
+			return {kind: 'error'};
 		}
 	}
 

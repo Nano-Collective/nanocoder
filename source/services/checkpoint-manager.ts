@@ -166,6 +166,175 @@ export class CheckpointManager {
 	}
 
 	/**
+	 * Normalize workspace-relative snapshot keys to the canonical keys used by
+	 * `filesChanged` / `filesMissing`. Keys are resolved against the workspace
+	 * root (opaque captures already speak workspace-relative paths) and any
+	 * path that escapes it is dropped rather than written to disk later.
+	 */
+	private normalizeSnapshotMap(
+		changes: Map<string, Buffer | null>,
+	): Map<string, Buffer | null> {
+		const normalized = new Map<string, Buffer | null>();
+		for (const [relativePath, content] of changes) {
+			if (!relativePath) continue;
+			const key = this.fileSnapshotService.resolveWorkspaceKey(
+				relativePath,
+				this.workspaceRoot,
+			);
+			if (!key || key.startsWith('..') || path.isAbsolute(key)) {
+				continue;
+			}
+			if (!normalized.has(key)) {
+				normalized.set(key, content);
+			}
+		}
+		return normalized;
+	}
+
+	/**
+	 * Save a checkpoint whose file list is exactly `changes`: paths mapped to
+	 * their before-image, or `null` when the path did not exist yet (a revert
+	 * deletes it). Used by architect mode for changes discovered around an
+	 * opaque tool call such as `execute_bash`.
+	 */
+	async saveCheckpointWithSnapshots(
+		name: string | undefined,
+		messages: Message[],
+		provider: string,
+		model: string,
+		changes: Map<string, Buffer | null>,
+	): Promise<CheckpointMetadata> {
+		await this.ensureCheckpointsDir();
+
+		const checkpointName = name || this.generateCheckpointName();
+		this.validateName(checkpointName);
+
+		const checkpointDir = this.getCheckpointDir(checkpointName);
+		if (existsSync(checkpointDir)) {
+			throw new Error(`Checkpoint '${checkpointName}' already exists`);
+		}
+
+		const normalized = this.normalizeSnapshotMap(changes);
+		const fileSnapshots = new Map<string, Buffer>();
+		const filesMissing: string[] = [];
+		for (const [relativePath, content] of normalized) {
+			if (content === null) {
+				filesMissing.push(relativePath);
+			} else {
+				fileSnapshots.set(relativePath, content);
+			}
+		}
+
+		const metadata: CheckpointMetadata = {
+			name: checkpointName,
+			timestamp: new Date().toISOString(),
+			messageCount: messages.length,
+			filesChanged: Array.from(fileSnapshots.keys()),
+			filesMissing,
+			provider: {name: provider, model},
+			description: this.generateDescription(messages),
+		};
+
+		const conversation: CheckpointConversation = {
+			messages: messages.map(msg => ({...msg})),
+		};
+
+		await fs.mkdir(checkpointDir, {recursive: true});
+		await fs.writeFile(
+			path.join(checkpointDir, 'metadata.json'), // nosemgrep
+			JSON.stringify(metadata, null, 2),
+			'utf-8',
+		);
+		await fs.writeFile(
+			path.join(checkpointDir, 'conversation.json'), // nosemgrep
+			JSON.stringify(conversation, null, 2),
+			'utf-8',
+		);
+
+		if (fileSnapshots.size > 0) {
+			const filesDir = path.join(checkpointDir, 'files'); // nosemgrep
+			await fs.mkdir(filesDir, {recursive: true});
+			for (const [relativePath, snapshot] of fileSnapshots) {
+				const filePath = path.join(filesDir, relativePath); // nosemgrep
+				await fs.mkdir(path.dirname(filePath), {recursive: true});
+				await fs.writeFile(filePath, snapshot);
+			}
+		}
+
+		return metadata;
+	}
+
+	/**
+	 * Merge snapshots discovered after the checkpoint was created into it.
+	 * Paths already recorded keep their earliest entry: the first capture of a
+	 * path is the state before the turn touched it.
+	 */
+	async extendCheckpointWithSnapshots(
+		name: string,
+		changes: Map<string, Buffer | null>,
+	): Promise<CheckpointMetadata> {
+		const checkpointDir = this.getCheckpointDir(name);
+		if (!existsSync(checkpointDir)) {
+			return this.getCheckpointMetadata(name);
+		}
+
+		const metadataPath = path.join(checkpointDir, 'metadata.json'); // nosemgrep
+		const metadata = JSON.parse(
+			await fs.readFile(metadataPath, 'utf-8'),
+		) as CheckpointMetadata;
+
+		const existingFiles = new Set(metadata.filesChanged);
+		const existingMissing = new Set(metadata.filesMissing ?? []);
+		const existingSkipped = new Set(
+			(metadata.skippedFiles ?? []).map(entry => entry.path),
+		);
+
+		const normalized = this.normalizeSnapshotMap(changes);
+		const newSnapshots = new Map<string, Buffer>();
+		const newMissing: string[] = [];
+		for (const [relativePath, content] of normalized) {
+			if (
+				existingFiles.has(relativePath) ||
+				existingMissing.has(relativePath) ||
+				existingSkipped.has(relativePath)
+			) {
+				continue;
+			}
+			if (content === null) {
+				newMissing.push(relativePath);
+			} else {
+				newSnapshots.set(relativePath, content);
+			}
+		}
+
+		if (newSnapshots.size === 0 && newMissing.length === 0) {
+			return metadata;
+		}
+
+		if (newSnapshots.size > 0) {
+			const filesDir = path.join(checkpointDir, 'files'); // nosemgrep
+			await fs.mkdir(filesDir, {recursive: true});
+			for (const [relativePath, snapshot] of newSnapshots) {
+				const filePath = path.join(filesDir, relativePath); // nosemgrep
+				await fs.mkdir(path.dirname(filePath), {recursive: true});
+				await fs.writeFile(filePath, snapshot);
+			}
+		}
+
+		metadata.filesChanged = [...metadata.filesChanged, ...newSnapshots.keys()];
+		if (newMissing.length > 0) {
+			metadata.filesMissing = [...(metadata.filesMissing ?? []), ...newMissing];
+		}
+
+		await fs.writeFile(
+			metadataPath,
+			JSON.stringify(metadata, null, 2),
+			'utf-8',
+		);
+		return metadata;
+	}
+
+	/**
 	 * Save a checkpoint
 	 */
 	async saveCheckpoint(

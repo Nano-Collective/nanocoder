@@ -1,3 +1,5 @@
+import type {OpaqueCaptureBaseline} from '@/services/opaque-capture';
+import {warnOpaqueCaptureSkipped} from '@/services/opaque-capture';
 import type {TimelineManager} from '@/services/timeline-manager';
 import {
 	fileMutationPaths,
@@ -27,7 +29,7 @@ export function isTimelineMutatingTool(
 
 /**
  * Exact file paths this tool will touch, or `'opaque'` when we must fall
- * back to a git-status diff (bash, agent, git mutators, custom/MCP).
+ * back to a workspace diff (bash, agent, git mutators, custom/MCP).
  * An empty array means skip capture (e.g. `file_op mkdir`).
  */
 export function extractTimelineTargets(
@@ -75,10 +77,7 @@ export function assistantToolCallIndex(messages: Message[]): number {
 
 interface OpaqueCaptureContext {
 	mode: 'opaque';
-	beforeKeys: Set<string>;
-	files: Map<string, Buffer | null>;
-	/** The HEAD commit the call started from; see `finishTimelineCapture`. */
-	headCommit: string | null;
+	baseline: OpaqueCaptureBaseline;
 	toolCallId: string;
 	toolName: string;
 	title: string;
@@ -139,30 +138,18 @@ export async function beginTimelineCapture(
 
 	try {
 		if (targets === 'opaque') {
-			const scan = session.timeline.getModifiedFiles();
-			// A truncated scan makes a dirty file look clean, and
-			// finishTimelineCapture would then take its before-image from HEAD
-			// and throw away the user's uncommitted work on revert. No
-			// checkpoint is safer than a wrong one.
-			if (scan.truncated) {
-				notifyWarning(
-					'Skipping action timeline checkpoint: too many modified files',
-					true,
-					{context: {toolName, fileCount: scan.files.length}},
+			const began = await session.timeline.beginOpaqueCapture();
+			if (began.kind === 'skipped') {
+				warnOpaqueCaptureSkipped(
+					toolName,
+					began.reason,
+					began.fileCount !== undefined
+						? {fileCount: began.fileCount}
+						: undefined,
 				);
 				return null;
 			}
-			if (!scan.available) {
-				return null;
-			}
-			const files = await session.timeline.snapshotPaths(scan.files);
-			return {
-				mode: 'opaque',
-				beforeKeys: new Set(files.keys()),
-				files,
-				headCommit: session.timeline.getHeadCommit(),
-				...meta,
-			};
+			return {mode: 'opaque', baseline: began.baseline, ...meta};
 		}
 
 		const files = await session.timeline.snapshotPaths(targets);
@@ -176,23 +163,6 @@ export async function beginTimelineCapture(
 	}
 }
 
-/**
- * Whether two snapshots of a path hold the same bytes. `null` (missing) only
- * matches `null`, and `undefined` (not snapshotted) matches nothing.
- */
-function sameSnapshot(
-	a: Buffer | null | undefined,
-	b: Buffer | null | undefined,
-): boolean {
-	if (a === undefined || b === undefined) {
-		return false;
-	}
-	if (a === null || b === null) {
-		return a === b;
-	}
-	return a.equals(b);
-}
-
 export async function finishTimelineCapture(
 	session: TimelineCaptureSource,
 	context: TimelineCaptureContext,
@@ -202,68 +172,21 @@ export async function finishTimelineCapture(
 	}
 
 	try {
-		const after = session.timeline.getModifiedFiles();
-		if (after.truncated || !after.available) {
+		const result = await session.timeline.finishOpaqueCapture(context.baseline);
+		if (result.skipReason) {
+			warnOpaqueCaptureSkipped(context.toolName, result.skipReason);
 			return null;
 		}
-
-		const afterKeys = new Set<string>();
-		for (const filePath of after.files) {
-			const relative = session.timeline.toRelativePath(filePath);
-			if (relative) {
-				afterKeys.add(relative);
-			}
+		if (result.files.size === 0) {
+			return null;
 		}
-
-		// A path recorded before the call is only the tool's doing if its bytes
-		// moved during the call. Every such path is compared, not just the ones
-		// still dirty afterwards: `git add`, `git commit`, `git reset --soft`
-		// and `git stash` can make a path clean without changing its content,
-		// and leaving its before-image behind would make a later `/rewind` undo
-		// a change the command never made. Comparing also drops the entry for a
-		// user edit made between the command finishing and the rewind, which the
-		// pre-command snapshot would otherwise overwrite.
-		if (context.beforeKeys.size > 0) {
-			const now = await session.timeline.snapshotPaths([...context.beforeKeys]);
-			for (const relative of context.beforeKeys) {
-				if (
-					now.has(relative) &&
-					sameSnapshot(now.get(relative), context.files.get(relative))
-				) {
-					context.files.delete(relative);
-				}
-			}
-		}
-
-		// HEAD is a before-image only while it still names the commit the call
-		// started from. After a commit, reset or checkout it describes a state
-		// the command created, so using it would "restore" a file the command
-		// never changed (or the wrong side of a reset).
-		if (session.timeline.getHeadCommit() === context.headCommit) {
-			for (const relative of afterKeys) {
-				if (context.beforeKeys.has(relative)) {
-					continue;
-				}
-				// Clean before the call, dirty after it. HEAD is the before-image
-				// only if the path was already tracked; a path absent from HEAD is
-				// either the tool's new file or one the user created while the
-				// call ran, and the two cannot be told apart. Recording it as
-				// created would delete a user's file on revert, so leave it alone.
-				const head = session.timeline.readHeadSnapshot(relative);
-				if (head.kind !== 'text') {
-					continue;
-				}
-				context.files.set(relative, head.content);
-			}
-		}
-
 		return await session.timeline.capture({
 			toolCallId: context.toolCallId,
 			toolName: context.toolName,
 			title: context.title,
 			truncateToMessageIndex: context.truncateToMessageIndex,
 			turnId: context.turnId,
-			files: context.files,
+			files: result.files,
 		});
 	} catch (error) {
 		notifyWarning('Failed to finalize action timeline checkpoint', true, {

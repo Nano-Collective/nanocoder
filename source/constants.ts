@@ -79,6 +79,13 @@ export const COMPACTION_RETRY_NOTICE =
 
 // === LIMITS ===
 export const MAX_CHECKPOINT_FILES = 50;
+// Bounds for opaque workspace snapshots around execute_bash (and other tools
+// whose file changes are discovered by diffing the workspace). A workspace
+// past any of these is skipped with a visible notice instead of slowing every
+// command down.
+export const MAX_OPAQUE_SNAPSHOT_FILES = 5000;
+export const MAX_OPAQUE_SNAPSHOT_BYTES = 32 * 1024 * 1024;
+export const OPAQUE_SNAPSHOT_TIMEOUT_MS = 5000;
 // The daemon saves a checkpoint before every triggered run; only the newest
 // ones are kept.
 export const MAX_TRIGGER_CHECKPOINTS = 20;

@@ -151,7 +151,7 @@ When a turn goes the wrong way, `/rewind` takes you back to just before the prom
 - **Conversation only**: forget the prompt and everything after it, leaving the files as they are.
 - **Code only**: put the files back and keep the conversation.
 
-After a restore the chosen prompt is loaded into the input, so you can edit it and send it again. Prompts and the files their tools touch are recorded as they happen, so nothing needs to be set up beforehand. Bash, agent and MCP calls cannot be attributed file by file, so a file one of them creates is left in place: rewind restores files those calls changed but does not delete files they created. Undoing a turn cannot undo what its bash commands did outside the workspace either, so the picker reminds you of that.
+After a restore the chosen prompt is loaded into the input, so you can edit it and send it again. Prompts and the files their tools touch are recorded as they happen, so nothing needs to be set up beforehand. Bash, agent and MCP calls are captured by diffing the workspace around the call: files those calls change are restored and files they create are listed and deleted on rewind. Capturing is bounded by file count, size and time; on a workspace too large to snapshot, the call runs with a visible "Bash changes not tracked" warning and its changes cannot be undone. Undoing a turn cannot undo what its bash commands did outside the project root either, so the picker reminds you of that.
 
 ### Session Management
 

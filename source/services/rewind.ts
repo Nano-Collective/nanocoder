@@ -19,9 +19,10 @@ import type {
  * rewind then wrote those back or deleted them.
  *
  * Restoring a marker reverts every checkpoint from that prompt onward, so a
- * rewind undoes the chosen prompt and everything after it. Bash side effects
- * outside the workspace are not undoable this way, which is why the picker
- * says so.
+ * rewind undoes the chosen prompt and everything after it. Bash file changes
+ * inside the workspace are captured around the call too; only effects outside
+ * the workspace (or calls whose snapshot was skipped) are not undoable this
+ * way, which is why the picker says so.
  */
 
 /** One prompt that can be rewound to. */

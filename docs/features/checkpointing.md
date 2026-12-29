@@ -78,7 +78,7 @@ Snapshots skip anything matched by `.gitignore`, but deliberately ignore [`.nano
 
 ## Architect Mode Checkpoints
 
-[Architect mode](development-modes.md#architect-mode) uses the same mechanism automatically. The first file-changing tool call in a turn creates an `architect-<timestamp>` checkpoint. Files that later calls in the same turn touch are added to that checkpoint before they change, so one checkpoint covers the whole turn. It is deleted once you resolve the review bar.
+[Architect mode](development-modes.md#architect-mode) uses the same mechanism automatically. The first file-changing tool call in a turn creates an `architect-<timestamp>` checkpoint. Files that later calls in the same turn touch are added to that checkpoint before they change, and file changes made by `execute_bash` are captured by diffing the workspace around the command, so one checkpoint covers the whole turn including shell edits and created files. It is deleted once you resolve the review bar.
 
 ## Daemon Checkpoints
 

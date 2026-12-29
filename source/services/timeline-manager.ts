@@ -22,6 +22,12 @@ import {ensureNanocoderGitignore} from '@/utils/fs/ensure-nanocoder-gitignore';
 import {notifyWarning} from '@/utils/message-queue-core';
 import {FileSnapshotService} from './file-snapshot';
 import {
+	type OpaqueCaptureBaseline,
+	type OpaqueCaptureBeginResult,
+	type OpaqueCaptureFinishResult,
+	OpaqueWorkspaceCapture,
+} from './opaque-capture';
+import {
 	acquireTimelineLock,
 	isTimelineLockLive,
 	refreshTimelineLock,
@@ -77,6 +83,7 @@ export class TimelineManager {
 	private readonly timelineRoot: string;
 	private readonly timelineDir: string;
 	private readonly fileSnapshotService: FileSnapshotService;
+	private readonly opaqueCapture: OpaqueWorkspaceCapture;
 	private readonly sessionId: string;
 	private readonly sessionStartedAt: number;
 	private lockHeld = false;
@@ -89,6 +96,7 @@ export class TimelineManager {
 		this.timelineRoot = path.join(workspaceRoot, '.nanocoder', 'timeline'); // nosemgrep
 		this.timelineDir = path.join(this.timelineRoot, sessionId); // nosemgrep
 		this.fileSnapshotService = new FileSnapshotService(workspaceRoot);
+		this.opaqueCapture = new OpaqueWorkspaceCapture(workspaceRoot);
 		this.sessionId = sessionId;
 		this.sessionStartedAt = Date.now();
 	}
@@ -194,6 +202,25 @@ export class TimelineManager {
 	 */
 	getHeadCommit(): string | null {
 		return this.fileSnapshotService.getHeadCommit();
+	}
+
+	/**
+	 * Capture the workspace state before an opaque tool call (execute_bash,
+	 * agent, MCP, git mutator). The bounded scan and diffing live in
+	 * `OpaqueWorkspaceCapture` so architect mode gets the same capture.
+	 */
+	beginOpaqueCapture(): Promise<OpaqueCaptureBeginResult> {
+		return this.opaqueCapture.begin();
+	}
+
+	/**
+	 * Work out which paths the opaque call changed since the baseline and
+	 * return their before-images (`null` for files the call created).
+	 */
+	finishOpaqueCapture(
+		baseline: OpaqueCaptureBaseline,
+	): Promise<OpaqueCaptureFinishResult> {
+		return this.opaqueCapture.finish(baseline);
 	}
 
 	/**
