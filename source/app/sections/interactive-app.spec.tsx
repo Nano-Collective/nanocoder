@@ -1554,3 +1554,59 @@ test.serial('PgUp/PgDn scroll the shortcuts overlay but not the transcript behin
 test.after.always(() => {
 	setTimeout(() => process.exit(0), 100).unref();
 });
+
+// The first turn of a session becomes busy only after some async setup, and
+// text typed while waiting must survive the Escape that cancels it.
+test('Escape recalls a prompt whose turn was slow to start, but never over newer text', async t => {
+	let latestMessages: Message[] = [];
+	let cancelled = 0;
+
+	const SlowStartHarness = () => {
+		const [isGenerating, setIsGenerating] = React.useState(false);
+		const [messages, setMessages] = React.useState<Message[]>([]);
+		latestMessages = messages;
+		return (
+			<InteractiveApp
+				{...makeProps({
+					startChat: true,
+					client: {},
+					isGenerating,
+					messages,
+					updateMessages: setMessages,
+					handleCancel: () => {
+						cancelled++;
+						setIsGenerating(false);
+					},
+				})}
+				handleUserSubmit={async message => {
+					await new Promise(resolve => setTimeout(resolve, 80));
+					setMessages(previous => [...previous, {role: 'user', content: message}]);
+					setIsGenerating(true);
+				}}
+			/>
+		);
+	};
+
+	const {stdin, lastFrame} = renderWithTheme(<SlowStartHarness />);
+	const busy = () => /Press Esc to cancel/.test(lastFrame() ?? '');
+
+	stdin.write('first prompt');
+	await waitForCondition(() => /first prompt/.test(lastFrame() ?? ''));
+	stdin.write('\r');
+	await waitForCondition(() => latestMessages.length === 1 && busy());
+	await pressEscape(stdin);
+	await waitForCondition(
+		() => latestMessages.length === 0 && /first prompt/.test(lastFrame() ?? ''),
+	);
+
+	stdin.write('\r');
+	await waitForCondition(() => latestMessages.length === 1 && busy());
+	stdin.write('newer text');
+	await waitForCondition(() => /newer text/.test(lastFrame() ?? ''));
+	await pressEscape(stdin);
+	await waitForCondition(() => cancelled === 2 && !busy());
+
+	t.regex(lastFrame() ?? '', /newer text/);
+	t.notRegex(lastFrame() ?? '', /first prompt/);
+	t.is(latestMessages.length, 1, 'the sent prompt stays in the transcript');
+});
