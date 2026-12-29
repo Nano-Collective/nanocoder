@@ -1669,7 +1669,10 @@ export class AcpAgent implements Agent {
 			if (normalizeForCompare(root) !== normalized) continue; // nosemgrep
 			this.folderTools.delete(root);
 			try {
-				await (await tools).toolManager.disconnectMCP();
+				const {toolManager, mcpConnecting} = await tools;
+				// A server still connecting would otherwise outlive the revoke.
+				await mcpConnecting;
+				await toolManager.disconnectMCP();
 			} catch (error) {
 				logger.warn(`ACP folder MCP disconnect failed: ${String(error)}`);
 			}
@@ -1714,7 +1717,13 @@ export class AcpAgent implements Agent {
 			tools = loadFolderTools(root);
 			this.folderTools.set(root, tools);
 		}
-		this.sessionFolders.set(session.sessionId, await tools);
+		const folder = await tools;
+		this.sessionFolders.set(session.sessionId, folder);
+		// Servers still connecting: their tools join the prompt from the first
+		// turn after they are up.
+		void folder.mcpConnecting?.then(() => {
+			session.promptStale = true;
+		});
 		// The prompt lists the tools the session has.
 		this.buildSystemPromptForSession(session);
 	}
