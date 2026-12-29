@@ -2507,6 +2507,7 @@ test('AcpAgent.extMethod - timeline/revert truncates messages and restores files
 			files: new Map([['a.ts', 'before']]),
 		});
 		writeFileSync(join(cwd, 'a.ts'), 'after');
+		await session.timeline.recordAfter(entry.id);
 
 		const result = await agent.extMethod('timeline/revert', {
 			sessionId: created.sessionId,
@@ -2561,12 +2562,44 @@ test('AcpAgent.extMethod - timeline/revert reports files it could not restore', 
 		const result = await agent.extMethod('timeline/revert', {
 			sessionId: created.sessionId,
 			checkpointId: entry.id,
+			overwriteChanged: true,
 		});
 
 		// A partial failure must reach the client, not be reported as a clean
 		// revert just because the conversation was truncated.
 		t.deepEqual(result.filesRestored, []);
 		t.deepEqual(result.filesFailed, ['a.ts']);
+	} finally {
+		rmSync(cwd, {recursive: true, force: true});
+	}
+});
+
+test('AcpAgent.extMethod - timeline/revert keeps a file the user changed', async t => {
+	const {agent} = createAgent();
+	const cwd = createTimelineWorkspace('revert-kept');
+	try {
+		const created = await agent.newSession({cwd, mcpServers: []});
+		const session = (agent as any).sessions.get(created.sessionId);
+		session.messages = [{role: 'user', content: 'edit a.ts'}];
+		const entry = await session.timeline.capture({
+			toolCallId: 'call-1',
+			toolName: 'write_file',
+			title: 'write_file: a.ts',
+			truncateToMessageIndex: 1,
+			files: new Map([['a.ts', Buffer.from('before')]]),
+		});
+		writeFileSync(join(cwd, 'a.ts'), 'after');
+		await session.timeline.recordAfter(entry.id);
+		writeFileSync(join(cwd, 'a.ts'), 'after, then the user');
+
+		const result = await agent.extMethod('timeline/revert', {
+			sessionId: created.sessionId,
+			checkpointId: entry.id,
+		});
+		t.deepEqual(result.filesRestored, []);
+		t.deepEqual(result.filesKept, ['a.ts']);
+		t.is(readFileSync(join(cwd, 'a.ts'), 'utf-8'), 'after, then the user');
+		t.regex(session.messages.at(-1).content, /Left as they are.*a\.ts/);
 	} finally {
 		rmSync(cwd, {recursive: true, force: true});
 	}
