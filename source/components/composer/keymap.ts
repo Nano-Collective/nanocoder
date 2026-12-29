@@ -34,6 +34,9 @@ export const COMPOSER_BINDINGS = {
 	// Ctrl+V keypress, so Ctrl+V is free to mean "paste image".
 	attachClipboardImage: ctrl('v'),
 	removeLastImage: ctrl('x'),
+	// The second key of the readline chord Ctrl+X Ctrl+E. UserInput only acts
+	// on it straight after Ctrl+X; on its own Ctrl+E stays end-of-line.
+	openInEditor: ctrl('e'),
 	undo: ctrl('z'),
 	redo: ctrl('y'),
 } as const satisfies Record<string, KeyMatcher>;
@@ -145,6 +148,11 @@ export const KEYMAP_LEGEND: readonly LegendRow[] = [
 		keys: 'Ctrl+R',
 		label: 'Reverse search prompt history',
 		handledBy: {bindings: ['reverseSearch']},
+	},
+	{
+		keys: 'Ctrl+X Ctrl+E',
+		label: 'Edit the prompt in $VISUAL / $EDITOR (or /edit)',
+		handledBy: {bindings: ['openInEditor']},
 	},
 	{
 		keys: 'Ctrl+T',

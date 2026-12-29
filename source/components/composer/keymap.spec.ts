@@ -44,6 +44,7 @@ const BINDING_KEYS: Record<ComposerBinding, readonly [string, Key]> = {
 	reverseSearch: press('r', {ctrl: true}),
 	attachClipboardImage: press('v', {ctrl: true}),
 	removeLastImage: press('x', {ctrl: true}),
+	openInEditor: press('e', {ctrl: true}),
 	undo: press('z', {ctrl: true}),
 	redo: press('y', {ctrl: true}),
 };
@@ -79,7 +80,8 @@ test('every composer binding is documented by exactly one legend row', t => {
 });
 
 // The hand-maintained legend this keymap replaced (#2075), kept verbatim:
-// generating the legend must not change a single row or its order.
+// generating the legend must not change a single row or its order. Rows
+// added since (Ctrl+X Ctrl+E, #2709) are inserted where they render.
 const LEGACY_LEGEND: Array<[string, string]> = [
 	['Enter', 'Submit prompt'],
 	['Ctrl+J / Opt+Enter', 'New line'],
@@ -97,6 +99,7 @@ const LEGACY_LEGEND: Array<[string, string]> = [
 	['Ctrl+O', 'Toggle compact tool output'],
 	['Ctrl+N', 'Toggle reasoning traces'],
 	['Ctrl+R', 'Reverse search prompt history'],
+	['Ctrl+X Ctrl+E', 'Edit the prompt in $VISUAL / $EDITOR (or /edit)'],
 	['Ctrl+T', 'Collapse / expand task list'],
 	['Ctrl+S', 'Attach / cycle running subagents'],
 	['Ctrl+G', 'Voice push-to-talk (when /voice is on)'],
