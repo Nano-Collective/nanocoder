@@ -1128,6 +1128,26 @@ test.serial('modeProviders ignores unknown model for provider', async t => {
 	);
 });
 
+test.serial('modeProviders accepts a ChatGPT model that only discovery lists', async t => {
+	await withModeProvidersConfig(
+		'codex-discovered',
+		{
+			nanocoder: {
+				providers: [
+					{name: 'ChatGPT', sdkProvider: 'chatgpt-codex', models: ['listed']},
+				],
+				modeProviders: {plan: {provider: 'ChatGPT', model: 'discovered'}},
+			},
+		},
+		modeProviders => {
+			t.deepEqual(modeProviders?.plan, {
+				provider: 'ChatGPT',
+				model: 'discovered',
+			});
+		},
+	);
+});
+
 test.serial('modeProviders accepts model if provider has empty models list', async t => {
 	await withModeProvidersConfig(
 		'empty-models-list',

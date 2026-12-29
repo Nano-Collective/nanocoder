@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import * as path from 'node:path';
 import test from 'ava';
+import {setMessageQueueSink} from '@/utils/message-queue-core';
 import fs from 'node:fs';
 import {syncBuiltinESMExports} from 'node:module';
 import {
@@ -141,6 +142,39 @@ test.serial('loadPreferences returns empty object when file does not exist', t =
 	const result = loadPreferences();
 
 	t.deepEqual(result, {});
+});
+
+test.serial('a preferences file with a typo is reported and never overwritten', async t => {
+	const previous = process.env.NANOCODER_CONFIG_DIR;
+	const dir = mkdtempSync(join(tmpdir(), 'nanocoder-prefs-typo-'));
+	const file = join(dir, 'nanocoder-preferences.json');
+	const typo = '{"selectedTheme": "tokyo-night", "lastProvider": "a",}';
+	const messages: string[] = [];
+	try {
+		process.env.NANOCODER_CONFIG_DIR = dir;
+		writeFileSync(file, typo);
+		resetPreferencesCache();
+		setMessageQueueSink((_type, message) => {
+			messages.push(message);
+		});
+		t.deepEqual(loadPreferences(), {});
+		loadPreferences();
+		updateLastUsed('b', 'm');
+		t.false(savePreferences({selectedTheme: 'dracula'}));
+		t.is(readFileSync(file, 'utf-8'), typo);
+		await new Promise(resolve => setTimeout(resolve, 50));
+		t.is(messages.length, 1);
+		t.regex(messages[0]!, /nanocoder-preferences\.json is not valid JSON/);
+
+		writeFileSync(file, '');
+		t.true(savePreferences({selectedTheme: 'dracula'}));
+	} finally {
+		setMessageQueueSink(null);
+		if (previous === undefined) delete process.env.NANOCODER_CONFIG_DIR;
+		else process.env.NANOCODER_CONFIG_DIR = previous;
+		resetPreferencesCache();
+		rmSync(dir, {recursive: true, force: true});
+	}
 });
 
 test.serial('loadPreferences returns empty object for invalid JSON', t => {

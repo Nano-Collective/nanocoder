@@ -1000,7 +1000,10 @@ function loadModeProvidersConfig(
 						continue;
 					}
 
+					// ChatGPT/Codex discovers more models than the config lists; the
+					// client checks those when it switches.
 					if (
+						matchedProvider.sdkProvider !== 'chatgpt-codex' &&
 						matchedProvider.models.length > 0 &&
 						!matchedProvider.models.includes(modelName)
 					) {

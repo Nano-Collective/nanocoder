@@ -152,9 +152,12 @@ export function saveGlobalOnlyPreferences(
 	return true;
 }
 
+// Preferences are read many times per start; an unreadable file is reported once.
+const unreadableReported = new Set<string>();
+
 export function loadPreferences(): UserPreferences {
+	const preferencesPath = getPreferencesPath();
 	try {
-		const preferencesPath = getPreferencesPath();
 		const version = getPreferencesVersion();
 		const now = Date.now();
 		const cache = preferencesCache;
@@ -217,6 +220,17 @@ export function loadPreferences(): UserPreferences {
 		return data;
 	} catch (error) {
 		getLogger().error(`Failed to load preferences: ${String(error)}`);
+		if (error instanceof SyntaxError && readTrimmed(preferencesPath)) {
+			const message = `${preferencesPath} is not valid JSON (${error.message}). Its settings are ignored, and changes are not saved until it is fixed.`;
+			if (!unreadableReported.has(message)) {
+				unreadableReported.add(message);
+				// Imported on demand: `nanocoder trust` loads this module and must
+				// stay free of the message queue.
+				void import('@/utils/message-queue-core').then(({notifyError}) =>
+					notifyError(message),
+				);
+			}
+		}
 	}
 
 	return {};
@@ -274,6 +288,24 @@ function cachedPreference<T>(read: (prefs: UserPreferences) => T): () => T {
 	};
 }
 
+function readTrimmed(filePath: string): string {
+	return stripUtf8Bom(readFileSync(filePath, 'utf-8')).trim();
+}
+
+/**
+ * Throws when the file holds something that is not JSON. `loadPreferences`
+ * returned `{}` for it, so writing what a caller derived from that would
+ * replace every setting in the file with the one being saved.
+ */
+function assertReplaceable(filePath: string): void {
+	const mtimeMs = getFileMtime(filePath);
+	const parsedAlready =
+		preferencesCache?.path === filePath && preferencesCache.mtimeMs === mtimeMs;
+	if (mtimeMs === null || parsedAlready) return;
+	const content = readTrimmed(filePath);
+	if (content) JSON.parse(content);
+}
+
 /**
  * Writes the preferences file. Returns `false` when the write failed — the
  * error is logged here rather than thrown, so callers that must know whether
@@ -283,6 +315,7 @@ function cachedPreference<T>(read: (prefs: UserPreferences) => T): () => T {
 export function savePreferences(preferences: UserPreferences): boolean {
 	try {
 		const preferencesPath = getPreferencesPath();
+		assertReplaceable(preferencesPath);
 		if (isProjectPreferencesPath(preferencesPath)) {
 			const rest: Record<string, unknown> = {...preferences};
 			const globalValues: Record<string, unknown> = {};

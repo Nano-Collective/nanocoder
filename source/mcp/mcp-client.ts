@@ -98,6 +98,8 @@ export class MCPClient {
 	private clients: Map<string, Client> = new Map();
 	private transports: Map<string, ClientTransport> = new Map();
 	private serverTools: Map<string, MCPTool[]> = new Map();
+	/** Server names in config order; see sortServerTools. */
+	private configOrder: string[] = [];
 	/**
 	 * Memoised getToolMapping() result. Plan mode calls that method on every
 	 * getAvailableToolNames() — both when building the prompt and per turn at
@@ -183,6 +185,22 @@ export class MCPClient {
 
 	onHealthChange(listener: (change: MCPHealthChange) => void): () => void {
 		return this.healthMonitor.onChange(listener);
+	}
+
+	/**
+	 * Order the servers by config, first configured last, because the last one
+	 * offering a tool name owns it. The config list puts the closest file first.
+	 * They connect in parallel, so connection order would hand a shared name
+	 * (and its approval rule) to a different server on each launch.
+	 */
+	private sortServerTools(): void {
+		for (const name of [...this.configOrder].reverse()) {
+			const tools = this.serverTools.get(name);
+			if (!tools) continue;
+			this.serverTools.delete(name);
+			this.serverTools.set(name, tools);
+		}
+		this.toolMappingCache = null;
 	}
 
 	/** An unhealthy server offers nothing until it recovers. */
@@ -470,7 +488,7 @@ export class MCPClient {
 				this.transports.set(normalizedServer.name, transport);
 				this.serverConfigs.set(normalizedServer.name, normalizedServer);
 				this.serverTools.set(normalizedServer.name, tools);
-				this.toolMappingCache = null;
+				this.sortServerTools();
 				const shadowed = this.getToolNameConflicts().filter(conflict =>
 					conflict.servers.includes(normalizedServer.name),
 				);
@@ -569,6 +587,9 @@ export class MCPClient {
 		});
 
 		return await withNewCorrelationContext(async () => {
+			this.configOrder = servers.map(
+				server => this.normalizeServerConfig(server).name,
+			);
 			// Connect to servers in parallel for better performance
 			const connectionPromises = servers.map(async server => {
 				try {
@@ -677,8 +698,7 @@ export class MCPClient {
 
 	/**
 	 * Tool names exposed by more than one connected server. Tools are keyed by
-	 * name, so only one of them is callable: the server connected last (later
-	 * in `serverTools` order) handles every call to that name.
+	 * name, so only one of them is callable: the server configured first handles every call to that name.
 	 */
 	getToolNameConflicts(): MCPToolNameConflict[] {
 		return findToolNameConflicts(this.serverTools);
@@ -1376,7 +1396,7 @@ export class MCPClient {
 		const config = this.findServerConfig(serverName);
 		if (!config) {
 			throw new Error(
-				`Unknown MCP server "${serverName}". Check the server name in your agents.config.json.`,
+				`Unknown MCP server "${serverName}". Check the server name in your .mcp.json.`,
 			);
 		}
 		if (config.transport !== 'http' || !config.url) {

@@ -2816,6 +2816,37 @@ test('getToolNameConflicts names tools two servers share and which one handles t
 	t.is(client.getToolMapping().get('echo')?.serverName, 'beta');
 });
 
+test('the first configured server owns a shared tool name, whichever connects last', async t => {
+	for (const slow of ['alpha', 'beta']) {
+		class OrderedClient extends MCPClient {
+			protected createClient(): any {
+				let name = '';
+				return {
+					connect: async (transport: {_url?: URL}) => {
+						name = transport._url?.pathname.slice(1) ?? '';
+						await new Promise(resolve =>
+							setTimeout(resolve, name === slow ? 40 : 0),
+						);
+					},
+					listTools: async () => ({tools: [{name: 'echo', inputSchema: {}}]}),
+					getServerCapabilities: () => ({}),
+					close: async () => {},
+				};
+			}
+		}
+		const client = new OrderedClient();
+		const server = (name: string) => ({
+			name,
+			transport: 'http' as const,
+			url: `http://localhost:1/${name}`,
+		});
+		await client.connectToServers([server('alpha'), server('beta')]);
+		t.is(client.getToolMapping().get('echo')?.serverName, 'alpha');
+		t.is(client.getToolNameConflicts()[0]?.active, 'alpha');
+		await client.disconnect();
+	}
+});
+
 test('getToolNameConflicts is empty when tool names are unique', t => {
 	const client = new MCPClient();
 	const internal = client as unknown as {
