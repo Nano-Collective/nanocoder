@@ -1,5 +1,5 @@
 import {lookup} from 'node:dns/promises';
-import {isIP} from 'node:net';
+import {isIP, type LookupFunction} from 'node:net';
 
 /**
  * Reject fetch_url targets that are loopback, private, link-local, or cloud
@@ -15,10 +15,10 @@ import {isIP} from 'node:net';
  * validator, so a `http://attacker.example/r` -> `http://169.254.169.254/`
  * chain is rejected at the hop rather than followed (#1089).
  *
- * Known gap: DNS rebinding. The address is checked, not pinned, and the final
- * download is made by `@nanocollective/get-md`, which resolves the name again
- * and offers no way to supply a resolver. Closing it needs that package to
- * accept a lookup or dispatcher.
+ * A name can also change its answer between that check and the connection (DNS
+ * rebinding), so `fetch-url.tsx` connects through `publicOnlyLookup`, which
+ * judges the very addresses the socket is about to use. The exception is a
+ * configured HTTP(S)_PROXY: there the proxy resolves the name, out of reach.
  */
 
 function parseIpv4(host: string): number | null {
@@ -187,10 +187,44 @@ export async function assertResolvedPublicHttpUrl(
 	// An IP literal needs no lookup; the check above already judged it.
 	if (isIP(host)) return;
 
-	const blocked = (await hostResolver.resolve(host)).find(isBlockedFetchHost);
+	await resolvePublicAddresses(host);
+}
+
+/** A name that led to an internal address, before or while connecting. */
+export class BlockedAddressError extends Error {}
+
+async function resolvePublicAddresses(host: string): Promise<string[]> {
+	const addresses = await hostResolver.resolve(host);
+	const blocked = addresses.find(isBlockedFetchHost);
 	if (blocked !== undefined) {
-		throw new Error(
+		throw new BlockedAddressError(
 			`Cannot fetch from internal/private network address: ${host} resolves to ${blocked}`,
 		);
 	}
+	return addresses;
 }
+
+/** A socket `lookup` that fails when the name has an internal address. */
+export const publicOnlyLookup: LookupFunction = (
+	hostname,
+	options,
+	callback,
+) => {
+	resolvePublicAddresses(hostname).then(
+		addresses => {
+			const entries = addresses
+				.map(address => ({address, family: isIP(address)}))
+				.filter(
+					({family}) => !options.family || family === Number(options.family),
+				);
+			if (options.all) {
+				callback(null, entries);
+			} else if (entries[0]) {
+				callback(null, entries[0].address, entries[0].family);
+			} else {
+				callback(new Error(`No address found for ${hostname}`), '');
+			}
+		},
+		error => callback(error, ''),
+	);
+};

@@ -3,14 +3,22 @@
 // only users who actually invoke `fetch_url` pay the cost.
 import {Box, Text} from 'ink';
 import React from 'react';
+import {Agent, Dispatcher1Wrapper} from 'undici';
 import {DEFAULT_TERMINAL_COLUMNS, MAX_URL_CONTENT_BYTES} from '@/constants';
 import {useTheme} from '@/hooks/useTheme';
-import {assertResolvedPublicHttpUrl} from '@/tools/fetch-url-guard';
+import {
+	assertResolvedPublicHttpUrl,
+	BlockedAddressError,
+	publicOnlyLookup,
+} from '@/tools/fetch-url-guard';
 import type {NanocoderToolExport} from '@/types/core';
 import {jsonSchema, tool} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
 import {withPreservedProcess} from '@/utils/preserve-process';
-import {installProxyGlobalDispatcher} from '@/utils/proxy-dispatcher';
+import {
+	hasProxyEnv,
+	installProxyGlobalDispatcher,
+} from '@/utils/proxy-dispatcher';
 import {estimateTokens} from '@/utils/token-calculator';
 
 interface FetchArgs {
@@ -46,12 +54,43 @@ const createUrlFetchSignal = (abortSignal?: AbortSignal): AbortSignal =>
 		? AbortSignal.any([abortSignal, AbortSignal.timeout(URL_FETCH_TIMEOUT_MS)])
 		: AbortSignal.timeout(URL_FETCH_TIMEOUT_MS);
 
+let publicOnlyDispatcher: Dispatcher1Wrapper | undefined;
+
+/**
+ * `fetch` that checks the address again as it connects, so a name that
+ * resolves differently the second time cannot reach an internal host. Behind a
+ * proxy the proxy resolves the name, so the global dispatcher is kept.
+ */
+const fetchPublic = async (
+	url: string,
+	init: RequestInit,
+): Promise<Response> => {
+	if (hasProxyEnv()) return await fetch(url, init);
+	// Node's fetch is built on an older undici than the installed one; the
+	// wrapper translates between their handler interfaces.
+	publicOnlyDispatcher ??= new Dispatcher1Wrapper(
+		new Agent({connect: {lookup: publicOnlyLookup}}),
+	);
+	try {
+		return await fetch(url, {
+			...init,
+			dispatcher: publicOnlyDispatcher,
+		} as RequestInit);
+	} catch (error) {
+		// fetch reports every connection problem as "fetch failed".
+		if (error instanceof Error && error.cause instanceof BlockedAddressError) {
+			throw error.cause;
+		}
+		throw error;
+	}
+};
+
 const probeHop = async (
 	url: string,
 	abortSignal?: AbortSignal,
 ): Promise<Response> => {
 	try {
-		const head = await fetch(url, {
+		const head = await fetchPublic(url, {
 			method: 'HEAD',
 			redirect: 'manual',
 			signal: createUrlFetchSignal(abortSignal),
@@ -66,7 +105,7 @@ const probeHop = async (
 		// real error so the message the model sees is unchanged.
 	}
 
-	return await fetch(url, {
+	return await fetchPublic(url, {
 		redirect: 'manual',
 		signal: createUrlFetchSignal(abortSignal),
 	});
@@ -258,11 +297,11 @@ const pageToText = async (page: PageResponse, url: string): Promise<string> => {
 const fetchPageResponse = async (
 	url: string,
 	abortSignal?: AbortSignal,
-): Promise<PageResponse> => {
+): Promise<PageResponse | {redirectTo: string}> => {
 	for (let attempt = 0; attempt < MAX_FETCH_ATTEMPTS; attempt++) {
 		let response: Response;
 		try {
-			response = await fetch(url, {
+			response = await fetchPublic(url, {
 				headers: {
 					'User-Agent':
 						'Mozilla/5.0 (compatible; get-md/1.0; +https://github.com/nano-collective/get-md)',
@@ -275,7 +314,11 @@ const fetchPageResponse = async (
 				signal: createUrlFetchSignal(abortSignal),
 			});
 		} catch (error) {
-			if (abortSignal?.aborted || attempt === MAX_FETCH_ATTEMPTS - 1) {
+			if (
+				abortSignal?.aborted ||
+				error instanceof BlockedAddressError ||
+				attempt === MAX_FETCH_ATTEMPTS - 1
+			) {
 				throw error;
 			}
 			await waitBeforeFetchRetry(
@@ -283,6 +326,13 @@ const fetchPageResponse = async (
 				abortSignal,
 			);
 			continue;
+		}
+
+		// Some servers answer the HEAD probe with 200 and redirect only the GET.
+		const location = response.headers.get('location');
+		if (REDIRECT_STATUS_CODES.has(response.status) && location) {
+			await response.body?.cancel();
+			return {redirectTo: new URL(location, url).toString()};
 		}
 
 		if (!response.ok) {
@@ -434,7 +484,7 @@ const executeFetchUrl = async (
 		// Walked and validated on every call, cache hit or not: a name that has
 		// since started resolving somewhere internal, or a redirect that now
 		// points there, must be refused on the tenth call as on the first.
-		const safeUrl = await resolveSafeRedirects(args.url, abortSignal);
+		let safeUrl = await resolveSafeRedirects(args.url, abortSignal);
 
 		// Keyed by where the redirects landed, so a chain that now ends
 		// elsewhere converts that page instead of the one it used to reach.
@@ -448,7 +498,14 @@ const executeFetchUrl = async (
 		// The redirect chain was validated hop by hop above. Keep redirects off
 		// for the conversion fetch as well, so a changed response cannot escape
 		// validation between the probe and conversion requests.
-		const page = await fetchPageResponse(safeUrl, abortSignal);
+		let page = await fetchPageResponse(safeUrl, abortSignal);
+		for (let redirects = 0; 'redirectTo' in page; redirects++) {
+			if (redirects >= MAX_REDIRECTS) {
+				throw new Error(`Too many redirects while fetching ${args.url}`);
+			}
+			safeUrl = await resolveSafeRedirects(page.redirectTo, abortSignal);
+			page = await fetchPageResponse(safeUrl, abortSignal);
+		}
 		const content = await pageToText(page, safeUrl);
 
 		if (!content || content.length === 0) {

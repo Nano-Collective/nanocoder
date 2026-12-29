@@ -4,6 +4,7 @@ import {
 	assertResolvedPublicHttpUrl,
 	hostResolver,
 	isBlockedFetchHost,
+	publicOnlyLookup,
 } from './fetch-url-guard.js';
 
 test('assertPublicHttpUrl allows public http(s)', t => {
@@ -279,4 +280,28 @@ test.serial('assertResolvedPublicHttpUrl rejects a name that does not resolve', 
 			{message: /ENOTFOUND/},
 		);
 	});
+});
+
+test.serial('publicOnlyLookup hands out public addresses in both callback forms', async t => {
+	const originalResolve = hostResolver.resolve;
+	hostResolver.resolve = async () => ['93.184.216.34', '2606:2800:220:1::1'];
+	const look = (options: object) =>
+		new Promise<unknown[]>(resolve =>
+			publicOnlyLookup('x.test', options, (...result) => resolve(result)),
+		);
+	try {
+		t.deepEqual(await look({all: true}), [
+			null,
+			[
+				{address: '93.184.216.34', family: 4},
+				{address: '2606:2800:220:1::1', family: 6},
+			],
+		]);
+		t.deepEqual(await look({family: 6}), [null, '2606:2800:220:1::1', 6]);
+		hostResolver.resolve = async () => ['93.184.216.34', '10.0.0.1'];
+		const [error] = await look({all: true});
+		t.regex(String(error), /resolves to 10\.0\.0\.1/);
+	} finally {
+		hostResolver.resolve = originalResolve;
+	}
 });
