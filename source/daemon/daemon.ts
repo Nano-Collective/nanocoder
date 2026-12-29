@@ -30,6 +30,7 @@ import {EventRouter} from '@/events/event-router';
 import {
 	type FileWatcherOptions,
 	FileWatcherSource,
+	refreshAiComment,
 } from '@/events/sources/file-watcher';
 import {
 	CiEventSource,
@@ -318,6 +319,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<DaemonHandle> {
 						`event=${event.kind}`,
 				);
 			},
+			refreshAiComment: event => refreshAiComment(opts.projectRoot, event),
 		});
 		const router = new EventRouter(backpressure);
 

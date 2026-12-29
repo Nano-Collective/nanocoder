@@ -191,7 +191,7 @@ persist its output as a dependency graph instead. The graph is written to
 
 Run `/init` or `nanocoder init` to analyze your project and generate an `AGENTS.md` file — a project-specific prompt that gives the AI context about your codebase, conventions, and tooling. Use `--preset react`, `--preset nextjs`, or `--preset rust` to add bundled stack guidance, a `.nanocoderignore`, and a `/check` command skill. Use `/init --force` to regenerate `AGENTS.md`; existing preset files are preserved.
 
-`AGENTS.md` is loaded in layers. `<config dir>/AGENTS.md` applies machine-wide rules to every project (it follows `NANOCODER_CONFIG_DIR`), the project-root file describes the repository, and nested `AGENTS.md` files are picked up from directories the AI actually reads or edits during the session. Files are ordered from broadest to closest, so a nested file wins when rules conflict. Each file is capped at 32,000 characters after imports are expanded, so the project-root file and everything it imports share that total. Truncation adds a note for the model and a warning in the chat. All layers are controlled together by the [Tune](tune.md#include-agents-md) **Include AGENTS.md** setting.
+`AGENTS.md` is loaded in layers. `<config dir>/AGENTS.md` applies machine-wide rules to every project (it follows `NANOCODER_CONFIG_DIR`), the project-root file describes the repository, and nested `AGENTS.md` files are picked up from directories the AI actually reads or edits during the session. Files are ordered from broadest to closest, so a nested file wins when rules conflict. Each file is capped at 32,000 characters after imports are expanded, so the project-root file and everything it imports share that total. Truncation adds a note for the model and a warning in the chat. All layers are controlled together by the [Tune](tune.md#include-agentsmd) **Include AGENTS.md** setting.
 
 A long `AGENTS.md` can be split into focused files and pulled back in with `@path` imports. A line that is only a reference, such as `@docs/testing.md` or `@.nanocoder/rules/style.md`, is replaced by that file's contents when the prompt is built, recursively, so the model receives the guidance itself rather than a path it has to go read.
 
@@ -216,7 +216,7 @@ These are the kinds of members a skill can contain. Each page covers its primiti
 - **[Custom Commands](custom-commands.md)** — reusable prompts invoked as `/command`. Support parameters, aliases, auto-injection, namespacing.
 - **[Subagents](subagents.md)** — specialized AI agents the main agent can delegate to. Isolated context, filtered tools, optionally a different model.
 - **[Custom Tools](custom-tools.md)** — model-callable shell scripts with declared input schemas and approval policy.
-- **Event subscriptions** - cron, `file.changed` and `ci.job.failed` triggers that fire skill members through the per-project daemon. See [Skills → Event subscriptions](skills.md#event-subscriptions).
+- **Event subscriptions** - cron, `file.changed`, `file.ai-comment` (`AI!` / `AI?` comments) and `ci.job.failed` triggers that fire skill members through the per-project daemon. See [Skills → Event subscriptions](skills.md#event-subscriptions).
 
 ### Examples
 

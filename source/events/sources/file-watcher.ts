@@ -3,6 +3,7 @@ import {extname, isAbsolute, join, relative} from 'node:path';
 import {type FSWatcher, type MatchFunction, watch} from 'chokidar';
 import ignore from 'ignore';
 import {type EventRouter, toPosixPath} from '@/events/event-router';
+import type {FileAiCommentEvent} from '@/events/types';
 import type {FileChangeEventKind} from '@/types/skills';
 import {loadGitignore} from '@/utils/fs/gitignore-loader';
 
@@ -44,8 +45,8 @@ function createGitignoreMatcher(root: string): MatchFunction {
 /**
  * An AI marker ends a code comment: `// fix this AI!`, `# add retry AI?`,
  * `<!-- rename this AI! -->`, `-- fix this AI!`, a one-line block comment
- * that ends in the marker, or a block-comment continuation line
- * (` * fix this AI!`). It is matched in exact case and needs the `!` or `?`:
+ * that ends in the marker, with or without JSX braces around it, or a
+ * block-comment continuation line (` * fix this AI!`). It is matched in exact case and needs the `!` or `?`:
  * a bare "AI" ends far too many ordinary lines ("// this module wraps the
  * AI", "# A short history of AI").
  *
@@ -53,7 +54,7 @@ function createGitignoreMatcher(root: string): MatchFunction {
  * URL does not count. Group 1 is the comment text, group 2 the marker.
  */
 const AI_MARKER_REGEX =
-	/(?:(?:^|\s)(?:\/\/|#|--|\/\*|<!--)|^\s*\*)\s*(.+?)\s+(AI[!?])\s*(?:\*\/|-->)?\s*$/;
+	/(?:(?:^|\s)(?:\/\/|#|--|\/\*|<!--)|\{\s*\/\*|^\s*\*)\s*(.+?)\s+(AI[!?])\s*(?:\*\/\s*\}?|-->)?\s*$/;
 
 /** Prose files: a line there ending in "AI!" is writing, not a request. */
 const PROSE_EXTENSIONS = new Set([
@@ -95,6 +96,75 @@ function countMarkers(matches: AiCommentMatch[]): Map<string, number> {
 		counts.set(key, (counts.get(key) ?? 0) + 1);
 	}
 	return counts;
+}
+
+/** The file's text, or undefined for a directory, a large file or a binary. */
+async function readMarkerFile(
+	root: string,
+	file: string,
+): Promise<string | undefined> {
+	try {
+		const fullPath = join(root, file);
+		const info = await stat(fullPath);
+		if (!info.isFile() || info.size > MAX_MARKER_FILE_BYTES) return undefined;
+		const content = await readFile(fullPath, 'utf-8');
+		return content.includes('\0') ? undefined : content;
+	} catch {
+		// Deleted between the event and the read, or unreadable.
+		return undefined;
+	}
+}
+
+function extractAiComments(content: string): AiCommentMatch[] {
+	const matches: AiCommentMatch[] = [];
+	const lines = content.split(/\r?\n/);
+
+	for (let i = 0; i < lines.length; i++) {
+		const found = AI_MARKER_REGEX.exec(lines[i] ?? '');
+		const comment = found?.[1]?.trim();
+		if (found?.[2] && comment) {
+			matches.push({
+				marker: found[2] as 'AI!' | 'AI?',
+				comment,
+				line: i + 1, // 1-indexed
+			});
+		}
+	}
+
+	return matches;
+}
+
+function extractContext(content: string, targetLine: number): string {
+	const lines = content.split(/\r?\n/);
+	// Get 5 lines before and after the target line for context
+	const start = Math.max(0, targetLine - 6);
+	const end = Math.min(lines.length, targetLine + 5);
+	return lines.slice(start, end).join('\n');
+}
+
+/**
+ * Re-read a marker that waited behind another run. Returns the event with the
+ * marker's current line and context, or null when the marker is gone.
+ */
+export async function refreshAiComment(
+	root: string,
+	event: FileAiCommentEvent,
+): Promise<FileAiCommentEvent | null> {
+	const {file, comment, marker, line} = event.payload;
+	const content = await readMarkerFile(root, file);
+	if (content === undefined) return null;
+	const nearest = extractAiComments(content)
+		.filter(match => match.marker === marker && match.comment === comment)
+		.sort((a, b) => Math.abs(a.line - line) - Math.abs(b.line - line))[0];
+	if (!nearest) return null;
+	return {
+		...event,
+		payload: {
+			...event.payload,
+			line: nearest.line,
+			context: extractContext(content, nearest.line),
+		},
+	};
 }
 
 export class FileWatcherSource {
@@ -178,32 +248,18 @@ export class FileWatcherSource {
 					files.slice(i, i + BASELINE_BATCH_SIZE).map(async file => {
 						// A change that already arrived has its own, newer snapshot.
 						if (this.fileSnapshots.has(file)) return;
-						const content = await this.readMarkerFile(file);
+						const content = await readMarkerFile(this.options.root, file);
 						if (content === undefined) return;
 						if (this.fileSnapshots.has(file)) return;
 						this.fileSnapshots.set(
 							file,
-							countMarkers(this.extractAiComments(content)),
+							countMarkers(extractAiComments(content)),
 						);
 					}),
 				);
 			}
 		} catch {
 			// Best effort: without a baseline a first save may report old markers.
-		}
-	}
-
-	/** The file's text, or undefined for a directory, a large file or a binary. */
-	private async readMarkerFile(file: string): Promise<string | undefined> {
-		try {
-			const fullPath = join(this.options.root, file);
-			const info = await stat(fullPath);
-			if (!info.isFile() || info.size > MAX_MARKER_FILE_BYTES) return undefined;
-			const content = await readFile(fullPath, 'utf-8');
-			return content.includes('\0') ? undefined : content;
-		} catch {
-			// Deleted between the event and the read, or unreadable.
-			return undefined;
 		}
 	}
 
@@ -228,10 +284,10 @@ export class FileWatcherSource {
 		// Markers already in the tree at startup are recorded first, so they
 		// are not reported as new the first time their file is saved.
 		await this.baseline;
-		const content = await this.readMarkerFile(file);
+		const content = await readMarkerFile(this.options.root, file);
 		if (content === undefined) return;
 
-		const current = this.extractAiComments(content);
+		const current = extractAiComments(content);
 		const previous = this.fileSnapshots.get(file) ?? new Map<string, number>();
 		this.fileSnapshots.set(file, countMarkers(current));
 
@@ -251,37 +307,10 @@ export class FileWatcherSource {
 					comment: match.comment,
 					marker: match.marker,
 					line: match.line,
-					context: this.extractContext(content, match.line),
+					context: extractContext(content, match.line),
 				},
 				at: Date.now(),
 			});
 		}
-	}
-
-	private extractAiComments(content: string): AiCommentMatch[] {
-		const matches: AiCommentMatch[] = [];
-		const lines = content.split(/\r?\n/);
-
-		for (let i = 0; i < lines.length; i++) {
-			const found = AI_MARKER_REGEX.exec(lines[i] ?? '');
-			const comment = found?.[1]?.trim();
-			if (found?.[2] && comment) {
-				matches.push({
-					marker: found[2] as 'AI!' | 'AI?',
-					comment,
-					line: i + 1, // 1-indexed
-				});
-			}
-		}
-
-		return matches;
-	}
-
-	private extractContext(content: string, targetLine: number): string {
-		const lines = content.split(/\r?\n/);
-		// Get 5 lines before and after the target line for context
-		const start = Math.max(0, targetLine - 6);
-		const end = Math.min(lines.length, targetLine + 5);
-		return lines.slice(start, end).join('\n');
 	}
 }
