@@ -335,6 +335,12 @@ function mountSwitchable(props: React.ComponentProps<typeof ChatInput>) {
 
 const settle = (ms = 60) => new Promise(resolve => setTimeout(resolve, ms));
 
+/** The prompt is drawn a moment before it listens for keys. */
+const untilListening = async (lastFrame: () => string | undefined) => {
+	await until(() => /╰/.test(lastFrame() ?? '') || /normal mode/.test(lastFrame() ?? ''));
+	await settle(500);
+};
+
 /** Waits for a condition; a loaded machine can be far slower than usual. */
 const until = async (condition: () => boolean, timeoutMs = 9000) => {
 	const deadline = Date.now() + timeoutMs;
@@ -347,7 +353,7 @@ const until = async (condition: () => boolean, timeoutMs = 9000) => {
 test('ChatInput keeps an unsent draft, and its undo history, across an approval', async t => {
 	const props = createDefaultProps({mcpInitialized: true, client: {}});
 	const {stdin, lastFrame, setApproval, unmount} = mountSwitchable(props);
-	await settle();
+	await untilListening(lastFrame);
 	for (const char of 'my draft') stdin.write(char);
 	await until(() => /my draft/.test(lastFrame()!));
 
@@ -377,7 +383,7 @@ test('ChatInput keeps an unsent draft, and its undo history, across an approval'
 test('ChatInput drops an Enter that arrives as the approval replaces the prompt', async t => {
 	const props = createDefaultProps({mcpInitialized: true, client: {}});
 	const {stdin, lastFrame, setApproval, unmount} = mountSwitchable(props);
-	await settle();
+	await untilListening(lastFrame);
 	stdin.write('x');
 	stdin.write('\u007F');
 	await settle();
