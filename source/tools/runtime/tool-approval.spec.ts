@@ -1,3 +1,6 @@
+import {mkdirSync, mkdtempSync, rmSync, symlinkSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -97,10 +100,31 @@ test('auto-accept requires approval when path or destination targets .git/', t =
 		);
 	}
 
-	// Headless and architect policies remain unchanged.
+	// Headless runs bash unasked, so asking here would guard nothing.
 	t.false(approvalFn({path: '.git/config'}, 'headless'));
-	t.false(approvalFn({path: '.git/config'}, 'architect'));
+	t.true(approvalFn({path: '.git/config'}, 'architect'));
+	t.false(approvalFn({path: 'src/index.ts'}, 'architect'));
 	t.true(approvalFn({path: '.git/config'}, 'normal'));
+});
+
+test('other spellings of .git/ require approval too', t => {
+	const dir = mkdtempSync(join(tmpdir(), 'nanocoder-git-alias-'));
+	try {
+		mkdirSync(join(dir, '.git'));
+		symlinkSync(join(dir, '.git'), join(dir, 'link'), 'junction');
+		const approvalFn = createFileToolApproval<Record<string, string>>('write_file');
+		for (const args of [
+			{path: join(dir, 'link', 'config')},
+			{file_path: '.git/config'},
+			{path: 'GIT~1\\config'},
+			{path: '.git./config'},
+		]) {
+			t.true(approvalFn(args, 'auto-accept'), JSON.stringify(args));
+		}
+		t.false(approvalFn({path: join(dir, 'a.ts')}, 'auto-accept'));
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
 });
 
 test('different tool names produce independent functions', t => {

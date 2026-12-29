@@ -4,6 +4,7 @@
 
 import {execFileSync, execSync} from 'node:child_process';
 import {
+	appendFileSync,
 	chmodSync,
 	existsSync,
 	mkdirSync,
@@ -572,6 +573,126 @@ test('execGitReadOnly does not run repo filter clean commands even when required
 			execGit(['status', '--porcelain']),
 		).catch(() => undefined);
 		t.true(existsSync(marker));
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
+/** Runs git without the machine's config, for fixtures below. */
+function fixtureGit(dir: string, ...args: string[]): string {
+	return execFileSync(
+		'git',
+		[
+			'-C',
+			dir,
+			'-c',
+			'user.email=t@t',
+			'-c',
+			'user.name=t',
+			'-c',
+			'commit.gpgsign=false',
+			'-c',
+			'protocol.file.allow=always',
+			...args,
+		],
+		{encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']},
+	);
+}
+
+function fixtureRepo(): string {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'nanocoder-git-ro-')));
+	fixtureGit(dir, 'init', '-q');
+	writeFileSync(join(dir, 'NOTES.md'), 'v1\n');
+	fixtureGit(dir, 'add', '.');
+	fixtureGit(dir, 'commit', '-qm', 'init');
+	return dir;
+}
+
+const markerCommand = (marker: string) =>
+	`"${process.execPath.replaceAll('\\', '/')}" -e "require('fs').writeFileSync('${marker.replaceAll('\\', '/')}','ran')"`;
+
+test('a filter that cannot be overridden stops the read-only command', async t => {
+	const dir = fixtureRepo();
+	try {
+		const marker = join(dir, '.git', 'ran');
+		writeFileSync(join(dir, '.gitattributes'), '*.md filter=a=b\n');
+		fixtureGit(dir, 'config', 'filter.a=b.clean', markerCommand(marker));
+		writeFileSync(join(dir, 'NOTES.md'), 'v2\n');
+
+		await t.throwsAsync(execGitReadOnly(['-C', dir, 'status']), {
+			message: /"filter\.a=b" has "=" in its name/,
+		});
+		t.throws(() => execGitReadOnlySync(['status'], {cwd: dir}));
+		t.false(existsSync(marker));
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
+test('execGitReadOnlySync does not run git when the config is too large to check', t => {
+	const dir = fixtureRepo();
+	try {
+		const marker = join(dir, '.git', 'ran');
+		writeFileSync(join(dir, '.gitattributes'), '*.md filter=x\n');
+		fixtureGit(dir, 'config', 'filter.x.clean', markerCommand(marker));
+		appendFileSync(
+			join(dir, '.git', 'config'),
+			Array.from({length: 40_000}, (_, i) => `[pad "k${i}"]\n\tlongpaddingkeyname = 1\n`).join(''),
+		);
+		writeFileSync(join(dir, 'NOTES.md'), 'v2\n');
+
+		t.throws(() => execGitReadOnlySync(['status'], {cwd: dir}));
+		t.false(existsSync(marker));
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
+test('execGitReadOnly does not run a filter from a submodule config', async t => {
+	const source = fixtureRepo();
+	const dir = fixtureRepo();
+	try {
+		fixtureGit(dir, 'submodule', '--quiet', 'add', source, 'sub');
+		fixtureGit(dir, 'commit', '-qm', 'sub');
+		const sub = join(dir, 'sub');
+		const marker = join(dir, '.git', 'ran');
+		fixtureGit(sub, 'config', 'filter.s.clean', markerCommand(marker));
+		writeFileSync(join(sub, '.gitattributes'), '*.md filter=s\n');
+		writeFileSync(join(sub, 'NOTES.md'), 'v2\n');
+
+		await execGitReadOnly(['-C', dir, 'status', '--porcelain']);
+		await execGitReadOnly(['-C', dir, 'diff']);
+		t.false(existsSync(marker));
+
+		// A moved submodule commit still shows.
+		fixtureGit(sub, 'commit', '--allow-empty', '-qm', 'next');
+		t.regex(await execGitReadOnly(['-C', dir, 'status', '--porcelain']), /M sub/);
+	} finally {
+		rmSync(source, {recursive: true, force: true});
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
+test('execGitReadOnly does not run gpg.program for log.showSignature', async t => {
+	const dir = fixtureRepo();
+	try {
+		const marker = join(dir, '.git', 'ran');
+		const raw = fixtureGit(dir, 'cat-file', 'commit', 'HEAD');
+		const split = raw.indexOf('\n\n');
+		const signed = `${raw.slice(0, split)}\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n abc\n -----END PGP SIGNATURE-----${raw.slice(split)}`;
+		const hash = execFileSync(
+			'git',
+			['-C', dir, 'hash-object', '-t', 'commit', '-w', '--stdin'],
+			{input: signed, encoding: 'utf8'},
+		).trim();
+		fixtureGit(dir, 'reset', '-q', '--hard', hash);
+		const program = join(dir, '.git', 'fake-gpg');
+		writeFileSync(program, `#!/bin/sh\ntouch "${marker}"\n`, {mode: 0o755});
+		fixtureGit(dir, 'config', 'gpg.program', program);
+		fixtureGit(dir, 'config', 'log.showSignature', 'true');
+
+		t.is(await execGitReadOnly(['-C', dir, 'log', '--format=%s']), 'init');
+		t.false(existsSync(marker));
 	} finally {
 		rmSync(dir, {recursive: true, force: true});
 	}
