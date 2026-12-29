@@ -222,6 +222,8 @@ function arithmeticCommandName(tokens: BodyToken[]): string | undefined {
 	// `declare -i n` makes every later `n=...` arithmetic too.
 	for (const match of text.matchAll(INTEGER_DECLARATION)) {
 		for (const variable of (match[1] ?? '').match(/[A-Za-z_]\w*/g) ?? []) {
+			// `variable` is a shell identifier, so it holds no regex syntax.
+			// nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp
 			const assignment = new RegExp(
 				`(?:^|[\\s;|&(\`])${variable}\\+?=([^\\s;|&]*)`,
 				'g',
