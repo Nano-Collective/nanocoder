@@ -98,8 +98,9 @@ async function defaultPostReview(pr: number, body: string): Promise<void> {
 const USAGE =
 	'Usage: nanocoder verify --pr <number> [--post-review] [--trust-directory] [--provider <name>] [--model <name>]';
 
-const PROVIDER_PATTERN = /^[a-zA-Z0-9_-]+$/;
-const MODEL_PATTERN = /^[a-zA-Z0-9_/.:-]+$/;
+// The same names the main CLI accepts: "GitHub Copilot", "llama.cpp server".
+const PROVIDER_PATTERN = /^(?=.*\S)[a-zA-Z0-9 _./():+@-]+$/;
+const MODEL_PATTERN = /^[a-zA-Z0-9_/.:@+-]+$/;
 
 interface ParsedArgs {
 	pr: number;
@@ -109,7 +110,12 @@ interface ParsedArgs {
 	model?: string;
 }
 
-function parseArgs(args: string[]): ParsedArgs | {error: string} {
+function parseArgs(rawArgs: string[]): ParsedArgs | {error: string} {
+	// `--provider=x` is the same as `--provider x`.
+	const args = rawArgs.flatMap(arg => {
+		const fused = arg.match(/^(--(?:pr|provider|model))=(.*)$/s);
+		return fused ? [fused[1] as string, fused[2] as string] : [arg];
+	});
 	let prRaw: string | undefined;
 	let postReview = false;
 	let trustDirectory = false;
@@ -131,7 +137,7 @@ function parseArgs(args: string[]): ParsedArgs | {error: string} {
 			if (!value || !PROVIDER_PATTERN.test(value)) {
 				return {error: `Invalid --provider value: "${value ?? ''}".`};
 			}
-			provider = value;
+			provider = value.trim();
 		} else if (arg === '--model') {
 			const value = args[i + 1];
 			i++;
