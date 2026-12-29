@@ -1,8 +1,16 @@
 import test from 'ava';
-import {mkdirSync, writeFileSync, rmSync} from 'node:fs';
+import {
+	mkdirSync,
+	writeFileSync,
+	rmSync,
+	mkdtempSync,
+} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {SubagentLoader} from './subagent-loader.js';
+import {
+	SubagentLoader,
+	resolveBuiltInAgentsDir,
+} from './subagent-loader.js';
 
 console.log('\nsubagent-loader.spec.ts');
 
@@ -234,5 +242,52 @@ test.serial('concurrent callers share one load', async t => {
 		t.is(loader.drainLoadErrors().length, 1);
 	} finally {
 		rmSync(root, {recursive: true, force: true});
+	}
+});
+
+test.serial(
+	'built-in agents dir is chosen by existence, not by path text',
+	t => {
+		const root = mkdtempSync(join(tmpdir(), 'nanocoder-builtin-dir-'));
+		try {
+			// A checkout under a folder named "source", such as the Visual
+			// Studio default C:\Users\me\source\repos\nanocoder.
+			const install = join(root, 'me', 'source', 'repos', 'nanocoder');
+			const distBuiltIn = join(install, 'dist', 'subagents', 'built-in');
+			const sourceBuiltIn = join(
+				install,
+				'source',
+				'subagents',
+				'built-in',
+			);
+			mkdirSync(join(install, 'dist', 'subagents'), {recursive: true});
+			mkdirSync(sourceBuiltIn, {recursive: true});
+
+			t.is(
+				resolveBuiltInAgentsDir(distBuiltIn, sourceBuiltIn),
+				sourceBuiltIn,
+				'dist must fall back to the shipped markdown dir',
+			);
+			t.is(
+				resolveBuiltInAgentsDir(sourceBuiltIn, distBuiltIn),
+				sourceBuiltIn,
+				'an existing adjacent dir must win over the fallback',
+			);
+		} finally {
+			rmSync(root, {recursive: true, force: true});
+		}
+	},
+);
+
+test.serial('every shipped built-in agent resolves', async t => {
+	const loader = new SubagentLoader();
+	for (const name of [
+		'explore',
+		'verify-pr-review',
+		'verify-ci-investigator',
+	]) {
+		const config = await loader.getBuiltInSubagent(name);
+		t.not(config, null, `${name} should resolve as a built-in agent`);
+		t.true(config?.source.isBuiltIn, `${name} must be marked built-in`);
 	}
 });

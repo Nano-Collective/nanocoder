@@ -7,6 +7,7 @@
  * - Project-level configuration (.nanocoder/agents/)
  */
 
+import {existsSync} from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -20,9 +21,17 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 /**
- * Resolve the built-in agents directory.
- * Works from both source (dev) and dist (built) locations.
+ * Choose between the compiled-adjacent and the source built-in agents dir.
  */
+export function resolveBuiltInAgentsDir(
+	localDir: string,
+	sourceDir: string,
+): string {
+	// .md files are not compiled and ship from source/, so a dist install only
+	// has them one layout step away.
+	return existsSync(localDir) ? localDir : sourceDir;
+}
+
 function getBuiltInAgentsDir(): string {
 	// In source: source/subagents/built-in/
 	// In dist: dist/subagents/built-in/ -- but .md files are in source/
@@ -30,7 +39,7 @@ function getBuiltInAgentsDir(): string {
 	const sourceDir = path.resolve(__dirname, '../../source/subagents/built-in');
 	const localDir = path.resolve(__dirname, './built-in');
 	// Prefer the local dir (works in source), fall back to source dir (works from dist)
-	return localDir.includes('source') ? localDir : sourceDir;
+	return resolveBuiltInAgentsDir(localDir, sourceDir);
 }
 
 /**
