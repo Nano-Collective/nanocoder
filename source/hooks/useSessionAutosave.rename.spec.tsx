@@ -12,7 +12,10 @@ import test from 'ava';
 import {render} from 'ink-testing-library';
 import React from 'react';
 import {clearAppConfig} from '@/config/index';
-import {sessionManager} from '@/session/session-manager';
+import {
+	SessionManager,
+	sessionManager,
+} from '@/session/session-manager';
 import type {Message} from '@/types/core';
 import {useSessionAutosave} from './useSessionAutosave';
 
@@ -106,6 +109,47 @@ test.serial('a renamed session keeps its name through the next autosave', async 
 	t.is(saved?.title, 'Sprint planning');
 	t.true(saved?.titleManuallySet);
 	t.is(saved?.messageCount, 2);
+	view.unmount();
+});
+
+test.serial('autosave does not overwrite a concurrent writer', async t => {
+	const localFirst: Message = {
+		role: 'user',
+		content: 'concurrent autosave guard',
+	};
+	const view = renderHook([localFirst]);
+	const initial = await sessionTitled('concurrent autosave guard');
+	if (!initial) {
+		t.fail('the first save did not complete');
+		view.unmount();
+		return;
+	}
+
+	const other = new SessionManager(sessionManager.getSessionDirectory());
+	await other.initialize();
+	const concurrent = await other.readSession(initial.id);
+	if (!concurrent) {
+		t.fail('concurrent manager could not read the session');
+		view.unmount();
+		return;
+	}
+	concurrent.messages.push({role: 'assistant', content: 'from another process'});
+	concurrent.messageCount = concurrent.messages.length;
+	await other.saveSession(concurrent);
+
+	view.setMessages([
+		localFirst,
+		{role: 'assistant', content: 'local reply that must not overwrite'},
+	]);
+	await wait(1800);
+
+	const saved = await sessionManager.readSession(initial.id);
+	t.true(saved?.messages.some(message => message.content === 'from another process'));
+	t.false(
+		saved?.messages.some(
+			message => message.content === 'local reply that must not overwrite',
+		),
+	);
 	view.unmount();
 });
 
