@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import path from 'node:path';
 import type {
 	Agent,
@@ -123,14 +124,15 @@ import {
 	setCliDirectories,
 } from '@/services/working-directories';
 import {maybeGenerateTitle} from '@/session/maybe-generate-title';
-import {sessionManager} from '@/session/session-manager';
+import {type Session, sessionManager} from '@/session/session-manager';
+import {forkTitle} from '@/session/session-merge';
 import {
 	ACTIVE_FILE_PREFIX,
 	deriveTitleFromFirstMessage,
 } from '@/session/title-generator';
 import type {ToolManager} from '@/tools/tool-manager';
 import {getTuneToolMode} from '@/types/config';
-import type {LLMClient} from '@/types/core';
+import type {LLMClient, Message} from '@/types/core';
 import {normalizeForCompare} from '@/utils/fs/path-validation';
 import {getLogger} from '@/utils/logging';
 import {appendTurnContext, stripTurnContext} from '@/utils/turn-context';
@@ -331,6 +333,7 @@ export class AcpAgent implements Agent {
 			await this.startOnFolderDefault(session);
 			clearAcpReadStubs(params.sessionId);
 			session.messages = persisted.messages;
+			session.savedHistory = historyDigest(persisted.messages);
 			modelFallback = await this.restoreSavedModel(session, persisted);
 		} else {
 			// The client sends the list on every load, so a live session takes the new one.
@@ -1204,6 +1207,7 @@ export class AcpAgent implements Agent {
 		await this.attachFolderTools(session);
 		await this.applyMcpServers(session, params.mcpServers);
 		session.messages = persisted.messages;
+		session.savedHistory = historyDigest(persisted.messages);
 		clearAcpReadStubs(params.sessionId);
 		const modelFallback = await this.restoreSavedModel(session, persisted);
 		logger.info(
@@ -2339,14 +2343,53 @@ export class AcpAgent implements Agent {
 		};
 	}
 
+	/**
+	 * The client owns this session's id, so its history has to stay under it.
+	 * When another process changed the saved copy since, that copy is kept as a
+	 * session of its own instead of being written over.
+	 */
+	private async keepOtherProcessTurns(
+		session: AcpSession,
+		saved: Session,
+	): Promise<void> {
+		if (
+			session.savedHistory === undefined ||
+			session.savedHistory === historyDigest(saved.messages)
+		) {
+			return;
+		}
+		const {id, createdAt: _createdAt, ...rest} = saved;
+		const kept = await sessionManager.createSession({
+			...rest,
+			title: forkTitle(saved.title),
+			titleManuallySet: true,
+			parentId: id,
+		});
+		logger.warn(
+			`ACP session ${id} was also changed by another process; its version is kept as session ${kept.id}`,
+		);
+	}
+
 	private async saveAcpSessionToDisk(session: AcpSession): Promise<void> {
 		try {
 			// First, see if it already exists to preserve createdAt/title
 			let existingSession = undefined;
 			try {
 				existingSession = await sessionManager.loadSession(session.sessionId);
+				if (!existingSession) {
+					const read = await sessionManager.readSessionResult(
+						session.sessionId,
+					);
+					if (!read.ok && read.reason === 'corrupt') {
+						await sessionManager.quarantineCorruptSession(session.sessionId);
+					}
+				}
 			} catch (_e) {
 				// Ignore if it doesn't exist yet
+			}
+
+			if (existingSession) {
+				await this.keepOtherProcessTurns(session, existingSession);
 			}
 
 			const timestamp = new Date().toISOString();
@@ -2371,6 +2414,7 @@ export class AcpAgent implements Agent {
 						workingDirectory: session.cwd,
 						messages: [],
 					});
+					session.savedHistory = historyDigest([]);
 				}
 				return;
 			}
@@ -2396,6 +2440,17 @@ export class AcpAgent implements Agent {
 						: null) ?? 'New Session';
 			}
 
+			const messages = session.messages.map(m => {
+				if (m.role === 'user' && typeof m.content === 'string') {
+					return {
+						...m,
+						content: m.content.replace(ACTIVE_FILE_PREFIX, ''),
+					};
+				}
+				return m;
+			}); // We save the raw AcpSession messages with UI prefix stripped
+			// Taken before the write: a turn can still be adding to the messages.
+			const digest = historyDigest(messages);
 			await sessionManager.saveSession({
 				...this.savedModelOf(session),
 				id: session.sessionId,
@@ -2407,20 +2462,17 @@ export class AcpAgent implements Agent {
 				lastAccessedAt: timestamp,
 				messageCount: saveableMessages.length,
 				workingDirectory: session.cwd,
-				messages: session.messages.map(m => {
-					if (m.role === 'user' && typeof m.content === 'string') {
-						return {
-							...m,
-							content: m.content.replace(ACTIVE_FILE_PREFIX, ''),
-						};
-					}
-					return m;
-				}), // We save the raw AcpSession messages with UI prefix stripped
+				messages,
 			});
+			session.savedHistory = digest;
 		} catch (error) {
 			logger.error(`Failed to save session to disk: ${error}`);
 		}
 	}
+}
+
+function historyDigest(messages: readonly Message[]): string {
+	return createHash('sha256').update(JSON.stringify(messages)).digest('hex');
 }
 
 function stampTurnReplies(session: AcpSession, turnStart: number): void {

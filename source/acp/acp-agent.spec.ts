@@ -28,7 +28,7 @@ import {
 	setToolManagerGetter,
 } from '@/message-handler';
 import {convertToModelMessages} from '@/ai-sdk-client/converters/message-converter';
-import {sessionManager} from '@/session/session-manager';
+import {SessionManager, sessionManager} from '@/session/session-manager';
 import {registerSubagentRun} from '@/services/subagent-events';
 import {resolveAutoCompactSettings} from '@/conversation/compaction/auto-compact';
 import {getLogger} from '@/utils/logging';
@@ -4827,5 +4827,43 @@ test.serial('AcpAgent.endAllSessions - a turn still running is stopped and saved
 	const saved = await sessionManager.loadSession(sessionId);
 	t.true(saved?.messages.some(m => String(m.content).startsWith('unfinished work')));
 	t.is((await turn).stopReason, 'cancelled');
+	await sessionManager.deleteSession(sessionId);
+});
+
+test.serial('AcpAgent - turns another process added to the saved session are kept as a fork', async t => {
+	const {agent} = createAgent();
+	await sessionManager.initialize();
+	agent['initContext'].client.chat = (async () => ({
+		choices: [{message: {content: 'ok'}}],
+	})) as any;
+	const {sessionId} = await agent.newSession({cwd: testConfigDir});
+	const ask = (text: string) =>
+		agent.prompt({sessionId, prompt: [{type: 'text', text}]});
+	const forks = async () =>
+		(await sessionManager.listSessions()).filter(s => s.parentId === sessionId);
+
+	await ask('first from the editor');
+	await ask('second from the editor');
+	t.deepEqual(await forks(), [], 'own saves are not a conflict');
+
+	const other = new SessionManager(sessionManager.getSessionDirectory());
+	await other.initialize();
+	const theirs = await other.readSession(sessionId);
+	theirs!.messages.push({role: 'user', content: 'from the terminal'});
+	theirs!.messageCount = theirs!.messages.length;
+	await other.saveSession(theirs!);
+
+	await ask('third from the editor');
+	await ask('fourth from the editor');
+
+	const text = (messages: Message[]) => messages.map(m => String(m.content)).join('|');
+	const mine = await sessionManager.readSession(sessionId);
+	t.regex(text(mine!.messages), /fourth from the editor/);
+	const [fork, ...rest] = await forks();
+	t.is(rest.length, 0, 'the same change is kept once');
+	const kept = await sessionManager.readSession(fork!.id);
+	t.regex(text(kept!.messages), /from the terminal/);
+	t.regex(kept!.title, /\(fork\)$/);
+	await sessionManager.deleteSession(fork!.id);
 	await sessionManager.deleteSession(sessionId);
 });
