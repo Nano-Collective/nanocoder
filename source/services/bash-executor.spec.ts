@@ -1207,6 +1207,38 @@ test('bash_output keeps returning new output from a background job past the cap'
 	await executor.killJob(executionId);
 });
 
+test('readJobOutput returns all retained output when a trim drops unread text', async t => {
+	const { BASH_MAX_OUTPUT_BYTES } = await import('../constants.js');
+	const executor = createExecutor();
+	const dir = mkdtempSync(join(tmpdir(), 'nc-bg-unread-'));
+	const script = join(dir, 'flood.js');
+	// Pass the cap by a little on both streams, with nothing read before.
+	writeFileSync(
+		script,
+		`const flood = 'A'.repeat(${BASH_MAX_OUTPUT_BYTES});
+for (const stream of [process.stdout, process.stderr]) stream.write(flood + '\\nLAST_LINE\\n');
+`,
+	);
+	const {executionId, promise} = executor.execute(`node ${script}`, {
+		background: true,
+	});
+	await promise;
+
+	const {fullOutput, stderr} = executor.getState(executionId)!;
+	const first = executor.readJobOutput(executionId)!;
+	// Compare lengths first, so a failure does not print 5 MB of text.
+	t.is(first.output.length, fullOutput.length);
+	t.is(first.stderr.length, stderr.length);
+	t.true(first.output.includes('LAST_LINE'));
+	t.true(first.stderr.includes('LAST_LINE'));
+
+	const second = executor.readJobOutput(executionId)!;
+	t.is(second.output, '');
+	t.is(second.stderr, '');
+
+	rmSync(dir, {recursive: true, force: true});
+});
+
 test('background execute ignores the turn AbortSignal', async t => {
 	const executor = createExecutor();
 	const controller = new AbortController();
