@@ -16,6 +16,7 @@ import type {JsonSchemaDocument} from '@/tools/runtime/schema-validate.js';
 import {applyNoColor} from './color-env.js';
 import {
 	composePromptWithStdin,
+	findSessionFlags,
 	parseRunPrompt,
 	readStdinText,
 	STDIN_PROMPT_FILE,
@@ -943,10 +944,8 @@ async function main(): Promise<void> {
 	}
 
 	// Session resume flags work with interactive sessions and `run`.
-	const continueRequested = args.includes('--continue') || args.includes('-c');
-	const resumeFlagIndex = args.findIndex(
-		arg => arg === '--resume' || arg === '-r',
-	);
+	const {continueRequested, resumeIndex: resumeFlagIndex} =
+		findSessionFlags(args);
 	const resumeRequested = resumeFlagIndex !== -1;
 
 	if (continueRequested && resumeRequested) {
@@ -1205,6 +1204,13 @@ async function main(): Promise<void> {
 			saveSession: saveSessionRequested,
 		});
 	} else {
+		// Ink cannot read keys without a terminal and answers with a stack trace.
+		if (!nonInteractiveMode && !process.stdin.isTTY) {
+			console.error(
+				'Nanocoder needs a terminal for an interactive session. To run a single prompt without one: nanocoder run "your task"',
+			);
+			process.exit(1);
+		}
 		// Interactive TUI — load Ink + App only now, with React's production
 		// build (see load-tui-renderer.ts).
 		await loadProjectEnv();
