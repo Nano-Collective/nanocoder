@@ -82,6 +82,10 @@ and keep the mode's waivers, opt out in `agents.config.json`:
 }
 ```
 
+A project's `agents.config.json` can set this too, so it counts as a permission
+setting in [directory trust](../getting-started/index.md#directory-trust): a
+folder that adds or changes it is asked about again.
+
 What changes while it is on:
 
 - In **auto-accept** and **architect**, file writes, shell commands, the egress
