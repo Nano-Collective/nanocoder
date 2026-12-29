@@ -1,6 +1,7 @@
 import {relative, resolve} from 'node:path';
 import ignore from 'ignore';
 import {getAppConfig} from '@/config/index';
+import {defineSessionValue} from '@/services/session-context';
 import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
 import type {
 	FirewallConfig,
@@ -24,16 +25,18 @@ function resolveInitialConfig(): FirewallConfig {
 	return {...FIREWALL_DEFAULTS};
 }
 
-let sessionConfig: FirewallConfig | null = null;
+const sessionConfig = defineSessionValue<FirewallConfig>();
 
 /**
  * Gets the current active firewall configuration.
  */
 export function getFirewallConfig(): FirewallConfig {
-	if (sessionConfig === null) {
-		sessionConfig = resolveInitialConfig();
+	let config = sessionConfig.get();
+	if (config === null) {
+		config = resolveInitialConfig();
+		sessionConfig.set(config);
 	}
-	return {...sessionConfig};
+	return {...config};
 }
 
 /**
@@ -51,7 +54,7 @@ export function setFirewallConfig(
 				? config.mode !== 'disabled'
 				: current.enabled;
 
-	sessionConfig = {
+	sessionConfig.set({
 		...current,
 		...config,
 		enabled: nextEnabled,
@@ -59,7 +62,7 @@ export function setFirewallConfig(
 		protectedPatterns: config.protectedPatterns
 			? [...config.protectedPatterns]
 			: current.protectedPatterns,
-	};
+	});
 	return getFirewallConfig();
 }
 
@@ -67,7 +70,7 @@ export function setFirewallConfig(
  * Resets the firewall configuration to defaults or agents.config.json.
  */
 export function resetFirewallConfig(): FirewallConfig {
-	sessionConfig = resolveInitialConfig();
+	sessionConfig.set(resolveInitialConfig());
 	return getFirewallConfig();
 }
 

@@ -1,7 +1,11 @@
-import { mkdirSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'ava';
+import {
+	createSessionContext,
+	runInSessionContext,
+} from '@/services/session-context';
 import {
 	resetSessionCwd,
 	setProjectRoot,
@@ -195,4 +199,26 @@ test('evaluatePathMutation checks the paths a delete, move or copy changes', (t)
 
 	setFirewallConfig({ mode: 'disabled' });
 	t.true(evaluatePathMutation('delete', { source: 'locked.json' }).allowed);
+});
+
+test('each session applies the firewall config of its own project', (t) => {
+	const parent = mkdtempSync(join(tmpdir(), 'nanocoder-firewall-sessions-'));
+	try {
+		const modes = ['disabled', 'strict', 'lenient'].map((mode) => {
+			const root = join(parent, mode);
+			mkdirSync(root);
+			writeFileSync(
+				join(root, 'agents.config.json'),
+				JSON.stringify({ nanocoder: { firewall: { mode } } }),
+			);
+			return runInSessionContext(
+				createSessionContext(root),
+				() => getFirewallConfig().mode,
+			);
+		});
+		t.deepEqual(modes, ['disabled', 'strict', 'lenient']);
+		t.is(getFirewallConfig().mode, 'disabled');
+	} finally {
+		rmSync(parent, { recursive: true, force: true });
+	}
 });
