@@ -86,9 +86,11 @@ const SECRET_PATTERNS: readonly RedactionRule[] = [
 // which the longer words alone miss. They must be a whole part of the name so
 // `BYPASS_CACHE` is left alone. `PWD` and `AUTH` are deliberately absent: `PWD`
 // is the working directory, so masking it would hide every absolute path in a
-// report, and `AUTH` matches `GIT_AUTHOR_NAME`.
+// report, and `AUTH` matches `GIT_AUTHOR_NAME`. `KEY` must be the last whole
+// part (`OPENAI_API_KEY`), so `KEYBOARD_LAYOUT`, `MONKEY_COUNT` and
+// `SSH_KEY_PATH` are left alone.
 const SECRET_ENV_NAME =
-	/TOKEN|KEY|SECRET|PASSWORD|(?:^|_)(?:PASS|PASSWD|CREDENTIALS?)(?:_|$)/i;
+	/TOKEN|SECRET|PASSWORD|(?:^|_)KEY$|(?:^|_)(?:PASS|PASSWD|CREDENTIALS?)(?:_|$)/i;
 const MIN_ENV_SECRET_LENGTH = 8;
 
 /**

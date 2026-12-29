@@ -183,6 +183,29 @@ test('still masks PASS, PASSWD and CREDENTIALS env names', t => {
 	);
 });
 
+test('leaves env names that only contain KEY inside a word alone', t => {
+	const env = {
+		KEYBOARD_LAYOUT: 'us-international',
+		MONKEY_COUNT: '12345678',
+		SSH_KEY_PATH: '/home/someone/.ssh/id_ed25519',
+	};
+	const text =
+		'layout=us-international count=12345678 key at /home/someone/.ssh/id_ed25519';
+	t.is(redactSecrets(text, env), text);
+});
+
+test('still masks env names ending in the word KEY', t => {
+	const env = {
+		OPENAI_API_KEY: 'openai-key-value',
+		SECRET_KEY: 'secret-key-value',
+		ACCESS_KEY: 'access-key-value',
+	};
+	t.is(
+		redactSecrets('openai-key-value secret-key-value access-key-value', env),
+		'[REDACTED] [REDACTED] [REDACTED]',
+	);
+});
+
 test('the new credential shapes leave ordinary text alone', t => {
 	const text = [
 		// The scheme word without a credential.
