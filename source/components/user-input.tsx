@@ -178,8 +178,11 @@ export default function UserInput({
 	const effectiveFocus = forceFocus || isFocused;
 	const {colors} = useTheme();
 	const backgroundJobCount = useBackgroundJobCount();
-	const inputState = useInputState();
 	const uiState = useUIStateContext();
+	// The draft lives outside this component, which unmounts whenever an
+	// approval, a question or a picker takes its place.
+	const {composerDraft} = uiState;
+	const inputState = useInputState(composerDraft.editor);
 	const {isNarrow, actualWidth, truncate} = useResponsiveTerminal();
 	// Prompt spans the full terminal width at every size (minus a 4-col
 	// margin so the rounded border never wraps and shatters), floored at 40
@@ -211,7 +214,7 @@ export default function UserInput({
 	// pasted text would always land at the end of the value.
 	const textInputRef = useRef<TextInputHandle>(null);
 	// Pending image attachments sent with the next submitted message.
-	const images = useImageAttachments();
+	const images = useImageAttachments(composerDraft.attachments);
 	const {attachments} = images;
 	const lastRestoredDraftIdRef = useRef<number | null>(null);
 	// Shown above the input when a submitted prompt contains @mentions that
@@ -625,6 +628,7 @@ export default function UserInput({
 	}, [currentState.displayValue, updateMentionWarning]);
 
 	useInput((inputChar, key) => {
+		composerDraft.lastKeyAt = Date.now();
 		// Ink's App resets the active focus id on every Escape, and TextInput only
 		// accepts keys while focused. Every Escape that leaves the composer on
 		// screen (dismissing a suggestion, closing the legend or a menu, arming
