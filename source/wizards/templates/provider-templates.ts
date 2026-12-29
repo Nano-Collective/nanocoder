@@ -362,6 +362,12 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 		defaultBaseUrl: 'http://localhost:1234/v1',
 	}),
 	apiKeyTemplate({
+		id: 'trace-engine',
+		name: 'Trace Engine',
+		baseUrl: 'http://127.0.0.1:47631/v1',
+		modelDefault: 'default',
+	}),
+	apiKeyTemplate({
 		id: 'gemini',
 		name: 'Google Gemini',
 		baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
