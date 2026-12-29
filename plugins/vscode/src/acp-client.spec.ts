@@ -898,3 +898,20 @@ test('NanocoderAcpClient - tracks lastActiveSessionId across reconnects and clea
 	client.newChat();
 	t.is(client.lastActiveSessionId, undefined, 'newChat clears lastActiveSessionId');
 });
+test('NanocoderAcpClient - a permission request from a session the user left is cancelled without a card', async (t) => {
+	const client = makeClient({});
+	(client as any)._sessionId = undefined;
+	let cards = 0;
+	client.onPermissionRequested = () => {
+		cards++;
+	};
+	const request = {sessionId: 'session-old', toolCall: {toolCallId: 'call-1'}};
+
+	t.deepEqual(await client.handlePermissionRequest(request), {outcome: {outcome: 'cancelled'}});
+	t.is(cards, 0);
+	t.false(client.hasPendingPermissions());
+
+	(client as any)._sessionId = 'session-old';
+	void client.handlePermissionRequest(request);
+	t.is(cards, 1);
+});

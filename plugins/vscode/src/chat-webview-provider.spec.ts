@@ -884,3 +884,40 @@ test('getNonce - comes from a CSPRNG, not Math.random', (t) => {
 	t.regex(first, /^[0-9a-f]{32}$/, '128 bits, safe inside a CSP nonce and an HTML attribute');
 	t.not(first, second, 'a predictable Math.random must not make the nonce predictable');
 });
+
+test('ChatWebviewProvider - New Chat during a reply shows nothing more of the old turn', async (t) => {
+	const {provider, acpClient, getPostedMessages, resetPostedMessages} = makeStubs();
+	(acpClient as any).sessionId = 'session-old';
+	const settle: Array<(response: unknown) => void> = [];
+	(acpClient as any).prompt = () => new Promise(resolve => settle.push(resolve));
+
+	(provider as any)._handleSubmit('msg-old', 'long task');
+	await new Promise(resolve => setImmediate(resolve));
+
+	// What nanocoder.newChat does.
+	(acpClient as any).sessionId = undefined;
+	provider.resetSessionState();
+	provider.postMessage({type: 'clear'} as any);
+	resetPostedMessages();
+
+	acpClient.onSessionUpdate?.({
+		sessionId: 'session-old',
+		update: {sessionUpdate: 'agent_message_chunk', content: {text: '_Cancelled by user._'}},
+	});
+	// Typed before the old turn has ended, so it waits for it.
+	(provider as any)._handleSubmit('msg-new', 'hello');
+	settle[0]({stopReason: 'cancelled'});
+	await new Promise(resolve => setImmediate(resolve));
+
+	const kinds = () =>
+		getPostedMessages()
+			.filter(m => m.type !== 'artifactsUpdated')
+			.map(m => m.update?.sessionUpdate ?? m.update?.type ?? m.type);
+	t.deepEqual(kinds(), ['promptQueued', 'promptStarted', 'agent_thought_chunk']);
+
+	settle[1]({stopReason: 'end_turn'});
+	await new Promise(resolve => setImmediate(resolve));
+	t.is(kinds().at(-1), 'prompt_response', 'the new turn reports its end as usual');
+	t.false((provider as any)._queue.turnActive);
+});
+

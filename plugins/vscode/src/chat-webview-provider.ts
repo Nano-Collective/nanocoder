@@ -71,6 +71,11 @@ export class ChatWebviewProvider
 	private _resumedArtifactsMeta: unknown = undefined;
 	/** The running turn, settled once its prompt has returned and its response was posted. */
 	private _activeTurn: Promise<void> | null = null;
+	/**
+	 * Bumped when the shown conversation is replaced (New Chat, a resume), so a
+	 * turn that outlives its conversation can tell and stay silent.
+	 */
+	private _conversation = 0;
 	private _cancelTurnTimeoutMs = CANCEL_TURN_TIMEOUT_MS;
 
 	constructor(
@@ -99,9 +104,10 @@ export class ChatWebviewProvider
 					return;
 				}
 			}
-			// A session the user switched away from can still flush a few
-			// updates; they belong to a transcript that is no longer shown.
-			if (updateSessionId && currentSessionId && !isCurrentSessionUpdate) {
+			// A session the user left can still flush a few updates; they belong
+			// to a transcript that is no longer shown. After New Chat there is no
+			// current session at all until the next message.
+			if (updateSessionId && !isCurrentSessionUpdate) {
 				return;
 			}
 			this._planReview.observeSessionUpdate(update);
@@ -300,6 +306,7 @@ export class ChatWebviewProvider
 	}
 
 	public resetSessionState(): void {
+		this._conversation++;
 		this._planReview.reset();
 		this._artifacts.reset();
 		void this._diffManager.clearPendingChanges();
@@ -709,6 +716,7 @@ export class ChatWebviewProvider
 
 			const success = await this._acpClient.resumeSession(sessionId, options);
 			if (success) {
+				this._conversation++;
 				this._planReview.reset();
 				void this._diffManager.clearPendingChanges();
 				if (this._resumedArtifactsMeta !== undefined) {
@@ -1139,6 +1147,7 @@ export class ChatWebviewProvider
 	}
 
 	private async _runTurn(entry: QueuedPrompt) {
+		let conversation = this._conversation;
 		try {
 			this.postMessage({type: 'promptStarted', id: entry.id});
 
@@ -1187,7 +1196,11 @@ export class ChatWebviewProvider
 				}
 			});
 
+			conversation = this._conversation;
 			const response = await this._acpClient.prompt(expandedText, entry.images);
+			// The user has moved to another conversation: this turn's plan and
+			// footer have no place there.
+			if (conversation !== this._conversation) return;
 			// A cancelled turn never produced a plan for review.
 			const review =
 				response?.stopReason === 'cancelled'
@@ -1202,6 +1215,7 @@ export class ChatWebviewProvider
 			this.postPromptResponse(response);
 		} catch (error) {
 			this._outputChannel.appendLine(`Prompt execution error: ${error}`);
+			if (conversation !== this._conversation) return;
 			vscode.window.showErrorMessage(`Nanocoder Prompt error: ${error}`);
 			// Always reset the button even on error (drain may immediately
 			// start the next queued prompt).
@@ -1248,6 +1262,7 @@ export class ChatWebviewProvider
 	}
 
 	private async _approvePlan(): Promise<void> {
+		const conversation = this._conversation;
 		try {
 			let response: import('@agentclientprotocol/sdk').PromptResponse | undefined;
 			await this._planReview.approve({
@@ -1265,8 +1280,10 @@ export class ChatWebviewProvider
 					}
 				},
 			});
+			if (conversation !== this._conversation) return;
 			this.postPromptResponse(response);
 		} catch (error) {
+			if (conversation !== this._conversation) return;
 			const message = error instanceof Error ? error.message : String(error);
 			this._outputChannel.appendLine(`Plan approval failed: ${message}`);
 			const review = this._planReview.pendingReview;

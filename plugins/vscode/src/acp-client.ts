@@ -185,7 +185,13 @@ export class NanocoderAcpClient {
 	async handlePermissionRequest(params: any): Promise<unknown> {
 		const toolCall = params.toolCall;
 		const toolCallId = toolCall.toolCallId;
-		
+
+		// A request already on its way when the user left that conversation: no
+		// card belongs to it, and leaving it open would block the next message.
+		if (params.sessionId && params.sessionId !== this._sessionId) {
+			return {outcome: {outcome: 'cancelled'}};
+		}
+
 		return new Promise<unknown>((resolve) => {
 			this.pendingPermissions.set(toolCallId, resolve);
 			if (this.onPermissionRequested) {
