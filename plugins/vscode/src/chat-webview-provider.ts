@@ -757,6 +757,15 @@ export class ChatWebviewProvider
 				isResuming: false,
 				sessionId,
 			});
+			// An editor request made while this ran was held back. When the resume
+			// is part of connecting, _initializeSessionIfReady sends it instead.
+			if (
+				!this._isInitializingSession &&
+				this._isWebviewReady &&
+				this._acpClient.isHandshakeComplete
+			) {
+				this._flushPendingPrompt();
+			}
 		}
 	}
 

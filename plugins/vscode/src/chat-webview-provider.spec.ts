@@ -921,6 +921,29 @@ test('ChatWebviewProvider - New Chat during a reply shows nothing more of the ol
 	t.false((provider as any)._queue.turnActive);
 });
 
+test('ChatWebviewProvider - an editor request made during a resume is sent when it ends', async (t) => {
+	for (const resumed of [true, false]) {
+		const {provider, acpClient, getPostedMessages} = makeStubs();
+		(provider as any)._isWebviewReady = true;
+		let finish: (ok: boolean) => void = () => {};
+		(acpClient as any).resumeSession = () =>
+			new Promise<boolean>(resolve => {
+				finish = resolve;
+			});
+
+		const resuming = provider.resumeSession('session-other');
+		await provider.sendPrompt('explain this');
+		const sent = () => getPostedMessages().filter(m => m.type === 'runPrompt');
+		t.is(sent().length, 0, 'held back while the session loads');
+
+		await new Promise(resolve => setImmediate(resolve));
+		finish(resumed);
+		await resuming;
+		t.deepEqual(sent(), [{type: 'runPrompt', text: 'explain this'}]);
+		t.is((provider as any)._pendingPrompt, null);
+	}
+});
+
 test('ChatWebviewProvider - approving a plan does not save a mode to the settings', async (t) => {
 	const {provider, acpClient} = makeStubs();
 	const calls: unknown[][] = [];
