@@ -175,7 +175,7 @@ const FindFilesFormatter = React.memo(
 				{tokens > 0 && (
 					<Box>
 						<Text color={colors.secondary}>Tokens: </Text>
-						<Text color={colors.text}>~{tokens.toLocaleString()}</Text>
+						<Text color={colors.text}>~{tokens.toLocaleString('en-US')}</Text>
 					</Box>
 				)}
 			</Box>

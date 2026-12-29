@@ -56,7 +56,7 @@ export default memo(function AssistantReasoning({
 			<Box>
 				<Text color={colors.tool}>{'\u2699'} Thought</Text>
 				{!expand && !nonInteractive && (
-					<Text color={colors.secondary}>{'  '}ctrl+n to expand</Text>
+					<Text color={colors.secondary}>{'  '}Ctrl+N to expand</Text>
 				)}
 			</Box>
 			{expand && (
@@ -68,7 +68,7 @@ export default memo(function AssistantReasoning({
 					</Box>
 					<Box>
 						<Text color={colors.secondary}>
-							~{tokens.toLocaleString()} tokens{' '}
+							~{tokens.toLocaleString('en-US')} tokens{' '}
 						</Text>
 					</Box>
 				</Box>

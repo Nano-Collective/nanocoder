@@ -83,7 +83,7 @@ export function useModeHandlers({
 				addToChatQueue(
 					<WarningMessage
 						key={generateKey('model-context-overflow')}
-						message={`History (~${used.toLocaleString()} tokens) exceeds ${model}'s ~${limit.toLocaleString()} token window. Run /compact or /clear before continuing.`}
+						message={`History (~${used.toLocaleString('en-US')} tokens) exceeds ${model}'s ~${limit.toLocaleString('en-US')} token window. Run /compact or /clear before continuing.`}
 						hideBox={true}
 					/>,
 				);

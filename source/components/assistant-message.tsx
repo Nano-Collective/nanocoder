@@ -126,7 +126,7 @@ export default memo(function AssistantMessage({
 			{showUsageFooter ? (
 				<Box marginBottom={2}>
 					<Text color={colors.secondary}>
-						{usageIndicator ?? `~${tokens.toLocaleString()} tokens`}
+						{usageIndicator ?? `~${tokens.toLocaleString('en-US')} tokens`}
 					</Text>
 				</Box>
 			) : (

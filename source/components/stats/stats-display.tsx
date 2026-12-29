@@ -154,7 +154,9 @@ export function StatsDisplay({
 					<>
 						<Box>
 							<Text color={colors.secondary}>Sessions </Text>
-							<Text color={colors.text}>{vm.sessions.toLocaleString()}</Text>
+							<Text color={colors.text}>
+								{vm.sessions.toLocaleString('en-US')}
+							</Text>
 							{vm.since ? (
 								<Text color={colors.secondary}>
 									{'  '}Since {formatSince(vm.since.createdAt, vm.since.days)}
@@ -163,7 +165,9 @@ export function StatsDisplay({
 						</Box>
 						<Box>
 							<Text color={colors.secondary}>Prompts </Text>
-							<Text color={colors.text}>{vm.prompts.toLocaleString()}</Text>
+							<Text color={colors.text}>
+								{vm.prompts.toLocaleString('en-US')}
+							</Text>
 						</Box>
 						<Box>
 							<Text color={colors.secondary}>Tokens </Text>

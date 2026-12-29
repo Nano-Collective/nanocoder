@@ -458,7 +458,7 @@ const ReadFileFormatter = React.memo(
 						<Box>
 							<Text color={colors.secondary}>Total lines: </Text>
 							<Text color={colors.text}>
-								{fileInfo.totalLines.toLocaleString()}
+								{fileInfo.totalLines.toLocaleString('en-US')}
 							</Text>
 						</Box>
 					</>
@@ -477,7 +477,9 @@ const ReadFileFormatter = React.memo(
 				{!fileInfo.isMetadataOnly && !fileInfo.isImage && (
 					<Box>
 						<Text color={colors.secondary}>Tokens: </Text>
-						<Text color={colors.text}>~{fileInfo.tokens.toLocaleString()}</Text>
+						<Text color={colors.text}>
+							~{fileInfo.tokens.toLocaleString('en-US')}
+						</Text>
 					</Box>
 				)}
 			</Box>

@@ -114,7 +114,7 @@ export const copyCommand: Command = {
 			copiedMessage(
 				route,
 				'last response',
-				`${content.length.toLocaleString()} characters`,
+				`${content.length.toLocaleString('en-US')} characters`,
 			),
 			'copy',
 		);
