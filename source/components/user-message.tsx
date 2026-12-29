@@ -91,8 +91,8 @@ export default memo(function UserMessage({
 		);
 	}
 
-	// Inner text width: the body is indented by 2.
-	const textWidth = boxWidth - 2;
+	// Inner text width: outer width minus left border (1) and padding (1 each side)
+	const textWidth = boxWidth - 3;
 	const strippedMessage = stripVSCodeContext(message);
 	const wordCount = [...strippedMessage.matchAll(/\S+/g)].length;
 	const isLongMessage =
@@ -109,10 +109,24 @@ export default memo(function UserMessage({
 
 	return (
 		<Box flexDirection="column" marginBottom={1}>
-			<Text color={colors.primary} bold>
-				You:
-			</Text>
-			<Box flexDirection="column" marginLeft={2}>
+			<Box marginBottom={1}>
+				<Text color={colors.primary} bold>
+					You:
+				</Text>
+			</Box>
+			{/* Same shape as a reply (see AssistantMessageBox), in the user's colour. */}
+			<Box
+				flexDirection="column"
+				marginBottom={1}
+				width={boxWidth}
+				paddingX={1}
+				borderStyle="bold"
+				borderLeft={true}
+				borderRight={false}
+				borderTop={false}
+				borderBottom={false}
+				borderLeftColor={colors.primary}
+			>
 				{lines.map((line, lineIndex) => {
 					// Skip empty lines — they create paragraph spacing via marginBottom.
 					if (line.trim() === '') {
@@ -139,18 +153,18 @@ export default memo(function UserMessage({
 						</Box>
 					);
 				})}
-				{isLongMessage && (
-					<Text color={colors.secondary}>Full prompt: ↑ history</Text>
-				)}
-				{imageCount > 0 && (
-					<Text color={colors.info}>
-						■ {imageCount} image{imageCount === 1 ? '' : 's'} attached
-					</Text>
-				)}
-				<Text color={colors.secondary}>
-					~{tokens.toLocaleString('en-US')} tokens
-				</Text>
 			</Box>
+			{isLongMessage && (
+				<Text color={colors.secondary}>Full prompt: ↑ history</Text>
+			)}
+			{imageCount > 0 && (
+				<Text color={colors.info}>
+					■ {imageCount} image{imageCount === 1 ? '' : 's'} attached
+				</Text>
+			)}
+			<Text color={colors.secondary}>
+				~{tokens.toLocaleString('en-US')} tokens
+			</Text>
 		</Box>
 	);
 });

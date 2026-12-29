@@ -2,4 +2,4 @@
 "@nanocollective/nanocoder": patch
 ---
 
-Split prompts, replies, and tool lines so a long session is easier to scan. A prompt is a You: label with the text indented under it. A reply keeps the left rule, without the extra blank lines above and below the text. Tool activity sits indented, on one line. Closes #951.
+Split prompts, replies, and tool lines so a long session is easier to scan. Prompts and replies share one layout: a label, the text beside a left rule in its own colour, then the token count, without the extra blank lines inside the rule. Tool activity sits indented, on one line. Closes #951.
