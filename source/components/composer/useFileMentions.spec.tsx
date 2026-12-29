@@ -263,3 +263,19 @@ test.serial('an explorer file whose name prefixes an earlier one leaves that pla
 	t.is(s.replaced[0]!.displayValue, '[@zzapp.tsx] [@zzapp.ts]');
 	t.is(Object.keys(s.replaced[0]!.placeholderContent).length, 2);
 });
+
+test.serial('Enter attaches the highlighted file, but sends a full path or newer input', async t => {
+	inTempDir(t, ['zzpick.txt']);
+	const s = setup('read @zzpi');
+	t.teardown(s.unmount);
+	await until(() => s.mentions.completions.length === 1);
+
+	t.false(s.mentions.completeOnEnter('read @zzpick and more'));
+	t.true(s.mentions.completeOnEnter('read @zzpi'));
+	await until(() => s.replaced.length === 1);
+	t.regex(s.replaced[0]!.displayValue, /^read \[@zzpick\.txt\]/);
+
+	s.setInput('read @zzpick.txt');
+	await until(() => s.mentions.completions.length === 1);
+	t.false(s.mentions.completeOnEnter('read @zzpick.txt'));
+});

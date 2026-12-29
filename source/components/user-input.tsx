@@ -62,9 +62,6 @@ import type {
 import {subscribeComposerPrefill} from '@/utils/composer-draft';
 import type {ActiveEditorState} from '@/vscode/vscode-server';
 
-// Prompt box width floor: keeps narrow terminals legible.
-const PROMPT_WIDTH_MIN = 40;
-
 interface MentionWarning {
 	/** The prompt value the warning was produced for. */
 	displayValue: string;
@@ -185,15 +182,8 @@ export default function UserInput({
 	const inputState = useInputState(composerDraft.editor);
 	const {isNarrow, actualWidth, truncate} = useResponsiveTerminal();
 	// Prompt spans the full terminal width at every size (minus a 4-col
-	// margin so the rounded border never wraps and shatters), floored at 40
-	// cols for legibility on tiny terminals. Clamped back down to actualWidth
-	// so that floor can never exceed the parent it's centered in - Ink centers
-	// an over-wide child by giving it a negative left offset, which clips the
-	// border, the prompt marker, and the start of the text instead of the end.
-	const promptWidth = Math.min(
-		actualWidth,
-		Math.max(PROMPT_WIDTH_MIN, actualWidth - 4),
-	);
+	// margin so the rounded border never wraps and shatters).
+	const promptWidth = Math.max(actualWidth - 4, 1);
 	// Must match the wrapWidth passed to TextInput below — both sides use it to
 	// decide whether Up/Down means line navigation or history.
 	const inputWrapWidth = promptWidth - 4;
@@ -607,7 +597,8 @@ export default function UserInput({
 		(value: string) => {
 			// Nothing reaches the prompt while the shortcuts overlay is open, and a
 			// lone `?` in an empty prompt is the overlay toggle (see useInput).
-			if (isShortcutsOpenNow() || value === '?') return;
+			if (isShortcutsOpenNow()) return;
+			if (value === '?' && inputRef.current === '') return;
 			history.markTyped();
 			// Editing the prompt invalidates a warning about the previous text.
 			if (mentionWarningRef.current) {
@@ -820,6 +811,14 @@ export default function UserInput({
 		// any of the Enter handling below, since ESC+CR and the kitty CSI-u
 		// encoding of Shift+Enter both arrive with `key.return` set.
 		if (isNewlineKey(inputChar, key)) {
+			return;
+		}
+
+		if (
+			key.return &&
+			!key.shift &&
+			mentions.completeOnEnter(currentStateRef.current.displayValue)
+		) {
 			return;
 		}
 
