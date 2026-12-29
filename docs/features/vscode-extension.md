@@ -61,6 +61,10 @@ nanocoder --vscode
 
 4. **Restart VS Code** after installation
 
+### Updating
+
+The extension is bundled with the CLI, so updating Nanocoder does not update it by itself. Run `nanocoder --vscode` once after an update: it offers to update any editor whose extension is older than the bundled one. Or install the VSIX again as above.
+
 ## Using the Sidebar Chat
 
 1. **Open the chat**: Click the Nanocoder icon in the Activity Bar. The extension spawns `nanocoder --acp` in the background and connects automatically - your project's `agents.config.json` (or your global config) is picked up as usual. The CLI is not started until you open the chat, so VS Code windows where you don't use Nanocoder never run it; the `Explain Code` / `Generate Tests` lenses and the status bar item are still there as soon as the window opens. If the workspace is not trusted in VS Code (Restricted Mode), the extension does not pass `--trust-directory`, so the CLI only runs there if you have already trusted the folder with Nanocoder. In a folder Nanocoder has never trusted, or one whose trusted setup has changed since, the CLI refuses to start, the status bar shows **Folder not trusted**, and the extension shows what the folder will run and offers to trust it (see [Troubleshooting](#troubleshooting)).
@@ -94,7 +98,7 @@ The tab covers:
 - **Providers** - the configured providers, their base URLs and model lists. API keys are masked; the tab only shows whether a key is set.
 - **MCP servers** - each server's name and transport, plus its command or URL.
 - **Tool auto-approval** - the always-allow list.
-- **Default mode** - the mode new sessions start in (`nanocoder.defaultMode`), in the terminal CLI and the sidebar chat. For sidebar chat sessions, a `nanocoder.mode` value set in your VS Code settings takes precedence; the mode selector saves one there whenever you pick a mode, so clear `nanocoder.mode` to go back to this default. With neither set, sidebar sessions start in Auto-Accept and terminal sessions in Normal.
+- **Default mode** - the mode new sessions start in (`nanocoder.defaultMode`), in the terminal CLI and the sidebar chat. For sidebar chat sessions, a `nanocoder.mode` value set in your VS Code settings takes precedence; the mode selector saves one there whenever you pick a mode, so clear `nanocoder.mode` to go back to this default. **Not set** removes this default; with neither set, sidebar sessions start in Auto-Accept and terminal sessions in Normal. Approving a plan switches the current session to Normal without saving a mode.
 - **Auto-compact** - whether it's enabled, its threshold, and its mode.
 - **Reasoning traces** - whether thinking is expanded by default.
 - **Sessions** - autosave on or off.

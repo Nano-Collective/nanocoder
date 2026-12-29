@@ -9,6 +9,7 @@ import {platform} from 'process';
 import {fileURLToPath} from 'url';
 import {promisify} from 'util';
 import {formatError} from '@/utils/error-formatter';
+import {isNewerVersion} from '@/utils/version-compare';
 
 const execFile = promisify(execFileAsync);
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -30,12 +31,35 @@ const SUPPORTED_CLIS = [
 ];
 
 /**
+ * Version of the bundled extension, as in plugins/vscode/package.json (a spec
+ * keeps the two equal). That file is not published, and the VSIX is a zip.
+ */
+export const BUNDLED_EXTENSION_VERSION = '0.5.0';
+
+/**
  * Interface for VS Code flavor status
  */
 export interface VSCodeStatus {
 	cli: string;
 	available: boolean;
 	extensionInstalled: boolean;
+	/** Installed, but older than the bundled extension. */
+	extensionOutdated?: boolean;
+}
+
+/** Reads one editor's `--list-extensions --show-versions` output. */
+export function parseExtensionList(
+	stdout: string,
+): Pick<VSCodeStatus, 'extensionInstalled' | 'extensionOutdated'> {
+	const match = /^nanocollective\.nanocoder-vscode(?:@(\S+))?\s*$/im.exec(
+		stdout,
+	);
+	return {
+		extensionInstalled: match !== null,
+		extensionOutdated:
+			match?.[1] !== undefined &&
+			isNewerVersion(match[1], BUNDLED_EXTENSION_VERSION),
+	};
 }
 
 // Cache for available CLIs to avoid repeated slow PATH lookups
@@ -109,19 +133,19 @@ export async function getExtensionStatus(): Promise<VSCodeStatus[]> {
 			try {
 				// execFile without shell avoids shell interpretation on all platforms,
 				// preventing command injection. cli is always from SUPPORTED_CLIS allowlist.
-				const {stdout} = await execFile(cli, ['--list-extensions'], {
-					timeout: 5000,
-					encoding: 'utf-8',
-				});
-
-				const extensionInstalled = stdout
-					.toLowerCase()
-					.includes('nanocollective.nanocoder-vscode');
+				const {stdout} = await execFile(
+					cli,
+					['--list-extensions', '--show-versions'],
+					{
+						timeout: 5000,
+						encoding: 'utf-8',
+					},
+				);
 
 				return {
 					cli,
 					available: true,
-					extensionInstalled,
+					...parseExtensionList(stdout),
 				};
 			} catch {
 				return {
@@ -135,12 +159,13 @@ export async function getExtensionStatus(): Promise<VSCodeStatus[]> {
 }
 
 /**
- * Check if the nanocoder VS Code extension is installed in any available VS Code flavor
+ * Check if the nanocoder VS Code extension is installed, and not older than the
+ * bundled one, in any available VS Code flavor
  * @deprecated Use getExtensionStatus() for richer information
  */
 export async function isExtensionInstalled(): Promise<boolean> {
 	const status = await getExtensionStatus();
-	return status.some(s => s.extensionInstalled);
+	return status.some(s => s.extensionInstalled && !s.extensionOutdated);
 }
 
 /**
