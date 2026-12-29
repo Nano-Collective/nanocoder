@@ -160,6 +160,19 @@ function _parseMarkdownCore(
 		return placeholder;
 	});
 
+	// Links [text](url). Before every other rule that emits ANSI codes, and
+	// never across one: the `[` that opens an escape code is not a link's.
+	result = result.replace(
+		/(?<!\x1b)\[([^\[\]\n\x1b]+)\]\(([^)\n\x1b]+)\)/g,
+		(_match, text, url) => {
+			return (
+				chalk.hex(themeColors.info).underline(text) +
+				' ' +
+				chalk.hex(themeColors.secondary)(`(${url})`)
+			);
+		},
+	);
+
 	// Step 4: Process markdown formatting (now safe from code interference)
 	// Process lists FIRST before italic, since * at start of line is a list, not italic
 	result = result.replace(/^([ \t]*)[-*]\s+(.+)$/gm, (_match, indent, text) => {
@@ -188,15 +201,6 @@ function _parseMarkdownCore(
 	// Headings (# Heading)
 	result = result.replace(/^(#{1,6})\s+(.+)$/gm, (_match, _hashes, text) => {
 		return chalk.hex(themeColors.primary).bold(text);
-	});
-
-	// Links [text](url)
-	result = result.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_match, text, url) => {
-		return (
-			chalk.hex(themeColors.info).underline(text) +
-			' ' +
-			chalk.hex(themeColors.secondary)(`(${url})`)
-		);
 	});
 
 	// Blockquotes (> text)

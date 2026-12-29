@@ -344,7 +344,7 @@ for (const [name, text] of Object.entries({
 			`${name} did not parse as one code block`,
 		);
 		t.true(
-			parts[0]?.content.includes('x = 1'),
+			stripAnsi(parts[0]?.content ?? '').includes('x = 1'),
 			`${name} lost the block content`,
 		);
 	});
@@ -632,7 +632,7 @@ test('parseMarkdownParts leaves a line starting with inline backticks as text', 
 		parts[0]?.content.includes('runs the suite.'),
 		'the mentioning line must stay text',
 	);
-	t.true(parts[1]?.content.includes('npm test'), 'the real block must render');
+	t.true(stripAnsi(parts[1]?.content ?? '').includes('npm test'), 'the real block must render');
 });
 
 // The closer pattern must not consume newlines, or the blank lines that
@@ -656,4 +656,35 @@ test('parseMarkdownParts closes a fence with a longer run of the same character'
 			`${JSON.stringify(text)} did not close as one code block`,
 		);
 	}
+});
+
+// Specs run without colour, so force it on for the codes to be there at all.
+function parseWithColor(text: string): string {
+	const level = chalk.level;
+	chalk.level = 3;
+	try {
+		return stripAnsi(parseMarkdown(text, mockColors));
+	} finally {
+		chalk.level = level;
+	}
+}
+
+// The `[` of an ANSI code emitted for earlier formatting is not a link.
+for (const [name, text, expected] of [
+	['a heading', '# Title\n\nSee [docs](https://x.dev).', 'Title\n\nSee docs (https://x.dev).'],
+	['bold text', '**Note** see [docs](https://x.dev)', 'Note see docs (https://x.dev)'],
+	['a bullet', '- see [docs](https://x.dev)', '• see docs (https://x.dev)'],
+	['a numbered item', '1. see [docs](https://x.dev)', '1. see docs (https://x.dev)'],
+	['bold link text', '**[docs](https://x.dev)**', 'docs (https://x.dev)'],
+] as const) {
+	test(`parseMarkdown renders a link after ${name}`, t => {
+		t.is(parseWithColor(text), expected);
+	});
+}
+
+test('parseMarkdown renders a link after a table', t => {
+	const result = parseWithColor(
+		'| a |\n|---|\n| 1 |\n\nSee [docs](https://x.dev)',
+	);
+	t.true(result.endsWith('┘\n\nSee docs (https://x.dev)'), result);
 });
