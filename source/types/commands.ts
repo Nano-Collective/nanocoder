@@ -107,6 +107,11 @@ export interface CommandContext {
 	/** Tell the app a conversation was cleared (remounts the transcript). */
 	notifyCleared: () => void;
 	renameSession: (name: string) => void;
+	/**
+	 * Save the conversation now instead of at the next autosave. Resolves to the
+	 * id of the session it is in, or null when autosave is off.
+	 */
+	flushSession?: () => Promise<string | null>;
 	showStatus: () => void;
 	enterModelSelectionMode: () => void;
 	/** The models.dev browser (`/model browse`). */

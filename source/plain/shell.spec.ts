@@ -494,6 +494,76 @@ test.serial("saved run resumes through the real session store", async t => {
 	}
 });
 
+/** Two `run --continue` overlap: the second starts and ends inside the first. */
+async function overlappingRuns(
+	duringSecond: (manager: SessionManager, id: string) => Promise<void>,
+) {
+	const root = mkdtempSync(join(tmpdir(), "nanocoder-run-overlap-"));
+	const newManager = () => new SessionManager(join(root, "sessions"));
+	const run = async (prompt: string, sessionOptions: {saveSession?: boolean; continueRequested?: boolean}, during?: (id: string) => Promise<void>) => {
+		const stdout = capturingStdout();
+		try {
+			await runPlainShell({
+				prompt, developmentMode: "yolo", trustDirectory: true, outputFormat: "json",
+				...sessionOptions,
+				deps: baseDeps({
+					initializePlain: makeFakeInitializePlain(),
+					sessionManager: newManager(),
+					runPlainConversation: async options => {
+						await during?.(options.sessionId!);
+						return {kind: "success", finalText: `answer to ${prompt}`, reasoning: null, steps: 1, toolCalls: [],
+							messages: [...options.initialMessages, {role: "assistant", content: `answer to ${prompt}`}]};
+					},
+				}),
+			});
+			return JSON.parse(stdout.get()) as {sessionId: string; exitCode: number; finalText: string; warnings: string[]};
+		} finally {
+			stdout.restore();
+		}
+	};
+	try {
+		const first = await run("start", {saveSession: true});
+		const report = await run("from B", {continueRequested: true}, async id => {
+			const other = newManager();
+			await other.initialize();
+			await duringSecond(other, id);
+		});
+		const reader = newManager();
+		await reader.initialize();
+		const contents = async (id: string) => (await reader.readSession(id))?.messages.map(message => stripTurnContext(message.content));
+		return {
+			first, report,
+			original: await contents(first.sessionId),
+			own: await contents(report.sessionId),
+		};
+	} finally {
+		rmSync(root, {recursive: true, force: true});
+	}
+}
+
+test.serial("a run that overlaps another one on the same session keeps both turns", async t => {
+	const {first, report, original} = await overlappingRuns(async (manager, id) => {
+		const session = (await manager.readSession(id))!;
+		await manager.saveSession({...session, messages: [...session.messages, {role: "user", content: "from A"}, {role: "assistant", content: "answer to A"}]});
+	});
+	t.is(report.exitCode, 0);
+	t.is(report.finalText, "answer to from B");
+	t.is(report.sessionId, first.sessionId);
+	t.true(report.warnings.some(warning => warning.includes("also continued by another process")));
+	t.deepEqual(original, ["start", "answer to start", "from A", "answer to A", "from B", "answer to from B"]);
+});
+
+test.serial("a run whose session was rewritten meanwhile is saved as its own session", async t => {
+	const {first, report, original, own} = await overlappingRuns(async (manager, id) => {
+		await manager.saveSession({...(await manager.readSession(id))!, messages: [{role: "user", content: "a summary"}]});
+	});
+	t.is(report.exitCode, 0);
+	t.not(report.sessionId, first.sessionId);
+	t.true(report.warnings.some(warning => warning.includes(report.sessionId)));
+	t.deepEqual(original, ["a summary"]);
+	t.deepEqual(own, ["start", "answer to start", "from B", "answer to from B"]);
+});
+
 test.serial("--continue skips a newer TUI session and resumes the last run session", async t => {
 	const root = mkdtempSync(join(tmpdir(), "nanocoder-run-source-"));
 	const manager = new SessionManager(join(root, "sessions"));

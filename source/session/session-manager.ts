@@ -8,6 +8,7 @@ import {
 import {getAppConfig} from '@/config/index';
 import {MAX_SESSION_NAME_LENGTH} from '@/constants';
 import {isValidSessionId} from '@/session/session-id';
+import {forkTitle} from '@/session/session-merge';
 import {getSessionsDirectory} from '@/session/session-paths';
 import {
 	isValidSession,
@@ -254,7 +255,27 @@ export class SessionManager {
 		return session;
 	}
 
-	async saveSession(session: Session): Promise<void> {
+	/**
+	 * The version of the session file this manager last read or wrote. A caller
+	 * that keeps the messages in memory remembers it as the version they are based
+	 * on, because any later read moves this one on.
+	 */
+	knownVersion(sessionId: string): string | undefined {
+		return this.knownFileVersions.get(sessionId);
+	}
+
+	/** The version of the session file on disk now, or null when it is gone. */
+	async versionOnDisk(sessionId: string): Promise<string | null> {
+		if (!isValidSessionId(sessionId)) return null;
+		return getFileVersion(path.join(this.sessionsDir, `${sessionId}.json`)); // nosemgrep
+	}
+
+	/**
+	 * Save a session. Throws SessionSaveConflictError when the file on disk is not
+	 * the version the save is based on: `basedOn`, or else the last one this
+	 * manager saw.
+	 */
+	async saveSession(session: Session, basedOn?: string): Promise<void> {
 		if (!isValidSessionId(session.id)) {
 			throw new Error(`Invalid session ID: ${session.id}`);
 		}
@@ -266,7 +287,7 @@ export class SessionManager {
 			// rebuild reads session files and must not refresh the base for this
 			// save. Same-process queued saves run one at a time and see the version
 			// written by the previous save.
-			const expectedVersion = this.knownFileVersions.get(session.id);
+			const expectedVersion = basedOn ?? this.knownFileVersions.get(session.id);
 			const sessions = await this.readIndex();
 			await this.writeSessionLocked(session, sessions, {expectedVersion});
 		});
@@ -668,24 +689,29 @@ export class SessionManager {
 	 */
 	async forkSession(
 		sessionId: string,
-		options: {title?: string} = {},
+		options: {
+			title?: string;
+			/** Copy this conversation instead of the one on disk. */
+			messages?: Message[];
+		} = {},
 	): Promise<Session | null> {
 		const source = await this.readSession(sessionId);
 		if (!source) return null;
+		const messages = options.messages ?? source.messages;
 
 		const requestedTitle = options.title?.trim();
-		const title = requestedTitle || `${source.title} (fork)`;
+		const title = requestedTitle || forkTitle(source.title);
 
 		return this.createSession({
 			title:
 				title.length > MAX_SESSION_NAME_LENGTH
 					? title.slice(0, MAX_SESSION_NAME_LENGTH)
 					: title,
-			messageCount: source.messages.length,
+			messageCount: messages.length,
 			provider: source.provider,
 			model: source.model,
 			workingDirectory: source.workingDirectory,
-			messages: structuredClone(source.messages),
+			messages: structuredClone(messages),
 			titleManuallySet: true,
 			parentId: source.id,
 		});

@@ -56,6 +56,10 @@ async function applyRewind(
 
 		if (mode !== 'files') {
 			const kept = messagesAfterRewind(messages, point);
+			// An empty conversation is a new one, so autosave never saves this
+			// session again. Without this the file keeps the last debounced save,
+			// which can be from the middle of a turn.
+			if (kept.length === 0) await context.flushSession?.();
 			context.setMessages(kept);
 			if (mode === 'conversation') {
 				await restoreConversation(timeline, point);

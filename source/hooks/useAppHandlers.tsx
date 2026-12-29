@@ -100,7 +100,7 @@ interface UseAppHandlersProps {
 	 * and the debounced save for its last turns is dropped by the switch, so
 	 * those turns were lost (#2540).
 	 */
-	flushSessionAutosave?: () => Promise<void>;
+	flushSessionAutosave?: () => Promise<string | null>;
 
 	// State setters
 	updateMessages: (newMessages: Message[]) => void;
@@ -1177,6 +1177,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 					onClearMessages: clearMessages,
 					onClearCounterIncrement: onClearCounterIncrement,
 					onRenameSession: setSessionName,
+					onFlushSession: flushSessionAutosave,
 					commandArgs,
 					onEnterModelSelectionMode: enterModelSelectionMode,
 					onEnterModelDatabaseMode: enterModelDatabaseMode,
@@ -1262,6 +1263,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			enterSessionSelectorMode,
 			onClearCounterIncrement,
 			setLiveComponentCapturesInput,
+			flushSessionAutosave,
 			setSessionName,
 			handleModelSelect,
 			client,

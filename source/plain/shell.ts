@@ -63,8 +63,10 @@ import {resolveSession} from '@/session/resolve-session';
 import {
 	type Session,
 	SessionManager,
+	SessionSaveConflictError,
 	sessionManager,
 } from '@/session/session-manager';
+import {forkTitle, startsWithMessages} from '@/session/session-merge';
 import {deriveTitleFromFirstMessage} from '@/session/title-generator';
 import type {JsonSchemaDocument} from '@/tools/runtime/schema-validate';
 import {isFileMutationTool} from '@/tools/runtime/tool-approval';
@@ -574,15 +576,12 @@ export async function runPlainShell(
 				deriveTitleFromFirstMessage(prompt) ??
 				'Untitled session';
 			if (resumedSession) {
-				await deps.sessionManager.saveSession({
-					...resumedSession,
+				savedSessionId = await saveResumedRun(
+					deps.sessionManager,
+					resumedSession,
 					messages,
-					messageCount: messages.length,
-					provider,
-					model,
-					workingDirectory: process.cwd(),
-					lastAccessedAt: new Date().toISOString(),
-				});
+					{provider, model},
+				);
 			} else {
 				await deps.sessionManager.createSession({
 					id: sessionId,
@@ -594,8 +593,8 @@ export async function runPlainShell(
 					messages,
 					source: 'run',
 				});
+				savedSessionId = sessionId;
 			}
-			savedSessionId = sessionId;
 		} catch (error) {
 			outcome = {
 				kind: 'error',
@@ -689,6 +688,79 @@ export async function runPlainShell(
 			writeError(outcome.message);
 			await finish(1);
 			return;
+	}
+}
+
+/** Saves retried when other runs keep writing the same session. */
+const MAX_SESSION_SAVE_ATTEMPTS = 10;
+
+/**
+ * Save a run that continued `resumed`, and return the id of the session it is
+ * in. Another run or window can have written the session since this one read
+ * it. Its turns stay, and this run's own turns are added after them; when the
+ * two histories do not line up (one was compacted), this run gets a session of
+ * its own. Either way the user is told.
+ */
+async function saveResumedRun(
+	manager: SessionManager,
+	resumed: Session,
+	messages: Message[],
+	client: {provider: string; model: string},
+): Promise<string> {
+	const start = settleUnansweredToolCalls(resumed.messages);
+	let base = resumed;
+	let merged = messages;
+	for (let attempt = 1; ; attempt++) {
+		try {
+			await manager.saveSession({
+				...base,
+				...client,
+				messages: merged,
+				messageCount: merged.length,
+				workingDirectory: process.cwd(),
+				lastAccessedAt: new Date().toISOString(),
+			});
+			if (base !== resumed) {
+				notifyWarning(
+					`Session ${resumed.id} was also continued by another process while this run was working. Both are saved in it: this run's messages come after the other's.`,
+				);
+			}
+			return resumed.id;
+		} catch (error) {
+			if (
+				!(error instanceof SessionSaveConflictError) ||
+				attempt >= MAX_SESSION_SAVE_ATTEMPTS
+			) {
+				throw error;
+			}
+		}
+
+		const current = await manager.readSession(resumed.id);
+		if (
+			!current ||
+			!startsWithMessages(current.messages, resumed.messages) ||
+			!startsWithMessages(messages, start)
+		) {
+			const own = await manager.createSession({
+				title: current ? forkTitle(current.title) : resumed.title,
+				titleManuallySet: true,
+				...client,
+				messages,
+				messageCount: messages.length,
+				workingDirectory: process.cwd(),
+				source: 'run',
+				parentId: resumed.id,
+			});
+			notifyWarning(
+				`Session ${resumed.id} was ${current ? 'rewritten' : 'deleted'} by another process while this run was working. This run is saved as a new session, ${own.id}.`,
+			);
+			return own.id;
+		}
+		base = current;
+		merged = [
+			...settleUnansweredToolCalls(current.messages),
+			...messages.slice(start.length),
+		];
 	}
 }
 

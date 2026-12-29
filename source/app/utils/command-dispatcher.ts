@@ -117,6 +117,7 @@ function createCommandContext(
 		notifyCleared: () => options.onClearCounterIncrement?.(),
 		currentSessionId: options.sessionId,
 		renameSession: options.onRenameSession,
+		flushSession: options.onFlushSession,
 		showStatus: options.onShowStatus,
 		enterModelSelectionMode: options.onEnterModelSelectionMode,
 		enterModelDatabaseMode: options.onEnterModelDatabaseMode,
