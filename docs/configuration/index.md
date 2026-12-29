@@ -322,6 +322,7 @@ Automatically compress context when it reaches a percentage of the model's conte
 | `mode` | string | `"conservative"` | Mechanical compression mode: `"default"`, `"conservative"`, `"aggressive"` (ignored when strategy is `"llm"`) |
 | `notifyUser` | boolean | `true` | Show a notification when auto-compact runs |
 | `clearToolResults` | boolean | `true` | Before summarising, replace tool-result bodies older than the last 6 model turns with one-line stubs, and skip the summary when that frees enough context |
+| `instructions` | string | none | Focus guidance for the LLM summariser (what a summary must keep). Used by auto-compact and by `/compact` without focus text. Trimmed to 500 characters |
 
 You can also override these per-session with `/compact --auto-on`, `/compact --auto-off`, `/compact --threshold <n>`, and `/compact --strategy llm|mechanical`.
 

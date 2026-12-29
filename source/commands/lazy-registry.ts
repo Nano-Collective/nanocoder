@@ -49,7 +49,7 @@ export const lazyCommands: LazyCommand[] = [
 	{
 		name: 'compact',
 		description:
-			'Compress message history (default LLM summary; use --mechanical, --preview, --restore, --auto-on/off, --threshold <n>, --strategy llm|mechanical)',
+			'Compress message history (default LLM summary; add focus text to steer it, or use --mechanical, --preview, --restore, --auto-on/off, --threshold <n>, --strategy llm|mechanical)',
 		load: () => import('@/commands/compact').then(m => m.compactCommand),
 	},
 	{
