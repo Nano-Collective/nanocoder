@@ -145,7 +145,7 @@ Checkpoints save your conversation history, modified files, and model configurat
 
 ### Rewinding a Prompt
 
-When a turn goes the wrong way, `/rewind` takes you back to just before the prompt that started it. It lists this session's prompts, newest first, with how many files each one changed, and asks what to restore. Only files the agent actually edited are restored — your own uncommitted edits are left alone — and a confirmation step lists every file that will be overwritten or deleted before anything is written:
+When a turn goes the wrong way, `/rewind` takes you back to just before the prompt that started it. It lists this session's prompts, newest first, with how many files each one changed, and asks what to restore. Only files the agent actually edited are restored — your own uncommitted edits are left alone — and a confirmation step lists every file that will be overwritten or deleted before anything is written. A file that changed since the agent last touched it, because you edited it or another program did, is listed separately and left as it is unless you choose to overwrite it:
 
 - **Code and conversation**: put the files back and drop the prompt from the context.
 - **Conversation only**: forget the prompt and everything after it, leaving the files as they are.

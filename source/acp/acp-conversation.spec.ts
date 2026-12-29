@@ -2754,7 +2754,10 @@ test('runAcpConversation - captures a timeline checkpoint for write_file', async
 	};
 
 	setToolRegistryGetter(() => ({
-		write_file: async () => 'Wrote a.ts',
+		write_file: async () => {
+			writeFileSync(join(cwd, 'a.ts'), 'after');
+			return 'Wrote a.ts';
+		},
 	}));
 
 	let callCount = 0;

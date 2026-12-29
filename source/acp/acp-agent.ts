@@ -1361,7 +1361,10 @@ export class AcpAgent implements Agent {
 				);
 			}
 
-			const result = await session.timeline.revertTo(checkpointId);
+			const result = await session.timeline.revertKeepingChanges(
+				checkpointId,
+				params.overwriteChanged === true ? 'all' : [],
+			);
 			session.messages = session.messages.slice(
 				0,
 				resolveTruncationPoint(session.messages, result.revertedTo),
@@ -1372,7 +1375,11 @@ export class AcpAgent implements Agent {
 			// itself, so this must never come back as its own past turn.
 			session.messages.push({
 				role: 'assistant',
-				content: `Reverted to before step ${result.revertedTo.seq} (${result.revertedTo.toolName}). How should we proceed instead?`,
+				content: `Reverted to before step ${result.revertedTo.seq} (${result.revertedTo.toolName}). ${
+					result.filesKept.length > 0
+						? `Left as they are, because they may hold changes the agent did not make: ${result.filesKept.join(', ')}. `
+						: ''
+				}How should we proceed instead?`,
 				displayOnly: true,
 				sentAt: Date.now(),
 			});
@@ -1393,6 +1400,7 @@ export class AcpAgent implements Agent {
 				revertedTo: result.revertedTo,
 				filesRestored: result.filesRestored,
 				filesFailed: result.filesFailed,
+				filesKept: result.filesKept,
 			};
 		}
 

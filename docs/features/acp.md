@@ -52,7 +52,7 @@ ACP reserves method names starting with `_` for custom methods. Nanocoder's are:
 | `_nanocoder/renameSession` | `sessionId`, `title` | Sets a session's title |
 | `_nanocoder/pinSession` | `sessionId`, `pinned` | Marks a session as retained, or clears the mark, so retention skips it (see [Pinned sessions](session-management.md#retention-and-pinned-sessions)) |
 | `_nanocoder/timeline/list` | `sessionId` | Lists the session's file-change checkpoints, including which `filesChanged` were `createdFiles` and the `turnId` of the prompt that made them |
-| `_nanocoder/timeline/revert` | `sessionId`, `checkpointId` | Reverts the files and history to before a checkpoint. Returns `filesRestored` and `filesFailed`, so a partial restore is visible to the client |
+| `_nanocoder/timeline/revert` | `sessionId`, `checkpointId`, optional `overwriteChanged` | Reverts the files and history to before a checkpoint. Returns `filesRestored`, `filesFailed` and `filesKept`, so a partial restore is visible to the client. `filesKept` lists files left alone because they changed since the agent last touched them, or because the checkpoint does not record how the agent left them; pass `overwriteChanged: true` to revert those too |
 | `_nanocoder/timeline/read` | `sessionId`, `checkpointId`, `path` | Reads a file as it was just before a checkpoint's tool call (read-only; see [Reading before-images](#reading-before-images)) |
 | `_nanocoder/retryTurn` | `sessionId`, optional `promptText` | Removes the last turn so the prompt can be sent again |
 | `_nanocoder/cancelSubagent` | `sessionId`, `childRunId` | Cancels one running subagent; the turn and the other subagents carry on (see [Subagent events](#subagent-events)) |
