@@ -51,7 +51,7 @@ How the layers combine depends on the setting:
 
 > **Note:** `NANOCODER_CONFIG_DIR` replaces the platform-specific user-level directory above. It does not turn off the project layer for `agents.config.json` or `.mcp.json`: a project file in the working directory still applies. It does skip the project-level `nanocoder-preferences.json` for top-level preferences (see [Preferences](preferences.md) for the exceptions).
 
-`AGENTS.md` uses the same user-level directory: an `AGENTS.md` there applies to every project, the project-root file applies to that repository, and nested `AGENTS.md` files are picked up from subdirectories the AI works in. See [Include AGENTS.md](../features/tune.md#include-agents-md) for ordering and size limits.
+`AGENTS.md` uses the same user-level directory: an `AGENTS.md` there applies to every project, the project-root file applies to that repository, and nested `AGENTS.md` files are picked up from subdirectories the AI works in. See [Include AGENTS.md](../features/tune.md#include-agentsmd) for ordering and size limits.
 
 If no user-level `agents.config.json` or `nanocoder-preferences.json` exists yet, Nanocoder creates an empty (`{}`) one in the user-level directory the first time it resolves that file.
 
