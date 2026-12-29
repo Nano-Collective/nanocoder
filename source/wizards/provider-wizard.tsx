@@ -27,7 +27,7 @@ function parseProviderConfig(raw: unknown): ProviderWizardState {
 		};
 	} | null;
 	return {
-		providers: config?.nanocoder?.providers ?? [],
+		providers: (config?.nanocoder?.providers ?? []).filter(Boolean),
 		modeProviders: config?.nanocoder?.modeProviders ?? {},
 	};
 }

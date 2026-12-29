@@ -6,7 +6,9 @@ import {StyledSelectInput} from '@/components/ui/styled-select-input';
 import {getColors} from '@/config/index';
 import {usePaste} from '@/hooks/usePaste';
 import {useResponsiveTerminal} from '@/hooks/useTerminalWidth';
+import {applyFormEdits} from '../edit-merge';
 import {
+	formatArgsField,
 	MCP_TEMPLATES,
 	type McpServerConfig,
 	type McpTemplate,
@@ -106,6 +108,7 @@ export function McpStep({
 		currentFieldIndex,
 		fieldAnswers,
 		setFieldAnswers,
+		startingAnswers,
 		currentValue,
 		setCurrentValue,
 		error,
@@ -298,7 +301,7 @@ export function McpStep({
 								answers.allowedDirs = dirs.join(', ');
 							}
 						} else if (field.name === 'args' && server.args) {
-							answers.args = server.args.join(' ');
+							answers.args = formatArgsField(server.args);
 						} else if (field.name === 'envVars' && server.env) {
 							answers.envVars = Object.entries(server.env)
 								.map(([key, value]) => `${key}=${value}`)
@@ -379,15 +382,32 @@ export function McpStep({
 		} else {
 			// Build config and add/update server
 			try {
-				const serverConfig = selectedTemplate.buildConfig(newAnswers);
-
 				if (editingServerName !== null) {
-					// Replace existing server (delete old, add new)
-					const newServers = {...servers};
-					delete newServers[editingServerName];
-					newServers[serverConfig.name] = serverConfig;
-					setServers(newServers);
+					// Keep every setting the form doesn't show, and the position.
+					const edited = applyFormEdits(
+						selectedTemplate,
+						servers[editingServerName],
+						startingAnswers,
+						newAnswers,
+					);
+					if (
+						edited.name !== editingServerName &&
+						Object.hasOwn(servers, edited.name)
+					) {
+						setError(`A server named '${edited.name}' already exists`);
+						return;
+					}
+					setServers(
+						Object.fromEntries(
+							Object.entries(servers).map(([key, server]) =>
+								key === editingServerName
+									? [edited.name, edited]
+									: [key, server],
+							),
+						),
+					);
 				} else {
+					const serverConfig = selectedTemplate.buildConfig(newAnswers);
 					// Add new server
 					setServers({...servers, [serverConfig.name]: serverConfig});
 				}
