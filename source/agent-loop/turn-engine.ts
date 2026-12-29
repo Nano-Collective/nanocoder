@@ -335,6 +335,12 @@ export interface TurnEnginePolicy {
 	 */
 	onlyOfferedTextToolCalls?: boolean;
 	/**
+	 * When true, ignore text-parsed tool calls if the assistant reply also
+	 * contains non-empty prose (e.g. a fenced JSON example inside a final
+	 * answer).
+	 */
+	onlyStandaloneTextToolCalls?: boolean;
+	/**
 	 * How text-parsed tool calls and their results are recorded in history.
 	 * `native` (default) writes `assistant.tool_calls` and `role: 'tool'`
 	 * messages; `text` keeps the raw assistant text without `tool_calls` and
@@ -412,6 +418,7 @@ export async function runTurnEngine<S>(
 		truncatedTurnGuard = true,
 		repeatedToolCallGuard = true,
 		onlyOfferedTextToolCalls = false,
+		onlyStandaloneTextToolCalls = false,
 		textToolHistory = 'native',
 		autoCompact = true,
 		capHistory = true,
@@ -687,6 +694,14 @@ export async function runTurnEngine<S>(
 				offeredCalls.length > 0
 					? {...parsed, toolCalls: offeredCalls}
 					: unparsed(fullContent);
+		}
+		if (
+			onlyStandaloneTextToolCalls &&
+			parsed.toolCalls.length > 0 &&
+			parsed.cleanedContent.trim().length > 0 &&
+			!/<(?:tool_call|function=)/i.test(fullContent)
+		) {
+			parsed = unparsed(fullContent);
 		}
 		const fromTextToolCalls =
 			nativeToolCalls.length === 0 && parsed.toolCalls.length > 0;

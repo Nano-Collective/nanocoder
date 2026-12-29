@@ -3762,3 +3762,139 @@ test.serial("json-schema: validates an answer that follows a think block", async
 
 	t.is(outcome.kind, "success");
 });
+
+test.serial(
+	"executes text-based tool calls when an open-weights model emits JSON tool calls on a native-tools turn",
+	async (t) => {
+		const client = makeFakeClient({
+			responses: [
+				{
+					choices: [
+						{
+							message: {
+								role: "assistant",
+								content: '```json\n{"name": "safe_tool", "arguments": {}}\n```',
+							},
+						},
+					],
+				},
+				{ choices: [{ message: { role: "assistant", content: "done" } }] },
+			],
+		});
+		const toolManager = makeFakeToolManager({
+			knownTools: new Set(["safe_tool"]),
+		});
+		let executed = false;
+		setToolRegistryGetter(() => ({
+			safe_tool: (async () => {
+				executed = true;
+				return "ok";
+			}) as ToolHandler,
+		}));
+
+		const outcome = await runPlainConversation({
+			client,
+			toolManager,
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "auto-accept",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+		});
+
+		t.is(outcome.kind, "success");
+		t.true(executed);
+		t.is(outcome.toolCalls.length, 1);
+		t.is(outcome.toolCalls[0].name, "safe_tool");
+	},
+);
+
+test.serial(
+	"does not execute a tool-call example quoted in prose when it names a tool that was not offered",
+	async (t) => {
+		const client = makeFakeClient({
+			responses: [
+				{
+					choices: [
+						{
+							message: {
+								role: "assistant",
+								content:
+									'Here is an example:\n```json\n{"name": "quoted_tool", "arguments": {}}\n```\nThat is all.',
+							},
+						},
+					],
+				},
+			],
+		});
+		const toolManager = makeFakeToolManager({
+			knownTools: new Set(["safe_tool"]),
+			offeredTools: new Set(["safe_tool"]),
+		});
+		let executed = false;
+		setToolRegistryGetter(() => ({
+			quoted_tool: (async () => {
+				executed = true;
+				return "ok";
+			}) as ToolHandler,
+		}));
+
+		const outcome = await runPlainConversation({
+			client,
+			toolManager,
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "auto-accept",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+		});
+
+		t.is(outcome.kind, "success");
+		t.false(executed);
+	},
+);
+
+test.serial(
+	'does not execute a fenced offered-tool JSON example quoted inside prose',
+	async t => {
+		const client = makeFakeClient({
+			responses: [
+				{
+					choices: [
+						{
+							message: {
+								role: 'assistant',
+								content:
+									'Here is an example:\n```json\n{"name": "safe_tool", "arguments": {}}\n```\nThat is all.',
+							},
+						},
+					],
+				},
+			],
+		});
+		const toolManager = makeFakeToolManager({
+			knownTools: new Set(['safe_tool']),
+			offeredTools: new Set(['safe_tool']),
+		});
+		let executed = false;
+		setToolRegistryGetter(() => ({
+			safe_tool: (async () => {
+				executed = true;
+				return 'ok';
+			}) as ToolHandler,
+		}));
+
+		const outcome = await runPlainConversation({
+			client,
+			toolManager,
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: 'auto-accept',
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+		});
+
+		t.is(outcome.kind, 'success');
+		t.false(executed);
+	},
+);
