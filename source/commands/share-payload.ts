@@ -4,7 +4,11 @@ import {BASH_OUTPUT_PREFIX} from '@/constants';
 import {isAutoDiagnosticsMessage} from '@/hooks/chat-handler/conversation/auto-diagnostics';
 import type {Message} from '@/types/core';
 import {stripTurnContext} from '@/utils/turn-context';
-import {REDACTED, redactSecrets} from '@/verify/redact-secrets';
+import {
+	REDACTED,
+	redactSecrets,
+	SECRET_ENV_NAME,
+} from '@/verify/redact-secrets';
 
 /**
  * The `/share` payload: the part of a session worth showing someone else, in
@@ -82,7 +86,56 @@ export interface SharePayloadResult {
 	redactionCount: number;
 }
 
-type Transform = (text: string) => string;
+/** `fieldName` is the key of a tool argument when `text` is its value. */
+type Transform = (text: string, fieldName?: string) => string;
+
+const SECRET_FIELD =
+	/(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)$/i;
+
+/** Rules out references, placeholders, flags and counts such as MAX_TOKENS. */
+function isSecretValue(name: string, value: string): boolean {
+	if (value.length < 4 || value.includes(REDACTED)) return false;
+	if (/^(?:[$<]|(?:true|false|null|undefined|none)$)/i.test(value)) {
+		return false;
+	}
+	return !/^\d+$/.test(value) || /PASS|SECRET/i.test(name);
+}
+
+/**
+ * Mask the value of an assignment, field or header whose name says it is a
+ * secret. The token shapes in redactSecrets cannot catch these: a password has
+ * no shape, and a session that printed a `.env` file is full of them.
+ */
+function maskNamedSecrets(text: string): string {
+	return (
+		text
+			// NAME=value, as in a .env file or a shell command.
+			.replace(
+				/\b([A-Z][A-Z0-9_]*)=("[^"\n]*"|'[^'\n]*'|[^\s"'`;&|)]+)/g,
+				(match, name: string, value: string) => {
+					const quote = /^["']/.exec(value)?.[0] ?? '';
+					const bare = quote ? value.slice(1, -1) : value;
+					return SECRET_ENV_NAME.test(name) && isSecretValue(name, bare)
+						? `${name}=${quote}${REDACTED}${quote}`
+						: match;
+				},
+			)
+			// "password": "value" and api_key = 'value'.
+			.replace(
+				/(?<![\w-])([\w-]+)(["']?\s*[:=]\s*)(["'])([^"'\n]*)\3/g,
+				(match, name: string, separator: string, quote: string, value) =>
+					SECRET_FIELD.test(name) && isSecretValue(name, value)
+						? `${name}${separator}${quote}${REDACTED}${quote}`
+						: match,
+			)
+			// Authorization: Basic value and X-Api-Key: value.
+			.replace(
+				/(?<![\w-])(Authorization\s*:\s*(?:Basic|Token)\s+|X-[\w-]*(?:Key|Token|Secret)\s*:\s*)[^\s"',]{4,}/gi,
+				(match, name: string) =>
+					match.includes(REDACTED) ? match : `${name}${REDACTED}`,
+			)
+	);
+}
 
 function countMarkers(text: string): number {
 	return text.split(REDACTED).length - 1;
@@ -178,22 +231,39 @@ function toSharedMessage(message: Message): SharedMessage | null {
  * order (so the output stays byte-stable) and leaving everything that is not a
  * string alone.
  *
- * Object keys are skipped on purpose: the payload's keys are this module's own
- * schema names, never session data, and masking them would break the shape.
+ * The payload's own keys are this module's schema names, so they stay as they
+ * are. The keys inside `arguments` came from the model: they are transformed
+ * too (`inArguments`), and a string under a secret-looking one is masked.
  */
-function mapStrings<T>(value: T, transform: Transform): T {
+function mapStrings<T>(value: T, transform: Transform, inArguments = false): T {
 	if (typeof value === 'string') {
 		return transform(value) as unknown as T;
 	}
 	if (Array.isArray(value)) {
-		const items: unknown[] = value.map(item => mapStrings(item, transform));
+		const items: unknown[] = value.map(item =>
+			mapStrings(item, transform, inArguments),
+		);
 		return items as unknown as T;
 	}
 	if (typeof value === 'object' && value !== null) {
-		const entries = Object.entries(value as Record<string, unknown>).map(
-			([key, item]): [string, unknown] => [key, mapStrings(item, transform)],
-		);
-		return Object.fromEntries(entries) as unknown as T;
+		const result: Record<string, unknown> = {};
+		for (const [key, item] of Object.entries(value)) {
+			if (!inArguments) {
+				result[key] = mapStrings(item, transform, key === 'arguments');
+				continue;
+			}
+			// Two masked keys must not overwrite each other.
+			const masked = transform(key);
+			let name = masked;
+			for (let n = 2; Object.hasOwn(result, name); n++) {
+				name = `${masked} (${n})`;
+			}
+			result[name] =
+				typeof item === 'string'
+					? transform(item, key)
+					: mapStrings(item, transform, true);
+		}
+		return result as unknown as T;
 	}
 	return value;
 }
@@ -207,8 +277,13 @@ export function buildSharePayload(
 	const env = options.env ?? process.env;
 	const extraSecrets = options.extraSecrets ?? [];
 	const transform: Transform = options.redact
-		? text => {
-				const redacted = redactSecrets(text, env, extraSecrets);
+		? (text, fieldName) => {
+				const redacted =
+					fieldName !== undefined &&
+					SECRET_FIELD.test(fieldName) &&
+					isSecretValue(fieldName, text)
+						? REDACTED
+						: maskNamedSecrets(redactSecrets(text, env, extraSecrets));
 				if (redacted !== text) {
 					redactionCount += countMarkers(redacted) - countMarkers(text);
 				}

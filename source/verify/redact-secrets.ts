@@ -96,7 +96,7 @@ const SECRET_PATTERNS: readonly RedactionRule[] = [
 // a longer name (`DB_PWD`, `NPM_AUTH`): bare `PWD` is the working directory, so
 // masking it would hide every absolute path in a report, and `AUTH` anywhere
 // would match `GIT_AUTHOR_NAME`. `PGPASS` and `SMTPPASS` have no separator.
-const SECRET_ENV_NAME =
+export const SECRET_ENV_NAME =
 	/TOKEN|KEY|SECRET|PASSWORD|(?:^|_)(?:PASS|PASSWD|CREDENTIALS?)(?:_|$)|_(?:PWD|AUTH)$|(?:PG|SMTP)PASS$/i;
 const MIN_ENV_SECRET_LENGTH = 8;
 
