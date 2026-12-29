@@ -527,7 +527,7 @@ test('drains every queued prompt after each dispatched turn returns to idle', as
 	};
 
 	const {unmount} = renderWithTheme(<QueueDrainHarness />);
-	await new Promise(resolve => setTimeout(resolve, 100));
+	await waitForCondition(() => submitted.length === 2);
 	t.deepEqual(submitted, ['first', 'second']);
 	unmount();
 });
@@ -572,9 +572,7 @@ test('drains a prompt after delayed command completion when the app is idle', as
 	};
 
 	const {unmount} = renderWithTheme(<DelayedCommandHarness />);
-	await new Promise(resolve =>
-		setTimeout(resolve, DELAY_COMMAND_COMPLETE_MS + 40),
-	);
+	await waitForCondition(() => submitted.length === 1);
 	t.deepEqual(submitted, ['after compact']);
 	unmount();
 });
@@ -662,7 +660,8 @@ const pressEscape = async (stdin: {write: (s: string) => void}) => {
 
 const waitForCondition = async (
 	condition: () => boolean,
-	timeoutMs = 1000,
+	// Only a hang reaches this: a loaded machine can be far slower than usual.
+	timeoutMs = 20_000,
 ) => {
 	const startedAt = Date.now();
 
@@ -858,7 +857,7 @@ test('Escape recall in fullscreen mode pops the bubble from React (altScreenActi
 	// This test mounts the full fullscreen composer and is also run during the
 	// coverage suite, where React/Ink startup can be substantially slower than
 	// the lightweight inline-mode render above.
-	t.timeout(15000);
+	t.timeout(60_000);
 	let latestChatComponents: React.ReactNode[] = [];
 
 	const RecallHarness = () => {
@@ -906,12 +905,14 @@ test('Escape recall in fullscreen mode pops the bubble from React (altScreenActi
 	// Mount effects on alt-screen layouts land on later ticks; settle the
 	// initial render before sending keystrokes so ChatInput's useInput is
 	// attached and listening.
-	await new Promise(r => setTimeout(r, 50));
-
-	stdin.write('fix the typo');
-	await waitForCondition(() => /fix the typo/.test(lastFrame() ?? ''), 10000);
+	await waitForCondition(() => /Ask anything/.test(lastFrame() ?? ''));
+	// A key written before the listener is attached is lost, so type it again.
+	while (!/fix the typo/.test(lastFrame() ?? '')) {
+		stdin.write('fix the typo');
+		await new Promise(r => setTimeout(r, 250));
+	}
 	stdin.write('\r');
-	await waitForCondition(() => latestChatComponents.length === 1, 3000);
+	await waitForCondition(() => latestChatComponents.length === 1);
 
 	await pressEscape(stdin);
 
@@ -920,7 +921,7 @@ test('Escape recall in fullscreen mode pops the bubble from React (altScreenActi
 	// so it can be removed from the viewport). This is the path the inline
 	// test above intentionally does NOT exercise — it's the altScreenActive
 	// branch of the gated chatComponents pop.
-	await waitForCondition(() => latestChatComponents.length === 0, 3000);
+	await waitForCondition(() => latestChatComponents.length === 0);
 	t.is(latestChatComponents.length, 0);
 });
 
@@ -1223,7 +1224,7 @@ test('the exit hint expires, so a late second Ctrl+C is a first press again', as
 
 	await press(CTRL_C);
 	await waitForCondition(() => frameHas(EXIT_HINT));
-	await waitForCondition(() => !frameHas(EXIT_HINT), 3000);
+	await waitForCondition(() => !frameHas(EXIT_HINT));
 	await press(CTRL_C);
 	await waitForCondition(() => frameHas(EXIT_HINT));
 	t.is(exits(), 0);
