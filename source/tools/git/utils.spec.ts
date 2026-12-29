@@ -815,7 +815,7 @@ test.serial(
 
 // ============================================================================
 // pushBranch — real local bare-repo "remote", no network/gh dependency.
-// Mirrors postPrComment/getPrNumberForBranch/createDraftPr in never being
+// Mirrors postPrComment/createDraftPr in never being
 // mocked: those need a real `gh` session and have no direct tests either,
 // consistent with this file's convention of testing execGit-backed
 // functions against a real (offline) repo rather than mocking child_process.
@@ -971,3 +971,30 @@ test.serial('isRebaseInProgress returns true while paused and false after rebase
 		rmSync(repoDir, {recursive: true, force: true});
 	}
 });
+
+test.skipIf(process.platform === 'win32').serial(
+	'getPrNumberForBranch ignores a fork PR whose branch has the same name',
+	t => {
+		const dir = mkdtempSync(join(tmpdir(), 'nanocoder-fake-gh-'));
+		// utils.ts captures the environment when it loads, so a fake `gh` is only
+		// found by a process that starts with it on PATH.
+		const lookup = (prs: unknown) => {
+			writeFileSync(join(dir, 'gh'), `#!/bin/sh\necho '${JSON.stringify(prs)}'\n`);
+			chmodSync(join(dir, 'gh'), 0o755);
+			const script = `import(${JSON.stringify(new URL('./utils.ts', import.meta.url).href)})
+				.then(m => m.getPrNumberForBranch('main'))
+				.then(pr => console.log('pr=' + pr));`;
+			return execFileSync(process.execPath, ['--import=tsx', '-e', script], {
+				env: {...process.env, PATH: `${dir}:${process.env.PATH}`},
+				encoding: 'utf-8',
+			}).trim();
+		};
+		try {
+			const fork = {number: 7, isCrossRepository: true};
+			t.is(lookup([fork, {number: 9, isCrossRepository: false}]), 'pr=9');
+			t.is(lookup([fork]), 'pr=undefined');
+		} finally {
+			rmSync(dir, {recursive: true, force: true});
+		}
+	},
+);

@@ -714,17 +714,31 @@ export async function getPrChangedFiles(pr: number): Promise<string[]> {
  * Resolve the open PR number for a branch, if one exists. Used by the daemon
  * to decide whether a CI-failure diagnosis should be posted as a PR comment
  * (no PR yet — e.g. a branch pushed before opening one — just means there's
- * nowhere to post it). Bounded by TIMEOUT_GH_METADATA_MS — see {@link getPrRefs}.
+ * nowhere to post it). `--head` matches the branch name alone, so a fork's PR
+ * from its own `main` would match ours; PRs from other repositories are
+ * skipped. Bounded by TIMEOUT_GH_METADATA_MS — see {@link getPrRefs}.
  */
 export async function getPrNumberForBranch(
 	branch: string,
 ): Promise<number | undefined> {
 	const output = await execGh(
-		['pr', 'list', '--head', branch, '--json', 'number', '--limit', '1'],
+		[
+			'pr',
+			'list',
+			'--head',
+			branch,
+			'--json',
+			'number,isCrossRepository',
+			'--limit',
+			'100',
+		],
 		TIMEOUT_GH_METADATA_MS,
 	);
-	const results = JSON.parse(output) as Array<{number: number}>;
-	return results[0]?.number;
+	const results = JSON.parse(output) as Array<{
+		number: number;
+		isCrossRepository: boolean;
+	}>;
+	return results.find(pr => !pr.isCrossRepository)?.number;
 }
 
 /**
