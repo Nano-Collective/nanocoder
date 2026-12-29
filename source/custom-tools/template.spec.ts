@@ -259,3 +259,34 @@ test('findUnsafePlaceholder tracks nested parens in arithmetic (#2331)', t => {
 	}
 	t.is(findUnsafePlaceholder('(( a = (1) )) {{ q }}', 'posix'), undefined);
 });
+
+test('findUnsafePlaceholder rejects the other places arithmetic is evaluated', t => {
+	for (const body of [
+		'echo "$(( {{ n }} ))"',
+		'echo $[ {{ n }} ]',
+		'echo "$[ {{ n }} ]"',
+		'if true; then let x={{ n }}; fi',
+		'declare -i x={{ n }}',
+		'typeset -i x; x={{ n }}',
+		'list[{{ n }}]=1',
+		'[[ "]]" == x || {{ n }} -eq 1 ]]',
+		'[[ $s =~ [[:space:]] || {{ n }} -eq 1 ]]',
+		'echo $(( $(echo {{ n }}) ))',
+	]) {
+		t.regex(findUnsafePlaceholder(body, 'posix') ?? '', /arithmetic/, body);
+	}
+});
+
+test('findUnsafePlaceholder accepts a placeholder after an arithmetic expression', t => {
+	for (const body of [
+		'echo "$((1 + 2))" {{ q }}',
+		'x=$(( (1) )); echo {{ q }}',
+		'[[ -f "a b" ]] && cat {{ q }}',
+		'grep [[:space:]] {{ q }}',
+		'echo a[1] {{ q }}',
+		'declare -i n=1; name={{ q }}',
+		'[ {{ q }} -eq 1 ]',
+	]) {
+		t.is(findUnsafePlaceholder(body, 'posix'), undefined, body);
+	}
+});
