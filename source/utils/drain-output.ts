@@ -35,7 +35,7 @@ async function drainStream(
 	// `| head` closes the pipe early. That is the reader's choice, not an error,
 	// and without a listener it would be thrown as an uncaught exception.
 	stream.on('error', () => {});
-	if (stream.destroyed) return true;
+	if (stream.destroyed || unread(stream) === 0) return true;
 
 	return new Promise(resolve => {
 		let left = unread(stream);
@@ -46,8 +46,8 @@ async function drainStream(
 		};
 		// Not one fixed deadline: a slow reader that keeps reading gets it all.
 		const timer = setInterval(() => {
-			if (stream.destroyed) return finish(true);
 			const now = unread(stream);
+			if (stream.destroyed || now === 0) return finish(true);
 			if (now !== left) {
 				left = now;
 				lastProgress = Date.now();
