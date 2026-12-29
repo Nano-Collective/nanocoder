@@ -140,6 +140,12 @@ const logger = getLogger();
 // Stable id for the model selector config option (category `model`).
 const MODEL_CONFIG_ID = 'model';
 
+/**
+ * How long a shutdown waits for a cancelled turn to save. Leaves room for the
+ * session-end hooks (2 s) within the shutdown budget (5 s by default).
+ */
+const SHUTDOWN_TURN_TIMEOUT_MS = 2_000;
+
 async function listSessionArtifacts(sessionId: string) {
 	try {
 		return await artifactManager.listArtifacts(sessionId);
@@ -771,14 +777,21 @@ export class AcpAgent implements Agent {
 	}
 
 	/**
-	 * Runs `session-end` for every session still open, for a shutdown. The
-	 * hooks of each are bounded by their own short default timeout, and run
-	 * side by side so a few open chats still fit the shutdown budget.
+	 * Ends every session still open, for a shutdown: its turn is cancelled and
+	 * given a moment to save what it did, then `session-end` runs. The hooks of
+	 * each are bounded by their own short default timeout, and sessions end side
+	 * by side so a few open chats still fit the shutdown budget.
 	 */
 	async endAllSessions(): Promise<void> {
 		const open = [...this.sessions.values()];
 		this.sessions.clear();
-		await Promise.all(open.map(session => this.endSession(session)));
+		await Promise.all(
+			open.map(async session => {
+				session.close();
+				await this.waitForTurnToSave(session);
+				await this.endSession(session);
+			}),
+		);
 		// The MCP servers of the other folders sessions ran in.
 		const folders = [...this.folderTools.values()];
 		this.folderTools.clear();
@@ -792,6 +805,24 @@ export class AcpAgent implements Agent {
 				}
 			}),
 		);
+	}
+
+	/** Waits for a cancelled turn to save its history, up to a limit. */
+	private async waitForTurnToSave(session: AcpSession): Promise<void> {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const saved = session.acquireTurn().ready.then(() => {
+			session.releaseTurn();
+		});
+		const timedOut = new Promise<void>(resolve => {
+			timer = setTimeout(() => {
+				logger.warn(
+					`ACP session ${session.sessionId}: its turn did not stop in time for the shutdown`,
+				);
+				resolve();
+			}, SHUTDOWN_TURN_TIMEOUT_MS);
+		});
+		await Promise.race([saved, timedOut]);
+		clearTimeout(timer);
 	}
 
 	/** Runs `session-end` for a session that is going away. Never throws. */

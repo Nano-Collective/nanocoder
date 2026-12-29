@@ -4767,3 +4767,32 @@ test.serial('AcpAgent.extMethod - after trust/revoke of the launch folder, sessi
 	}
 });
 
+test.serial('AcpAgent.endAllSessions - a turn still running is stopped and saved', async t => {
+	const {agent} = createAgent();
+	const started = Promise.withResolvers<void>();
+	agent['initContext'].client.chat = (async (
+		_messages: Message[],
+		_tools: unknown,
+		_callbacks: unknown,
+		signal: AbortSignal,
+	) => {
+		started.resolve();
+		await new Promise((_resolve, reject) => {
+			signal.addEventListener('abort', () => reject(new Error('aborted')));
+		});
+	}) as any;
+	const {sessionId} = await agent.newSession({cwd: testConfigDir});
+	const turn = agent.prompt({
+		sessionId,
+		prompt: [{type: 'text', text: 'unfinished work'}],
+	});
+	await started.promise;
+
+	// The process exits as soon as this returns, so the save has to be done.
+	await agent.endAllSessions();
+
+	const saved = await sessionManager.loadSession(sessionId);
+	t.true(saved?.messages.some(m => String(m.content).startsWith('unfinished work')));
+	t.is((await turn).stopReason, 'cancelled');
+	await sessionManager.deleteSession(sessionId);
+});
