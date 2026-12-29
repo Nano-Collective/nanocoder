@@ -68,6 +68,7 @@ export default memo(function UserMessage({
 	message,
 	tokenContent,
 	imageCount = 0,
+	label = 'You',
 }: UserMessageProps) {
 	const {colors} = useTheme();
 	const boxWidth = useTerminalWidth();
@@ -111,7 +112,7 @@ export default memo(function UserMessage({
 		<Box flexDirection="column" marginBottom={1}>
 			<Box marginBottom={1}>
 				<Text color={colors.primary} bold>
-					You:
+					{label}:
 				</Text>
 			</Box>
 			{/* Same shape as a reply (see AssistantMessageBox), in the user's colour. */}
