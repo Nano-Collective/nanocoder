@@ -61,8 +61,7 @@ import {isTrustLevel} from '@/verify/trust-level';
 import {readCiWatchState, writeCiWatchState} from './ci-watch-state';
 import {DaemonIpcServer} from './ipc';
 import {
-	claimLockfile,
-	claimLockfileIfLive,
+	claimLockfileOrFindHolder,
 	getSocketPath,
 	readLiveLockfile,
 	removeLockfile,
@@ -168,7 +167,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<DaemonHandle> {
 	// surfaced as a raw `listen EADDRINUSE` instead of "already running"
 	// The exclusive create is the arbitration; the loser reports the same
 	// message as a daemon that was already up.
-	const claimed = await claimLockfile({
+	const {claimed, holder} = await claimLockfileOrFindHolder({
 		pid: process.pid,
 		// Filled in once the IPC server is listening. Readers treat an empty
 		// path as a start in progress, not as a dead daemon.
@@ -180,7 +179,6 @@ export async function startDaemon(opts: DaemonOptions): Promise<DaemonHandle> {
 			: 'comment-only',
 	});
 	if (!claimed) {
-		const holder = await claimLockfileIfLive(opts.projectRoot);
 		throw new Error(
 			holder
 				? `Daemon already running for ${opts.projectRoot} (pid ${holder.pid}${holder.socketPath ? `, socket ${holder.socketPath}` : ', starting up'}).`

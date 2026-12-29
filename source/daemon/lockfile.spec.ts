@@ -5,6 +5,7 @@ import {join, posix} from 'node:path';
 import test from 'ava';
 import {
 	claimLockfileIfLive,
+	claimLockfileOrFindHolder,
 	getLockfilePath,
 	getSocketPath,
 	isProcessAlive,
@@ -404,4 +405,37 @@ test('getSocketPath returns a named pipe path on Windows', t => {
 	t.regex(a, /^\\\\\.\\pipe\\nanocoder-daemon-[a-f0-9]{10}$/);
 	t.regex(b, /^\\\\\.\\pipe\\nanocoder-daemon-[a-f0-9]{10}$/);
 	t.not(a, b, 'distinct project roots produce distinct pipes');
+});
+
+test.serial('claimLockfileOrFindHolder takes over a freshly written unreadable lockfile', async t => {
+	for (const content of ['', '{', '{"pid":0}']) {
+		const root = await tempProject();
+		try {
+			await writeFile(getLockfilePath(root), content, 'utf-8');
+			const result = await claimLockfileOrFindHolder({
+				pid: process.pid,
+				socketPath: '',
+				startedAt: Date.now(),
+				projectRoot: root,
+			});
+			t.deepEqual(result, {claimed: true, holder: null});
+			t.is((await readLockfile(root))?.pid, process.pid);
+		} finally {
+			await rm(root, {recursive: true, force: true});
+		}
+	}
+});
+
+test.serial('a startup claim too old to still be booting is stale even if its pid is alive', async t => {
+	const root = await tempProject();
+	try {
+		const claim = {pid: process.pid, socketPath: '', projectRoot: root};
+		await writeLockfile({...claim, startedAt: Date.now() - 60_000});
+		t.is((await readLiveLockfile(root))?.pid, process.pid);
+		await writeLockfile({...claim, startedAt: Date.now() - 3_600_000});
+		t.is(await readLiveLockfile(root), null);
+		t.is(await readLockfile(root), null);
+	} finally {
+		await rm(root, {recursive: true, force: true});
+	}
 });

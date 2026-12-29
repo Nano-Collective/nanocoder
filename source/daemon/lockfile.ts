@@ -30,6 +30,12 @@ import {ensureNanocoderGitignore} from '@/utils/fs/ensure-nanocoder-gitignore';
 
 const UNREADABLE_LOCKFILE_GRACE_MS = 2000;
 
+/**
+ * How long a claim may go without a socket path. Far longer than a boot takes,
+ * so one this old belongs to a start that died, whoever has its PID now.
+ */
+const STARTUP_CLAIM_MAX_AGE_MS = 5 * 60 * 1000;
+
 export interface DaemonLock {
 	pid: number;
 	socketPath: string;
@@ -162,7 +168,7 @@ export async function writeLockfile(lock: DaemonLock): Promise<void> {
  *
  * Returns false when another caller holds the claim.
  */
-export async function claimLockfile(lock: DaemonLock): Promise<boolean> {
+async function claimLockfile(lock: DaemonLock): Promise<boolean> {
 	await ensureNanocoderGitignore(lock.projectRoot);
 
 	const path = getLockfilePath(lock.projectRoot);
@@ -185,6 +191,23 @@ export async function claimLockfile(lock: DaemonLock): Promise<boolean> {
 }
 
 /**
+ * `claimLockfile`, waiting out an unreadable lockfile. That is either a claim
+ * another start is writing right now or debris, and only its age tells them
+ * apart, so a start that finds a fresh one has to look again.
+ */
+export async function claimLockfileOrFindHolder(
+	lock: DaemonLock,
+): Promise<{claimed: boolean; holder: DaemonLock | null}> {
+	const deadline = Date.now() + UNREADABLE_LOCKFILE_GRACE_MS + 1000;
+	for (;;) {
+		if (await claimLockfile(lock)) return {claimed: true, holder: null};
+		const holder = await claimLockfileIfLive(lock.projectRoot);
+		if (holder || Date.now() > deadline) return {claimed: false, holder};
+		await new Promise(resolve => setTimeout(resolve, 50));
+	}
+}
+
+/**
  * Describe the daemon that holds the claim, for the "already running" error.
  *
  * The claim may have been taken moments ago by a start that has not reached
@@ -202,10 +225,12 @@ export async function claimLockfileIfLive(
 		await reapUnreadableLockfileIfStale(projectRoot);
 		return null;
 	}
-	// A claim with no socket path yet is live as long as its process is.
+	// A claim with no socket path yet is live as long as its process is, until
+	// it is too old to still be starting.
 	const startingUp = lock.socketPath === '';
 	if (
 		!isProcessAlive(lock.pid) ||
+		(startingUp && isExpiredClaim(lock)) ||
 		(!startingUp && (await isIpcEndpointGone(lock.socketPath)))
 	) {
 		await removeLockfile(projectRoot, lock.pid);
@@ -285,6 +310,10 @@ function isIpcEndpointGone(
 	});
 }
 
+function isExpiredClaim(lock: DaemonLock): boolean {
+	return Date.now() - lock.startedAt > STARTUP_CLAIM_MAX_AGE_MS;
+}
+
 /**
  * Remove a lockfile that exists but cannot be parsed as a valid lock.
  * A grace period avoids deleting a file that is being written by a legacy
@@ -338,6 +367,7 @@ export async function readLiveLockfile(
 	const startingUp = lock.socketPath === '';
 	if (
 		!isProcessAlive(lock.pid) ||
+		(startingUp && isExpiredClaim(lock)) ||
 		(verifyIpc && !startingUp && (await isIpcEndpointGone(lock.socketPath)))
 	) {
 		await removeLockfile(projectRoot, lock.pid);

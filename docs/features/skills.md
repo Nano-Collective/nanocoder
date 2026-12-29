@@ -295,9 +295,9 @@ API keys, so a key that your config reads as `$VAR` must come from the project's
 
 The daemon writes a JSON lockfile at `.nanocoder/daemon.json` (PID,
 socket path, start time) and an append-only log at
-`.nanocoder/daemon.log`. Stale lockfiles (PID no longer alive, or nothing
-listening on the recorded socket because the OS reused the PID) are
-reaped automatically on the next `daemon start` or `daemon status`.
+`.nanocoder/daemon.log`. Stale lockfiles (PID no longer alive, nothing
+listening on the recorded socket because the OS reused the PID, or a file
+that cannot be read) are reaped automatically on the next `daemon start` or `daemon status`.
 
 Auto-start ships for **macOS** (LaunchAgent under
 `~/Library/LaunchAgents/`), **Linux** (systemd user unit under
