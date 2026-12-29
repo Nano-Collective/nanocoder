@@ -1,4 +1,4 @@
-import {lstat, open, realpath} from 'node:fs/promises';
+import {open, realpath, stat} from 'node:fs/promises';
 import path from 'node:path';
 import {Box, Text} from 'ink';
 import React from 'react';
@@ -243,7 +243,7 @@ const executeSearchFileContents = async (
 				if (!before.isFile()) continue;
 				const fileContent = await handle.readFile();
 				const after = await handle.stat();
-				const pathStats = await lstat(absPath);
+				const pathStats = await stat(absPath);
 				if (
 					before.dev !== after.dev ||
 					before.ino !== after.ino ||

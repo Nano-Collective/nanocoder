@@ -1,5 +1,5 @@
 import {constants} from 'node:fs';
-import {access, lstat, realpath} from 'node:fs/promises';
+import {access, realpath, stat} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {Box, Text} from 'ink';
 import React from 'react';
@@ -400,7 +400,7 @@ const executeDiffEdit = async (args: DiffEditArgs): Promise<string> => {
 	// moves the lines below it and the written region counts as seen. Blocks
 	// are applied in order, so positions follow the evolving content.
 	try {
-		const stats = await lstat(absPath);
+		const stats = await stat(absPath);
 		if (hadMatchingSnapshot) rememberFileSnapshot(absPath, newContent);
 		let working = fileContent;
 		for (const block of blocks) {
@@ -637,7 +637,8 @@ const diffEditValidator = async (
 
 		if (allTargetLines.length > 0) {
 			try {
-				const stats = await lstat(absPath);
+				// stat, not lstat: read_file records a symlink target's stats.
+				const stats = await stat(absPath);
 				const visibilityCheck = hasVisibleLines(absPath, stats, allTargetLines);
 				if (!visibilityCheck.visible) {
 					return {

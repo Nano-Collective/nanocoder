@@ -305,7 +305,7 @@ const executeWriteFile = async (args: {
 	// Record full-file visibility receipt since the model just wrote all content
 	forgetVisibilityReceipt(absPath);
 	try {
-		const stats = await lstat(absPath);
+		const stats = await stat(absPath);
 		// Full file visibility (undefined start/end means entire file)
 		recordVisibilityReceipt(absPath, stats, undefined, undefined, content);
 	} catch {
@@ -727,7 +727,8 @@ const writeFileValidator = async (args: {
 	// being overwritten. This prevents partial reads followed by blind overwrites.
 	if (fileExists && hasSeenFile(absPath)) {
 		try {
-			const stats = await lstat(absPath);
+			// stat, not lstat: read_file records a symlink target's stats.
+			const stats = await stat(absPath);
 			const cached = await getCachedFileContent(absPath);
 			const totalLines = cached.content.split('\n').length;
 
