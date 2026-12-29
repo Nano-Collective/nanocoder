@@ -1,8 +1,8 @@
 import {Box, Text, useInput} from 'ink';
-import {Tab, Tabs} from 'ink-tab';
 import {useEffect, useState} from 'react';
 import TextInput from '@/components/text-input';
 import {StyledSelectInput} from '@/components/ui/styled-select-input';
+import {Tabs} from '@/components/ui/tabs';
 import {getColors} from '@/config/index';
 import {usePaste} from '@/hooks/usePaste';
 import {useResponsiveTerminal} from '@/hooks/useTerminalWidth';
@@ -570,18 +570,13 @@ export function McpStep({
 					</Box>
 				)}
 				<Tabs
-					onChange={name => setActiveTab(name as 'local' | 'remote')}
-					defaultValue={activeTab}
-					flexDirection="row"
-					colors={{
-						activeTab: {
-							color: colors.success,
-						},
-					}}
-				>
-					<Tab name="local">Local Servers (STDIO)</Tab>
-					<Tab name="remote">Remote Servers (HTTP/WebSocket)</Tab>
-				</Tabs>
+					tabs={[
+						{name: 'local', label: 'Local Servers (STDIO)'},
+						{name: 'remote', label: 'Remote Servers (HTTP/WebSocket)'},
+					]}
+					active={activeTab}
+					onChange={setActiveTab}
+				/>
 				<Box marginTop={1} marginBottom={1}>
 					<Text>
 						{activeTab === 'local'
