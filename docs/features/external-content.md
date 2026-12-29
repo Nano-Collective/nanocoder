@@ -95,7 +95,7 @@ What changes while it is on:
   checkpoint before it runs, so one keypress still undoes the whole turn.
 - A subagent starts with the same state as its parent: the task string it was
   given was written by a model that had read the page.
-- `yolo` is unchanged: it means "never ask", so it never asks.
+- `yolo` is unchanged: reading external content never makes it ask.
 - **normal** mode is unchanged: it already asked.
 - `nanocoder run` (with or without `--plain`), swarm workers, **headless** and
   daemon-triggered runs are unchanged. They have nobody to confirm, and
