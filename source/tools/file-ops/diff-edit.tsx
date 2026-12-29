@@ -138,25 +138,41 @@ export function parseDiffEditBlocks(diff: string): DiffEditBlock[] {
 			break;
 		}
 
+		// Find the end of the block first, so a missing separator is reported
+		// instead of borrowing the next block's.
+		const replaceEndMatch = findMarkerLine(
+			diff,
+			REPLACE_MARKER_LINE,
+			searchMarkerMatch.contentStart,
+		);
+		if (!replaceEndMatch) {
+			throw new Error(
+				`Diff block ${blocks.length + 1} is missing ${REPLACE_MARKER} marker.`,
+			);
+		}
+
 		const separatorMatch = findMarkerLine(
 			diff,
 			SEPARATOR_MARKER_LINE,
 			searchMarkerMatch.contentStart,
 		);
-		if (!separatorMatch) {
+		if (!separatorMatch || separatorMatch.start > replaceEndMatch.start) {
 			throw new Error(
 				`Diff block ${blocks.length + 1} is missing ${SEPARATOR_MARKER} separator.`,
 			);
 		}
 
-		const replaceEndMatch = findMarkerLine(
+		// A setext heading or a conflict marker is also a bare `=======` line.
+		// Nothing says which one splits the block, and guessing wrong writes the
+		// wrong text to the file.
+		const secondSeparator = findMarkerLine(
 			diff,
-			REPLACE_MARKER_LINE,
+			SEPARATOR_MARKER_LINE,
 			separatorMatch.contentStart,
 		);
-		if (!replaceEndMatch) {
+		if (secondSeparator && secondSeparator.start < replaceEndMatch.start) {
 			throw new Error(
-				`Diff block ${blocks.length + 1} is missing ${REPLACE_MARKER} marker.`,
+				`Diff block ${blocks.length + 1} is ambiguous: it has more than one ${SEPARATOR_MARKER} line. If a block is missing its ${REPLACE_MARKER} marker, add it. If the file itself contains a ${SEPARATOR_MARKER} line, leave that line out of the block or use string_replace.`,
 			);
 		}
 

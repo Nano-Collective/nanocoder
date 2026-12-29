@@ -173,6 +173,72 @@ test('parseDiffEditBlocks accepts CRLF marker lines and keeps content without ma
 	]);
 });
 
+test('parseDiffEditBlocks rejects a block with two bare separator lines', t => {
+	const heading = [
+		searchMarker,
+		'Title',
+		separatorMarker,
+		separatorMarker,
+		'New',
+		replaceMarker,
+	].join('\n');
+	t.throws(() => parseDiffEditBlocks(heading), {
+		message: /block 1 is ambiguous.*string_replace/,
+	});
+
+	const missingEnd = [
+		searchMarker,
+		'a',
+		separatorMarker,
+		'b',
+		searchMarker,
+		'c',
+		separatorMarker,
+		'd',
+		replaceMarker,
+	].join('\n');
+	t.throws(() => parseDiffEditBlocks(missingEnd), {message: /ambiguous/});
+});
+
+test('parseDiffEditBlocks does not borrow the separator of the next block', t => {
+	const diff = [
+		searchMarker,
+		'a',
+		replaceMarker,
+		searchMarker,
+		'c',
+		separatorMarker,
+		'd',
+		replaceMarker,
+	].join('\n');
+	t.throws(() => parseDiffEditBlocks(diff), {
+		message: /block 1 is missing ======= separator/,
+	});
+});
+
+test('diff_edit edits a banner comment without corrupting the file', async t => {
+	const banner = '// ============ Section ============';
+	const filePath = await createTestFile(
+		'banner.ts',
+		`${banner}\nfoo();\nbar();\n`,
+	);
+
+	await executeDiffEdit({
+		path: filePath,
+		diff: [
+			searchMarker,
+			banner,
+			'foo();',
+			separatorMarker,
+			banner,
+			'baz();',
+			replaceMarker,
+		].join('\n'),
+	});
+
+	t.is(await readFile(filePath, 'utf-8'), `${banner}\nbaz();\nbar();\n`);
+});
+
 test('parseDiffEditBlocks rejects malformed input with missing separator', t => {
 	t.throws(
 		() =>
