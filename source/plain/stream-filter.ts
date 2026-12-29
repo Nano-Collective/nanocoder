@@ -1,3 +1,5 @@
+import {stripThinkTags} from '@/tool-calling/index';
+
 /**
  * Removes each `<name ...>...</name>` block whose name is in `names`; an
  * unclosed one hides everything after it.
@@ -26,42 +28,49 @@ function stripBlocks(text: string, names: Set<string>): string {
 	return out + text.slice(pos);
 }
 
-/**
- * Builds the visible part of a streamed reply for plain output: `<think>`
- * blocks and text-form tool calls (`<tool_name>...</tool_name>`,
- * `<function=...>`, `<tool_call>`) are removed, an unclosed one hides
- * everything after it, and until the reply is final a trailing tag that is
- * still being written is held back so a split `<thi` + `nk>` never leaks.
- */
-function visibleText(raw: string, toolNames: string[], final: boolean): string {
-	const names = new Set(
-		['think', 'tool_call', ...toolNames].map(name => name.toLowerCase()),
-	);
-	let text = stripBlocks(raw, names);
-	text = text
-		.replace(/<function=[^>]*>[\s\S]*?<\/function>/gi, '')
-		.replace(/<function=[\s\S]*$/i, '')
-		.replace(/<\/think>/gi, '');
-	if (!final) {
-		text = text.replace(/<\/?[\w=-]*$/, '');
+const FUNCTION_TAG_START = /<function=[\s\S]*$/i;
+
+/** The text before the first text-form tool call, if there is one. */
+function beforeToolCall(text: string, names: Set<string>): string {
+	const openTag = /<([^\s<>/]+)(?:\s[^>]*)?>/g;
+	let end = text.search(FUNCTION_TAG_START);
+	if (end < 0) end = text.length;
+	for (let open = openTag.exec(text); open; open = openTag.exec(text)) {
+		if (open.index >= end) break;
+		if (names.has((open[1] ?? '').toLowerCase()))
+			return text.slice(0, open.index);
 	}
-	return text;
+	return text.slice(0, end);
 }
 
 export interface PlainStreamFilter {
 	/** Takes the next streamed token and returns the text safe to print now. */
 	push(token: string): string;
-	/** Returns whatever visible text was still held back at the end of the reply. */
-	flush(): string;
+	/**
+	 * Returns the visible text still held back at the end of the reply.
+	 * `textToolCalls` says whether this reply's text is parsed for tool calls:
+	 * if so they are left out, if not they are part of the answer.
+	 */
+	flush(options: {textToolCalls: boolean}): string;
 }
 
+/**
+ * Builds the visible part of a streamed reply for plain output. `<think>`
+ * blocks are removed. Text-form tool calls (`<tool_name>...</tool_name>`,
+ * `<function=...>`, `<tool_call>`) are only markup when the model runs without
+ * native tools, which is known once the reply has arrived, so printing pauses
+ * at the first one and `flush` decides. A trailing tag that is still being
+ * written is held back so a split `<thi` + `nk>` never leaks.
+ */
 export function createPlainStreamFilter(
 	toolNames: string[],
 ): PlainStreamFilter {
+	const names = new Set(
+		['tool_call', ...toolNames].map(name => name.toLowerCase()),
+	);
 	let raw = '';
 	let printed = '';
-	const advance = (final: boolean) => {
-		const visible = visibleText(raw, toolNames, final);
+	const advance = (visible: string) => {
 		if (!visible.startsWith(printed)) return '';
 		const delta = visible.slice(printed.length);
 		printed = visible;
@@ -70,10 +79,18 @@ export function createPlainStreamFilter(
 	return {
 		push(token) {
 			raw += token;
-			return advance(false);
+			const text = stripThinkTags(raw, {partial: true});
+			return advance(beforeToolCall(text, names).replace(/<\/?[\w=-]*$/, ''));
 		},
-		flush() {
-			return advance(true);
+		flush({textToolCalls}) {
+			const text = stripThinkTags(raw);
+			return advance(
+				textToolCalls
+					? stripBlocks(text, names)
+							.replace(/<function=[^>]*>[\s\S]*?<\/function>/gi, '')
+							.replace(FUNCTION_TAG_START, '')
+					: text,
+			);
 		},
 	};
 }

@@ -345,6 +345,30 @@ test('whenever-no-native parses text tool calls on a native turn', async t => {
 	t.is(executedIds(history()).length, 1);
 });
 
+test('a native turn marks text calls beside prose as possible quotes', async t => {
+	const seen: Array<boolean | undefined> = [];
+	const {run} = setup(
+		[text(XML_PROBE), text(`Checking.\n${XML_PROBE}`), text('done')],
+		{
+			executeTools: async (toolCalls, context) => {
+				seen.push(context.mayBeQuotedCalls);
+				return {
+					kind: 'continue',
+					results: toolCalls.map(({id}) => ({
+						tool_call_id: id,
+						role: 'tool' as const,
+						name: 'probe',
+						content: 'ok',
+					})),
+				};
+			},
+		},
+		{policy: {textToolCalls: 'whenever-no-native'}},
+	);
+	await run();
+	t.deepEqual(seen, [undefined, true]);
+});
+
 test('whenever-no-native preserves markup beside echoed native calls', async t => {
 	const prose = 'Press <kbd>Ctrl</kbd>+<kbd>C</kbd>. Generic <T>x</T>.';
 	const echoed: Reply = {

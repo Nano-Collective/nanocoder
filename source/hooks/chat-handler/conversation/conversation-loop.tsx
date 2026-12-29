@@ -456,6 +456,7 @@ export const processAssistantResponse = async (
 			notOfferedReason,
 			flushAll,
 			externalContent: context.externalContent,
+			mayBeQuotedCalls: context.mayBeQuotedCalls,
 			markLiveTaskUpdates: () => {
 				hasLiveTaskUpdates = true;
 			},

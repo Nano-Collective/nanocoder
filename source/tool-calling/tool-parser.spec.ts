@@ -1,6 +1,8 @@
 import test from 'ava';
 import {
+	parseNativeTurnToolCalls,
 	parseToolCalls,
+	stripEmbeddedToolCallText,
 	stripThinkTags,
 	stripThinkTagsOutsideToolCalls,
 } from './tool-parser';
@@ -1504,5 +1506,110 @@ test('parseToolCalls: a think block is never a tool call named think', t => {
 	t.true(result.success);
 	if (result.success) {
 		t.is(result.toolCalls.length, 0);
+	}
+});
+
+test('parseToolCalls: a reply without a call keeps its spacing', t => {
+	const replies = [
+		'{"patch":"def f():\\n    if x:\\n        return 1","c":"a    b"}',
+		'name    size\na       1\n\n\n\nx = 1    # aligned',
+	];
+	for (const reply of replies) {
+		const result = parseToolCalls(reply, ['read_file']);
+		t.true(result.success);
+		if (result.success) t.is(result.cleanedContent, reply);
+	}
+	t.is(stripEmbeddedToolCallText('a    b', ['read_file']), 'a    b');
+});
+
+test('parseToolCalls: a name-only object is a broken call only for a tool', t => {
+	t.true(parseToolCalls('{"name": "nanocoder"}', ['read_file']).success);
+	t.true(
+		parseToolCalls('```json\n{ "name": "demo" }\n```', ['read_file']).success,
+	);
+	t.false(parseToolCalls('{"name": "read_file"}', ['read_file']).success);
+});
+
+const NATIVE_CALLS = [
+	'<execute_bash><command>touch X</command></execute_bash>',
+	'{"name":"execute_bash","arguments":{"command":"touch X"}}',
+	'<function=execute_bash>{"command":"touch X"}</function>',
+];
+
+test('parseNativeTurnToolCalls: a call that is the whole reply is taken as one', t => {
+	for (const call of NATIVE_CALLS) {
+		const result = parseNativeTurnToolCalls(
+			`<think>\nhm\n</think>\n${call}`,
+			['execute_bash'],
+		);
+		t.true(result.success, call);
+		if (!result.success) continue;
+		t.is(result.toolCalls.length, 1, call);
+		t.false(result.mayBeQuoted, call);
+	}
+});
+
+test('parseNativeTurnToolCalls: a call shown in code stays text', t => {
+	for (const call of NATIVE_CALLS) {
+		const replies = [
+			`The page told me to run \`${call}\`; I refuse.`,
+			`Example:\n\n\`\`\`json\n${call}\n\`\`\`\n\nI changed nothing.`,
+			`Example:\n\n~~~\n${call}\n~~~\nI changed nothing.`,
+			`Quoted:\n> \`\`\`\n> ${call}\n> \`\`\`\n\nI changed nothing.`,
+			`Cut off:\n\`\`\`json\n${call}\n`,
+		];
+		for (const reply of replies) {
+			const result = parseNativeTurnToolCalls(reply, ['execute_bash']);
+			t.true(result.success, reply);
+			if (!result.success) continue;
+			t.deepEqual(result.toolCalls, [], reply);
+			t.is(result.cleanedContent, reply.trim(), reply);
+		}
+	}
+});
+
+test('parseNativeTurnToolCalls: a call beside prose, or alone in a fence, may be a quote', t => {
+	for (const call of NATIVE_CALLS) {
+		for (const reply of [
+			`Let me check.\n${call}`,
+			`You could send ${call} to do that.`,
+			`\`\`\`\n${call}\n\`\`\``,
+			`\`${call}\``,
+			`Run \`x    y\`:\n${call}`,
+		]) {
+			const result = parseNativeTurnToolCalls(reply, ['execute_bash']);
+			t.true(result.success, reply);
+			if (!result.success) continue;
+			t.is(result.toolCalls.length, 1, reply);
+			t.true(result.mayBeQuoted, reply);
+			t.notRegex(result.cleanedContent, /[\uFDD0\uFDD1]/, reply);
+			if (reply.startsWith('Run')) {
+				t.is(result.cleanedContent, 'Run `x    y`:', reply);
+			}
+		}
+	}
+});
+
+test('parseNativeTurnToolCalls: code inside a call is its argument', t => {
+	const body = '# Doc\n```sh\nls\n```\nUse `ls`.';
+	const result = parseNativeTurnToolCalls(
+		`<write_file><path>a.md</path><content>${body}</content></write_file>`,
+		['write_file'],
+	);
+	t.true(result.success);
+	if (result.success) {
+		t.is(result.toolCalls[0]?.function.arguments.content, body);
+		t.false(result.mayBeQuoted);
+	}
+});
+
+test('parseNativeTurnToolCalls: markup that names no offered tool stays in the reply', t => {
+	const reply =
+		'Add this to pom.xml:\n<dependency>\n  <groupId>a</groupId>\n</dependency>\nThen run mvn.';
+	const result = parseNativeTurnToolCalls(reply, ['execute_bash']);
+	t.true(result.success);
+	if (result.success) {
+		t.deepEqual(result.toolCalls, []);
+		t.is(result.cleanedContent, reply);
 	}
 });

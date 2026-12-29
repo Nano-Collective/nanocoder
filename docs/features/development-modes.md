@@ -73,6 +73,8 @@ Automatically accepts and executes **every** tool call without a confirmation pr
 - The status bar turns red to make it clear you're in yolo mode
 - One safeguard remains: if the model repeats the identical tool call too many times in a row, Nanocoder pauses and asks whether to continue, so a stuck loop cannot drain tokens unattended. See [Retry Limits](../configuration/index.md#retry-limits)
 
+One case still asks: a model with native tool calling that writes a call into its reply text next to other prose. It may only be quoting the call, so Nanocoder shows it to you first.
+
 **When to use:** When you fully trust the AI and want zero interruptions. Use with caution — yolo skips the confirm prompt. File tools still stay inside the project; `execute_bash` does not unless you turn on `nanocoder.sandbox` (writes and network only — see [Configuration](../configuration/index.md#os-sandbox)).
 
 ## Plan Mode

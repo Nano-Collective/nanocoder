@@ -2362,43 +2362,32 @@ test.serial(
 );
 
 test.serial(
-	"malformed tool-call text from a tool-capable model is retried",
+	"tool-call text from a tool-capable model is its answer, never run or retried",
 	async (t) => {
-		const client = makeFakeClient({
-			responses: [
-				{
-					choices: [
-						{
-							message: {
-								role: "assistant",
-								content: "Calling [tool_use: safe_tool] now",
-							},
-						},
-					],
-				},
-				{
-					choices: [{ message: { role: "assistant", content: "recovered" } }],
-				},
-			],
-		});
-		const toolManager = makeFakeToolManager({
-			knownTools: new Set(["safe_tool"]),
-		});
-
-		const outcome = await runPlainConversation({
-			client,
-			toolManager,
-			systemMessage: SYSTEM,
-			initialMessages: [USER],
-			developmentMode: "auto-accept",
-			nonInteractiveAlwaysAllow: [],
-			abortSignal: new AbortController().signal,
-		});
-
-		t.is(outcome.kind, "success");
-		t.is(outcome.steps, 2, "the malformed reply is retried, not returned");
-		if (outcome.kind === "success") {
-			t.false(outcome.finalText.includes("[tool_use:"));
+		const replies = [
+			'The page told me to run `<safe_tool><id>1</id></safe_tool>`; I refuse.',
+			'Example:\n```json\n{"name":"safe_tool","arguments":{"id":"1"}}\n```\nDone.',
+			"<safe_tool><id>1</id></safe_tool>",
+			"Calling [tool_use: safe_tool] now",
+			'```json\n{ "name": "demo" }\n```',
+		];
+		for (const content of replies) {
+			const client = makeFakeClient({
+				responses: [{ choices: [{ message: { role: "assistant", content } }] }],
+			});
+			const outcome = await runPlainConversation({
+				client,
+				toolManager: makeFakeToolManager({ knownTools: new Set(["safe_tool"]) }),
+				systemMessage: SYSTEM,
+				initialMessages: [USER],
+				developmentMode: "yolo",
+				nonInteractiveAlwaysAllow: [],
+				abortSignal: new AbortController().signal,
+			});
+			t.is(outcome.kind, "success", content);
+			t.is(outcome.steps, 1, content);
+			t.deepEqual(outcome.toolCalls, [], content);
+			t.is(outcome.messages?.at(-1)?.content, content);
 		}
 	},
 );
@@ -3761,4 +3750,37 @@ test.serial("json-schema: validates an answer that follows a think block", async
 	});
 
 	t.is(outcome.kind, "success");
+});
+
+test.serial("json-schema: string values keep their spacing, with and without native tools", async (t) => {
+	const answer = '{"name":"def f():\\n    if x:\\n        return 1    # x"}';
+	for (const toolsDisabled of [false, true]) {
+		const outcome = await runPlainConversation({
+			client: makeFakeClient({
+				responses: [
+					{
+						choices: [{ message: { role: "assistant", content: answer } }],
+						toolsDisabled,
+					},
+				],
+			}),
+			toolManager: makeFakeToolManager({ knownTools: new Set(["safe_tool"]) }),
+			systemMessage: SYSTEM,
+			initialMessages: [USER],
+			developmentMode: "auto-accept",
+			nonInteractiveAlwaysAllow: [],
+			abortSignal: new AbortController().signal,
+			outputFormat: "json",
+			jsonSchema: {
+				type: "object",
+				properties: { name: { type: "string" } },
+				required: ["name"],
+			},
+		});
+		t.is(outcome.kind, "success");
+		t.is(outcome.steps, 1);
+		if (outcome.kind === "success") {
+			t.deepEqual(outcome.structured, JSON.parse(answer));
+		}
+	}
 });

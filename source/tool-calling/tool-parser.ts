@@ -531,7 +531,11 @@ function maskEmbeddedCalls(
 	return result;
 }
 
-const JSON_MALFORMED_PATTERNS: Array<{regex: RegExp; error: string}> = [
+const JSON_MALFORMED_PATTERNS: Array<{
+	regex: RegExp;
+	error: string;
+	namesTool?: boolean;
+}> = [
 	{
 		// A raw newline inside the string never reaches JSON.parse.
 		regex:
@@ -539,8 +543,10 @@ const JSON_MALFORMED_PATTERNS: Array<{regex: RegExp; error: string}> = [
 		error: STRING_ARGUMENTS_ERROR,
 	},
 	{
-		regex: /(?:^|\n)\s*\{\s*"name"\s*:\s*"[^"]+"\s*,?\s*\}/,
+		regex: /(?:^|\n)\s*\{\s*"name"\s*:\s*"([^"]+)"\s*,?\s*\}/g,
 		error: 'Incomplete tool call: missing "arguments" field',
+		// `{"name": "demo"}` is also just data, so the name has to be a tool's.
+		namesTool: true,
 	},
 	{
 		regex: /(?:^|\n)\s*\{\s*"arguments"\s*:\s*\{[^}]*\}\s*\}/,
@@ -559,9 +565,16 @@ function describeBrokenTag(toolName: string, tag: string): string {
 
 function detectMalformedJSONToolCall(
 	content: string,
+	toolNames?: readonly string[],
 ): {error: string; examples: string} | null {
-	for (const {regex, error} of JSON_MALFORMED_PATTERNS) {
-		if (regex.test(content)) {
+	for (const {regex, error, namesTool} of JSON_MALFORMED_PATTERNS) {
+		const found =
+			namesTool && toolNames
+				? Array.from(content.matchAll(regex)).some(match =>
+						toolNames.includes(match[1] ?? ''),
+					)
+				: content.search(regex) >= 0;
+		if (found) {
 			return {error, examples: FORMAT_GUIDANCE_MESSAGE};
 		}
 	}
@@ -588,7 +601,9 @@ export function stripEmbeddedToolCallText(
 	);
 	const {cleanedContent: afterFnTag} = parseFunctionTagToolCalls(afterXml);
 	const {cleanedContent} = parseJSONToolCalls(afterFnTag);
-	return normalizeWhitespace(cleanedContent);
+	return cleanedContent === contentStr
+		? contentStr
+		: normalizeWhitespace(cleanedContent);
 }
 
 /**
@@ -723,7 +738,7 @@ export function parseToolCalls(
 			examples: FORMAT_GUIDANCE_MESSAGE,
 		};
 	}
-	const jsonMalformed = detectMalformedJSONToolCall(strippedContent);
+	const jsonMalformed = detectMalformedJSONToolCall(strippedContent, toolNames);
 	if (jsonMalformed) {
 		return {
 			success: false,
@@ -732,10 +747,85 @@ export function parseToolCalls(
 		};
 	}
 
-	// 6. No tool calls found - normalize whitespace in content
+	// 6. No tool calls found, so the text is the answer: nothing was cut out of
+	// it, and its spacing (code, tables, JSON strings) is left as written.
 	return {
 		success: true,
 		toolCalls: [],
-		cleanedContent: normalizeWhitespace(strippedContent),
+		cleanedContent: strippedContent.trim(),
+	};
+}
+
+type NativeTurnParseResult = ParseResult & {
+	/**
+	 * The reply holds more than the calls (prose, or code around them), so it
+	 * may be quoting a call rather than making one.
+	 */
+	mayBeQuoted: boolean;
+};
+
+/**
+ * Parses tool calls from the text of a turn that offered native tools and got
+ * no native call back. Such a reply is usually an ordinary answer, which can
+ * show a call or any XML or JSON, so this is stricter than `parseToolCalls`:
+ *
+ * - a call in a code block or inline code is an example and stays text, unless
+ *   that code is the whole reply
+ * - only calls to an offered tool count; a reply without one is left as written
+ * - `mayBeQuoted` tells the caller not to run the calls without asking
+ */
+export function parseNativeTurnToolCalls(
+	content: string,
+	offeredNames: readonly string[],
+	brokenCallNames?: readonly string[],
+	toolSchemas?: ToolSchemas,
+): NativeTurnParseResult {
+	const stripped = stripThinkTagsOutsideToolCalls(content);
+	const trimmed = stripped.trim();
+	const calls = [
+		...XMLToolCallParser.findToolCallRanges(trimmed),
+		...parseFunctionTagToolCalls(trimmed).ranges,
+		...parseJSONToolCalls(trimmed).ranges,
+	];
+	const codeRanges = findCodeRanges(trimmed, calls);
+	const onlyCode =
+		codeRanges[0]?.[0] === 0 && codeRanges[0][1] === trimmed.length;
+
+	// Swap each code range for a placeholder the parsers see as plain text, and
+	// put it back into whatever text is left. Noncharacters cannot occur in
+	// real text, so a reply cannot spell a placeholder itself.
+	const code: string[] = [];
+	let masked = trimmed;
+	if (!onlyCode && codeRanges.length > 0) {
+		masked = '';
+		let from = 0;
+		for (const [start, end] of codeRanges) {
+			masked += `${trimmed.slice(from, start)}\uFDD0${code.length}\uFDD1`;
+			code.push(trimmed.slice(start, end));
+			from = end;
+		}
+		masked += trimmed.slice(from);
+	}
+
+	const asText: NativeTurnParseResult = {
+		success: true,
+		toolCalls: [],
+		cleanedContent: trimmed,
+		mayBeQuoted: false,
+	};
+	const parsed = parseToolCalls(masked, brokenCallNames, toolSchemas);
+	if (!parsed.success) return {...parsed, mayBeQuoted: false};
+	const toolCalls = parsed.toolCalls.filter(call =>
+		offeredNames.includes(call.function.name),
+	);
+	if (toolCalls.length === 0) return asText;
+	return {
+		success: true,
+		toolCalls,
+		cleanedContent: parsed.cleanedContent.replace(
+			/\uFDD0(\d+)\uFDD1/g,
+			(placeholder, index: string) => code[Number(index)] ?? placeholder,
+		),
+		mayBeQuoted: onlyCode || parsed.cleanedContent.trim() !== '',
 	};
 }

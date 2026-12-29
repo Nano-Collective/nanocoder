@@ -142,7 +142,12 @@ export interface ToolTurnContext {
 	markLiveTaskUpdates: () => void;
 	/** Text from outside the workspace the model can read this turn. */
 	externalContent?: ExternalContentPresence;
+	/** The calls came from text that may only be quoting them: always ask. */
+	mayBeQuotedCalls?: boolean;
 }
+
+const QUOTED_CALL_REASON =
+	'The model wrote this call in its reply text, so it may only be an example.';
 
 /** Sentinel: the turn aborted while the precheck was still running. */
 const PRECHECK_ABORTED = Symbol('precheck-aborted');
@@ -219,6 +224,7 @@ export async function runToolTurn(
 		flushAll,
 		markLiveTaskUpdates,
 		externalContent: externalContentPresence = {inContext: false},
+		mayBeQuotedCalls = false,
 	} = context;
 
 	// The switch is read once per turn rather than per call: it is a config
@@ -234,8 +240,8 @@ export async function runToolTurn(
 	// suspend on a confirmation prompt before executing. No second code path.
 	const autoTools: ToolCall[] = [];
 	const confirmTools: ToolCall[] = [];
-	// Why a call is being confirmed, when reading external content is the
-	// reason. Filled during classification, read when the prompt is raised, so
+	// Why a call is being confirmed, when reading external content (or a call
+	// that may be a quote) is the reason. Filled during classification, read when the prompt is raised, so
 	// the prompt cannot name a reason the decision did not use.
 	const escalationReasons = new Map<string, string>();
 	// Results for tools a pre-tool-use hook refused. They skip execution
@@ -298,7 +304,7 @@ export async function runToolTurn(
 			approvalContext,
 		);
 
-		if (needsApproval) {
+		if (needsApproval || mayBeQuotedCalls) {
 			const vote = await consultPluginPermission(
 				toolCall.function.name,
 				parsedArgs,
@@ -307,7 +313,9 @@ export async function runToolTurn(
 				refuseToolCall(toolCall, vote.reason);
 				continue;
 			}
-			if (
+			if (mayBeQuotedCalls) {
+				escalationReasons.set(toolCall.id, QUOTED_CALL_REASON);
+			} else if (
 				await escalationExplainsApproval(
 					toolCall.function.name,
 					toolEntry,

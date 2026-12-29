@@ -73,6 +73,7 @@ import {
 	type PartitionedToolCalls,
 } from '@/hooks/chat-handler/utils/tool-filters';
 import {
+	parseNativeTurnToolCalls,
 	parseToolCalls,
 	stripEmbeddedToolCallText,
 	stripThinkTagsOutsideToolCalls,
@@ -133,6 +134,12 @@ export interface TurnContext {
 	 * refreshed every iteration because the frame is what marks it.
 	 */
 	externalContent: ExternalContentPresence;
+	/**
+	 * Set for `executeTools` when the calls were read out of a native-tools
+	 * reply that holds more than the calls. The model may only be quoting them,
+	 * so they must not run without the user's approval, whatever the mode.
+	 */
+	mayBeQuotedCalls?: boolean;
 }
 
 export interface PreparedTurn {
@@ -301,7 +308,10 @@ export interface TurnEnginePolicy {
 	 * on the no-native-tools path; `whenever-no-native` also when a native
 	 * turn came back with no native calls (models that regress to text), and
 	 * strips echoed tool-call text from a turn that has native calls; `off`
-	 * never.
+	 * never. An ordinary answer can quote a call, so on a native turn code
+	 * blocks are left alone, only offered tools count, and the calls can come
+	 * with `mayBeQuotedCalls`: only for a frontend that can ask the user, or
+	 * whose tools are all read-only.
 	 */
 	textToolCalls?: 'off' | 'fallback' | 'whenever-no-native';
 	/** Drop `<think>` blocks a provider streamed as plain text. */
@@ -639,6 +649,7 @@ export async function runTurnEngine<S>(
 			result.finishReason === 'length' ? undefined : shownToolNames;
 		const toolSchemas = getToolSchemas(prepared.tools);
 		let parsed: ReturnType<typeof parseToolCalls>;
+		let mayBeQuotedCalls = false;
 		if (textToolCalls === 'off' || finalTurn) {
 			parsed = unparsed(fullContent);
 		} else if (result.toolsDisabled) {
@@ -650,7 +661,14 @@ export async function runTurnEngine<S>(
 			// echoed alongside them so it does not leak into history.
 			parsed = unparsed(stripEmbeddedToolCallText(fullContent, shownToolNames));
 		} else {
-			parsed = parseToolCalls(fullContent, offeredNames, toolSchemas);
+			const nativeTurn = parseNativeTurnToolCalls(
+				fullContent,
+				shownToolNames,
+				offeredNames,
+				toolSchemas,
+			);
+			parsed = nativeTurn;
+			mayBeQuotedCalls = nativeTurn.mayBeQuoted;
 		}
 
 		if (!parsed.success) {
@@ -895,7 +913,10 @@ export async function runTurnEngine<S>(
 			if (decision === 'skip') continue;
 		}
 
-		const execution = await adapter.executeTools(validToolCalls, context);
+		const execution = await adapter.executeTools(
+			validToolCalls,
+			mayBeQuotedCalls ? {...context, mayBeQuotedCalls} : context,
+		);
 		append(
 			...resultMessages(execution.results ?? [], fromTextToolCalls),
 			...(execution.messages ?? []),
