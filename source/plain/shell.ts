@@ -404,6 +404,9 @@ export async function runPlainShell(
 				);
 				if (resolved.ok) resumedSession = resolved.session;
 				else if (!continueRequested) throw new Error(resolved.message);
+				else if (resolved.reason !== 'empty') {
+					notifyWarning(`${resolved.message}. Starting a new session.`);
+				}
 				// A raw id can name a session from another project. This run reads,
 				// edits and trusts the current directory, so the session moves here.
 				if (

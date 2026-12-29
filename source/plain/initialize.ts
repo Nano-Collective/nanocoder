@@ -165,6 +165,7 @@ export async function initializePlain(
 			eventRouter: router,
 		});
 		for (const err of result.loadErrors) {
+			if (err.reported) continue;
 			const where = err.filePath ?? err.bundlePath;
 			writeStatus(`Skill load error (${where}): ${err.message}`);
 		}

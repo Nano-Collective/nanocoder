@@ -60,6 +60,8 @@ export interface AppProps {
 	 * (activeMode `'sessionSelector'`) as soon as the app mounts.
 	 */
 	openSessionSelectorOnStart?: boolean;
+	/** Why `--continue` could not pick up a session, shown once on mount. */
+	startupNotice?: string;
 }
 
 /**

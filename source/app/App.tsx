@@ -18,6 +18,7 @@ import type {AppProps} from '@/app/types';
 import {isExitKeyPress} from '@/app/utils/exit-keys';
 import AssistantReasoning from '@/components/assistant-reasoning';
 import {SuccessMessage, WarningMessage} from '@/components/message-box';
+import {warningMsg} from '@/components/message-factory';
 import {setGlobalMessageQueue} from '@/components/message-queue';
 import SecurityDisclaimer from '@/components/security-disclaimer';
 import StreamingMessage from '@/components/streaming-message';
@@ -83,6 +84,7 @@ export default function App({
 	trustDirectory = false,
 	altScreenActive = false,
 	initialSession,
+	startupNotice,
 	openSessionSelectorOnStart = false,
 }: AppProps) {
 	// Resolve the initial development mode with this precedence:
@@ -699,6 +701,8 @@ export default function App({
 		startupSessionAppliedRef.current = true;
 		if (initialSession) {
 			appHandlers.applySession(initialSession);
+		} else if (startupNotice) {
+			appState.addToChatQueue(warningMsg(startupNotice, 'startup-notice'));
 		} else if (openSessionSelectorOnStart) {
 			appState.setActiveMode('sessionSelector');
 		}

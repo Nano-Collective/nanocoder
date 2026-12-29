@@ -1226,6 +1226,8 @@ async function main(): Promise<void> {
 		// A bare --resume (no id) instead opens the picker at startup — no
 		// resolution needed here.
 		let initialSession: import('@/session/session-manager').Session | undefined;
+		// Shown in the chat: anything printed now is hidden by the alternate screen.
+		let startupNotice: string | undefined;
 		const openSessionSelectorOnStart = resumeRequested && !resumeArg;
 		if (continueRequested || resumeRequested) {
 			const {sessionManager} = await import('@/session/session-manager');
@@ -1253,11 +1255,10 @@ async function main(): Promise<void> {
 					// Explain why the last session is unavailable, but do not lock
 					// the user out of the CLI: the file is left untouched so it can
 					// still be recovered or resumed explicitly by id.
-					console.log(`${outcome.message} Starting fresh.`);
+					startupNotice = `${outcome.message}. Starting fresh.`;
 				} else {
-					console.log(
-						'No previous session found for this directory — starting fresh.',
-					);
+					startupNotice =
+						'No previous session found for this directory. Starting fresh.';
 				}
 			} else {
 				const outcome = await resolveSession(resumeArg, process.cwd());
@@ -1453,6 +1454,7 @@ async function main(): Promise<void> {
 				altScreenActive: useAltScreen,
 				initialSession,
 				openSessionSelectorOnStart,
+				startupNotice,
 			},
 			{
 				// Ctrl+C is handled inside App (routed through the shutdown

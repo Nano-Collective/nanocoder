@@ -575,6 +575,7 @@ export function useAppInitialization({
 			setAvailableSubagents(refreshedSummaries);
 			setAvailableAgentNames(refreshedSummaries);
 			for (const err of result.loadErrors) {
+				if (err.reported) continue;
 				const where = err.filePath ?? err.bundlePath;
 				addToChatQueue(
 					<ErrorMessage

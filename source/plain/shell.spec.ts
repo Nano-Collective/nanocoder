@@ -564,6 +564,27 @@ test.serial("a run whose session was rewritten meanwhile is saved as its own ses
 	t.deepEqual(own, ["start", "answer to start", "from B", "answer to from B"]);
 });
 
+test.serial("--continue says so when the last session cannot be read", async t => {
+	const stdout = capturingStdout();
+	try {
+		await runPlainShell({
+			prompt: "next", developmentMode: "yolo", trustDirectory: true, outputFormat: "json",
+			continueRequested: true,
+			deps: baseDeps({
+				initializePlain: makeFakeInitializePlain(),
+				resolveSession: async () => ({ok: false, reason: "corrupt", message: "Session file is unreadable: /x.json"}),
+				runPlainConversation: makeFakeRunPlainConversation({kind: "success", finalText: "done", reasoning: null, steps: 1, toolCalls: []}),
+				sessionManager: {initialize: async () => undefined, createSession: async (data: Session) => data} as unknown as SessionManager,
+			}),
+		});
+		const report = JSON.parse(stdout.get());
+		t.is(report.exitCode, 0);
+		t.deepEqual(report.warnings, ["Session file is unreadable: /x.json. Starting a new session."]);
+	} finally {
+		stdout.restore();
+	}
+});
+
 test.serial("--continue skips a newer TUI session and resumes the last run session", async t => {
 	const root = mkdtempSync(join(tmpdir(), "nanocoder-run-source-"));
 	const manager = new SessionManager(join(root, "sessions"));
