@@ -227,7 +227,7 @@ async function loadDirectoryContent(
 ): Promise<FileContentResult> {
 	try {
 		const root = realResolvedPrefix(getContainingWorkingRoot(absPath));
-		const {entries, hitCap, isIgnored} = await walkDirectory({
+		const {entries, hitCap, isIgnored, omitted} = await walkDirectory({
 			root,
 			dirPath: absPath,
 			getContainingRoot: getContainingWorkingRoot,
@@ -245,7 +245,11 @@ async function loadDirectoryContent(
 
 		let body = '';
 		if (entries.length === 0) {
-			body = isIgnored ? '(ignored directory)' : '(empty directory)';
+			body = isIgnored
+				? '(ignored directory)'
+				: omitted.hidden + omitted.ignored > 0
+					? '(only hidden or ignored files)'
+					: '(empty directory)';
 		} else {
 			body = entries
 				.map(e =>
