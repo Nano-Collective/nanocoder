@@ -4632,3 +4632,66 @@ test.serial('startWith keeps the new provider default when its requested model i
 		t.is(optionValue(next.configOptions, 'model'), 'test-model');
 	});
 });
+
+const writeProviderConfig = (dir: string, provider: object) =>
+	writeFileSync(
+		join(dir, 'agents.config.json'),
+		JSON.stringify({nanocoder: {providers: [provider]}}),
+	);
+
+test.serial('AcpAgent - a provider picked in another project does not become the launch folder\'s default', async t => {
+	await withProviders(async () => {
+		const other = freshDir('provider-leak');
+		const before = loadPreferences();
+		const agent = trustAgent(testConfigDir);
+		const providerOfNewLaunchSession = async () => {
+			const {configOptions} = await agent.newSession({cwd: testConfigDir});
+			return optionValue(configOptions, 'provider');
+		};
+		const pick = async (configId: string, value: string) => {
+			const {sessionId} = await agent.newSession({cwd: other});
+			return agent.setSessionConfigOption({sessionId, configId, value});
+		};
+		try {
+			// Only the other folder has it.
+			writeProviderConfig(other, {
+				name: 'folder-provider',
+				baseUrl: 'http://localhost:1/v1',
+				apiKey: 'folder-key',
+				models: ['folder-model'],
+			});
+			savePreferences(grantDirectoryTrust(loadPreferences(), other));
+			await pick('provider', 'folder-provider');
+			t.is(await providerOfNewLaunchSession(), 'test-provider');
+			t.is(agent['initContext'].provider, 'test-provider');
+
+			// Same name, another endpoint and key.
+			writeProviderConfig(other, {
+				name: 'second-provider',
+				baseUrl: 'http://localhost:2/v1',
+				apiKey: 'folder-key',
+				models: ['second-model'],
+			});
+			clearAppConfig();
+			savePreferences(grantDirectoryTrust(loadPreferences(), other));
+			await pick('provider', 'second-provider');
+			t.is(await providerOfNewLaunchSession(), 'test-provider');
+
+			// Configured just as in the launch folder: still the new default.
+			writeProviderConfig(other, {
+				name: 'second-provider',
+				baseUrl: 'http://localhost:1/v1',
+				models: ['second-model', 'other-model'],
+			});
+			clearAppConfig();
+			savePreferences(grantDirectoryTrust(loadPreferences(), other));
+			await pick('provider', 'second-provider');
+			t.is(await providerOfNewLaunchSession(), 'second-provider');
+		} finally {
+			await agent.endAllSessions();
+			savePreferences(before);
+			rmSync(other, {recursive: true, force: true});
+		}
+	});
+});
+

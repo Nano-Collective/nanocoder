@@ -958,9 +958,10 @@ export class AcpAgent implements Agent {
 
 	/**
 	 * Moves one session to a provider, model and client of its own. The choice
-	 * also becomes what sessions created from now on start with, and the user's
-	 * last-used selection, unless `sessionOnly` (a choice the client made for
-	 * one new session). Auto-commit in this session writes its messages with
+	 * also becomes what sessions created from now on start with, if the launch
+	 * folder configures that provider the same way, and the user's last-used
+	 * selection, unless `sessionOnly` (a choice the client made for one new
+	 * session). Auto-commit in this session writes its messages with
 	 * the session's client, which each turn passes to its tool calls, so it no
 	 * longer follows whichever session picked a model last.
 	 */
@@ -975,9 +976,13 @@ export class AcpAgent implements Agent {
 		session.model = model;
 		session.client = client;
 		if (!sessionOnly) {
-			this.initContext.provider = provider;
-			this.initContext.model = model;
-			this.initContext.client = client;
+			// Another folder's provider, and its key, must not become the default
+			// of the launch folder, which may not configure it at all.
+			if (this.sharesLaunchProvider(session.cwd, provider)) {
+				this.initContext.provider = provider;
+				this.initContext.model = model;
+				this.initContext.client = client;
+			}
 			// A provider with no model is not a selection worth remembering.
 			if (model) {
 				updateLastUsed(provider, model);
@@ -990,6 +995,24 @@ export class AcpAgent implements Agent {
 		} else {
 			this.buildSystemPromptForSession(session);
 		}
+	}
+
+	/**
+	 * Whether `cwd` is the launch folder, or configures the provider exactly as
+	 * the launch folder does. Must run in the folder's session context.
+	 */
+	private sharesLaunchProvider(cwd: string, name: string): boolean {
+		const {launchDirectory} = this.initContext;
+		if (launchDirectory === undefined) return true;
+		if (path.resolve(cwd) === path.resolve(launchDirectory)) return true;
+		const find = () => getAppConfig().providers?.find(p => p.name === name);
+		const folder = find();
+		const launch = runOutsideSessionContext(find);
+		return (
+			folder !== undefined &&
+			launch !== undefined &&
+			JSON.stringify(folder) === JSON.stringify(launch)
+		);
 	}
 
 	private clientFor(session: AcpSession): LLMClient {
@@ -1774,25 +1797,11 @@ export class AcpAgent implements Agent {
 	private async resolveFolderStart(
 		cwd: string,
 	): Promise<{provider: string; model: string; client: LLMClient} | undefined> {
-		const {launchDirectory} = this.initContext;
-		if (launchDirectory === undefined) return undefined;
-		if (path.resolve(cwd) === path.resolve(launchDirectory)) return undefined;
+		if (this.sharesLaunchProvider(cwd, this.initContext.provider)) {
+			return undefined;
+		}
 
 		const folderProviders = getAppConfig().providers ?? [];
-		const launchProviders = runOutsideSessionContext(
-			() => getAppConfig().providers ?? [],
-		);
-		const sameAsLaunch = (name: string) => {
-			const folder = folderProviders.find(p => p.name === name);
-			const launch = launchProviders.find(p => p.name === name);
-			return (
-				folder !== undefined &&
-				launch !== undefined &&
-				JSON.stringify(folder) === JSON.stringify(launch)
-			);
-		};
-		if (sameAsLaunch(this.initContext.provider)) return undefined;
-
 		const {provider} = resolveStartupProvider(
 			undefined,
 			undefined,
