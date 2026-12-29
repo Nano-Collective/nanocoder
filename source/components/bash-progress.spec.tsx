@@ -616,3 +616,33 @@ test('BashProgress renders minimal elements when not complete', t => {
 	t.notRegex(output!, /Status:/);
 	t.notRegex(output!, /Tokens:/);
 });
+
+test('BashProgress says how a command ended', t => {
+	const base = {
+		executionId: 'e1',
+		command: 'npm test',
+		outputPreview: '',
+		fullOutput: '',
+		stderr: '',
+		isComplete: true,
+		exitCode: null,
+		error: null,
+	};
+	for (const [state, expected] of [
+		[{exitCode: 3}, /Status: ● failed, exit code 3/],
+		[{error: 'Cancelled by user'}, /Status: ● cancelled/],
+		[{exitCode: 0}, /Status: ●\s*\n/],
+	] as const) {
+		const {lastFrame, unmount} = renderWithTheme(
+			<BashProgress
+				executionId="e1"
+				command="npm test"
+				completedState={{...base, ...state}}
+				showOutput
+			/>,
+		);
+		t.regex(lastFrame()!, expected);
+		t.notRegex(lastFrame()!, /Error:/);
+		unmount();
+	}
+});
