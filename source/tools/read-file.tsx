@@ -186,14 +186,15 @@ const executeReadFile = async (
 		// Images are sent as image parts so a vision-capable model can see them.
 		// This runs before the text path below: decoding image bytes as UTF-8
 		// yields garbage, and the read-tracker/stub logic only applies to text.
-		const imageMediaType = mediaTypeForPath(absPath);
-		if (imageMediaType && stats.isFile()) {
+		if (mediaTypeForPath(absPath) && stats.isFile()) {
 			const image = readImageFile(absPath);
 			if (!image) {
-				throw new Error(`Could not read image "${args.path}"`);
+				throw new Error(
+					`"${args.path}" could not be read as an image. Its contents are not PNG, JPEG, GIF or WebP data; it may be a Git LFS pointer, an incomplete download or a different kind of file.`,
+				);
 			}
 			return {
-				llmContent: `[image: ${args.path} — ${imageMediaType}, ${stats.size} bytes]`,
+				llmContent: `[image: ${args.path} — ${image.mediaType}, ${stats.size} bytes]`,
 				images: [image],
 			};
 		}

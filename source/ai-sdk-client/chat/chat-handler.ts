@@ -55,7 +55,14 @@ import {
 import {convertAISDKToolCalls} from '../converters/tool-converter.js';
 import {extractRootError} from '../error-handling/error-extractor.js';
 import {parseAPIError} from '../error-handling/error-parser.js';
-import {isImageSupportError} from '../error-handling/image-error-detector.js';
+import {
+	isImageSupportError,
+	isInvalidImageError,
+} from '../error-handling/image-error-detector.js';
+import {
+	dropRejectedImages,
+	rejectNewestImages,
+} from '../error-handling/rejected-images.js';
 import {isToolSupportError} from '../error-handling/tool-error-detector.js';
 import {appendToolDefinitionsToPrompt} from '../tools/system-prompt-assembler.js';
 import type {PrefixTracker} from './prefix-tracker.js';
@@ -206,6 +213,8 @@ export async function handleChat(
 	// Set once the request is built: whether it carried tool images, so a
 	// rejection can be retried once with them omitted.
 	let sentToolImages = false;
+	// The messages as sent, so a refused image can be found and left out.
+	let sentMessages: Message[] = [];
 
 	return await withNewCorrelationContext(async _context => {
 		try {
@@ -261,6 +270,11 @@ export async function handleChat(
 				}
 			}
 
+			finalNonSystemMessages = dropRejectedImages(
+				imageRejectionKey(providerConfig, currentModel),
+				finalNonSystemMessages,
+			);
+
 			// Convert messages to AI SDK v5 ModelMessage format
 			const promptCaching = isPromptCachingEnabled(providerConfig);
 			// `*.chat` is the SDK's Chat Completions model: openai-compatible
@@ -283,6 +297,9 @@ export async function handleChat(
 				: typeof model !== 'string' && model.provider.endsWith('.chat')
 					? 'user-message'
 					: 'inline';
+			sentMessages = omitToolImages
+				? finalNonSystemMessages.filter(m => m.role !== 'tool')
+				: finalNonSystemMessages;
 			const convertedMessages = convertToModelMessages(
 				finalNonSystemMessages,
 				toolImages,
@@ -615,6 +632,25 @@ export async function handleChat(
 					imageRejectionKey(providerConfig, currentModel),
 				);
 				logger.warn('Model rejected image input, retrying without images', {
+					model: currentModel,
+					error: error instanceof Error ? error.message : error,
+					correlationId,
+					provider: providerConfig.name,
+				});
+				return await handleChat(params);
+			}
+
+			// One image is damaged, too large or in the wrong format, but the model
+			// does take images. Leave the newest ones out and try again. Each retry
+			// drops at least one image and stops when none are left.
+			if (
+				isInvalidImageError(error, streamingErrors) &&
+				rejectNewestImages(
+					imageRejectionKey(providerConfig, currentModel),
+					sentMessages,
+				)
+			) {
+				logger.warn('Provider could not process an image, retrying without', {
 					model: currentModel,
 					error: error instanceof Error ? error.message : error,
 					correlationId,
