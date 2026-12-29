@@ -4,6 +4,7 @@ import TextInput from '@/components/text-input';
 import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
 import {useResponsiveTerminal} from '@/hooks/useTerminalWidth';
 import {useTheme} from '@/hooks/useTheme';
+import {TYPING_GUARD_HINT, useTypingGuard} from '@/hooks/useTypingGuard';
 import type {
 	PendingQuestion,
 	QuestionOptionMeta,
@@ -31,6 +32,7 @@ export default function QuestionPrompt({
 	// On narrow terminals the inline label/description row splits into two
 	// cramped columns that both wrap. Stack them vertically instead.
 	const {boxWidth, isNarrow} = useResponsiveTerminal();
+	const typingGuard = useTypingGuard();
 	const answeredRef = useRef(false);
 	const [isFreeformMode, setIsFreeformMode] = useState(false);
 	const [freeformValue, setFreeformValue] = useState('');
@@ -113,6 +115,7 @@ export default function QuestionPrompt({
 			return;
 		}
 		if (state.items.length === 0) return;
+		if (!typingGuard.accepts(input, key)) return;
 
 		if (key.upArrow || input === 'k') {
 			setSelectedIndex(i => (i - 1 + state.items.length) % state.items.length);
@@ -156,7 +159,8 @@ export default function QuestionPrompt({
 				) : (
 					<Box flexDirection="column">
 						{items.map((item, index) => {
-							const isSelected = index === selectedIndex;
+							const isSelected =
+								index === selectedIndex && !typingGuard.isLocked;
 							const isFreeform = item.value === FREEFORM_VALUE;
 							const color = isSelected
 								? colors.primary
@@ -221,6 +225,9 @@ export default function QuestionPrompt({
 								</Box>
 							);
 						})}
+						{typingGuard.isLocked && (
+							<Text color={colors.warning}>{TYPING_GUARD_HINT}</Text>
+						)}
 						<Text color={colors.secondary}>
 							↑/↓ to move · Enter to select · Esc to cancel
 						</Text>

@@ -296,3 +296,91 @@ test('ChatInput renders the task list and no collapsed badge when showTaskList i
 	t.notRegex(output!, /Tasks \(~1\/2/);
 	unmount();
 });
+
+const approvalRequest = {
+	toolCall: {
+		id: 'call-1',
+		function: {name: 'some_tool', arguments: {}},
+	},
+};
+
+// Swaps the approval in and out under one mounted tree, as the app does.
+function mountSwitchable(props: React.ComponentProps<typeof ChatInput>) {
+	let setApproval: (answer: ((confirmed: boolean) => void) | null) => void;
+	function Harness() {
+		const [answer, setAnswer] = React.useState<
+			((confirmed: boolean) => void) | null
+		>(null);
+		setApproval = next => setAnswer(() => next);
+		return (
+			<ChatInput
+				{...props}
+				pendingToolConfirmation={answer ? approvalRequest : null}
+				onToolConfirmation={answer ?? (() => {})}
+			/>
+		);
+	}
+	const app = renderWithTheme(<Harness />);
+	return {
+		...app,
+		setApproval: (answer: ((confirmed: boolean) => void) | null) =>
+			setApproval(answer),
+	};
+}
+
+const settle = (ms = 60) => new Promise(resolve => setTimeout(resolve, ms));
+
+test('ChatInput keeps an unsent draft, and its undo history, across an approval', async t => {
+	const props = createDefaultProps({mcpInitialized: true, client: {}});
+	const {stdin, lastFrame, setApproval, unmount} = mountSwitchable(props);
+	await settle();
+	for (const char of 'my draft') stdin.write(char);
+	await settle();
+	t.regex(lastFrame()!, /my draft/);
+
+	const answers: boolean[] = [];
+	setApproval(confirmed => answers.push(confirmed));
+	await settle(200);
+	t.regex(lastFrame()!, /Do you want to execute/);
+
+	// The rest of the sentence lands on the prompt: it must not answer it.
+	stdin.write('1');
+	stdin.write('\r');
+	await settle();
+	t.deepEqual(answers, []);
+
+	setApproval(null);
+	await settle();
+	t.regex(lastFrame()!, /my draft/);
+	stdin.write('!');
+	await settle();
+	t.regex(lastFrame()!, /my draft!/);
+	stdin.write('\u001A');
+	stdin.write('\u001A');
+	await settle();
+	t.regex(lastFrame()!, /my draf\b/);
+	unmount();
+});
+
+test('ChatInput drops an Enter that arrives as the approval replaces the prompt', async t => {
+	const props = createDefaultProps({mcpInitialized: true, client: {}});
+	const {stdin, lastFrame, setApproval, unmount} = mountSwitchable(props);
+	await settle();
+	stdin.write('x');
+	stdin.write('\u007F');
+	await settle();
+
+	const answers: boolean[] = [];
+	setApproval(confirmed => answers.push(confirmed));
+	await settle(150);
+	t.regex(lastFrame()!, /Do you want to execute/);
+	stdin.write('\r');
+	await settle();
+	t.deepEqual(answers, []);
+
+	await settle(600);
+	stdin.write('\r');
+	await settle();
+	t.deepEqual(answers, [true]);
+	unmount();
+});
