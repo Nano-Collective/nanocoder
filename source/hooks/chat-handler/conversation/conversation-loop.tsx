@@ -424,6 +424,25 @@ export const processAssistantResponse = async (
 		}
 	};
 
+	// Record every billed model call for session /usage and lifetime /stats,
+	// including the summary auto-compaction asks for, calls that trigger it and
+	// malformed tool-call retries.
+	const recordApiCall = (usage: LLMChatResponse['usage']) => {
+		if (!onApiCallComplete || !usage || !hasReportedUsage(usage)) return;
+		onApiCallComplete({
+			provider: currentProvider,
+			model: currentModel,
+			inputTokens: usage.inputTokens,
+			outputTokens: usage.outputTokens,
+			totalTokens: usage.totalTokens,
+			cacheReadTokens: usage.cacheReadTokens,
+			cacheWriteTokens: usage.cacheWriteTokens,
+			baseURL: client.getProviderConfig().config.baseURL,
+			pricingOverride: client.getProviderConfig().pricing?.[currentModel],
+			timestamp: Date.now(),
+		});
+	};
+
 	const executeTools = async (
 		validToolCalls: ToolCall[],
 		context: TurnContext,
@@ -604,24 +623,7 @@ export const processAssistantResponse = async (
 				if (!response?.choices?.length) return;
 				fullReasoning = response.choices[0].message.reasoning;
 				turnUsage = response.usage;
-				// Record every billed model call for session /usage and lifetime
-				// /stats, including calls that trigger auto-compaction or a
-				// malformed tool-call retry.
-				const usage = response.usage;
-				if (onApiCallComplete && hasReportedUsage(usage) && usage) {
-					onApiCallComplete({
-						provider: currentProvider,
-						model: currentModel,
-						inputTokens: usage.inputTokens,
-						outputTokens: usage.outputTokens,
-						totalTokens: usage.totalTokens,
-						cacheReadTokens: usage.cacheReadTokens,
-						cacheWriteTokens: usage.cacheWriteTokens,
-						baseURL: client.getProviderConfig().config.baseURL,
-						pricingOverride: client.getProviderConfig().pricing?.[currentModel],
-						timestamp: Date.now(),
-					});
-				}
+				recordApiCall(response.usage);
 				// Notify the user once per session when the XML fallback path is
 				// active
 				if (response.toolsDisabled && !hasShownFallbackNotice) {
@@ -640,6 +642,7 @@ export const processAssistantResponse = async (
 					);
 				}
 			},
+			onSummaryResponse: response => recordApiCall(response.usage),
 			onMalformedRetry: ({error, examples}) => {
 				// Display error to user; the engine sends it back to the model for
 				// self-correction.

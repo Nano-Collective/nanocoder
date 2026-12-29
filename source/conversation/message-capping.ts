@@ -204,6 +204,11 @@ function windowStart(
 	return Math.ceil(over / block) * block;
 }
 
+/** A user message that is not one of the harness's own nudges or notices. */
+function isUserRequest(message: Message): boolean {
+	return message.role === 'user' && !message.synthetic && !message.displayOnly;
+}
+
 /**
  * Caps the message history sent to the model to at most `maxMessages` messages.
  * Avoids orphaning tool calls/results by snapping the slice boundary to complete turns.
@@ -215,6 +220,9 @@ function windowStart(
  * - read_file stub entries whose body is dropped are forgotten, and so are the
  *   visibility receipts of files whose content is no longer shown in the kept
  *   window (see `forgetDroppedReadBodies`).
+ * - When no user message is left in the window (one prompt that made very many
+ *   tool calls), the last one before it is put in front, so the model still has
+ *   the request it is working on.
  * - With `stepped`, eviction happens in blocks so the window can stay put
  *   between them (see `CapOptions`).
  */
@@ -239,6 +247,9 @@ export function capMessagesForModel(
 		start--;
 	}
 
-	forgetDroppedReadBodies(messages.slice(0, start), messages.slice(start));
-	return messages.slice(start);
+	const kept = messages.slice(start);
+	forgetDroppedReadBodies(messages.slice(0, start), kept);
+	if (kept.some(isUserRequest)) return kept;
+	const request = messages.slice(0, start).filter(isUserRequest).pop();
+	return request ? [request, ...kept] : kept;
 }

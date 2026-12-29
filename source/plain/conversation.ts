@@ -469,6 +469,7 @@ async function runPlainConversationBody(
 				textToolCalls = response?.toolsDisabled === true;
 				return recordUsage(response);
 			},
+			onSummaryResponse: recordUsage,
 			partitionToolCalls: (toolCalls, prepared) =>
 				partitionUnknownToolCalls(
 					toolCalls,

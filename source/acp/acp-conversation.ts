@@ -586,6 +586,7 @@ async function runTurn(
 				};
 			},
 			onModelResponse: response => recordUsage(response?.usage),
+			onSummaryResponse: response => recordUsage(response?.usage),
 			partitionToolCalls: toolCalls =>
 				partitionUnknownToolCalls(toolCalls, toolManager),
 			compactOptions: () => ({aggressiveCompact: session.aggressiveCompact}),

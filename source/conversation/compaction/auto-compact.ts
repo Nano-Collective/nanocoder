@@ -23,7 +23,11 @@ import {
 	resetAutoCompactSession as resetAutoCompactSessionOverrides,
 } from './auto-compact-session';
 import {compressionBackup} from './compression-backup';
-import {type SummariseSkipReason, summariseWithLLM} from './llm-summariser';
+import {
+	type SummariseSkipReason,
+	type SummariseWithLLMParams,
+	summariseWithLLM,
+} from './llm-summariser';
 import {COMPRESSION_CONSTANTS, compressMessages} from './message-compression';
 import {clearOldToolResults} from './tool-result-clearing';
 
@@ -152,6 +156,10 @@ export function resolveAutoCompactSettings(
  * `countOnlyMessages` are ephemeral request messages (a turn-context block,
  * for example). They count toward the trigger but are never compressed or
  * written into history, so compaction cannot persist per-request context.
+ *
+ * `fullHistory` is the conversation `messages` was capped from. The trigger
+ * measures `messages` (what the model is sent); everything after it backs up,
+ * compacts and returns the full history, so rows the cap hid are not lost.
  */
 export async function performAutoCompact(
 	messages: Message[],
@@ -172,6 +180,8 @@ export async function performAutoCompact(
 	signal?: AbortSignal,
 	tuneAggressive?: boolean,
 	countOnlyMessages: readonly Message[] = [],
+	fullHistory: Message[] = messages,
+	onSummaryCall?: SummariseWithLLMParams['onCall'],
 ): Promise<Message[] | null> {
 	if (signal?.aborted) {
 		return null;
@@ -283,9 +293,11 @@ export async function performAutoCompact(
 		// Last chance for a hook to see the pre-compaction conversation (e.g.
 		// archive it). Observe-only: pre-compact cannot veto compaction, since
 		// refusing it would leave the context over the model's limit.
-		await runLifecycleHooks('pre-compact', {messageCount: messages.length});
+		await runLifecycleHooks('pre-compact', {
+			messageCount: fullHistory.length,
+		});
 
-		compressionBackup.storeBackup(messages);
+		compressionBackup.storeBackup(fullHistory);
 
 		// Cheap first tier: stub out old tool-result bodies. When that alone
 		// brings usage well under the threshold, skip the summary round trip and
@@ -316,7 +328,15 @@ export async function performAutoCompact(
 					// Only the cleared bodies left the context: forget their read
 					// stubs and receipts, and keep the rest (no generation bump).
 					forgetDroppedReadBodies(clearing.cleared, clearing.messages);
-					return clearing.messages;
+					// Clearing keeps one message per message, so put the stubs back
+					// in their places in the full history.
+					const stubs = new Map(
+						messages.map((message, index) => [
+							message,
+							clearing.messages[index] ?? message,
+						]),
+					);
+					return fullHistory.map(message => stubs.get(message) ?? message);
 				}
 				clearingNotice = ` (clearing ${clearing.cleared.length} old tool results was not enough)`;
 			}
@@ -336,12 +356,13 @@ export async function performAutoCompact(
 			}
 			try {
 				const summary = await summariseWithLLM({
-					messages,
+					messages: fullHistory,
 					systemMessage,
 					client,
 					tokenizer,
 					signal,
 					anchorTokenBudget: summaryAnchorBudget(contextLimit),
+					onCall: onSummaryCall,
 				});
 
 				if (signal?.aborted) {
@@ -393,7 +414,11 @@ export async function performAutoCompact(
 		// Include system message in compression input so compressMessages()
 		// preserves it and only compresses user/assistant/tool messages — matching
 		// the behaviour of manual `/compact`.
-		const result = compressMessages(allMessages, tokenizer, {mode});
+		const result = compressMessages(
+			[systemMessage, ...fullHistory],
+			tokenizer,
+			{mode},
+		);
 
 		// Filter out system messages from the compressed output (they are re-injected
 		// by the chat handler on each LLM call)
@@ -442,6 +467,10 @@ export async function maybeAutoCompact(
 		aggressiveCompact?: boolean;
 		// Ephemeral request messages to include in the token count only.
 		countOnlyMessages?: readonly Message[];
+		// The conversation `messages` was capped from, when a cap applied.
+		fullHistory?: Message[];
+		// Called once per summary request, with its response unless it threw.
+		onSummaryCall?: SummariseWithLLMParams['onCall'];
 	},
 ): Promise<Message[]> {
 	if (options?.signal?.aborted) {
@@ -466,6 +495,8 @@ export async function maybeAutoCompact(
 			options?.signal,
 			options?.aggressiveCompact,
 			options?.countOnlyMessages,
+			options?.fullHistory,
+			options?.onSummaryCall,
 		);
 		return compressed ?? messages;
 	} catch (error) {

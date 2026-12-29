@@ -1,11 +1,12 @@
 import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {clearAppConfig, reloadAppConfig} from '@/config/index';
+import {clearAppConfig, getAppConfig, reloadAppConfig} from '@/config/index';
 import {setAutoCompactEnabled, setAutoCompactThreshold} from '@/conversation/compaction/auto-compact';
 import {resetSessionContextLimit, setSessionContextLimit} from '@/models/index';
 import test from 'ava';
 import {getRetryLimits} from '@/config/index';
+import {compressionBackup} from '@/conversation/compaction/compression-backup';
 import {
 	resetAutoCompactSession,
 	setAutoCompactStrategy,
@@ -1269,3 +1270,91 @@ test('a loop nudge is sent once, then the run stops on the next trip', async t =
 		),
 	);
 });
+
+for (const strategy of ['llm', 'mechanical', 'clearing'] as const) {
+	test(`compaction covers the rows the cap hides: ${strategy}`, async t => {
+		const config = getAppConfig();
+		const {sessions, autoCompact} = config;
+		config.sessions = {...sessions, maxMessages: 21} as typeof sessions;
+		config.autoCompact = {
+			enabled: true,
+			threshold: 50,
+			mode: 'conservative',
+			strategy: strategy === 'llm' ? 'llm' : 'mechanical',
+			notifyUser: false,
+			clearToolResults: strategy === 'clearing',
+		};
+		t.teardown(() => {
+			config.sessions = sessions;
+			config.autoCompact = autoCompact;
+			resetSessionContextLimit();
+			compressionBackup.clearBackup();
+		});
+		// Over the threshold; clearing alone brings it well back under.
+		setSessionContextLimit(4000);
+
+		let rows: Message[] = [];
+		for (let index = 0; index < 20; index++) {
+			rows.push(
+				{role: 'user', content: `question ${index}`},
+				{
+					role: 'assistant',
+					content: '',
+					tool_calls: [
+						{id: `c${index}`, function: {name: 'probe', arguments: {}}},
+					],
+				},
+				{
+					role: 'tool',
+					tool_call_id: `c${index}`,
+					name: 'probe',
+					content: `result ${index} ${'pad '.repeat(index < 15 ? 1000 : 100)}`,
+				},
+			);
+		}
+		const before = [...rows, {role: 'assistant', content: 'final'}];
+		const summaryUsage: unknown[] = [];
+		const seen: Message[][] = [];
+		const {run} = setup(
+			[],
+			{
+				history: {
+					get: () => rows,
+					set: next => {
+						rows = next;
+					},
+				},
+				compactOptions: () => ({provider: 'openai', model: 'fake-model'}),
+				onSummaryResponse: response => {
+					summaryUsage.push(response.choices[0]?.message.content);
+				},
+			},
+			{
+				client: makeClient([text('final'), text('the summary')], seen),
+			},
+		);
+		const result = await run();
+
+		t.deepEqual(
+			compressionBackup.getBackup()?.map(row => row.content),
+			before.map(row => row.content),
+			'/compact --restore brings every row back',
+		);
+		if (strategy === 'llm') {
+			t.true(JSON.stringify(seen[1]).includes('question 0'));
+			t.deepEqual(summaryUsage, ['the summary']);
+			t.is(result.modelCalls, 2);
+			return;
+		}
+		t.is(result.modelCalls, 1);
+		t.is(rows[0]?.content, 'question 0');
+		if (strategy === 'clearing') {
+			t.is(rows.length, before.length);
+			t.true(rows.some(row => row.content.startsWith('[result cleared: ')));
+			t.deepEqual(
+				rows.map(row => row.role),
+				before.map(row => row.role),
+			);
+		}
+	});
+}

@@ -220,11 +220,16 @@ export interface TurnEngineAdapter<S> {
 		toolCalls: ToolCall[],
 		prepared: PreparedTurn,
 	): PartitionedToolCalls;
-	/** Options for auto-compaction besides the signal, read each turn. */
+	/** Options for auto-compaction the engine does not set, read each turn. */
 	compactOptions?(): Omit<
 		NonNullable<Parameters<typeof maybeAutoCompact>[4]>,
-		'signal'
+		'signal' | 'countOnlyMessages' | 'fullHistory' | 'onSummaryCall'
 	>;
+	/**
+	 * Auto-compaction asked the model for a summary. Not a turn, but a billed
+	 * request, so a frontend adds it to its usage.
+	 */
+	onSummaryResponse?(response: LLMChatResponse): Promise<void> | void;
 	/**
 	 * A turn-context section to re-state when a compaction rewrote history.
 	 *
@@ -754,9 +759,10 @@ export async function runTurnEngine<S>(
 			// measured against rows the cap already drops from the request. The
 			// turn-context message is also in that request, but it is ephemeral:
 			// compaction counts its tokens without rewriting it into history.
+			const fullHistory = history.get();
 			const compactGateInput = capHistory
-				? capMessagesForModel(history.get(), maxMessages, capOptions)
-				: history.get();
+				? capMessagesForModel(fullHistory, maxMessages, capOptions)
+				: fullHistory;
 			const compacted = await maybeAutoCompact(
 				compactGateInput,
 				systemMessage,
@@ -766,6 +772,13 @@ export async function runTurnEngine<S>(
 					...adapter.compactOptions?.(),
 					signal,
 					countOnlyMessages: turnContextMessages,
+					// What is compacted, backed up and written back: the cap only
+					// hides old rows, it must not decide what gets lost.
+					fullHistory,
+					onSummaryCall: async response => {
+						modelCalls++;
+						if (response) await adapter.onSummaryResponse?.(response);
+					},
 				},
 			);
 			// Only adopt the result when compaction actually ran — otherwise
