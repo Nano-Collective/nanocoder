@@ -102,6 +102,12 @@ export interface DaemonOptions {
 	 */
 	ciWatch?: CiWatchConfig;
 	/**
+	 * Called when a client asks for a shutdown over IPC. Without it the daemon
+	 * is only stopped, which leaves the process to whatever else keeps it
+	 * alive; the process entry point supplies one that also exits.
+	 */
+	onShutdownRequest?: () => Promise<void>;
+	/**
 	 * Test seam: override how the CI-watch event source is constructed.
 	 * Defaults to the real `CiEventSource`. Lets specs verify the
 	 * enable/gh-availability wiring without a real `CiEventSource.start()`
@@ -208,7 +214,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<DaemonHandle> {
 		const ipcServer = new DaemonIpcServer(getSocketPath(opts.projectRoot), {
 			listSubscriptions: () => router.all(),
 			shutdown: async () => {
-				if (stopHandler.fn) await stopHandler.fn();
+				if (opts.onShutdownRequest) await opts.onShutdownRequest();
+				else if (stopHandler.fn) await stopHandler.fn();
 			},
 		});
 
