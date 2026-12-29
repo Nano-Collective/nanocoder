@@ -167,6 +167,11 @@ export class AcpAgent implements Agent {
 	private initContext!: AcpInitContext;
 	private pendingStart?: AcpPendingStart;
 	private starting?: Promise<void>;
+	/**
+	 * The launch folder's trust was revoked over this connection, so its startup
+	 * check no longer counts and it is checked like any other folder.
+	 */
+	private launchTrustRevoked = false;
 	private conn: AgentSideConnection;
 	private appVersion: string;
 	private clientCapabilities?: ClientCapabilities;
@@ -734,11 +739,13 @@ export class AcpAgent implements Agent {
 	 * Every path that retires a session goes through here. A turn left running
 	 * would save the session to disk from its finally after a delete, bringing
 	 * it back, or keep writing checkpoints after its timeline lock is gone.
-	 * Returns false when no live session had this id.
+	 * Returns false when no live session had this id. `runEndHooks` is false
+	 * when the folder has just lost its trust: its commands must not run again.
 	 */
 	private async evictSession(
 		sessionId: string,
 		whileIdle: (session: AcpSession) => Promise<void>,
+		{runEndHooks = true}: {runEndHooks?: boolean} = {},
 	): Promise<boolean> {
 		const session = this.sessions.get(sessionId);
 		if (!session) {
@@ -759,7 +766,7 @@ export class AcpAgent implements Agent {
 			session.releaseTurn();
 		}
 		// Close, delete and a resume that replaces the live copy all end it.
-		await this.endSession(session);
+		if (runEndHooks) await this.endSession(session);
 		return true;
 	}
 
@@ -1499,11 +1506,13 @@ export class AcpAgent implements Agent {
 				throw new Error('Set up the launch folder first');
 			return;
 		}
-		const {launchDirectory} = this.initContext;
+		const {launchDirectory, trustDirectory} = this.initContext;
 		if (launchDirectory === undefined) return;
 		const resolved = path.resolve(cwd);
-		if (resolved === path.resolve(launchDirectory)) return;
+		const isLaunch = resolved === path.resolve(launchDirectory);
+		if (isLaunch && (trustDirectory || !this.launchTrustRevoked)) return;
 		this.requireDirectoryTrust(resolved);
+		if (isLaunch) this.launchTrustRevoked = false;
 	}
 
 	/**
@@ -1566,8 +1575,10 @@ export class AcpAgent implements Agent {
 	 * Directory trust for a client that stays connected: the same report,
 	 * fingerprint-checked grant and removal as `nanocoder trust`, for the folder
 	 * in `cwd`. Nothing the folder defines is loaded or run. A revoke ends the
-	 * sessions open in that folder and shuts down its MCP servers; a server
-	 * started in that folder keeps what it loaded at startup until it restarts.
+	 * sessions open in that folder, without running its hooks, and shuts down
+	 * its MCP servers. A server started in that folder opens no more sessions
+	 * there until it is trusted again (unless run with `--trust-directory`), and
+	 * keeps what it loaded at startup until it restarts.
 	 */
 	private async trustMethod(
 		method: 'trust/status' | 'trust/grant' | 'trust/revoke',
@@ -1603,13 +1614,24 @@ export class AcpAgent implements Agent {
 			throw new Error(`Could not remove trust for ${directory}.`);
 		}
 		const normalized = normalizeForCompare(directory); // nosemgrep
+		const {launchDirectory} = this.initContext ?? this.pendingStart;
+		if (
+			launchDirectory !== undefined &&
+			normalizeForCompare(launchDirectory) === normalized // nosemgrep
+		) {
+			this.launchTrustRevoked = true;
+		}
 		const closedSessions: string[] = [];
 		for (const session of [...this.sessions.values()]) {
 			if (normalizeForCompare(session.cwd) !== normalized) continue; // nosemgrep
 			closedSessions.push(session.sessionId);
-			await this.evictSession(session.sessionId, async closing => {
-				await closing.timeline.dispose();
-			});
+			await this.evictSession(
+				session.sessionId,
+				async closing => {
+					await closing.timeline.dispose();
+				},
+				{runEndHooks: false},
+			);
 		}
 		// Folder tools outlive the sessions that used them, MCP servers included.
 		for (const [root, tools] of [...this.folderTools]) {

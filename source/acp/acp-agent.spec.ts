@@ -4695,3 +4695,75 @@ test.serial('AcpAgent - a provider picked in another project does not become the
 	});
 });
 
+test.serial('AcpAgent.extMethod - trust/revoke does not run the folder\'s session-end hook', async t => {
+	const other = freshDir('revoke-hook');
+	const marker = join(testConfigDir, `revoke-hook-${randomUUID()}.log`);
+	const before = loadPreferences();
+	const agent = trustAgent(testConfigDir);
+	try {
+		writeFileSync(
+			join(other, 'agents.config.json'),
+			JSON.stringify({
+				nanocoder: {
+					hooks: {
+						'session-end': [
+							{
+								command: nodeHook(
+									`require('fs').appendFileSync(${JSON.stringify(marker).replaceAll('"', "'")}, 'end\\n')`,
+								),
+							},
+						],
+					},
+				},
+			}),
+		);
+		savePreferences(grantDirectoryTrust(loadPreferences(), other));
+		const closed = await agent.newSession({cwd: other});
+		await agent.newSession({cwd: other});
+
+		await agent.closeSession({sessionId: closed.sessionId});
+		t.is(readFileSync(marker, 'utf8'), 'end\n', 'a normal close runs it');
+
+		const revoked = await agent.extMethod('_nanocoder/trust/revoke', {cwd: other});
+		t.is((revoked.closedSessions as string[]).length, 1);
+		t.is(readFileSync(marker, 'utf8'), 'end\n');
+	} finally {
+		await agent.endAllSessions();
+		savePreferences(before);
+		rmSync(marker, {force: true});
+		rmSync(other, {recursive: true, force: true});
+	}
+});
+
+test.serial('AcpAgent.extMethod - after trust/revoke of the launch folder, sessions there are refused until it is trusted again', async t => {
+	const launch = freshDir('launch-revoked');
+	const before = loadPreferences();
+	try {
+		savePreferences(grantDirectoryTrust(loadPreferences(), launch));
+		const agent = trustAgent(launch);
+		const {sessionId} = await agent.newSession({cwd: launch});
+		t.like(await agent.extMethod('_nanocoder/trust/revoke', {cwd: launch}), {
+			revoked: true,
+			closedSessions: [sessionId],
+		});
+
+		const error = await t.throwsAsync(agent.newSession({cwd: launch}));
+		t.is((error as {code?: number}).code, ACP_TRUST_REQUIRED_ERROR_CODE);
+
+		const {fingerprint} = await agent.extMethod('_nanocoder/trust/status', {cwd: launch});
+		await agent.extMethod('_nanocoder/trust/grant', {cwd: launch, fingerprint});
+		await t.notThrowsAsync(agent.newSession({cwd: launch}));
+
+		// --trust-directory trusts it for the whole run, whatever is saved.
+		const context = createMockInitContext();
+		context.launchDirectory = launch;
+		context.trustDirectory = true;
+		const bypassed = new AcpAgent(context, createMockConn());
+		await bypassed.extMethod('_nanocoder/trust/revoke', {cwd: launch});
+		await t.notThrowsAsync(bypassed.newSession({cwd: launch}));
+	} finally {
+		savePreferences(before);
+		rmSync(launch, {recursive: true, force: true});
+	}
+});
+
