@@ -1268,7 +1268,9 @@ export class ChatWebviewProvider
 			await this._planReview.approve({
 				readFile: async artifactPath => fs.promises.readFile(artifactPath, 'utf8'),
 				setMode: async mode => {
-					await this._acpClient.setSessionMode(mode);
+					// Not saved to nanocoder.mode: the user approved a plan, they
+					// did not choose a mode for new sessions.
+					await this._acpClient.setSessionMode(mode, false);
 					if (this._acpClient.currentMode !== mode) {
 						throw new Error('Unable to exit Plan Mode');
 					}

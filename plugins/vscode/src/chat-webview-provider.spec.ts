@@ -921,3 +921,16 @@ test('ChatWebviewProvider - New Chat during a reply shows nothing more of the ol
 	t.false((provider as any)._queue.turnActive);
 });
 
+test('ChatWebviewProvider - approving a plan does not save a mode to the settings', async (t) => {
+	const {provider, acpClient} = makeStubs();
+	const calls: unknown[][] = [];
+	(acpClient as any).setSessionMode = async (...args: unknown[]) => {
+		calls.push(args);
+		(acpClient as any).currentMode = args[0];
+	};
+	(provider as any)._planReview._pendingReview = {artifactPath: '/no/such/plan.md'};
+
+	await (provider as any)._approvePlan();
+
+	t.deepEqual(calls, [['normal', false]]);
+});
