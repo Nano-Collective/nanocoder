@@ -6,6 +6,7 @@
  */
 
 import {NO_RESPONSE_MESSAGE, runTurnEngine} from '@/agent-loop/turn-engine';
+import {appendToolDefinitionsToPrompt} from '@/ai-sdk-client/tools/system-prompt-assembler';
 import {createLLMClient} from '@/client-factory';
 import {
 	getAppConfig,
@@ -84,12 +85,14 @@ import {
 	matchesAnyToolPattern,
 } from '@/tools/tool-access';
 import {SESSION_ARTIFACT_TOOLS, type ToolManager} from '@/tools/tool-manager';
+import {getTuneToolMode} from '@/types/config';
 import type {
 	AISDKCoreTool,
 	ApiCallRecord,
 	ApiUsage,
 	DevelopmentMode,
 	ExternalContentSource,
+	LLMChatResponse,
 	LLMClient,
 	Message,
 	ToolCall,
@@ -888,6 +891,40 @@ export class SubagentExecutor {
 			}
 		};
 
+		// Resolve preferences, tune and any system-prompt override file once per
+		// delegated run; the nested layer itself is still read per request.
+		const tune = resolveTune(
+			getAppConfig(),
+			client.getProviderConfig(),
+			loadPreferences(),
+		);
+		const includeAgentsMd = shouldIncludeAgentsMd(
+			tune,
+			client.getCurrentModel(),
+			getAppConfig().systemPrompt,
+		);
+
+		// Without native tool calling (tune's XML/JSON mode, or the provider's
+		// config) the definitions travel in the prompt, as in every other
+		// frontend; the client sends none and expects the caller to add them.
+		const toolMode = getTuneToolMode(tune);
+		const {disableTools, disableToolModels} = client.getProviderConfig();
+		const toolsDisabled =
+			toolMode !== 'native' ||
+			disableTools === true ||
+			(disableToolModels?.includes(client.getCurrentModel()) ?? false);
+		if (messages[0]?.role === 'system') {
+			messages[0] = {
+				...messages[0],
+				content: appendToolDefinitionsToPrompt(
+					messages[0].content,
+					toolsDisabled,
+					toolMode === 'json' ? 'json' : 'xml',
+					tools,
+				),
+			};
+		}
+
 		// The system prompt stays at the front of `messages`; the engine sees
 		// the conversation after it.
 		const systemMessage =
@@ -900,17 +937,28 @@ export class SubagentExecutor {
 		let model = 'unknown';
 		let finalAnswer = '';
 
-		// Resolve preferences, tune and any system-prompt override file once per
-		// delegated run; the nested layer itself is still read per request.
-		const includeAgentsMd = shouldIncludeAgentsMd(
-			resolveTune(
-				getAppConfig(),
-				client.getProviderConfig(),
-				loadPreferences(),
-			),
-			client.getCurrentModel(),
-			getAppConfig().systemPrompt,
-		);
+		const recordResponseUsage = (response: LLMChatResponse) => {
+			if (onApiCallComplete && hasReportedUsage(response.usage)) {
+				const providerConfig = client.getProviderConfig();
+				const {baseURL} = providerConfig.config;
+				onApiCallComplete({
+					provider,
+					model,
+					inputTokens: response.usage.inputTokens,
+					outputTokens: response.usage.outputTokens,
+					totalTokens: response.usage.totalTokens,
+					...(response.usage.cacheReadTokens !== undefined && {
+						cacheReadTokens: response.usage.cacheReadTokens,
+					}),
+					...(response.usage.cacheWriteTokens !== undefined && {
+						cacheWriteTokens: response.usage.cacheWriteTokens,
+					}),
+					...(baseURL !== undefined && {baseURL}),
+					pricingOverride: providerConfig.pricing?.[model],
+					timestamp: Date.now(),
+				});
+			}
+		};
 
 		const result = await runTurnEngine<never>({
 			client,
@@ -965,7 +1013,15 @@ export class SubagentExecutor {
 
 					provider = client.getProviderConfig().name || 'unknown';
 					model = client.getCurrentModel() || 'unknown';
-					return {tools, availableNames: Object.keys(tools)};
+					return {
+						tools,
+						availableNames: Object.keys(tools),
+						modeOverrides: {
+							nonInteractiveMode: false,
+							nonInteractiveAlwaysAllow: [],
+							nativeToolsDisabled: toolMode !== 'native',
+						},
+					};
 				},
 				beginModelCall: () => ({
 					callbacks: {
@@ -997,32 +1053,14 @@ export class SubagentExecutor {
 					reasoning: () => undefined,
 				}),
 				onModelResponse: response => {
-					if (onApiCallComplete && hasReportedUsage(response.usage)) {
-						const providerConfig = client.getProviderConfig();
-						const {baseURL} = providerConfig.config;
-						onApiCallComplete({
-							provider,
-							model,
-							inputTokens: response.usage.inputTokens,
-							outputTokens: response.usage.outputTokens,
-							totalTokens: response.usage.totalTokens,
-							...(response.usage.cacheReadTokens !== undefined && {
-								cacheReadTokens: response.usage.cacheReadTokens,
-							}),
-							...(response.usage.cacheWriteTokens !== undefined && {
-								cacheWriteTokens: response.usage.cacheWriteTokens,
-							}),
-							...(baseURL !== undefined && {baseURL}),
-							pricingOverride: providerConfig.pricing?.[model],
-							timestamp: Date.now(),
-						});
-					}
+					recordResponseUsage(response);
 
 					const responseContent = response.choices?.[0]?.message.content || '';
 					if (responseContent.trim()) {
 						assistantTranscript.push(responseContent);
 					}
 				},
+				onSummaryResponse: recordResponseUsage,
 				// Every call goes to executeToolCall, which refuses a tool this
 				// subagent cannot use with its own message.
 				partitionToolCalls: toolCalls => ({
@@ -1105,6 +1143,8 @@ export class SubagentExecutor {
 						results.push({
 							role: 'tool',
 							content: toolResult.content,
+							// Read by the engine's repeated-failure guard.
+							...(toolResult.isError ? {isError: true} : {}),
 							...(toolResult.images ? {images: toolResult.images} : {}),
 							...(toolResult.externalSource
 								? {externalSource: toolResult.externalSource}
@@ -1205,6 +1245,7 @@ export class SubagentExecutor {
 		externalContentTouched = false,
 	): Promise<{
 		content: string;
+		isError: boolean;
 		images?: Message['images'];
 		externalSource?: ExternalContentSource;
 	}> {
@@ -1236,7 +1277,7 @@ export class SubagentExecutor {
 			failed: boolean,
 		) => {
 			await bridge?.end(toolCall, {content: result.content, failed});
-			return result;
+			return {...result, isError: failed};
 		};
 
 		if (signal?.aborted) {
