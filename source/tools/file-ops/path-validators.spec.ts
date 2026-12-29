@@ -114,6 +114,22 @@ test.serial(
 	},
 );
 
+test.serial('validatePath knows the other macOS spellings of /etc', t => {
+	if (process.platform !== 'darwin') {
+		t.pass('macOS only');
+		return;
+	}
+	setProjectRoot('/');
+	setSessionCwd('/');
+	try {
+		for (const path of ['/private/etc/hosts', '/ETC/hosts']) {
+			t.false(validatePath(path).valid, path);
+		}
+	} finally {
+		resetSessionCwd();
+	}
+});
+
 test.serial(
 	'validatePath rejects a relative path that resolves into a system directory',
 	t => {
