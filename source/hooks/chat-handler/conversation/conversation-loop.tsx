@@ -701,6 +701,8 @@ export const processAssistantResponse = async (
 					const responseUsage = showUsageFooter
 						? await buildResponseUsageBounded(turnUsage, currentModel, {
 								baseURL: client.getProviderConfig().config.baseURL,
+								providerName: client.getProviderConfig().name,
+								wait: false,
 								pricingOverride:
 									client.getProviderConfig().pricing?.[currentModel],
 							})

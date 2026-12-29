@@ -78,6 +78,7 @@ export function useModeHandlers({
 				getSessionContextLimit({provider: providerConfig?.name, model}) ??
 				(await getModelContextLimit(model, {
 					providerConfig: providerConfig ?? undefined,
+					wait: false,
 				}));
 			if (limit && used > limit) {
 				addToChatQueue(

@@ -421,6 +421,8 @@ async function runTurn(
 			client.getCurrentModel(),
 			{
 				baseURL: client.getProviderConfig().config.baseURL,
+				providerName: client.getProviderConfig().name,
+				wait: false,
 				pricingOverride:
 					client.getProviderConfig().pricing?.[client.getCurrentModel()],
 			},

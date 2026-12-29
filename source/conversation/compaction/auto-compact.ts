@@ -205,6 +205,8 @@ export async function performAutoCompact(
 		try {
 			contextLimit = await getModelContextLimit(model, {
 				providerConfig: client?.getProviderConfig(),
+				// Runs inside a turn, which must not wait for a download.
+				wait: false,
 			});
 		} catch {
 			return null;

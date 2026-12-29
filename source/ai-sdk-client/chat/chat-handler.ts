@@ -290,7 +290,7 @@ export async function handleChat(
 				(imageRejectingModels.has(
 					imageRejectionKey(providerConfig, currentModel),
 				) ||
-					(await getModelAcceptsImages(currentModel)) === false);
+					(await getModelAcceptsImages(currentModel, {wait: false})) === false);
 			sentToolImages = hasToolImages && !omitToolImages;
 			const toolImages: ToolImageDelivery = omitToolImages
 				? 'omit'
