@@ -1,4 +1,4 @@
-import {ENV_REFERENCE_PATTERN} from '@/config/env-substitution';
+import {tokenizeEnvReferences} from '@/config/env-substitution';
 import type {MCPServerConfig} from '@/types/config';
 import {notifyWarning} from '@/utils/message-queue-core';
 
@@ -9,17 +9,20 @@ const CREDENTIAL_NAME = /token|key|secret|password|auth|cookie/i;
 /**
  * True when a raw config value holds a literal credential: it is not empty
  * and has no environment variable reference, or a reference's
- * `${VAR:-default}` carries a literal default. Text around a reference, such
- * as `Bearer $TOKEN`, is allowed. References are read with the same pattern
- * that expands them, so `$$TOKEN` (a literal `$TOKEN`) and `$lowercase`
- * (never expanded) count as hardcoded.
+ * `${VAR:-default}` carries a default that is itself a literal. Text around a
+ * reference, such as `Bearer $TOKEN`, is allowed, and so is a default that
+ * only points at another variable, such as `${TOKEN:-$FALLBACK_TOKEN}`.
+ * References are read by the same tokenizer that expands them, so `$$TOKEN`
+ * (a literal `$TOKEN`) and `$lowercase` (never expanded) count as hardcoded.
  */
 function isHardcodedValue(value: string): boolean {
 	if (value.trim() === '') return false;
 	let hasReference = false;
-	for (const match of value.matchAll(ENV_REFERENCE_PATTERN)) {
-		if (match[0] === '$$') continue;
-		if (match[2]) return true;
+	for (const token of tokenizeEnvReferences(value)) {
+		if (token.kind !== 'reference') continue;
+		if (token.defaultValue && isHardcodedValue(token.defaultValue)) {
+			return true;
+		}
 		hasReference = true;
 	}
 	return !hasReference;

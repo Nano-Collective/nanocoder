@@ -377,7 +377,7 @@ Use environment variable references to keep credentials out of config files:
 }
 ```
 
-Supported syntax: `$VAR`, `${VAR}`, `${VAR:-default}`. As in the shell, `${VAR:-default}` uses the default when `VAR` is unset or set to an empty value. Variable names must be uppercase (letters, digits and underscores); a lowercase reference such as `$token` is left as literal text.
+Supported syntax: `$VAR`, `${VAR}`, `${VAR:-default}`. As in the shell, `${VAR:-default}` uses the default when `VAR` is unset or set to an empty value. The default is expanded too, so it can reference another variable or nest another default, such as `${TOKEN:-$FALLBACK_TOKEN}`. Variable names must be uppercase (letters, digits and underscores); a lowercase reference such as `$token` is left as literal text.
 
 > **Security:** Project-level `.mcp.json` files are typically version controlled. Always use environment variable references for sensitive values.
 
