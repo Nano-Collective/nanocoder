@@ -16,7 +16,6 @@ function createDefaultProps(
 		pendingQuestion: null,
 		onQuestionAnswer: () => {},
 		mcpInitialized: true,
-		client: {},
 		pendingSubagentApproval: null,
 		onSubagentToolApproval: () => {},
 		pendingToolConfirmation: null,
@@ -45,7 +44,6 @@ test('ChatInput renders without error', t => {
 test('ChatInput shows UserInput when ready for input', t => {
 	const props = createDefaultProps({
 		mcpInitialized: true,
-		client: {},
 		isToolExecuting: false,
 	});
 
@@ -55,10 +53,17 @@ test('ChatInput shows UserInput when ready for input', t => {
 	unmount();
 });
 
+test('ChatInput keeps the prompt when no provider is active, so /model is reachable', t => {
+	const {lastFrame, unmount} = renderWithTheme(
+		<ChatInput {...createDefaultProps({currentModel: ''})} />,
+	);
+	t.regex(lastFrame()!, /Ask anything/);
+	unmount();
+});
+
 test('ChatInput shows loading spinner when not initialized', t => {
 	const props = createDefaultProps({
 		mcpInitialized: false,
-		client: null,
 	});
 
 	const {lastFrame, unmount} = renderWithTheme(<ChatInput {...props} />);

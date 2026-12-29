@@ -58,7 +58,6 @@ export interface ChatInputProps {
 
 	// Client state
 	mcpInitialized: boolean;
-	client: unknown | null;
 
 	// Input state
 	customCommands: string[];
@@ -150,7 +149,6 @@ export function ChatInput({
 	onVoiceInstallConfirm,
 	onToolConfirmation,
 	mcpInitialized,
-	client,
 	customCommands,
 	inputDisabled,
 	onSubmittedDraft,
@@ -296,7 +294,7 @@ export function ChatInput({
 					/>
 				</Box>
 			) : /* User Input */
-			mcpInitialized && client ? (
+			mcpInitialized ? (
 				<UserInput
 					ref={composerRef}
 					// Inline puts the transcript at column 0 (Ink's <Static>), so the
@@ -336,9 +334,6 @@ export function ChatInput({
 					onDismissSuggestion={onDismissSuggestion}
 					onShortcutsOverlayChange={onShortcutsOverlayChange}
 				/>
-			) : /* Client Missing */
-			mcpInitialized && !client ? (
-				<></>
 			) : (
 				/* Loading */
 				<Text color={colors.secondary}>

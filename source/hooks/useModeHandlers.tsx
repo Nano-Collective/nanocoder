@@ -108,6 +108,11 @@ export function useModeHandlers({
 		const sameProvider = selectedProvider === currentProvider;
 
 		if (sameProvider && selectedModel === currentModel) {
+			// The session may be on a fallback that was never saved: picking it
+			// here is what makes it the user's choice.
+			if (!isProgrammatic && client) {
+				updateLastUsed(currentProvider, currentModel);
+			}
 			exitMode();
 			return true;
 		}
@@ -331,10 +336,11 @@ export function useModeHandlers({
 		reloadAppConfig();
 
 		try {
-			const {client: newClient, actualProvider} = await createLLMClient(
-				currentProvider,
-				currentModel,
-			);
+			// With no client yet (startup could not use the saved provider) the
+			// labels are placeholders, so resolve the saved provider again.
+			const {client: newClient, actualProvider} = client
+				? await createLLMClient(currentProvider, currentModel)
+				: await createLLMClient();
 
 			setClient(newClient);
 			setCurrentProvider(actualProvider);

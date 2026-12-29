@@ -43,7 +43,7 @@ If `NANOCODER_CONFIG_DIR` is set, the project-level file is skipped for top-leve
 
 | Preference | Description |
 |------------|-------------|
-| `lastProvider` | The AI provider you last selected |
+| `lastProvider` | The AI provider you last selected. If it can't be used, Nanocoder stops with the reason rather than switching to another configured provider; pick one with `/model` or `--provider` |
 | `lastModel` | The model you last used |
 | `providerModels` | Your preferred model for each provider (remembered per-provider) |
 | `selectedTheme` | The theme you last selected via `/settings`. Also colours syntax highlighting in code blocks, diffs, and file previews |

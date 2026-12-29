@@ -214,6 +214,20 @@ test('handleModelSelect short-circuits when provider and model are unchanged', a
 	t.deepEqual(setActiveMode.calls, [[null]]);
 });
 
+test.serial('picking the model already in use saves it as the choice', async t => {
+	const {loadPreferences, updateLastUsed} = await import(
+		'@/config/preferences'
+	);
+	updateLastUsed('removed-provider', 'old-model');
+	const {handlers} = setup({
+		client: createMockClient('current-model'),
+		currentProvider: 'current-provider',
+		currentModel: 'current-model',
+	});
+	await handlers.handleModelSelect('current-provider', 'current-model');
+	t.is(loadPreferences().lastProvider, 'current-provider');
+});
+
 test('handleModelSelect with new model on same provider updates client, keeps history, exits mode', async t => {
 	const client = createMockClient('old-model');
 	const {handlers, setCurrentModel, setMessages, setActiveMode, addToChatQueue} =

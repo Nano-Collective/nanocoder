@@ -1,7 +1,7 @@
 import React from 'react';
 import {appendToolDefinitionsToPrompt} from '@/ai-sdk-client/tools/system-prompt-assembler';
 import {ConversationStateManager} from '@/app/utils/conversation-state';
-import {infoMsg} from '@/components/message-factory';
+import {errorMsg, infoMsg} from '@/components/message-factory';
 import UserMessage from '@/components/user-message';
 import {getAppConfig} from '@/config/index';
 import {
@@ -397,6 +397,12 @@ export function useChatHandler({
 			// handleMessageSubmit marks a turn as incomplete before reaching this
 			// hook. Signal completion here as well so an unavailable setup cannot
 			// leave the queue blocked forever.
+			addToChatQueue(
+				errorMsg(
+					'No provider is active, so the message was not sent. Choose one with /model, or fix the current one with /settings providers.',
+					'no-provider',
+				),
+			);
 			onConversationComplete?.();
 			return;
 		}

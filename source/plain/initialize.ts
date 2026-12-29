@@ -89,6 +89,7 @@ export async function initializePlain(
 
 	let client: LLMClient;
 	let actualProvider: string;
+	let skippedReason: string | undefined;
 	try {
 		const result = await createLLMClient(
 			preferredProvider,
@@ -98,6 +99,7 @@ export async function initializePlain(
 		);
 		client = result.client;
 		actualProvider = result.actualProvider;
+		skippedReason = result.skippedReason;
 	} catch (error) {
 		if (error instanceof ConfigurationError) {
 			if (error.unreadableError) {
@@ -113,6 +115,12 @@ export async function initializePlain(
 			throw new Error(error.message);
 		}
 		throw new Error(`Failed to initialize provider: ${String(error)}`);
+	}
+
+	if (skippedReason) {
+		writeStatus(
+			`Using provider '${actualProvider}' because an earlier one can't be used (${skippedReason}).`,
+		);
 	}
 
 	let finalModel: string;
@@ -133,7 +141,8 @@ export async function initializePlain(
 		}
 	}
 
-	if (options.persistSelection !== false) {
+	// A fallback is not the user's choice, so it never becomes the saved provider.
+	if (options.persistSelection !== false && !staleName && !skippedReason) {
 		updateLastUsed(actualProvider, finalModel);
 	}
 	setAutoCommitClient(client);

@@ -753,7 +753,6 @@ export function InteractiveApp({
 							pendingQuestion={appState.pendingQuestion}
 							onQuestionAnswer={handleQuestionAnswer}
 							mcpInitialized={appState.mcpInitialized}
-							client={appState.client}
 							customCommands={Array.from(appState.customCommandCache.keys())}
 							inputDisabled={false}
 							onSubmittedDraft={handleSubmittedDraft}

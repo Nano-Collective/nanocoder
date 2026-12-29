@@ -42,7 +42,10 @@ import {useChatHandler} from '@/hooks/chat-handler';
 import {loadBannerModules} from '@/hooks/use-banner-modules';
 import {useAdditionalDirectories} from '@/hooks/useAdditionalDirectories';
 import {useAppHandlers} from '@/hooks/useAppHandlers';
-import {useAppInitialization} from '@/hooks/useAppInitialization';
+import {
+	attachSubagentExecutor,
+	useAppInitialization,
+} from '@/hooks/useAppInitialization';
 import {useAppState} from '@/hooks/useAppState';
 import {useContextPercentage} from '@/hooks/useContextPercentage';
 import {useDirectoryTrust} from '@/hooks/useDirectoryTrust';
@@ -317,6 +320,17 @@ export default function App({
 	React.useEffect(() => {
 		setAutoCommitClient(appState.client);
 	}, [appState.client]);
+
+	// Same for the subagents that inherit the session's provider and model.
+	React.useEffect(() => {
+		if (appState.client && appState.toolManager) {
+			attachSubagentExecutor(
+				appState.toolManager,
+				appState.client,
+				appState.developmentModeRef,
+			);
+		}
+	}, [appState.client, appState.toolManager, appState.developmentModeRef]);
 
 	// Initialize notifications config from app config (once)
 	React.useEffect(() => {
