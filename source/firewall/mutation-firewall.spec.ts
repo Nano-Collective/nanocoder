@@ -222,3 +222,27 @@ test('each session applies the firewall config of its own project', (t) => {
 		rmSync(parent, { recursive: true, force: true });
 	}
 });
+
+test('file_op delete of a test file is blocked, a move is not', (t) => {
+	setFirewallConfig({ mode: 'strict' });
+	const source = 'src/a.spec.ts';
+	t.false(evaluatePathMutation('delete', { source }).allowed);
+	t.true(
+		evaluatePathMutation('move', { source, destination: 'lib/a.spec.ts' })
+			.allowed,
+	);
+});
+
+test('a protected path is protected through a symlink too', (t) => {
+	const root = mkdtempSync(join(tmpdir(), 'nanocoder-firewall-link-'));
+	try {
+		mkdirSync(join(root, 'config'));
+		symlinkSync(join(root, 'config'), join(root, 'link'), 'junction');
+		runInSessionContext(createSessionContext(root), () => {
+			setFirewallConfig({ mode: 'strict', protectedPatterns: ['/config/*'] });
+			t.false(evaluateMutationEnvelope('link/a.json', '{}', '{"a":1}').allowed);
+		});
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});

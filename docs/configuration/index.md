@@ -861,12 +861,12 @@ The firewall is opt-in and disabled by default (`mode: "disabled"`).
 | `mode` | `"disabled"` \| `"lenient"` \| `"strict"` | `"disabled"` | In `strict` mode, a violating mutation is refused and the tool returns the violations as its error. In `lenient` mode the change is applied, the violations are appended to the tool result so the model sees them, and a warning is shown in the chat. |
 | `protectedPatterns` | string[] | `[]` | Gitignore-style glob patterns for paths forbidden from modification by tools. Patterns are matched relative to the project root, like a root `.gitignore`; a relative tool path is resolved against the session's working directory first, so the rules hold after a `cd` in bash. |
 | `blockAnyTypes` | boolean | `true` | Prohibits introducing explicit `any` type annotations into previously typed code. |
-| `protectTestCases` | boolean | `true` | Prevents deletion of existing unit test cases in test files. |
+| `protectTestCases` | boolean | `true` | Prevents deleting or skipping existing test cases in test files (`*.spec.*`, `*.test.*`, `__tests__/`), and deleting such a file with `file_op`. |
 | `preserveExportSignatures` | boolean | `true` | Prevents breaking or removing exported functions, interfaces, types, and classes. |
 
 Use `/firewall` in chat to inspect or modify session overrides at runtime.
 
-> **Operational boundaries:** The content rules (`blockAnyTypes`, `protectTestCases`, `preserveExportSignatures`) apply to `write_file`, `string_replace` and `diff_edit`. `file_op` carries no new content, so only `protectedPatterns` applies to it: a `delete` or `move` of a protected file, and a `move` or `copy` onto one, count as modifying it; copying a protected file somewhere else does not. Document formatting via `lsp_format_document`, configured `formatters`, and `execute_bash` bypass the mutation firewall.
+> **Operational boundaries:** The content rules (`blockAnyTypes`, `protectTestCases`, `preserveExportSignatures`) apply to `write_file`, `string_replace` and `diff_edit`. The checks read JavaScript and TypeScript source as text, not as a parsed program, so treat them as a guard against mistakes: they do not see tests in other languages, titles that are not string literals, a skipped `describe`, or changes inside a destructured parameter of a `function`. `file_op` carries no new content, so only `protectedPatterns` and the test-file check apply to it: a `delete` or `move` of a protected file, and a `move` or `copy` onto one, count as modifying it; copying a protected file somewhere else does not. Document formatting via `lsp_format_document`, configured `formatters`, and `execute_bash` bypass the mutation firewall.
 
 ## Ignoring Files
 
