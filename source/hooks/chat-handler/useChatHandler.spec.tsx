@@ -935,6 +935,52 @@ test('useChatHandler - replaces the old turn and sends the retry notice to the m
 	}
 });
 
+test('useChatHandler - a retry submitted right after a model switch uses the new client and model', async t => {
+	const requests: string[] = [];
+	const clientFor = (name: string): LLMClient => {
+		const client = createMockClient();
+		const chat = client.chat;
+		client.chat = async (...args) => {
+			requests.push(name);
+			return chat(...args);
+		};
+		return client;
+	};
+	const queued: any[] = [];
+	const messages: Message[] = [{role: 'user', content: 'Hi'}];
+	let handle: ChatHandlerReturn['handleChatMessage'] | null = null;
+	let switchModel = () => {};
+	const newClient = clientFor('new');
+	const oldClient = clientFor('old');
+	const Harness = () => {
+		const [switched, setSwitched] = React.useState(false);
+		const result = useChatHandler(
+			createMockProps({
+				client: switched ? newClient : oldClient,
+				currentModel: switched ? 'new-model' : 'old-model',
+				toolManager: createMockToolManager(),
+				messages,
+				addToChatQueue: component => queued.push(component),
+			}),
+		);
+		handle ??= result.handleChatMessage;
+		switchModel = () => setSwitched(true);
+		return <></>;
+	};
+	const app = render(<Harness />);
+	try {
+		await waitForCondition(() => handle !== null);
+		// As /retry does: switch, then submit with the handler it already held.
+		switchModel();
+		await handle!('Hi', undefined, undefined, undefined, 0);
+		t.deepEqual(requests, ['new']);
+		t.true(queued.some(component => component.props?.model === 'new-model'));
+		t.false(queued.some(component => component.props?.model === 'old-model'));
+	} finally {
+		app.unmount();
+	}
+});
+
 // The signal must be scoped to plan mode — a normal-mode turn completing must
 // NOT surface the plan review bar (this is the fix for the mode-inference race).
 test('useChatHandler - does NOT fire onPlanTurnComplete for a normal-mode turn', async t => {

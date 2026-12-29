@@ -682,8 +682,22 @@ export function useChatHandler({
 		}
 	};
 
+	// `/retry --model` switches the model and submits in one command, holding the
+	// handler from the render before the switch. Let that render commit and use
+	// its handler, or the turn runs with the old client, model and prompt.
+	const latestHandlerRef = React.useRef(handleChatMessage);
+	React.useLayoutEffect(() => {
+		latestHandlerRef.current = handleChatMessage;
+	});
+	const submitChatMessage: typeof handleChatMessage = async (...args) => {
+		const isRetry = args[4] !== undefined;
+		if (!isRetry) return handleChatMessage(...args);
+		await new Promise(resolve => setTimeout(resolve, 0));
+		return latestHandlerRef.current(...args);
+	};
+
 	return {
-		handleChatMessage,
+		handleChatMessage: submitChatMessage,
 		processAssistantResponse: processAssistantResponseWithErrorHandling,
 		isGenerating,
 		streamingReasoning,
