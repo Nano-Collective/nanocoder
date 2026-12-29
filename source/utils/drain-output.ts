@@ -63,6 +63,8 @@ async function drainStream(
 /**
  * Wait until stdout and stderr have been read. Resolves false when a reader
  * kept its end open but stopped reading, so the output is incomplete.
+ *
+ * @internal Exported for the spec.
  */
 export async function drainOutput(
 	stallLimitMs = STALL_LIMIT_MS,
