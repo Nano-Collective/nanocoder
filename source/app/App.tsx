@@ -290,6 +290,7 @@ export default function App({
 	} = useGlobalHandlerQueues({
 		setPendingQuestion: appState.setPendingQuestion,
 		setIsQuestionMode: appState.setIsQuestionMode,
+		nonInteractiveMode,
 	});
 
 	// Detach from SubagentView whenever an approval, confirmation, or question

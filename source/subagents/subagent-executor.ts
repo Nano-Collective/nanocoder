@@ -75,6 +75,7 @@ import {
 	runWithReadContentScope,
 } from '@/tools/runtime/read-tracker';
 import {
+	canAskForToolApproval,
 	getSubagentToolBridge,
 	signalToolApproval,
 } from '@/tools/runtime/tool-approval-queue';
@@ -1218,6 +1219,7 @@ export class SubagentExecutor {
 		alwaysAllow?: string[],
 		mode: DevelopmentMode = this.currentMode(),
 		externalContentTouched = false,
+		canAsk = canAskForToolApproval(),
 	): Promise<boolean> {
 		const toolEntry = this.toolManager.getToolEntry(toolName);
 		return resolveToolApproval(toolName, toolEntry, rawArguments, {
@@ -1225,7 +1227,8 @@ export class SubagentExecutor {
 			alwaysAllow: alwaysAllow ?? getAppConfig().alwaysAllow ?? [],
 			externalContent: {
 				inContext: externalContentTouched,
-				escalate: isUntrustedContentEscalationEnabled(),
+				// Without a user to ask, an escalated call would only be denied.
+				escalate: canAsk && isUntrustedContentEscalationEnabled(),
 			},
 		});
 	}
@@ -1355,12 +1358,13 @@ export class SubagentExecutor {
 		// session's mode: the executor is shared, so its mode can't be right for
 		// every session at once.
 		const approvalMode = bridge?.getMode();
+		const canAsk = bridge !== undefined || canAskForToolApproval();
 		const approvalContext = {
 			mode: approvalMode ?? this.currentMode(),
 			alwaysAllow: alwaysAllow ?? getAppConfig().alwaysAllow ?? [],
 			externalContent: {
 				inContext: externalContentTouched,
-				escalate: isUntrustedContentEscalationEnabled(),
+				escalate: canAsk && isUntrustedContentEscalationEnabled(),
 			},
 		};
 		const needsApproval = await this.needsApprovalForTool(
@@ -1369,6 +1373,7 @@ export class SubagentExecutor {
 			alwaysAllow,
 			approvalMode,
 			externalContentTouched,
+			canAsk,
 		);
 		if (needsApproval) {
 			const vote = await consultPluginPermission(toolName, parsedArgs);

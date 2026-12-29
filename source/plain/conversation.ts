@@ -9,7 +9,6 @@ import {
 	getAppConfig,
 	getRetryLimits,
 } from '@/config/index';
-import {isUntrustedContentEscalationEnabled} from '@/config/untrusted-content';
 import {TOOL_APPROVAL_REQUIRED_KIND} from '@/constants';
 import {
 	getNestedAgentsMdSection,
@@ -653,7 +652,9 @@ async function runPlainConversationBody(
 			executeTools: async (toolCalls, context) => {
 				const externalContent: ExternalContentApproval = {
 					inContext: context.externalContent.inContext,
-					escalate: isUntrustedContentEscalationEnabled(),
+					// Nobody can answer a prompt here: escalating would end the run (or
+					// refuse the call) instead of asking anyone.
+					escalate: false,
 				};
 				const toolsNeedingApproval: ToolCall[] = [];
 				const toolsToExecute: ToolCall[] = [];

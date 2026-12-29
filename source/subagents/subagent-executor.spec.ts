@@ -3798,6 +3798,57 @@ test.serial('a subagent inherits the parent mark and escalates for it', async t 
 	t.deepEqual(reasons, ['read external content']);
 });
 
+test.serial('a marked subagent does not escalate when nobody can be asked', async t => {
+	const restore = enterSubagentHookFixture(
+		{},
+		{untrustedContent: {escalate: true}},
+	);
+	let writes = 0;
+	const toolManager = createMockToolManager({
+		write_file: {
+			handler: async () => {
+				writes++;
+				return 'wrote';
+			},
+			readOnly: false,
+		},
+	});
+	// As in `run`: no bridge for the session and no approval handler installed.
+	const restoreHandler = setGlobalToolApprovalHandler(null as never);
+	try {
+		const client = createMockClient([
+			{
+				content: '',
+				tool_calls: [
+					{
+						id: 'tc1',
+						function: {name: 'write_file', arguments: '{"path":"out.txt"}'},
+					},
+				],
+			},
+			{content: 'Done'},
+		]);
+		await new SubagentExecutor(
+			toolManager,
+			client,
+			undefined,
+			'auto-accept',
+		).execute(
+			{subagent_type: 'explore', description: 'write'},
+			undefined,
+			0,
+			'run-taint-unattended',
+			{sessionId: SESSION, externalContentTouched: true},
+			{tools: ['write_file']},
+		);
+	} finally {
+		restoreHandler();
+		restore();
+	}
+
+	t.is(writes, 1);
+});
+
 test.serial('an untainted subagent does not escalate the same call', async t => {
 	const restore = enterSubagentHookFixture(
 		{},

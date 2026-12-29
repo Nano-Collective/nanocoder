@@ -67,6 +67,7 @@ import {
 } from '@/session/session-manager';
 import {deriveTitleFromFirstMessage} from '@/session/title-generator';
 import type {JsonSchemaDocument} from '@/tools/runtime/schema-validate';
+import {isFileMutationTool} from '@/tools/runtime/tool-approval';
 import {
 	formatToolAccessSummary,
 	getRunToolAccess,
@@ -679,6 +680,7 @@ export async function runPlainShell(
 				formatToolApprovalRequired(
 					outcome.toolNames,
 					outcome.autoAcceptWouldRun,
+					developmentMode,
 				),
 			);
 			await finish(2);
@@ -694,20 +696,29 @@ export async function runPlainShell(
  * Only suggests what would change the result. Auto-accept still asks before
  * bash and irreversible file ops, so it is offered only when it would have run
  * every blocked call. `alwaysAllow` is read only from inside the `nanocoder`
- * object, so the hint spells out that shape.
+ * object, so the hint spells out that shape. Architect waives file edits
+ * except the ones its checkpoint cannot restore, which `alwaysAllow` does not
+ * unblock, so the hint leaves it out when one of those stopped the run.
  */
 function formatToolApprovalRequired(
 	toolNames: string[],
 	autoAcceptWouldRun: boolean,
+	developmentMode: DevelopmentMode,
 ): string {
 	const uniqueNames = [...new Set(toolNames)];
 	const modes = autoAcceptWouldRun
 		? '--mode auto-accept or --mode yolo'
 		: '--mode yolo';
+	const prefix = `${TOOL_APPROVAL_REQUIRED_PREFIX}${uniqueNames.join(', ')}. Re-run with ${modes}`;
+	if (
+		developmentMode === 'architect' &&
+		uniqueNames.some(name => isFileMutationTool(name))
+	) {
+		return `${prefix}.`;
+	}
 	const quotedNames = uniqueNames.map(name => JSON.stringify(name)).join(', ');
 	return (
-		`${TOOL_APPROVAL_REQUIRED_PREFIX}${uniqueNames.join(', ')}. ` +
-		`Re-run with ${modes}, or allow ${uniqueNames.length === 1 ? 'it' : 'them'} ` +
+		`${prefix}, or allow ${uniqueNames.length === 1 ? 'it' : 'them'} ` +
 		`in agents.config.json: {"nanocoder": {"alwaysAllow": [${quotedNames}]}}`
 	);
 }

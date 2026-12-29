@@ -228,10 +228,11 @@ export async function runToolTurn(
 	} = context;
 
 	// The switch is read once per turn rather than per call: it is a config
-	// value, and every tool this turn is judged against the same answer.
+	// value, and every tool this turn is judged against the same answer. A
+	// non-interactive run has nobody to ask, so escalating would only end it.
 	const externalContent: ExternalContentApproval = {
 		inContext: externalContentPresence.inContext,
-		escalate: isUntrustedContentEscalationEnabled(),
+		escalate: !nonInteractiveMode && isUntrustedContentEscalationEnabled(),
 	};
 
 	// The SDK never auto-executes tools (execute is stripped). We evaluate

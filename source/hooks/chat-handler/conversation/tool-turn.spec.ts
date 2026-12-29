@@ -179,3 +179,74 @@ test.serial(
 		t.is(readFileSync(join(project, 'out.txt'), 'utf-8'), 'after');
 	},
 );
+
+test.serial(
+	'a non-interactive run writes after reading a page, since nobody can be asked',
+	async t => {
+		const project = realpathSync(
+			mkdtempSync(join(tmpdir(), 'nanocoder-run-taint-')),
+		);
+		const previousRoot = getProjectRoot();
+		const previousCwd = process.cwd();
+		process.chdir(project);
+		setProjectRoot(project);
+		const registry = ToolRegistry.fromToolExports([writeFileTool]);
+		setToolRegistryGetter(() => registry.getHandlers());
+		setToolManagerGetter(() => null);
+
+		const context = {
+			toolManager: {
+				getToolEntry: (name: string) => registry.getEntry(name),
+				getToolFormatter: () => undefined,
+				getToolValidator: () => undefined,
+				getStreamingFormatter: () => undefined,
+				isReadOnly: () => false,
+				hasTool: (name: string) => registry.hasTool(name),
+			} as unknown as ToolManager,
+			signal: new AbortController().signal,
+			addToChatQueue: () => {},
+			setIsGenerating: () => {},
+			conversationStateManager: {
+				current: {updateAfterToolExecution: () => {}},
+			} as never,
+			developmentMode: 'auto-accept',
+			nonInteractiveMode: true,
+			architectCheckpointState: {created: false},
+			currentProvider: 'test-provider',
+			currentModel: 'test-model',
+			walkthroughLifecycle: createWalkthroughLifecycle([
+				{role: 'user', content: 'write it'},
+			]),
+			turnStartMessages: [],
+			availableNames: ['write_file'],
+			notOfferedReason: () => undefined,
+			flushAll: async () => {},
+			markLiveTaskUpdates: () => {},
+			externalContent: {inContext: true, summary: 'fetch_url https://x.test/p'},
+		} satisfies ToolTurnContext;
+
+		const restoreConfig = withEscalation(() => () => {
+			reloadAppConfig();
+		});
+		try {
+			const outcome = await runToolTurn(
+				[
+					{
+						id: 'call-write',
+						function: {
+							name: 'write_file',
+							arguments: {path: 'new.txt', content: 'written'},
+						},
+					},
+				],
+				context,
+			);
+			t.is(outcome.kind, 'continue');
+			t.is(readFileSync(join(project, 'new.txt'), 'utf-8'), 'written');
+		} finally {
+			process.chdir(previousCwd);
+			setProjectRoot(previousRoot);
+			restoreConfig();
+		}
+	},
+);

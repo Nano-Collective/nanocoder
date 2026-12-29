@@ -1708,6 +1708,20 @@ test.serial(
 );
 
 test.serial(
+	"text tool-approval-required does not offer alwaysAllow where architect ignores it",
+	async (t) => {
+		const { stderr } = await runTextApprovalRequired(
+			"architect",
+			["write_file"],
+			true,
+		);
+
+		t.regex(stderr, /Re-run with --mode auto-accept or --mode yolo\.$/m);
+		t.false(stderr.includes("alwaysAllow"));
+	},
+);
+
+test.serial(
 	"text mode: untrusted directory writes the trust message to stderr with exit code 1",
 	async (t) => {
 		const shutdown: CapturedShutdown = { code: null };

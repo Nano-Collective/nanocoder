@@ -12,6 +12,8 @@ export interface GlobalHandlerSlot<TInput, TResult> {
 	 * as the Ink UI, can ignore it.
 	 */
 	set(handler: GlobalHandler<TInput, TResult>): () => void;
+	/** Whether anyone is there to answer; without one, `signal()` falls back. */
+	hasHandler(): boolean;
 	/**
 	 * Called from the tool/executor; resolves with the user's response.
 	 *
@@ -48,6 +50,7 @@ export function createGlobalHandlerSlot<TInput, TResult>(
 				}
 			};
 		},
+		hasHandler: () => handler !== null,
 		async signal(input, abortSignal) {
 			if (!handler) {
 				return fallback(input);

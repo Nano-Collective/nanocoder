@@ -421,7 +421,7 @@ test("re-checks approval before each call so an earlier call in the batch can't 
 		t.deepEqual(outcome.toolNames, ["move_file"]);
 	}
 });
-test("escalates a later call in the batch once an earlier one read outside text", async (t) => {
+test("a run keeps going after reading outside text, since nobody could answer a prompt", async (t) => {
 	const toolCalls: ToolCall[] = [
 		{
 			id: "call-1",
@@ -445,6 +445,25 @@ test("escalates a later call in the batch once an earlier one read outside text"
 					},
 				],
 			},
+			{
+				choices: [
+					{
+						message: {
+							role: "assistant",
+							content: "",
+							tool_calls: toolCalls.map(call => ({
+								...call,
+								id: `${call.id}-again`,
+								function: {
+									...call.function,
+									arguments: { ...call.function.arguments, again: true },
+								},
+							})),
+						},
+					},
+				],
+			},
+			{ choices: [{ message: { role: "assistant", content: "done" } }] },
 		],
 	});
 	const toolManager = makeFakeToolManager({
@@ -475,11 +494,8 @@ test("escalates a later call in the batch once an earlier one read outside text"
 		abortSignal: new AbortController().signal,
 	});
 
-	t.deepEqual(ran, ["fetch_url"]);
-	t.is(outcome.kind, TOOL_APPROVAL_REQUIRED_KIND);
-	if (outcome.kind === TOOL_APPROVAL_REQUIRED_KIND) {
-		t.deepEqual(outcome.toolNames, ["execute_bash"]);
-	}
+	t.is(outcome.kind, "success");
+	t.deepEqual(ran, ["fetch_url", "execute_bash", "fetch_url", "execute_bash"]);
 });
 
 // Mirrors the real policies: file edits are waived in auto-accept, bash is not.
