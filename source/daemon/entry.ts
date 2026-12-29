@@ -28,6 +28,7 @@ import type {SubagentResult, SubagentTask} from '@/subagents/types';
 import {describeSkippedMCPTools, ToolManager} from '@/tools/tool-manager';
 import type {DevelopmentMode} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
+import {installProxyGlobalDispatcher} from '@/utils/proxy-dispatcher';
 import {getShutdownManager} from '@/utils/shutdown';
 import {
 	getAllowedToolNames,
@@ -64,6 +65,7 @@ const ciInvestigatorOverride = {
 };
 
 async function main(): Promise<void> {
+	await installProxyGlobalDispatcher();
 	logQueuedProblems();
 
 	// The project .env, read from the directory the daemon was spawned in and

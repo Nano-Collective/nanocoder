@@ -15,10 +15,8 @@ import type {NanocoderToolExport} from '@/types/core';
 import {jsonSchema, tool} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
 import {withPreservedProcess} from '@/utils/preserve-process';
-import {
-	hasProxyEnv,
-	installProxyGlobalDispatcher,
-} from '@/utils/proxy-dispatcher';
+import {installProxyGlobalDispatcher} from '@/utils/proxy-dispatcher';
+import {hasProxyEnv} from '@/utils/proxy-env';
 import {estimateTokens} from '@/utils/token-calculator';
 
 interface FetchArgs {

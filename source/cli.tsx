@@ -25,6 +25,7 @@ import {
 } from './run-prompt-args.js';
 import {isCiEnvironment} from './utils/ci-environment.js';
 import {exitAfterOutput} from './utils/drain-output.js';
+import {hasProxyEnv} from './utils/proxy-env.js';
 
 // Must run before chalk/Ink load (all heavy imports below are dynamic). chalk
 // ignores NO_COLOR, so translate it, and --no-color, to FORCE_COLOR=0.
@@ -81,6 +82,15 @@ if (args[0] === 'storage') {
 if (wantsVersion(args)) {
 	console.log(version);
 	await exitAfterOutput(0);
+}
+
+// Global `fetch` ignores proxy variables on its own. Before the fast paths, so
+// their sign-ins and model lookups go through the proxy as well.
+if (hasProxyEnv()) {
+	const {installProxyGlobalDispatcher} = await import(
+		'@/utils/proxy-dispatcher'
+	);
+	await installProxyGlobalDispatcher();
 }
 
 // Handle `nanocoder daemon <sub>` — fast path, only loads the daemon

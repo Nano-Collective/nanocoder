@@ -227,7 +227,7 @@ API keys and other config values support environment variable substitution:
 
 ## Timeouts & Connection Pooling
 
-By default, a request times out if the connection, response headers or the gap between streamed chunks exceed 2 minutes (120,000 ms). When `baseUrl` points at this machine (`localhost`, `127.0.0.1`, `0.0.0.0` or `::1`) the default is 10 minutes (600,000 ms) instead, since local models can be slow to produce the first token.
+By default, a request times out if the connection, response headers or the gap between streamed chunks exceed 2 minutes (120,000 ms). When `baseUrl` points at a local server (this machine, a private network address, or a name such as `gpu-box`, `nas.local`, `gpu.lan`, `ai.internal` or `*.home.arpa`) the default is 10 minutes (600,000 ms) instead, since local models can be slow to produce the first token.
 
 `socketTimeout` sets all three of those limits. `requestTimeout` is only used when `socketTimeout` is not set, so setting either one is enough. Neither is a deadline for the whole response: a stream that keeps producing tokens is never cut off. Set the value to `-1` to disable timeouts entirely.
 
@@ -257,6 +257,17 @@ The `connectionPool` object accepts:
 	}
 }
 ```
+
+## Proxies
+
+Provider requests, sign-in, model lists, HTTP MCP servers, `fetch_url` and `web_search` go through the proxy in `HTTP_PROXY` / `HTTPS_PROXY` (lowercase forms too). `localhost`, `127.0.0.1` and `::1` always connect directly. List any other host that must bypass the proxy, such as a model server on your network, in `NO_PROXY`:
+
+```bash
+export HTTPS_PROXY=http://proxy.example.com:8080
+export NO_PROXY=gpu.lan,.internal
+```
+
+Set these in your shell: a project `.env` cannot.
 
 ## Troubleshooting Context Length Issues
 
