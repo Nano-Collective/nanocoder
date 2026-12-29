@@ -1,8 +1,5 @@
-import {existsSync} from 'node:fs';
-import {join} from 'node:path';
-import {platform} from 'node:process';
 import crossSpawn from 'cross-spawn';
-import {getVoiceBinDir, getWhisperModelPath} from './dependencies.js';
+import {getWhisperModelPath, resolveCommand} from './dependencies.js';
 
 const MAX_OUTPUT_BYTES = 1024 * 1024; // 1MB limit for safety
 
@@ -18,16 +15,6 @@ export function filterSilenceMarkers(text: string): string {
 	return trimmed.replace(/\[BLANK_AUDIO\]/gi, '').trim();
 }
 
-function resolveWhisperCommand(): string {
-	if (process.env.WHISPER_CMD) return process.env.WHISPER_CMD;
-	const localBin = join(
-		getVoiceBinDir(),
-		platform === 'win32' ? 'whisper-cli.exe' : 'whisper-cli',
-	);
-	if (existsSync(localBin)) return localBin;
-	return 'whisper-cli';
-}
-
 /**
  * Transcribes audio from a .wav file to text using local whisper.cpp.
  *
@@ -41,12 +28,13 @@ export async function transcribeAudio(
 	timeoutMs = 60000,
 	signal?: AbortSignal,
 ): Promise<string> {
+	const command =
+		process.env.WHISPER_CMD || (await resolveCommand('whisper-cli'));
 	return new Promise((resolve, reject) => {
 		if (signal?.aborted) {
 			return reject(new Error('AbortError: Transcription aborted'));
 		}
 
-		const command = resolveWhisperCommand();
 		// Always an absolute path (WHISPER_MODEL or the installer's voice-bin copy)
 		// so a missing model fails naming a real location, not a cwd-relative
 		// bare filename.

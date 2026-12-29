@@ -1,4 +1,4 @@
-import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {mkdtemp, readFile, rm, utimes, writeFile} from 'node:fs/promises';
 import {join, relative} from 'node:path';
 import test from 'ava';
 import {render} from 'ink-testing-library';
@@ -8,6 +8,7 @@ import {MAX_CACHEABLE_FILE_SIZE_BYTES} from '../../constants.js';
 import {ThemeContext} from '../../hooks/useTheme.js';
 import {resolveToolApproval} from '../approval-policy.js';
 import {clearReadTracker, markFileSeenAndVisible} from '../runtime/read-tracker.js';
+import {readFileTool} from '../read-file.js';
 import {diffEditTool, parseDiffEditBlocks} from './diff-edit.js';
 import {
 	resetFirewallConfig,
@@ -110,6 +111,134 @@ test('parseDiffEditBlocks parses multiple blocks', t => {
 	]);
 });
 
+test('parseDiffEditBlocks keeps long equals underlines in SEARCH and REPLACE', t => {
+	const diff = [
+		searchMarker,
+		'Title',
+		'==========',
+		separatorMarker,
+		'New Title',
+		'==========',
+		replaceMarker,
+	].join('\n');
+
+	t.deepEqual(parseDiffEditBlocks(diff), [
+		{search: 'Title\n==========', replace: 'New Title\n=========='},
+	]);
+});
+
+test('parseDiffEditBlocks ignores marker text inside content lines', t => {
+	const diff = [
+		searchMarker,
+		'const text = "before ======= after";',
+		separatorMarker,
+		'const text = "before >>>>>>> REPLACE after";',
+		replaceMarker,
+	].join('\n');
+
+	t.deepEqual(parseDiffEditBlocks(diff), [
+		{
+			search: 'const text = "before ======= after";',
+			replace: 'const text = "before >>>>>>> REPLACE after";',
+		},
+	]);
+});
+
+test('parseDiffEditBlocks accepts indented markers and trailing horizontal whitespace', t => {
+	const diff = [
+		`  ${searchMarker}  `,
+		'old line',
+		`\t${separatorMarker}\t`,
+		'new line',
+		`  ${replaceMarker}  `,
+	].join('\n');
+
+	t.deepEqual(parseDiffEditBlocks(diff), [
+		{search: 'old line', replace: 'new line'},
+	]);
+});
+
+test('parseDiffEditBlocks accepts CRLF marker lines and keeps content without marker indentation', t => {
+	const diff = [
+		`\t${searchMarker} `,
+		'old line',
+		`  ${separatorMarker}`,
+		'new line',
+		`${replaceMarker}\t`,
+		'',
+	].join('\r\n');
+
+	t.deepEqual(parseDiffEditBlocks(diff), [
+		{search: 'old line', replace: 'new line'},
+	]);
+});
+
+test('parseDiffEditBlocks rejects a block with two bare separator lines', t => {
+	const heading = [
+		searchMarker,
+		'Title',
+		separatorMarker,
+		separatorMarker,
+		'New',
+		replaceMarker,
+	].join('\n');
+	t.throws(() => parseDiffEditBlocks(heading), {
+		message: /block 1 is ambiguous.*string_replace/,
+	});
+
+	const missingEnd = [
+		searchMarker,
+		'a',
+		separatorMarker,
+		'b',
+		searchMarker,
+		'c',
+		separatorMarker,
+		'd',
+		replaceMarker,
+	].join('\n');
+	t.throws(() => parseDiffEditBlocks(missingEnd), {message: /ambiguous/});
+});
+
+test('parseDiffEditBlocks does not borrow the separator of the next block', t => {
+	const diff = [
+		searchMarker,
+		'a',
+		replaceMarker,
+		searchMarker,
+		'c',
+		separatorMarker,
+		'd',
+		replaceMarker,
+	].join('\n');
+	t.throws(() => parseDiffEditBlocks(diff), {
+		message: /block 1 is missing ======= separator/,
+	});
+});
+
+test('diff_edit edits a banner comment without corrupting the file', async t => {
+	const banner = '// ============ Section ============';
+	const filePath = await createTestFile(
+		'banner.ts',
+		`${banner}\nfoo();\nbar();\n`,
+	);
+
+	await executeDiffEdit({
+		path: filePath,
+		diff: [
+			searchMarker,
+			banner,
+			'foo();',
+			separatorMarker,
+			banner,
+			'baz();',
+			replaceMarker,
+		].join('\n'),
+	});
+
+	t.is(await readFile(filePath, 'utf-8'), `${banner}\nbaz();\nbar();\n`);
+});
+
 test('parseDiffEditBlocks rejects malformed input with missing separator', t => {
 	t.throws(
 		() =>
@@ -144,6 +273,26 @@ test('diff_edit applies a single block', async t => {
 		'const newValue = 2;\nconsole.log(oldValue);\n',
 	);
 	t.regex(result, /Successfully applied 1 diff block/);
+});
+
+test('diff_edit preserves a long equals underline in a Markdown heading', async t => {
+	const filePath = await createTestFile(
+		'heading.md',
+		'Title\n==========\n\nBody\n',
+	);
+	const diff = [
+		searchMarker,
+		'Title',
+		'==========',
+		separatorMarker,
+		'New Title',
+		'==========',
+		replaceMarker,
+	].join('\n');
+
+	await executeDiffEdit({path: filePath, diff});
+
+	t.is(await readFile(filePath, 'utf-8'), 'New Title\n==========\n\nBody\n');
 });
 
 test('diff_edit applies multiple blocks atomically', async t => {
@@ -852,4 +1001,28 @@ test.serial('diff_edit: a file changed outside after the read is refused', async
 	});
 	t.false(result.valid);
 	if (!result.valid) t.regex(result.error, /modified externally/);
+});
+
+test.serial('diff_edit refuses same-size external edits with restored mtime', async t => {
+	const filePath = await createTestFile('same-metadata.txt', 'alpha\nvalue\n');
+	const fixedTime = new Date('2020-01-01T00:00:00.000Z');
+	await utimes(filePath, fixedTime, fixedTime);
+	await readFileTool.tool.execute!(
+		{path: projectRelativePath(filePath)},
+		{toolCallId: 'test', messages: []},
+	);
+
+	await writeFile(filePath, 'omega\nvalue\n', 'utf-8');
+	await utimes(filePath, fixedTime, fixedTime);
+	const args = {
+		path: projectRelativePath(filePath),
+		diff: diffBlock('value', 'VALUE'),
+	};
+	const validation = await diffEditTool.validator!(args);
+	t.true(validation.valid);
+
+	await t.throwsAsync(executeDiffEdit(args), {
+		message: /changed since it was read/i,
+	});
+	t.is(await readFile(filePath, 'utf-8'), 'omega\nvalue\n');
 });

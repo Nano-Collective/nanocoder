@@ -1,6 +1,7 @@
 import {loadPlugins} from '@/plugins/host';
 import {setAutoCommitClient} from '@/services/auto-commit';
 import type {LLMClient} from '@/types/core';
+import {setMessageQueueSink} from '@/utils/message-queue-core';
 
 export interface DaemonSessionDeps {
 	setAutoCommitClient: (client: LLMClient | null) => void;
@@ -19,4 +20,15 @@ export async function prepareDaemonSession(
 ): Promise<void> {
 	deps.setAutoCommitClient(client);
 	await deps.loadPlugins(true);
+}
+
+/**
+ * Send queued errors and warnings to stderr, which is the daemon log. There is
+ * no chat here, so a skipped trigger or a config problem would otherwise go
+ * unseen.
+ */
+export function logQueuedProblems(): void {
+	setMessageQueueSink((type, message) => {
+		if (type === 'error' || type === 'warning') console.error(message);
+	});
 }

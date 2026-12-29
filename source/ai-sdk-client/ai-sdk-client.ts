@@ -34,7 +34,7 @@ export class AISDKClient implements LLMClient {
 	// the client is handed to callers. The constructor only does sync setup.
 	private provider!: TaggedProvider;
 	private currentModel: string;
-	private availableModels: string[];
+	private modelList?: Promise<string[]>;
 	private providerConfig: AIProviderConfig;
 	private undiciAgent: Dispatcher;
 	private cachedContextSize: number;
@@ -56,14 +56,13 @@ export class AISDKClient implements LLMClient {
 		const logger = getLogger();
 
 		this.providerConfig = providerConfig;
-		this.availableModels = providerConfig.models;
 		this.currentModel = providerConfig.models[0] || '';
 		this.cachedContextSize = 0;
 		// Default to 2 retries (same as AI SDK default), or use configured value
 		this.maxRetries = providerConfig.maxRetries ?? 2;
 
 		logger.info('AI SDK client initializing', {
-			models: this.availableModels,
+			models: providerConfig.models,
 			defaultModel: this.currentModel,
 			provider: providerConfig.name || 'unknown',
 			baseUrl: providerConfig.config.baseURL ? '[REDACTED]' : undefined,
@@ -126,12 +125,11 @@ export class AISDKClient implements LLMClient {
 			client.providerConfig,
 			client.undiciAgent,
 		);
-		if (providerConfig.sdkProvider === 'chatgpt-codex') {
-			client.availableModels = mergeCodexModels(
-				client.availableModels,
-				await discoverCodexModels(providerConfig),
-			);
-			client.currentModel ||= client.availableModels[0] ?? '';
+		if (
+			!client.currentModel &&
+			providerConfig.sdkProvider === 'chatgpt-codex'
+		) {
+			client.currentModel = (await client.getAvailableModels())[0] ?? '';
 		}
 		return client;
 	}
@@ -169,7 +167,12 @@ export class AISDKClient implements LLMClient {
 	}
 
 	getAvailableModels(): Promise<string[]> {
-		return Promise.resolve(this.availableModels);
+		const {models, sdkProvider} = this.providerConfig;
+		if (sdkProvider !== 'chatgpt-codex') return Promise.resolve(models);
+		this.modelList ??= discoverCodexModels(this.providerConfig).then(
+			discovered => mergeCodexModels(models, discovered),
+		);
+		return this.modelList;
 	}
 
 	/**

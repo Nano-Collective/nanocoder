@@ -68,6 +68,26 @@ test('firewallCommand manages protected patterns', async (t) => {
 	t.false(getFirewallConfig().protectedPatterns.includes('sensitive/*.env'));
 });
 
+test('firewallCommand drops the quotes around a pattern', async (t) => {
+	await firewallCommand.handler(['protect', '"secrets/**"'], [], mockMetadata);
+	await firewallCommand.handler(['protect', "'my", "docs/**'"], [], mockMetadata);
+	const added = getFirewallConfig().protectedPatterns;
+	t.true(added.includes('secrets/**'));
+	t.true(added.includes('my docs/**'));
+
+	await firewallCommand.handler(['unprotect', '"secrets/**"'], [], mockMetadata);
+	t.false(getFirewallConfig().protectedPatterns.includes('secrets/**'));
+});
+
+test('firewallCommand says so when the pattern to unprotect is not there', async (t) => {
+	const before = getFirewallConfig().protectedPatterns;
+	const result = await firewallCommand.handler(['unprotect', 'nope/**'], [], mockMetadata);
+	const { lastFrame } = renderWithTheme(result as React.ReactElement);
+
+	t.true((lastFrame() || '').includes("'nope/**' is not a protected pattern"));
+	t.deepEqual(getFirewallConfig().protectedPatterns, before);
+});
+
 test('firewallCommand resets config', async (t) => {
 	await firewallCommand.handler(['mode', 'strict'], [], mockMetadata);
 	t.is(getFirewallConfig().mode, 'strict');

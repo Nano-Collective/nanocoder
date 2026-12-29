@@ -21,7 +21,12 @@ import {generateKey} from '@/utils/key-generator';
 
 export interface GroupedTools {
 	builtin: string[];
-	mcp: Array<{name: string; server?: string; unavailable?: boolean}>;
+	mcp: Array<{
+		name: string;
+		server?: string;
+		unavailable?: boolean;
+		onDemand?: boolean;
+	}>;
 	custom: Array<{
 		name: string;
 		source: 'personal' | 'project' | 'built-in';
@@ -68,6 +73,19 @@ export function groupTools(toolManager: ToolManager): GroupedTools {
 		}
 		builtin.push(name);
 	}
+	// With on-demand discovery most MCP tools sit in the catalog until the
+	// model loads one, so the registry alone would show MCP as empty.
+	const listed = new Set(mcp.map(t => t.name));
+	for (const entry of toolManager.getMcpCatalog().getVisibleUnloaded()) {
+		if (listed.has(entry.name)) continue;
+		mcp.push({
+			name: entry.name,
+			server: entry.serverName,
+			unavailable: toolManager.isUnavailableMcpTool(entry.name),
+			onDemand: true,
+		});
+	}
+	mcp.sort((a, b) => a.name.localeCompare(b.name));
 	return {builtin, mcp, custom};
 }
 
@@ -128,6 +146,9 @@ function ToolsView({toolManager}: {toolManager: ToolManager | null}) {
 						› {t.name}
 						{t.server ? (
 							<Text color={colors.secondary}> ({t.server})</Text>
+						) : null}
+						{t.onDemand ? (
+							<Text color={colors.secondary}> • loads on demand</Text>
 						) : null}
 						{t.unavailable ? (
 							<Text color={colors.warning}> • server unreachable</Text>

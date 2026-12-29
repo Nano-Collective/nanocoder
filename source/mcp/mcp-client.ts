@@ -8,6 +8,7 @@ import {
 import {ErrorCode, McpError} from '@modelcontextprotocol/sdk/types.js';
 import type {
 	AISDKCoreTool,
+	MCPFailedServer,
 	MCPHealthChange,
 	MCPHealthStatus,
 	MCPInitResult,
@@ -32,6 +33,8 @@ import {
 	startMetrics,
 } from '@/utils/logging/performance.js';
 import {getSafeMemory} from '@/utils/logging/safe-process.js';
+import {truncateText} from '@/utils/truncate-text';
+import {redactUrlsInText} from '@/utils/url-utils';
 import {
 	type HealthTimers,
 	type LifecycleTransport,
@@ -89,10 +92,14 @@ async function listAllPages<T>(
 	}
 }
 
+const MAX_FAILED_SERVER_ERROR_LENGTH = 200;
+
 export class MCPClient {
 	private clients: Map<string, Client> = new Map();
 	private transports: Map<string, ClientTransport> = new Map();
 	private serverTools: Map<string, MCPTool[]> = new Map();
+	/** Server names in config order; see sortServerTools. */
+	private configOrder: string[] = [];
 	/**
 	 * Memoised getToolMapping() result. Plan mode calls that method on every
 	 * getAvailableToolNames() — both when building the prompt and per turn at
@@ -118,6 +125,8 @@ export class MCPClient {
 	 * the URL even though the server is not connected.
 	 */
 	private authRequired: Map<string, MCPServer> = new Map();
+	/** Servers whose startup connection failed, so `/mcp` can say why. */
+	private failedServers: Map<string, MCPFailedServer> = new Map();
 	/**
 	 * Every server a connection was attempted for, connected or not, keyed by
 	 * name. Lets `/mcp login <name>` recover a configured server whose first
@@ -176,6 +185,22 @@ export class MCPClient {
 
 	onHealthChange(listener: (change: MCPHealthChange) => void): () => void {
 		return this.healthMonitor.onChange(listener);
+	}
+
+	/**
+	 * Order the servers by config, first configured last, because the last one
+	 * offering a tool name owns it. The config list puts the closest file first.
+	 * They connect in parallel, so connection order would hand a shared name
+	 * (and its approval rule) to a different server on each launch.
+	 */
+	private sortServerTools(): void {
+		for (const name of [...this.configOrder].reverse()) {
+			const tools = this.serverTools.get(name);
+			if (!tools) continue;
+			this.serverTools.delete(name);
+			this.serverTools.set(name, tools);
+		}
+		this.toolMappingCache = null;
 	}
 
 	/** An unhealthy server offers nothing until it recovers. */
@@ -463,7 +488,7 @@ export class MCPClient {
 				this.transports.set(normalizedServer.name, transport);
 				this.serverConfigs.set(normalizedServer.name, normalizedServer);
 				this.serverTools.set(normalizedServer.name, tools);
-				this.toolMappingCache = null;
+				this.sortServerTools();
 				const shadowed = this.getToolNameConflicts().filter(conflict =>
 					conflict.servers.includes(normalizedServer.name),
 				);
@@ -476,6 +501,7 @@ export class MCPClient {
 				this.serverResources.set(normalizedServer.name, resources);
 				this.serverPrompts.set(normalizedServer.name, prompts);
 				this.authRequired.delete(normalizedServer.name);
+				this.failedServers.delete(normalizedServer.name);
 				this.healthMonitor.setStatus(normalizedServer.name, 'connected');
 				const healthInterval = normalizedServer.healthCheckInterval ?? 30_000;
 				this.healthMonitor.watch(
@@ -532,7 +558,7 @@ export class MCPClient {
 				this.logger.error('Failed to connect to MCP server', {
 					serverName: normalizedServer.name,
 					transport: normalizedServer.transport,
-					error: error instanceof Error ? error.message : error,
+					error: redactUrlsInText(formatError(error)),
 					errorName: error instanceof Error ? error.name : 'Unknown',
 					duration: `${finalMetrics.duration.toFixed(2)}ms`,
 					memoryDelta: formatMemoryUsage(
@@ -561,6 +587,9 @@ export class MCPClient {
 		});
 
 		return await withNewCorrelationContext(async () => {
+			this.configOrder = servers.map(
+				server => this.normalizeServerConfig(server).name,
+			);
 			// Connect to servers in parallel for better performance
 			const connectionPromises = servers.map(async server => {
 				try {
@@ -593,11 +622,21 @@ export class MCPClient {
 					return result;
 				} catch (error) {
 					const normalizedServer = this.normalizeServerConfig(server);
+					const errorMessage = redactUrlsInText(formatError(error));
 					const result: MCPInitResult = {
 						serverName: normalizedServer.name,
 						success: false,
-						error: formatError(error),
+						error: errorMessage,
 					};
+					this.failedServers.set(normalizedServer.name, {
+						name: normalizedServer.name,
+						transport: normalizedServer.transport,
+						// A server that answers with junk yields a multi-page error.
+						error: truncateText(
+							errorMessage.replace(/\s+/g, ' ').trim(),
+							MAX_FAILED_SERVER_ERROR_LENGTH,
+						),
+					});
 
 					this.logger.error('MCP server connection failed in batch', {
 						serverName: normalizedServer.name,
@@ -659,8 +698,7 @@ export class MCPClient {
 
 	/**
 	 * Tool names exposed by more than one connected server. Tools are keyed by
-	 * name, so only one of them is callable: the server connected last (later
-	 * in `serverTools` order) handles every call to that name.
+	 * name, so only one of them is callable: the server configured first handles every call to that name.
 	 */
 	getToolNameConflicts(): MCPToolNameConflict[] {
 		return findToolNameConflicts(this.serverTools);
@@ -910,18 +948,18 @@ export class MCPClient {
 				const output = (text: string): string | StructuredToolOutput =>
 					result.isError === true ? {llmContent: text, isError: true} : text;
 
-				// Convert result content to string
-				if (
-					result.content &&
-					Array.isArray(result.content) &&
-					result.content.length > 0
-				) {
-					const responseText = formatToolResultContent(result.content);
+				// Prefer content blocks when present, but preserve structured-only results.
+				const content = Array.isArray(result.content) ? result.content : [];
+				const responseText =
+					content.length > 0
+						? formatToolResultContent(content)
+						: JSON.stringify(result.structuredContent);
 
+				if (responseText !== undefined) {
 					const finalMetrics = endMetrics(metrics);
 					this.logger.info('MCP tool execution completed', {
 						toolName,
-						blockCount: result.content.length,
+						blockCount: content.length,
 						responseLength: responseText.length,
 						duration: `${finalMetrics.duration.toFixed(2)}ms`,
 						correlationId,
@@ -1222,6 +1260,7 @@ export class MCPClient {
 		const correlationId = generateCorrelationId();
 		const serverNames = Array.from(this.clients.keys());
 		this.lifecycleEpoch++;
+		this.failedServers.clear();
 
 		if (serverNames.length === 0) {
 			this.logger.debug('No MCP servers to disconnect from');
@@ -1305,6 +1344,13 @@ export class MCPClient {
 		return Array.from(this.authRequired.keys());
 	}
 
+	/** Configured servers that could not connect for any other reason. */
+	getFailedServers(): MCPFailedServer[] {
+		return Array.from(this.failedServers.values()).filter(
+			({name}) => !this.clients.has(name) && !this.authRequired.has(name),
+		);
+	}
+
 	/**
 	 * Resolve a server config by name, whether it is connected, waiting for
 	 * authentication, or configured but failed to connect.
@@ -1350,7 +1396,7 @@ export class MCPClient {
 		const config = this.findServerConfig(serverName);
 		if (!config) {
 			throw new Error(
-				`Unknown MCP server "${serverName}". Check the server name in your agents.config.json.`,
+				`Unknown MCP server "${serverName}". Check the server name in your .mcp.json.`,
 			);
 		}
 		if (config.transport !== 'http' || !config.url) {

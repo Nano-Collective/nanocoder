@@ -29,4 +29,18 @@ test('an unsubscribed listener is not called', t => {
 	unsubscribe();
 
 	t.is(calls, 0);
+	subscribeComposerPrefill(() => {})();
+});
+
+test('text sent while no composer is mounted reaches the next one, once', t => {
+	prefillComposer('first');
+	prefillComposer('fix the parser');
+
+	const received: string[] = [];
+	const unsubscribe = subscribeComposerPrefill(text => received.push(text));
+	t.deepEqual(received, ['fix the parser']);
+	unsubscribe();
+
+	subscribeComposerPrefill(text => received.push(`again:${text}`))();
+	t.deepEqual(received, ['fix the parser']);
 });

@@ -515,6 +515,15 @@ test('FileExplorer keeps a valid selection when leaving a search shortens the li
 	await waitFor(/match-3\.txt \(0 B\)/);
 	t.regex(frame(), /match-3\.txt \(0 B\)/);
 
+	// Enter opens the highlighted result instead of joining the query.
+	await press('\r');
+	await waitFor(/Shift\+Tab/);
+	t.notRegex(frame(), /No matches found/);
+	t.regex(frame(), /match-3\.txt/);
+	await press('\u001b[Z');
+	await waitFor(/Search:/);
+	t.regex(frame(), /Search: match\b/);
+
 	// Leaving the search must land on a real row. The status bar shows the
 	// selected node, and used to go blank here.
 	await press('\u001b');

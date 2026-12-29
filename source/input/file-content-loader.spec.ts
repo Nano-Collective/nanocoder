@@ -140,6 +140,7 @@ test('handles line start beyond file length', async t => {
 		`Path: ${join(testDir, 'test.txt')}\n\n`,
 	),
 );
+	t.true(result.content!.endsWith('[Line 100 is past the end: 5 lines]'));
 	t.is(result.metadata.lineCount, 0); // No lines available
 });
 

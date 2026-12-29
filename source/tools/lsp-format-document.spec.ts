@@ -86,6 +86,17 @@ test('applyTextEdits: inserts text at a position', t => {
 	t.is(result, 'aXbc');
 });
 
+test('applyTextEdits: keeps the order of inserts at the same position', t => {
+	t.is(
+		applyTextEdits('x', [
+			edit(0, 0, 0, 0, 'A'),
+			edit(0, 0, 0, 0, 'B'),
+			edit(0, 0, 0, 1, 'y'),
+		]),
+		'ABy',
+	);
+});
+
 test('applyTextEdits: deletes a range with empty newText', t => {
 	const content = 'abcdef';
 	const result = applyTextEdits(content, [edit(0, 2, 0, 4, '')]);
@@ -417,6 +428,30 @@ test('formatFileWithLsp: applies edits and writes the file', async t => {
 	t.is(message, 'Formatted a.ts (1 edit applied).');
 	t.is(await readFile(filePath, 'utf-8'), 'const x =1\n');
 	t.is(updatedContent, 'const x =1\n');
+});
+
+test('formatFileWithLsp: refuses when the file changes while the server is formatting', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'nc-fmt-'));
+	t.teardown(async () => {
+		await rm(dir, {recursive: true, force: true});
+	});
+	const filePath = join(dir, 'a.ts');
+	await writeFile(filePath, 'const x=1\n', 'utf-8');
+
+	await t.throwsAsync(
+		formatFileWithLsp(
+			filePath,
+			'a.ts',
+			mockManager({
+				formatDocument: async () => {
+					await writeFile(filePath, '// user edit\nconst x=1\n', 'utf-8');
+					return [edit(0, 7, 0, 7, ' ')];
+				},
+			}),
+		),
+		{message: /changed while it was being formatted/},
+	);
+	t.is(await readFile(filePath, 'utf-8'), '// user edit\nconst x=1\n');
 });
 
 test('formatFileWithLsp: pluralizes edit count', async t => {

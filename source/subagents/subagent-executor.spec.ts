@@ -1998,9 +1998,10 @@ test.serial(
 			t.is(payloads.length, 4);
 			const last = payloads[3];
 			t.is(last[0]?.role, 'system');
-			t.not(last[1]?.role, 'tool');
+			t.is(last[1]?.role, 'user', 'the task itself is always sent');
+			t.is(last[2]?.role, 'assistant');
 			t.true(
-				last.length <= 5,
+				last.length <= 6,
 				'cap walks back to keep a full assistant/tool turn',
 			);
 		} finally {
@@ -3797,6 +3798,57 @@ test.serial('a subagent inherits the parent mark and escalates for it', async t 
 	t.deepEqual(reasons, ['read external content']);
 });
 
+test.serial('a marked subagent does not escalate when nobody can be asked', async t => {
+	const restore = enterSubagentHookFixture(
+		{},
+		{untrustedContent: {escalate: true}},
+	);
+	let writes = 0;
+	const toolManager = createMockToolManager({
+		write_file: {
+			handler: async () => {
+				writes++;
+				return 'wrote';
+			},
+			readOnly: false,
+		},
+	});
+	// As in `run`: no bridge for the session and no approval handler installed.
+	const restoreHandler = setGlobalToolApprovalHandler(null as never);
+	try {
+		const client = createMockClient([
+			{
+				content: '',
+				tool_calls: [
+					{
+						id: 'tc1',
+						function: {name: 'write_file', arguments: '{"path":"out.txt"}'},
+					},
+				],
+			},
+			{content: 'Done'},
+		]);
+		await new SubagentExecutor(
+			toolManager,
+			client,
+			undefined,
+			'auto-accept',
+		).execute(
+			{subagent_type: 'explore', description: 'write'},
+			undefined,
+			0,
+			'run-taint-unattended',
+			{sessionId: SESSION, externalContentTouched: true},
+			{tools: ['write_file']},
+		);
+	} finally {
+		restoreHandler();
+		restore();
+	}
+
+	t.is(writes, 1);
+});
+
 test.serial('an untainted subagent does not escalate the same call', async t => {
 	const restore = enterSubagentHookFixture(
 		{},
@@ -3894,4 +3946,90 @@ test.serial('a subagent frames a per-call source the tool declared', async t => 
 		result.externalContentTouched,
 		'and this run reports the mark upward',
 	);
+});
+
+test.serial('leaves think blocks out of the answer handed to the parent', async t => {
+	const executor = new SubagentExecutor(
+		createMockToolManager(),
+		createMockClient([{content: '<think>hmm</think>Here are the results'}]),
+	);
+
+	const result = await executor.execute({
+		subagent_type: 'explore',
+		description: 'Find all test files',
+	});
+
+	t.is(result.output, 'Here are the results');
+});
+
+test.serial('puts tool definitions in the prompt when the provider has no native tools', async t => {
+	const prompts: string[] = [];
+	const seen: Array<boolean | undefined> = [];
+	const run = async (provider: Record<string, unknown>) => {
+		const client = createMockClient([{content: 'done'}]);
+		const base = client.getProviderConfig();
+		client.getProviderConfig = () => ({...base, ...provider});
+		client.chat = async (messages, _tools, _callbacks, _signal, overrides) => {
+			prompts.push(String(messages[0]?.content));
+			seen.push(overrides?.nativeToolsDisabled);
+			return {
+				choices: [{message: {role: 'assistant', content: 'done'}}],
+				toolsDisabled: true,
+			};
+		};
+		await new SubagentExecutor(
+			createMockToolManager({
+				read_file: {handler: async () => 'x', readOnly: true},
+			}),
+			client,
+		).execute({subagent_type: 'explore', description: 'Look'});
+	};
+
+	await run({});
+	await run({disableTools: true});
+	await run({disableToolModels: ['test-model-sonnet-v1']});
+	await run({tune: {enabled: true, toolMode: 'json'}});
+
+	t.false(prompts[0]?.includes('read_file>') ?? true);
+	t.true((prompts[1]?.length ?? 0) > (prompts[0]?.length ?? 0));
+	t.true(prompts[1]?.startsWith(prompts[0] ?? '-'));
+	t.true(prompts[1]?.slice(prompts[0]?.length).includes('read_file'));
+	t.is(prompts[2], prompts[1]);
+	t.true((prompts[3]?.length ?? 0) > (prompts[0]?.length ?? 0));
+	t.not(prompts[3], prompts[1]);
+	t.deepEqual(seen, [false, false, false, true]);
+});
+
+test.serial('a subagent whose edit keeps failing the same way is stopped', async t => {
+	let calls = 0;
+	const client = createMockClient(
+		Array.from({length: 12}, (_, index) => ({
+			content: '',
+			tool_calls: [
+				{
+					id: `t${index}`,
+					function: {
+						name: 'read_file',
+						arguments: JSON.stringify({path: 'a.ts', offset: index}),
+					},
+				},
+			],
+		})),
+	);
+	const result = await new SubagentExecutor(
+		createMockToolManager({
+			read_file: {
+				handler: async () => {
+					calls++;
+					throw new Error('Content not found in file');
+				},
+				readOnly: true,
+			},
+		}),
+		client,
+	).execute({subagent_type: 'explore', description: 'Look'});
+
+	t.false(result.success);
+	t.regex(result.error ?? '', /maxFailuresPerTarget/);
+	t.true(calls < 12, `ran ${calls}`);
 });

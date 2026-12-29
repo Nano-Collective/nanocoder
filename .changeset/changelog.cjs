@@ -18,9 +18,12 @@ async function getReleaseLine(changeset) {
 	// Pass the author's markdown through faithfully. If they already wrote one or
 	// more markdown list items (the usual case, and how a consolidated entry with
 	// several bullets is written), emit it verbatim. Otherwise treat the whole
-	// summary as a single bullet.
+	// summary as a single bullet, indenting its later lines so that paragraphs
+	// and lists inside it stay part of that bullet.
 	const isMarkdownList = /^\s*[-*]\s/.test(summary);
-	const body = isMarkdownList ? summary : `- ${summary}`;
+	const body = isMarkdownList
+		? summary
+		: `- ${summary.replace(/\n(?=[^\r\n])/g, '\n  ')}`;
 
 	return `\n${body}`;
 }

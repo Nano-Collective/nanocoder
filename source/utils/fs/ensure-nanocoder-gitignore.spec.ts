@@ -189,3 +189,58 @@ test('continues when .gitignore cannot be read', async t => {
 		await fs.rm(root, {recursive: true, force: true});
 	}
 });
+
+const gitStatus = (root: string) =>
+	execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], {
+		cwd: root,
+		encoding: 'utf8',
+	}).trim();
+
+const withRepo = async (run: (root: string, file: string) => Promise<void>) => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), 'nanocoder-ignore-'));
+	try {
+		execFileSync('git', ['init', '-q'], {cwd: root});
+		const file = path.join(root, '.nanocoder', '.gitignore');
+		await fs.mkdir(path.dirname(file), {recursive: true});
+		await run(root, file);
+	} finally {
+		await fs.rm(root, {recursive: true, force: true});
+	}
+};
+
+test('leaves the working tree clean after creating the file', async t => {
+	await withRepo(async root => {
+		await ensureNanocoderGitignore(root);
+		t.is(gitStatus(root), '');
+	});
+});
+
+test('hides a file an older version generated', async t => {
+	await withRepo(async (root, file) => {
+		await fs.writeFile(file, '/checkpoints/\n/timeline/\n');
+		await ensureNanocoderGitignore(root);
+		t.is(gitStatus(root), '');
+	});
+});
+
+test('keeps a file with the user\'s own rules visible to git', async t => {
+	await withRepo(async (root, file) => {
+		await fs.writeFile(file, 'custom-cache/\n');
+		await ensureNanocoderGitignore(root);
+		t.is(gitStatus(root), '?? .nanocoder/.gitignore');
+	});
+});
+
+test('does not change a committed file that already has every rule', async t => {
+	await withRepo(async (root, file) => {
+		await ensureNanocoderGitignore(root);
+		const content = (await fs.readFile(file, 'utf8')).replace(
+			'/.gitignore\n',
+			'',
+		);
+		await fs.writeFile(file, content);
+		execFileSync('git', ['add', '.nanocoder/.gitignore'], {cwd: root});
+		await ensureNanocoderGitignore(root);
+		t.is(await fs.readFile(file, 'utf8'), content);
+	});
+});

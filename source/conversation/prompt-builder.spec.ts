@@ -1076,3 +1076,35 @@ test('buildSystemPrompt - the MCP discovery catalog counts as an external source
 
 	t.true(result.includes('EXTERNAL CONTENT'));
 });
+
+test('buildSystemPrompt - reports the local calendar date, not the UTC one', t => {
+	const RealDate = globalThis.Date;
+	const originalTz = process.env.TZ;
+	process.env.TZ = 'America/Los_Angeles';
+	// 02:00 UTC on the 15th is still the evening of the 14th in Los Angeles
+	globalThis.Date = class extends RealDate {
+		constructor() {
+			super('2026-03-15T02:00:00Z');
+		}
+	} as DateConstructor;
+
+	try {
+		const result = buildSystemPrompt('normal', undefined, ALL_TOOLS);
+		t.true(result.includes('2026-03-14'));
+		t.false(result.includes('2026-03-15'));
+	} finally {
+		globalThis.Date = RealDate;
+		if (originalTz === undefined) delete process.env.TZ;
+		else process.env.TZ = originalTz;
+	}
+});
+
+test('file lookups favour direct reads while retaining independent exploration', t => {
+	const prompt = buildSystemPrompt('normal', undefined, ['read_file', 'agent']);
+	t.regex(prompt, /read known files directly/i);
+	t.regex(prompt, /independent .*in one response/i);
+	t.notRegex(
+		buildSystemPrompt('normal', undefined, ['read_file']),
+		/## SUBAGENTS/,
+	);
+});

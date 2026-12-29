@@ -1,5 +1,5 @@
 import {constants} from 'node:fs';
-import {access, lstat} from 'node:fs/promises';
+import {access, realpath, stat} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {Box, Text} from 'ink';
 import React from 'react';
@@ -23,11 +23,14 @@ import {
 } from '@/tools/file-ops/path-validators';
 import {
 	forgetReadContent,
+	forgetVisibilityReceipt,
 	getLineNumbersForText,
 	hasSeenFile,
 	hasVisibleLines,
 	markFileSeen,
+	matchesFileSnapshot,
 	recordEditVisibility,
+	rememberFileSnapshot,
 } from '@/tools/runtime/read-tracker';
 import {createFileToolApproval} from '@/tools/runtime/tool-approval';
 import type {NanocoderToolExport} from '@/types/core';
@@ -40,6 +43,7 @@ import {
 	isVSCodeConnected,
 	sendFileChangeToVSCode,
 } from '@/vscode/index';
+import {matchesCurrentFileContent} from './file-snapshot';
 
 interface DiffEditArgs {
 	path: string;
@@ -55,6 +59,36 @@ export interface DiffEditBlock {
 const SEARCH_MARKER = '<<<<<<< SEARCH';
 const SEPARATOR_MARKER = '=======';
 const REPLACE_MARKER = '>>>>>>> REPLACE';
+
+// Markers are recognized as complete lines only. A Markdown/reStructuredText
+// underline such as `==========` contains the seven-character separator but is
+// file content, and an inline `>>>>>>> REPLACE` in a string is too. Horizontal
+// whitespace around a marker stays accepted for models that indent them.
+const SEARCH_MARKER_LINE = /^[ \t]*<<<<<<< SEARCH[ \t]*\r?$/gm;
+const SEPARATOR_MARKER_LINE = /^[ \t]*=======[ \t]*\r?$/gm;
+const REPLACE_MARKER_LINE = /^[ \t]*>>>>>>> REPLACE[ \t]*\r?$/gm;
+
+interface MarkerLine {
+	// First character of the line, including its leading whitespace.
+	start: number;
+	// Position immediately after the line, before its LF when present.
+	contentStart: number;
+}
+
+function findMarkerLine(
+	diff: string,
+	pattern: RegExp,
+	fromIndex: number,
+): MarkerLine | null {
+	pattern.lastIndex = fromIndex;
+	const match = pattern.exec(diff);
+	if (!match) return null;
+	return {
+		start: match.index,
+		contentStart: match.index + match[0].length,
+	};
+}
+
 const DIFF_EDIT_CONTEXT_LINES = 3;
 const MAX_DIFF_EDIT_RESULT_CHARS = 4000;
 
@@ -96,35 +130,57 @@ export function parseDiffEditBlocks(diff: string): DiffEditBlock[] {
 	let index = 0;
 
 	while (index < diff.length) {
-		const searchStart = diff.indexOf(SEARCH_MARKER, index);
-		if (searchStart === -1) {
+		const searchMarkerMatch = findMarkerLine(diff, SEARCH_MARKER_LINE, index);
+		if (!searchMarkerMatch) {
 			if (diff.slice(index).trim().length > 0 && blocks.length === 0) {
 				throw new Error(`Missing ${SEARCH_MARKER} marker.`);
 			}
 			break;
 		}
 
-		const searchContentStart = searchStart + SEARCH_MARKER.length;
-		const separatorStart = diff.indexOf(SEPARATOR_MARKER, searchContentStart);
-		if (separatorStart === -1) {
+		// Find the end of the block first, so a missing separator is reported
+		// instead of borrowing the next block's.
+		const replaceEndMatch = findMarkerLine(
+			diff,
+			REPLACE_MARKER_LINE,
+			searchMarkerMatch.contentStart,
+		);
+		if (!replaceEndMatch) {
 			throw new Error(
-				`Diff block ${blocks.length + 1} is missing ======= separator.`,
+				`Diff block ${blocks.length + 1} is missing ${REPLACE_MARKER} marker.`,
 			);
 		}
 
-		const replaceContentStart = separatorStart + SEPARATOR_MARKER.length;
-		const replaceEnd = diff.indexOf(REPLACE_MARKER, replaceContentStart);
-		if (replaceEnd === -1) {
+		const separatorMatch = findMarkerLine(
+			diff,
+			SEPARATOR_MARKER_LINE,
+			searchMarkerMatch.contentStart,
+		);
+		if (!separatorMatch || separatorMatch.start > replaceEndMatch.start) {
 			throw new Error(
-				`Diff block ${blocks.length + 1} is missing >>>>>>> REPLACE marker.`,
+				`Diff block ${blocks.length + 1} is missing ${SEPARATOR_MARKER} separator.`,
+			);
+		}
+
+		// A setext heading or a conflict marker is also a bare `=======` line.
+		// Nothing says which one splits the block, and guessing wrong writes the
+		// wrong text to the file.
+		const secondSeparator = findMarkerLine(
+			diff,
+			SEPARATOR_MARKER_LINE,
+			separatorMatch.contentStart,
+		);
+		if (secondSeparator && secondSeparator.start < replaceEndMatch.start) {
+			throw new Error(
+				`Diff block ${blocks.length + 1} is ambiguous: it has more than one ${SEPARATOR_MARKER} line. If a block is missing its ${REPLACE_MARKER} marker, add it. If the file itself contains a ${SEPARATOR_MARKER} line, leave that line out of the block or use string_replace.`,
 			);
 		}
 
 		const search = normalizeBlockContent(
-			diff.slice(searchContentStart, separatorStart),
+			diff.slice(searchMarkerMatch.contentStart, separatorMatch.start),
 		);
 		const replace = normalizeBlockContent(
-			diff.slice(replaceContentStart, replaceEnd),
+			diff.slice(separatorMatch.contentStart, replaceEndMatch.start),
 		);
 
 		if (search.length === 0) {
@@ -132,7 +188,7 @@ export function parseDiffEditBlocks(diff: string): DiffEditBlock[] {
 		}
 
 		blocks.push({search, replace});
-		index = replaceEnd + REPLACE_MARKER.length;
+		index = replaceEndMatch.contentStart;
 	}
 
 	if (blocks.length === 0) {
@@ -312,6 +368,8 @@ const executeDiffEdit = async (args: DiffEditArgs): Promise<string> => {
 	}
 	const fileContent = cached.content;
 	const blocks = fitBlocksToLineEndings(fileContent, parsedBlocks);
+	const hadMatchingSnapshot =
+		matchesFileSnapshot(absPath, fileContent) === true;
 
 	const newContent = validateBlocks(fileContent, blocks, path);
 
@@ -322,7 +380,35 @@ const executeDiffEdit = async (args: DiffEditArgs): Promise<string> => {
 	);
 	const firewallWarning = enforceFirewall(firewallResult);
 
-	await atomicWriteUserFile(absPath, newContent);
+	const expectedTargetPath = await realpath(absPath);
+	const staleFileError = () =>
+		new Error(
+			`File "${path}" changed since it was read. Re-read it before editing.`,
+		);
+	if (
+		!(await matchesCurrentFileContent(absPath, fileContent, expectedTargetPath))
+	) {
+		invalidateCache(absPath);
+		forgetReadContent(absPath);
+		forgetVisibilityReceipt(absPath);
+		throw staleFileError();
+	}
+
+	await atomicWriteUserFile(absPath, newContent, async targetPath => {
+		if (
+			targetPath !== expectedTargetPath ||
+			!(await matchesCurrentFileContent(
+				absPath,
+				fileContent,
+				expectedTargetPath,
+			))
+		) {
+			invalidateCache(absPath);
+			forgetReadContent(absPath);
+			forgetVisibilityReceipt(absPath);
+			throw staleFileError();
+		}
+	});
 	invalidateCache(absPath);
 	markFileSeen(absPath);
 	forgetReadContent(absPath);
@@ -330,7 +416,8 @@ const executeDiffEdit = async (args: DiffEditArgs): Promise<string> => {
 	// moves the lines below it and the written region counts as seen. Blocks
 	// are applied in order, so positions follow the evolving content.
 	try {
-		const stats = await lstat(absPath);
+		const stats = await stat(absPath);
+		if (hadMatchingSnapshot) rememberFileSnapshot(absPath, newContent);
 		let working = fileContent;
 		for (const block of blocks) {
 			const blockLines = getLineNumbersForText(working, block.search);
@@ -341,6 +428,7 @@ const executeDiffEdit = async (args: DiffEditArgs): Promise<string> => {
 				blockLines[0],
 				blockLines.length,
 				block.replace.replace(/\r\n/g, '\n').split('\n').length,
+				newContent,
 			);
 			working = replaceFirstLiteral(working, block.search, block.replace);
 		}
@@ -565,7 +653,8 @@ const diffEditValidator = async (
 
 		if (allTargetLines.length > 0) {
 			try {
-				const stats = await lstat(absPath);
+				// stat, not lstat: read_file records a symlink target's stats.
+				const stats = await stat(absPath);
 				const visibilityCheck = hasVisibleLines(absPath, stats, allTargetLines);
 				if (!visibilityCheck.visible) {
 					return {

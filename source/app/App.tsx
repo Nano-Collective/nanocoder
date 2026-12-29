@@ -18,6 +18,7 @@ import type {AppProps} from '@/app/types';
 import {isExitKeyPress} from '@/app/utils/exit-keys';
 import AssistantReasoning from '@/components/assistant-reasoning';
 import {SuccessMessage, WarningMessage} from '@/components/message-box';
+import {warningMsg} from '@/components/message-factory';
 import {setGlobalMessageQueue} from '@/components/message-queue';
 import SecurityDisclaimer from '@/components/security-disclaimer';
 import StreamingMessage from '@/components/streaming-message';
@@ -41,7 +42,10 @@ import {useChatHandler} from '@/hooks/chat-handler';
 import {loadBannerModules} from '@/hooks/use-banner-modules';
 import {useAdditionalDirectories} from '@/hooks/useAdditionalDirectories';
 import {useAppHandlers} from '@/hooks/useAppHandlers';
-import {useAppInitialization} from '@/hooks/useAppInitialization';
+import {
+	attachSubagentExecutor,
+	useAppInitialization,
+} from '@/hooks/useAppInitialization';
 import {useAppState} from '@/hooks/useAppState';
 import {useContextPercentage} from '@/hooks/useContextPercentage';
 import {useDirectoryTrust} from '@/hooks/useDirectoryTrust';
@@ -83,6 +87,7 @@ export default function App({
 	trustDirectory = false,
 	altScreenActive = false,
 	initialSession,
+	startupNotice,
 	openSessionSelectorOnStart = false,
 }: AppProps) {
 	// Resolve the initial development mode with this precedence:
@@ -290,6 +295,7 @@ export default function App({
 	} = useGlobalHandlerQueues({
 		setPendingQuestion: appState.setPendingQuestion,
 		setIsQuestionMode: appState.setIsQuestionMode,
+		nonInteractiveMode,
 	});
 
 	// Detach from SubagentView whenever an approval, confirmation, or question
@@ -314,6 +320,17 @@ export default function App({
 	React.useEffect(() => {
 		setAutoCommitClient(appState.client);
 	}, [appState.client]);
+
+	// Same for the subagents that inherit the session's provider and model.
+	React.useEffect(() => {
+		if (appState.client && appState.toolManager) {
+			attachSubagentExecutor(
+				appState.toolManager,
+				appState.client,
+				appState.developmentModeRef,
+			);
+		}
+	}, [appState.client, appState.toolManager, appState.developmentModeRef]);
 
 	// Initialize notifications config from app config (once)
 	React.useEffect(() => {
@@ -594,12 +611,13 @@ export default function App({
 	}, [effectiveVscodeEnabled, appState.addToChatQueue, logger]);
 
 	// Setup session autosave
-	const {isSaving, renameSession, cancelPending} = useSessionAutosave({
+	const {isSaving, renameSession, cancelPending, flush} = useSessionAutosave({
 		messages: appState.messages,
 		currentProvider: appState.currentProvider,
 		currentModel: appState.currentModel,
 		currentSessionId: appState.currentSessionId,
 		setCurrentSessionId: appState.setCurrentSessionId,
+		isTrusted: isEffectivelyTrusted,
 	});
 
 	const {setSessionName} = appState;
@@ -635,6 +653,7 @@ export default function App({
 		currentSessionId: appState.currentSessionId,
 		ensureCurrentSessionId: appState.ensureCurrentSessionId,
 		cancelSessionAutosave: cancelPending,
+		flushSessionAutosave: flush,
 		onClearCounterIncrement: () => {
 			// Inline mode: /clear must wipe the real terminal (screen +
 			// native scrollback + home) like Claude Code's classic renderer,
@@ -696,6 +715,8 @@ export default function App({
 		startupSessionAppliedRef.current = true;
 		if (initialSession) {
 			appHandlers.applySession(initialSession);
+		} else if (startupNotice) {
+			appState.addToChatQueue(warningMsg(startupNotice, 'startup-notice'));
 		} else if (openSessionSelectorOnStart) {
 			appState.setActiveMode('sessionSelector');
 		}

@@ -296,6 +296,13 @@ export class AcpProcessManager {
 			child.kill();
 			return;
 		}
+		// A write to a CLI that has already exited fails here with EPIPE. The
+		// exit event reports the crash; unhandled, this would throw in the
+		// extension host.
+		child.stdin?.on('error', (err) => {
+			this.outputChannel.appendLine(`ACP process stdin error: ${err.message}`);
+		});
+
 		this.acpClient.setConnection(connection);
 		const initialized = await this.acpClient.initializeHandshake();
 

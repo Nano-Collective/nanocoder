@@ -50,6 +50,8 @@ export interface TimelineCaptureInput {
 	messageId?: string;
 	/** Relative paths → before-image bytes, or `null` if the file did not exist (revert deletes it). */
 	files: Map<string, Buffer | null>;
+	/** The tool has already run, so what it left behind can be recorded now. */
+	finished?: boolean;
 }
 
 /** Result of scanning the workspace for dirty files ahead of an opaque capture. */
@@ -68,6 +70,21 @@ export interface TimelineRevertResult {
 	filesRestored: string[];
 	/** Paths a restore could not write; the rest were still applied. */
 	filesFailed: string[];
+	/** Paths left alone because something other than the agent changed them. */
+	filesKept: string[];
+}
+
+/** A file a revert leaves alone unless it is told to overwrite it. */
+export interface TimelineKeptFile {
+	path: string;
+	/** What overwriting it would do. */
+	action: 'restore' | 'delete';
+	/**
+	 * `changed`: its contents are not what the agent left behind. `unknown`: the
+	 * checkpoint does not say what the agent left (it was recorded by an older
+	 * version, or the tool call never finished), so nothing can vouch for it.
+	 */
+	reason: 'changed' | 'unknown';
 }
 
 /** What reverting to an entry would change, for the confirmation prompt. */
@@ -76,6 +93,8 @@ export interface TimelineRevertPlan {
 	restore: string[];
 	/** Files the agent created, which will be deleted. */
 	remove: string[];
+	/** Files that may hold someone else's work, left alone by default. */
+	keep: TimelineKeptFile[];
 }
 
 export interface TimelineIndex {
@@ -83,7 +102,17 @@ export interface TimelineIndex {
 	entries: TimelineIndexEntry[];
 }
 
-export type TimelineIndexEntry = TimelineEntryMeta;
+export interface TimelineIndexEntry extends TimelineEntryMeta {
+	/**
+	 * What the tool call left at each path of `filesChanged`: a fingerprint of
+	 * its contents, or null when the path was gone. A revert compares it with the
+	 * disk to tell the agent's work from later edits. Absent on checkpoints from
+	 * before this field existed and on calls that never finished.
+	 */
+	after?: Record<string, string | null>;
+	/** Restored files that had their executable bit set. */
+	executableFiles?: string[];
+}
 
 /** What a checkpoint holds for one path, as a client reads it back. */
 export type TimelineBeforeImage =

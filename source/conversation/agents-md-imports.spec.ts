@@ -269,6 +269,26 @@ test('refuses a gitignored file', t => {
 	}
 });
 
+test('refuses a file ignored by a nested .gitignore', t => {
+	const root = makeProject();
+	try {
+		write(root, 'backend/.gitignore', '.env\n/local/\n');
+		write(root, 'backend/.env', 'API_KEY=sk-live');
+		write(root, 'backend/local/a.md', 'sk-local');
+		write(root, 'backend/docs/a.md', 'Backend rules');
+		const result = expand(
+			root,
+			'@backend/docs/a.md\n@backend/.env\n@backend/local/a.md',
+		);
+		t.is(result.warnings.length, 2);
+		t.true(result.warnings.every(line => line.includes('ignore rules')));
+		t.true(result.content.includes('Backend rules'));
+		t.false(result.content.includes('sk-l'));
+	} finally {
+		rmSync(root, {recursive: true, force: true});
+	}
+});
+
 test('expands a snippet imported from two places', t => {
 	const root = makeProject();
 	try {

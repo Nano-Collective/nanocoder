@@ -345,3 +345,73 @@ test('a shared user message drops its per-turn context block', t => {
 
 	t.is(payload.messages[0]?.content, typed);
 });
+
+function redactedJson(messages: Message[]) {
+	const {payload, redactionCount} = buildSharePayload(
+		messages,
+		{provider: 'p', model: 'm'},
+		{redact: true, env: NO_SECRETS_ENV},
+	);
+	return {json: serializeSharePayload(payload), payload, redactionCount};
+}
+
+test('redaction covers the keys and secret-named fields of tool arguments', t => {
+	const other = `${GHP.slice(0, -1)}${GHP.endsWith('Z') ? 'Y' : 'Z'}`;
+	const {json, payload, redactionCount} = redactedJson([
+		{
+			role: 'assistant',
+			content: 'x',
+			tool_calls: [
+				{
+					id: 'c1',
+					function: {
+						name: 'call',
+						arguments: {
+							[GHP]: 'first',
+							[other]: 'second',
+							auth: {password: 'hunter22', apiKey: 'plainkeyvalue'},
+							path: 'a.ts',
+						},
+					},
+				},
+			],
+		},
+	]);
+	t.false(json.includes(GHP));
+	t.false(json.includes(other));
+	t.deepEqual(payload.messages[0]?.toolCalls?.[0]?.arguments, {
+		auth: {password: '[REDACTED]', apiKey: '[REDACTED]'},
+		'[REDACTED]': 'first',
+		'[REDACTED] (2)': 'second',
+		path: 'a.ts',
+	});
+	t.is(redactionCount, 4);
+});
+
+test('redaction masks values whose name says they are secret', t => {
+	for (const [text, expected] of [
+		['DB_PASSWORD=supersecretvalue', 'DB_PASSWORD=[REDACTED]'],
+		['export API_TOKEN="abc def"', 'export API_TOKEN="[REDACTED]"'],
+		["{'password': 'hunter2'}", "{'password': '[REDACTED]'}"],
+		['"clientSecret": "abcd1234"', '"clientSecret": "[REDACTED]"'],
+		['Authorization: Basic dXNlcjpwYXNz', 'Authorization: Basic [REDACTED]'],
+		['X-Api-Key: abcdef12', 'X-Api-Key: [REDACTED]'],
+	] as const) {
+		t.is(redactedJson([{role: 'user', content: text}]).payload.messages[0]?.content, expected);
+	}
+	for (const text of [
+		'MAX_TOKENS=4096',
+		'API_KEY=$OTHER_KEY and API_KEY=<your key>',
+		'NODE_ENV=production PATH=/usr/bin',
+		'const token = getToken(); type A = {password: string}',
+		'the token: explained',
+	]) {
+		t.is(redactedJson([{role: 'user', content: text}]).payload.messages[0]?.content, text);
+	}
+});
+
+test('redaction stays fast on a long unbroken string', t => {
+	const started = Date.now();
+	redactedJson([{role: 'user', content: 'aB'.repeat(500_000)}]);
+	t.true(Date.now() - started < 3000);
+});

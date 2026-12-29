@@ -712,3 +712,33 @@ Watch CI.`,
 		}
 	},
 );
+
+test.serial('an IPC shutdown request is handed to onShutdownRequest', async t => {
+	const root = await tempProject();
+	try {
+		let requested!: () => void;
+		const request = new Promise<void>(resolve => {
+			requested = resolve;
+		});
+		const handle = await startDaemon({
+			projectRoot: root,
+			buildExecutor: stubBuildExecutor,
+			fileWatcherFactory: noopFileWatcherFactory(),
+			onShutdownRequest: async () => requested(),
+		});
+		try {
+			const client = new DaemonIpcClient(getSocketPath(root));
+			await client.connect();
+			await client.shutdown();
+			await request;
+			// Stopping is the callback's job, so the lock is still held here.
+			t.true(existsSync(getLockfilePath(root)));
+			await client.disconnect();
+		} finally {
+			await handle.stop();
+		}
+		t.false(existsSync(getLockfilePath(root)));
+	} finally {
+		await rm(root, {recursive: true, force: true});
+	}
+});

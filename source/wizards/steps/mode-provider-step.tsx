@@ -5,6 +5,7 @@ import {StyledSelectInput} from '@/components/ui/styled-select-input';
 import {getColors} from '@/config/index';
 import type {ModeProviderConfig, ProviderConfig} from '../../types/config';
 import type {DevelopmentMode} from '../../types/core';
+import {useWizardEscape} from '../wizard-escape';
 
 interface ModeProviderStepProps {
 	providers: ProviderConfig[];
@@ -36,6 +37,8 @@ export function ModeProviderStep({
 		useState<DevelopmentMode | null>(null);
 	const [selectedProvider, setSelectedProvider] =
 		useState<ProviderConfig | null>(null);
+
+	useWizardEscape('Back');
 
 	useInput((input, key) => {
 		if (key.escape || (input === 'b' && key.ctrl)) {

@@ -926,6 +926,55 @@ test('a stream that fails mid-reply hands over its buffered text before the erro
 	t.deepEqual(events, ['token:partial answer', 'failed']);
 });
 
+test('an interrupted stream keeps buffered text at abort but sends no later callbacks', async t => {
+	const controller = new AbortController();
+	const events: string[] = [];
+	const model = {
+		specificationVersion: 'v3',
+		provider: 'test-provider',
+		modelId: 'test-model',
+		doStream: async () => ({
+			stream: new ReadableStream({
+				start(streamController) {
+					streamController.enqueue({type: 'stream-start', warnings: []});
+					streamController.enqueue({type: 'text-start', id: '0'});
+					streamController.enqueue({type: 'text-delta', id: '0', delta: 'partial'});
+					controller.signal.addEventListener(
+						'abort',
+						() => streamController.error(new Error('stream aborted')),
+						{once: true},
+					);
+				},
+			}),
+		}),
+	} as unknown as LanguageModel;
+
+	const pending = handleChat({
+		model,
+		currentModel: 'test-model',
+		providerConfig: {
+			name: 'TestProvider',
+			type: 'openai',
+			models: ['test-model'],
+			config: {baseURL: 'https://api.test.com'},
+		},
+		messages: [{role: 'user', content: 'test'}],
+		tools: {},
+		callbacks: {onToken: token => events.push(token)},
+		signal: controller.signal,
+		maxRetries: 0,
+	});
+
+	// The first delta is buffered, but its 50ms frame has not fired yet.
+	await new Promise(resolve => setTimeout(resolve, 10));
+	controller.abort();
+	t.deepEqual(events, ['partial'], 'the buffered frame reaches the caller during abort');
+	await t.throwsAsync(pending);
+	await new Promise(resolve => setTimeout(resolve, 60));
+
+	t.deepEqual(events, ['partial']);
+});
+
 test('streams reasoning and text to their own callbacks', async t => {
 	const routed = await streamRouting([
 		{type: 'reasoning-start', id: 'r0'},
@@ -1391,6 +1440,7 @@ const screenshotHistory = (): Message[] => [
 async function chatWithLocalServer(
 	modelId: string,
 	respond: (body: string, call: number) => Response,
+	messages: () => Message[] = screenshotHistory,
 ) {
 	const {createOpenAICompatible} = await import('@ai-sdk/openai-compatible');
 	const bodies: string[] = [];
@@ -1413,7 +1463,7 @@ async function chatWithLocalServer(
 				models: [modelId],
 				config: {baseURL: 'http://localhost:8080/v1'},
 			},
-			messages: screenshotHistory(),
+			messages: messages(),
 			tools: {},
 			callbacks: {},
 			maxRetries: 0,
@@ -1460,6 +1510,73 @@ test.serial('a text-only local model that refuses a screenshot is retried withou
 	await run();
 	t.is(bodies.length, 3);
 	t.false(bodies[2]?.includes('SCREENSHOT_B64'));
+});
+
+const badImage = (message: string) =>
+	new Response(JSON.stringify({error: {message}}), {
+		status: 400,
+		headers: {'content-type': 'application/json'},
+	});
+
+test.serial('a damaged image is left out of later requests, other images still go', async t => {
+	const history = (): Message[] => [
+		{
+			role: 'user',
+			content: 'compare',
+			images: [{data: 'GOOD_B64', mediaType: 'image/png'}],
+		},
+		...screenshotHistory().slice(1),
+	];
+	const {bodies, run} = await chatWithLocalServer(
+		'vision-model-bad-image',
+		body =>
+			body.includes('SCREENSHOT_B64')
+				? badImage('Could not process image')
+				: sseReply('ok'),
+		history,
+	);
+
+	t.is((await run()).choices[0]?.message.content, 'ok');
+	t.is(bodies.length, 2);
+	t.true(bodies[1]?.includes('the provider could not process it'));
+	t.true(bodies[1]?.includes('GOOD_B64'));
+
+	await run();
+	t.is(bodies.length, 3);
+	t.false(bodies[2]?.includes('SCREENSHOT_B64'));
+	t.true(bodies[2]?.includes('GOOD_B64'));
+});
+
+test.serial('a damaged image the user attached does not wedge the session', async t => {
+	const {bodies, run} = await chatWithLocalServer(
+		'vision-model-bad-attachment',
+		body =>
+			body.includes('USER_B64')
+				? badImage(
+						'You uploaded an unsupported image. Please make sure your image is valid.',
+					)
+				: sseReply('ok'),
+		() => [
+			{
+				role: 'user',
+				content: 'look',
+				images: [{data: 'USER_B64', mediaType: 'image/png'}],
+			},
+			...screenshotHistory(),
+		],
+	);
+
+	t.is((await run()).choices[0]?.message.content, 'ok');
+	// Newest first, then the older one.
+	t.is(bodies.length, 3);
+});
+
+test.serial('a request that keeps failing over images stops once none are left', async t => {
+	const {bodies, run} = await chatWithLocalServer('always-bad-image', () =>
+		badImage('Could not process image'),
+	);
+	await t.throwsAsync(run());
+	t.is(bodies.length, 2);
 });
 
 test.serial('an unrelated server error is not retried without images', async t => {
@@ -1676,6 +1793,34 @@ test.serial('a model that rejects native tools is retried with XML tool definiti
 	t.true(systemPrompt(bodies[2]).includes('## AVAILABLE TOOLS'));
 });
 
+test.serial('an invalid tool schema is surfaced without fallback or model caching', async t => {
+	const {bodies, run, systemPrompt} = await chatWithToolRejectingServer(
+		'local-model-invalid-tool-schema',
+		() =>
+			badRequest(
+				"Invalid schema for function 'mcp_broken': 'additionalProperties' is required",
+			),
+	);
+
+	const firstError = await t.throwsAsync(run());
+	t.regex(
+		firstError?.message ?? '',
+		/Invalid schema for function 'mcp_broken': 'additionalProperties' is required/,
+	);
+	t.is(bodies.length, 1);
+	t.truthy(bodies[0]?.tools);
+	t.false(systemPrompt(bodies[0]).includes('## AVAILABLE TOOLS'));
+
+	const secondError = await t.throwsAsync(run());
+	t.regex(
+		secondError?.message ?? '',
+		/Invalid schema for function 'mcp_broken': 'additionalProperties' is required/,
+	);
+	t.is(bodies.length, 2);
+	t.truthy(bodies[1]?.tools);
+	t.false(systemPrompt(bodies[1]).includes('## AVAILABLE TOOLS'));
+});
+
 test.serial("tune's XML/JSON tool mode keeps native tools off the request", async t => {
 	// The caller already appended the tool definitions to the system prompt
 	// for tune's text tool mode. Sending native tools alongside them gives the
@@ -1712,4 +1857,40 @@ test.serial('a tool-pairing error in the history is surfaced, not retried withou
 	t.regex(error?.message ?? '', /must be a response to a preceeding message/);
 	t.is(bodies.length, 1);
 	t.truthy(bodies[0]?.tools);
+});
+
+test('file lookups keep optional ranges optional on Responses only', async t => {
+	const requests: Array<{
+		tools: Array<{strict?: boolean; function?: {strict?: boolean}}>;
+	}> = [];
+	const provider = createOpenAI({
+		apiKey: 'test-key',
+		fetch: async (_input, init) => {
+			requests.push(JSON.parse(String(init?.body)));
+			throw new Error('request captured');
+		},
+	});
+	const {readFileTool} = await import('@/tools/read-file');
+	const read = readFileTool.tool;
+	for (const model of [provider.responses('test'), provider.chat('test')]) {
+		await handleChat({
+			model,
+			currentModel: 'test',
+			providerConfig: {
+				name: 'Test',
+				type: 'openai',
+				models: ['test'],
+				config: {baseURL: 'https://api.test.com'},
+			},
+			messages: [{role: 'user', content: 'read the files'}],
+			tools: {read_file: read, another: {...read, strict: true}},
+			callbacks: {},
+			maxRetries: 0,
+		}).catch(() => undefined);
+	}
+	t.is(requests.length, 2);
+	t.is(requests[0].tools[0].strict, false);
+	t.is(requests[0].tools[1].strict, true);
+	t.is(requests[1].tools[0].function?.strict, undefined);
+	t.is(read.strict, undefined);
 });

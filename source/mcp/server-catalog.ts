@@ -133,8 +133,8 @@ export function toPromptResult(result: SDKPromptResult): MCPPromptResult {
 
 /**
  * Tool names exposed by more than one connected server. Tools are keyed by
- * name, so only one of them is callable: the server connected last (later
- * in `serverTools` order) handles every call to that name.
+ * name, so only one of them is callable: the server latest in `serverTools`
+ * order (see MCPClient.sortServerTools) handles every call to that name.
  */
 export function findToolNameConflicts(
 	serverTools: Map<string, MCPTool[]>,

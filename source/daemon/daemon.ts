@@ -30,6 +30,7 @@ import {EventRouter} from '@/events/event-router';
 import {
 	type FileWatcherOptions,
 	FileWatcherSource,
+	refreshAiComment,
 } from '@/events/sources/file-watcher';
 import {
 	CiEventSource,
@@ -60,8 +61,7 @@ import {isTrustLevel} from '@/verify/trust-level';
 import {readCiWatchState, writeCiWatchState} from './ci-watch-state';
 import {DaemonIpcServer} from './ipc';
 import {
-	claimLockfile,
-	claimLockfileIfLive,
+	claimLockfileOrFindHolder,
 	getSocketPath,
 	readLiveLockfile,
 	removeLockfile,
@@ -100,6 +100,12 @@ export interface DaemonOptions {
 	 * so it's opt-in rather than on by default like file-watching/cron.
 	 */
 	ciWatch?: CiWatchConfig;
+	/**
+	 * Called when a client asks for a shutdown over IPC. Without it the daemon
+	 * is only stopped, which leaves the process to whatever else keeps it
+	 * alive; the process entry point supplies one that also exits.
+	 */
+	onShutdownRequest?: () => Promise<void>;
 	/**
 	 * Test seam: override how the CI-watch event source is constructed.
 	 * Defaults to the real `CiEventSource`. Lets specs verify the
@@ -161,7 +167,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<DaemonHandle> {
 	// surfaced as a raw `listen EADDRINUSE` instead of "already running"
 	// The exclusive create is the arbitration; the loser reports the same
 	// message as a daemon that was already up.
-	const claimed = await claimLockfile({
+	const {claimed, holder} = await claimLockfileOrFindHolder({
 		pid: process.pid,
 		// Filled in once the IPC server is listening. Readers treat an empty
 		// path as a start in progress, not as a dead daemon.
@@ -173,7 +179,6 @@ export async function startDaemon(opts: DaemonOptions): Promise<DaemonHandle> {
 			: 'comment-only',
 	});
 	if (!claimed) {
-		const holder = await claimLockfileIfLive(opts.projectRoot);
 		throw new Error(
 			holder
 				? `Daemon already running for ${opts.projectRoot} (pid ${holder.pid}${holder.socketPath ? `, socket ${holder.socketPath}` : ', starting up'}).`
@@ -207,7 +212,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<DaemonHandle> {
 		const ipcServer = new DaemonIpcServer(getSocketPath(opts.projectRoot), {
 			listSubscriptions: () => router.all(),
 			shutdown: async () => {
-				if (stopHandler.fn) await stopHandler.fn();
+				if (opts.onShutdownRequest) await opts.onShutdownRequest();
+				else if (stopHandler.fn) await stopHandler.fn();
 			},
 		});
 
@@ -318,6 +324,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<DaemonHandle> {
 						`event=${event.kind}`,
 				);
 			},
+			refreshAiComment: event => refreshAiComment(opts.projectRoot, event),
 		});
 		const router = new EventRouter(backpressure);
 

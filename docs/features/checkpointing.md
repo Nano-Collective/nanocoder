@@ -41,8 +41,12 @@ A checkpoint can cover less than your whole workspace:
 - At most 50 modified files are captured; anything beyond that is left out
 - A changed file outside the workspace is skipped rather than captured
 - A file that was captured but whose stored copy has since gone missing cannot be restored
+- A symbolic link is never captured. When a tool edits a file through a link, the file behind it is
+- When the list of new files is too large to read (64 MB of paths), only changes to tracked files are captured
 
 Any of these are reported when you restore, naming the files that were not put back, so a partial restore never looks like a complete one.
+
+A file that did not exist when the checkpoint was taken and exists now is deleted by the restore if the checkpoint recorded it as missing (for example, a tracked file you had deleted). Deleted files are listed after the restore.
 
 ## Example Workflow
 
@@ -66,7 +70,7 @@ When you load a checkpoint through the interactive selector (`/checkpoint load` 
 ## Storage
 
 Checkpoints are stored in .nanocoder/checkpoints/ in your project directory. Each project has its own checkpoints.
-Nanocoder automatically creates and maintains .nanocoder/.gitignore to exclude runtime files such as checkpoints/, timeline/, and daemon.* from Git, while keeping user configuration directories trackable.
+Nanocoder automatically creates and maintains .nanocoder/.gitignore to exclude runtime files such as checkpoints/, timeline/, and daemon.* from Git, while keeping user configuration directories trackable. The file also ignores itself, so using Nanocoder does not leave your working tree dirty. To share rules of your own through it, add it with `git add -f`; Nanocoder does not hide a file you already committed or wrote yourself.
 
 If the ignore file cannot be updated, Nanocoder logs a warning and continues operating. In that case, verify your Git ignore rules manually before committing.
 
@@ -82,4 +86,3 @@ Snapshots skip anything matched by `.gitignore`, but deliberately ignore [`.nano
 
 ## Daemon Checkpoints
 
-The [daemon](skills.md#the-daemon) saves a `trigger-<timestamp>` checkpoint before each triggered run, under the provider name `trigger`. It keeps the newest 20: after each save it deletes older checkpoints that have both that name prefix and that provider. Checkpoints you save yourself are never deleted, even if your provider is called `trigger`.

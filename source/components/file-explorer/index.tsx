@@ -1,7 +1,7 @@
 import {readFile} from 'node:fs/promises';
 import {dirname} from 'node:path';
 import {Box, Text, useFocus, useInput} from 'ink';
-import {useEffect, useMemo, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
 import {getSyntaxTheme} from '@/config/themes';
 import {
@@ -173,10 +173,18 @@ export function FileExplorer({onClose}: FileExplorerProps) {
 		}
 	}, [previewSource, previewLanguage, colors]);
 
-	// Load preview when entering preview mode
+	const previewNodeRef = useRef<FileNode | null>(null);
+
+	// Load preview when entering preview mode. The view switches at once, so
+	// everything about the previous file is cleared before the read starts.
 	const loadPreviewForNode = async (node: FileNode) => {
+		previewNodeRef.current = node;
+		setPreviewPath(node.path);
+		setPreviewSource(null);
+		setPreviewError(null);
+		setPreviewScroll(0);
+
 		if (node.isDirectory) {
-			setPreviewSource(null);
 			setPreviewError('Cannot preview directory');
 			return;
 		}
@@ -189,6 +197,8 @@ export function FileExplorer({onClose}: FileExplorerProps) {
 
 		try {
 			const content = await readFile(node.absolutePath, 'utf-8');
+			// Another file was opened while this one was being read.
+			if (previewNodeRef.current !== node) return;
 			const lang = getLanguageFromPath(node.path);
 
 			// Compress indentation for compact display in narrow terminals
@@ -198,11 +208,8 @@ export function FileExplorer({onClose}: FileExplorerProps) {
 
 			setPreviewLanguage(lang);
 			setPreviewSource(compressedContent);
-			setPreviewPath(node.path);
-			setPreviewError(null);
-			setPreviewScroll(0);
 		} catch {
-			setPreviewSource(null);
+			if (previewNodeRef.current !== node) return;
 			setPreviewError('Cannot preview (binary or unreadable)');
 		}
 	};
@@ -340,15 +347,17 @@ export function FileExplorer({onClose}: FileExplorerProps) {
 					return newQuery;
 				});
 				setSelectedIndex(0);
-			} else if (input && input.length === 1 && !key.ctrl && !key.meta) {
-				setSearchQuery(prev => prev + input);
-				setSelectedIndex(0);
 			} else if (key.upArrow) {
 				setSelectedIndex(prev => Math.max(0, prev - 1));
 			} else if (key.downArrow) {
 				setSelectedIndex(prev => Math.min(filteredList.length - 1, prev + 1));
 			} else if (key.return) {
+				// Ink also passes Enter as the input "\r", so it must be handled
+				// before typed characters.
 				handleSelect();
+			} else if (input && input.length === 1 && !key.ctrl && !key.meta) {
+				setSearchQuery(prev => prev + input);
+				setSelectedIndex(0);
 			}
 			return;
 		}
@@ -428,6 +437,8 @@ export function FileExplorer({onClose}: FileExplorerProps) {
 				<Box flexDirection="column" marginTop={1}>
 					{previewError ? (
 						<Text color={colors.warning}>{previewError}</Text>
+					) : preview === null ? (
+						<Text color={colors.secondary}>Loading preview...</Text>
 					) : (
 						visiblePreviewLines.map((line, i) => (
 							<Text key={i} wrap="truncate">

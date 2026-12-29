@@ -338,3 +338,9 @@ test('describeGapsMessage indents detail lines past its own bullet', t => {
 	t.true(bulleted!.startsWith('  • '));
 	t.true(detail!.startsWith('      - '));
 });
+
+test('describeCheckpointGaps reports an untracked listing that overflowed', t => {
+	const gaps = gapsFor({untrackedOmitted: true});
+	t.is(gaps.length, 1);
+	t.regex(gaps[0]!, /new \(untracked\) files was too large/);
+});

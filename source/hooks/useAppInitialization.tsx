@@ -1,4 +1,3 @@
-import {pathToFileURL} from 'node:url';
 import React, {useEffect, useRef} from 'react';
 import {ConfigurationError, createLLMClient} from '@/client-factory';
 import {commandRegistry} from '@/commands';
@@ -25,7 +24,8 @@ import {CustomCommandExecutor} from '@/custom-commands/executor';
 import {CustomCommandLoader} from '@/custom-commands/loader';
 import {resolveStartupProvider} from '@/hooks/startup-provider';
 import {setAvailableSubagents} from '@/input/prompt-processor';
-import {getLSPManager, type LSPInitResult} from '@/lsp/index';
+import type {LSPInitResult} from '@/lsp/index';
+import {startConfiguredLSPServers} from '@/lsp/start-configured';
 import {
 	setCommandLoaderGetter,
 	setToolManagerGetter,
@@ -105,6 +105,31 @@ interface UseAppInitializationProps {
 	isTrusted: boolean;
 }
 
+/**
+ * Point the `agent` tool at the session's current client. Called whenever that
+ * client changes, so subagents that inherit their provider follow a /model
+ * switch instead of staying on the provider the app started with.
+ */
+export function attachSubagentExecutor(
+	toolManager: ToolManager,
+	client: LLMClient,
+	developmentModeRef?: UseAppInitializationProps['developmentModeRef'],
+): void {
+	const executor = new SubagentExecutor(
+		toolManager,
+		client,
+		process.cwd(),
+		'normal',
+		recordSubagentApiCallForStats,
+	);
+	// Read the live development mode per tool call so subagents honor
+	// the current mode (and mid-run switches), matching the main loop.
+	if (developmentModeRef) {
+		executor.setModeResolver(() => developmentModeRef.current ?? 'normal');
+	}
+	setAgentToolExecutor(executor);
+}
+
 export function useAppInitialization({
 	setClient,
 	setCurrentModel,
@@ -137,7 +162,8 @@ export function useAppInitialization({
 		preferredModel?: string,
 		isProgrammatic: boolean = false,
 		strictProvider: boolean = false,
-	): Promise<LLMClient | null> => {
+		isFallback: boolean = false,
+	): Promise<void> => {
 		// Lint provider configs before instantiation so typos and misplaced
 		// blocks surface as warnings in the chat queue, without a box —
 		// matches the existing "no box" convention for inline diagnostics.
@@ -152,12 +178,21 @@ export function useAppInitialization({
 			);
 		}
 
-		const {client, actualProvider} = await createLLMClient(
+		const {client, actualProvider, skippedReason} = await createLLMClient(
 			preferredProvider,
 			preferredModel,
 			undefined,
 			{strictProvider},
 		);
+		if (skippedReason) {
+			addToChatQueue(
+				<WarningMessage
+					key={generateKey('provider-skipped')}
+					message={`Using provider '${actualProvider}' because an earlier one can't be used (${skippedReason}). Choose one with /model.`}
+					hideBox={true}
+				/>,
+			);
+		}
 		setClient(client);
 		setCurrentProvider(actualProvider);
 		setCurrentProviderConfig(client.getProviderConfig());
@@ -190,12 +225,11 @@ export function useAppInitialization({
 		// provider or model. Tie it to the ones the session starts on.
 		bindSessionContextLimit({provider: actualProvider, model: finalModel});
 
-		if (!isProgrammatic) {
+		// A fallback is not the user's choice, so it never becomes the saved one.
+		if (!isProgrammatic && !isFallback && !skippedReason) {
 			// Save the preference - use actualProvider and the model that was actually set
 			updateLastUsed(actualProvider, finalModel);
 		}
-
-		return client;
 	};
 
 	// Seed the autocomplete cache from a populated CustomCommandLoader. The
@@ -320,19 +354,6 @@ export function useAppInitialization({
 	// Initialize LSP servers with auto-discovery
 	const initializeLSPServers = async () => {
 		const lspConfig = getAppConfig();
-		const autoDiscover = lspConfig.lsp?.autoDiscover !== false;
-		const lspManager = await getLSPManager({
-			rootUri: pathToFileURL(process.cwd()).href,
-			autoDiscover,
-			// Use custom servers from config if provided
-			servers: lspConfig.lspServers?.map(server => ({
-				name: server.name,
-				command: server.command,
-				args: server.args,
-				languages: server.languages,
-				env: server.env,
-			})),
-		});
 
 		// Initialize status array for configured servers
 		const lspStatus: LSPConnectionStatus[] = [];
@@ -380,17 +401,7 @@ export function useAppInitialization({
 		};
 
 		try {
-			await lspManager.initialize({
-				autoDiscover,
-				servers: lspConfig.lspServers?.map(server => ({
-					name: server.name,
-					command: server.command,
-					args: server.args,
-					languages: server.languages,
-					env: server.env,
-				})),
-				onProgress,
-			});
+			await startConfiguredLSPServers(onProgress);
 
 			// Mark any remaining pending servers as failed
 			lspStatus.forEach((status, index) => {
@@ -460,31 +471,13 @@ export function useAppInitialization({
 				);
 			}
 			const model = cliModel || profileModel || modeConfig?.model || undefined;
-			const client = await initializeClient(
+			await initializeClient(
 				provider,
 				model,
 				isProgrammatic,
 				Boolean(cliProvider),
+				staleName !== undefined,
 			);
-
-			// Create and initialize the SubagentExecutor if client was successfully created
-			if (client) {
-				const executor = new SubagentExecutor(
-					toolManager,
-					client,
-					process.cwd(),
-					'normal',
-					recordSubagentApiCallForStats,
-				);
-				// Read the live development mode per tool call so subagents honor
-				// the current mode (and mid-run switches), matching the main loop.
-				if (developmentModeRef) {
-					executor.setModeResolver(
-						() => developmentModeRef.current ?? 'normal',
-					);
-				}
-				setAgentToolExecutor(executor);
-			}
 		} catch (error) {
 			// Check if it's a ConfigurationError
 			if (error instanceof ConfigurationError) {
@@ -550,7 +543,11 @@ export function useAppInitialization({
 				addToChatQueue(
 					<ErrorMessage
 						key={generateKey('init-error')}
-						message={`No providers available: ${String(error)}`}
+						message={
+							error instanceof Error && error.message.startsWith("Provider '")
+								? `${error.message}\n\nOr choose another provider with /model.`
+								: `No providers available: ${String(error)}`
+						}
 						hideBox={true}
 					/>,
 				);
@@ -598,6 +595,7 @@ export function useAppInitialization({
 			setAvailableSubagents(refreshedSummaries);
 			setAvailableAgentNames(refreshedSummaries);
 			for (const err of result.loadErrors) {
+				if (err.reported) continue;
 				const where = err.filePath ?? err.bundlePath;
 				addToChatQueue(
 					<ErrorMessage

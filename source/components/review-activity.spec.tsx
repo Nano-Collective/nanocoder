@@ -152,7 +152,13 @@ test('a finished review shows an incomplete outcome instead of the run status', 
 	t.true(stripAnsi(incomplete.lastFrame() ?? '').includes('Review · incomplete · 1 agent'));
 	incomplete.unmount();
 
-	for (const outcome of ['completed', 'clarification', 'empty'] as const) {
+	const unresolved = renderWithTheme(
+		<ReviewActivity summary={summary} recentCount={0} outcome="clarification" />,
+	);
+	t.true(stripAnsi(unresolved.lastFrame() ?? '').includes('Review · needs a target · 1 agent'));
+	unresolved.unmount();
+
+	for (const outcome of ['completed', 'empty'] as const) {
 		const other = renderWithTheme(
 			<ReviewActivity summary={summary} recentCount={0} outcome={outcome} />,
 		);

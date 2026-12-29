@@ -5,6 +5,7 @@ import test from 'ava';
 import {
 	extractImagePathFromText,
 	extractImageReferences,
+	mediaTypeForBytes,
 	mediaTypeForPath,
 	readImageFile,
 } from './clipboard-image.js';
@@ -136,6 +137,16 @@ test('extractImageReferences returns multiple resolved paths', t => {
 	t.is(text, '[Image #1] and [Image #2]');
 });
 
+test('extractImageReferences numbers mixed quoted and unquoted paths in reading order', t => {
+	const a = join(dir, 'first.png');
+	const b = join(dir, 'second one.png');
+	const c = join(dir, 'third.png');
+	for (const file of [a, b, c]) writeFileSync(file, PNG_BYTES);
+	const {text, paths} = extractImageReferences(`${a} then "${b}" then ${c}`, 1);
+	t.is(text, '[Image #2] then [Image #3] then [Image #4]');
+	t.deepEqual(paths, [a, b, c]);
+});
+
 test('extractImageReferences numbers placeholders from startIndex', t => {
 	const file = join(dir, 'offset.png');
 	writeFileSync(file, PNG_BYTES);
@@ -144,4 +155,23 @@ test('extractImageReferences numbers placeholders from startIndex', t => {
 	const {text, paths} = extractImageReferences(`see '${file}'`, 2);
 	t.deepEqual(paths, [file]);
 	t.is(text, 'see [Image #3]');
+});
+
+test('mediaTypeForBytes recognises each supported format', t => {
+	t.is(mediaTypeForBytes(PNG_BYTES), 'image/png');
+	t.is(mediaTypeForBytes(Buffer.from([0xff, 0xd8, 0xff, 0xe0])), 'image/jpeg');
+	t.is(mediaTypeForBytes(Buffer.from('GIF89a')), 'image/gif');
+	t.is(mediaTypeForBytes(Buffer.from('RIFF\x04\0\0\0WEBPVP8 ')), 'image/webp');
+	t.is(mediaTypeForBytes(Buffer.from('RIFF\x04\0\0\0WAVEfmt ')), undefined);
+	t.is(mediaTypeForBytes(Buffer.from('<svg/>')), undefined);
+	t.is(mediaTypeForBytes(Buffer.alloc(0)), undefined);
+});
+
+test('a file that only looks like an image by name is not attached', t => {
+	const file = join(dir, 'lfs.png');
+	writeFileSync(file, 'version https://git-lfs.github.com/spec/v1\n');
+	t.is(readImageFile(file), null);
+	const {text, paths} = extractImageReferences(`see ${file}`);
+	t.deepEqual(paths, []);
+	t.is(text, `see ${file}`);
 });

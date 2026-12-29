@@ -105,7 +105,7 @@ File editing uses a content-based approach:
 - `diff_edit`: Applies search/replace edits to a file
 - `write_file`: Whole file overwrites
 
-Two execution paths exist: native tool calling (preferred, via AI SDK) and an XML fallback for models that don't support tools. `LLMChatResponse.toolsDisabled` signals which path produced the response. The conversation loop runs `parseToolCalls()` (in `source/tool-calling/`) whenever the response has no native tool calls — always on the fallback path, and on the native path too, since models marketed as native-tool-capable sometimes regress to emitting tool-call text. Malformed text there feeds the self-correction retry loop capped by `nanocoder.retries.maxMalformedRetries`.
+Two execution paths exist: native tool calling (preferred, via AI SDK) and an XML fallback for models that don't support tools. `LLMChatResponse.toolsDisabled` signals which path produced the response. On the fallback path every frontend runs `parseToolCalls()` (in `source/tool-calling/`) on the reply. On the native path only the TUI and `/review` read calls out of text (models marketed as native-tool-capable sometimes regress to emitting them), through `parseNativeTurnToolCalls()`: such a reply is usually an ordinary answer that may quote a call, so calls in code stay text, only offered tools count, and a call with prose around it always asks the user. `--plain`, ACP and subagents have nobody to ask and never run text calls from a native-tool model. Malformed text there feeds the self-correction retry loop capped by `nanocoder.retries.maxMalformedRetries`.
 
 ### Command System
 

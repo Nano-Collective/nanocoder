@@ -4,6 +4,7 @@
  * `/copy code` copies just the last fenced code block from that response.
  */
 import {errorMsg, successMsg, warningMsg} from '@/components/message-factory';
+import {splitFences} from '@/markdown-parser/fences';
 import type {Command} from '@/types/commands';
 import type {Message} from '@/types/core';
 import {type ClipboardRoute, copyTextToClipboard} from '@/utils/clipboard';
@@ -18,39 +19,11 @@ function findLastAssistantContent(messages: Message[]): string | undefined {
 	return undefined;
 }
 
-/**
- * Extract raw bodies of fenced code blocks from markdown.
- *
- * Mirrors the fence recognition in `source/markdown-parser/index.ts`: both
- * fences must sit at the start of a line (after optional spaces/tabs only)
- * so fences nested inside a blockquote (`> ``` `) are not treated as
- * copyable code. Leading indentation on the opening fence is stripped from
- * each content line so indented fences (e.g. inside a list item) copy
- * cleanly. Matches the VS Code webview behaviour of copying the most
- * recent (last) block — callers pick `blocks[blocks.length - 1]`.
- */
+/** Raw bodies of the fenced code blocks, in reading order. */
 function extractCodeBlocks(markdown: string): string[] {
-	const blocks: string[] = [];
-	const pattern =
-		/^([ \t]*)```[a-zA-Z0-9\-+#]*[ \t]*\r?\n([\s\S]*?)^\1```[ \t]*$/gm;
-	let match: RegExpExecArray | null;
-	while ((match = pattern.exec(markdown)) !== null) {
-		const indent = match[1] ?? '';
-		let code = match[2] ?? '';
-		if (indent) {
-			code = code
-				.split('\n')
-				.map(line =>
-					line.startsWith(indent) ? line.slice(indent.length) : line,
-				)
-				.join('\n');
-		}
-		// The capture includes the newline before the closing fence; drop one
-		// trailing newline to match the webview's `textContent.replace(/\n$/, '')`.
-		code = code.replace(/\r?\n$/, '');
-		blocks.push(code);
-	}
-	return blocks;
+	return splitFences(markdown)
+		.filter(segment => segment.kind === 'code')
+		.map(segment => segment.text);
 }
 
 function copiedMessage(
@@ -141,7 +114,7 @@ export const copyCommand: Command = {
 			copiedMessage(
 				route,
 				'last response',
-				`${content.length.toLocaleString()} characters`,
+				`${content.length.toLocaleString('en-US')} characters`,
 			),
 			'copy',
 		);

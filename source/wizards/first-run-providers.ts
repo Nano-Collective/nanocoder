@@ -22,6 +22,9 @@ const NON_CHAT_MODEL_MARKER = /(?:^|[-_.])(?:embed|rerank)/i;
 const EMBEDDING_MODEL_FAMILY =
 	/^(?:all-minilm|all-mpnet|bge-(?:small|base|large|m3)|(?:multilingual-)?e5-(?:small|base|large)|gte-(?:small|base|large)|paraphrase-multilingual)(?:$|[-_.])/i;
 
+// Ollama lists the models it only relays to ollama.com next to the local ones.
+const CLOUD_MODEL = /[:-]cloud$/i;
+
 const LOCAL_TEMPLATES = [
 	{id: 'ollama', api: 'ollama'},
 	{id: 'lmstudio', api: 'openai-compatible'},
@@ -58,6 +61,10 @@ function configFileState(path: string): 'missing' | 'empty' | 'existing' {
 			? 'missing'
 			: 'existing';
 	}
+}
+
+export function hasSavedConfig(path: string): boolean {
+	return configFileState(path) === 'existing';
 }
 
 function setupPaths(
@@ -148,7 +155,9 @@ export async function detectFirstRunProviders(
 						...new Set(
 							response.models
 								.map(model => model.id)
-								.filter(id => !isKnownNonChatModel(id)),
+								.filter(
+									id => !isKnownNonChatModel(id) && !CLOUD_MODEL.test(id),
+								),
 						),
 					];
 					if (!models.length) continue;

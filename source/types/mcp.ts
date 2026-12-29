@@ -79,6 +79,13 @@ export interface MCPPromptResult {
 	messages: MCPPromptMessage[];
 }
 
+export interface MCPFailedServer {
+	name: string;
+	transport: string;
+	/** Why the last connection attempt failed, with URL secrets removed. */
+	error: string;
+}
+
 export interface MCPInitResult {
 	serverName: string;
 	success: boolean;

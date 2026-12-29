@@ -178,6 +178,8 @@ Event kinds:
   root `.gitignore` / `.nanocoderignore` (loaded once at daemon startup via
   standalone pattern matching, without querying Git's tracked-file index)
   are not reported.
+- `file.ai-comment` - a code comment ending in `AI!` or `AI?` was added.
+  Filter: `paths`, as above. See [AI comments](#ai-comments).
 - `schedule.cron` - filter: `cron`, a standard 5-field expression (or
   6-field with seconds). An invalid expression is rejected when the
   file loads instead of reaching the daemon.
@@ -190,6 +192,48 @@ A malformed `subscribe:` block on a single-file command, agent or tool
 is logged and dropped: the member still loads, just without triggers.
 In `skill.yaml` it fails the bundle's load, with the error shown by
 `/skills` and in the daemon log.
+
+### AI comments
+
+Ask for a change from any editor: end a code comment with `AI!` to have
+something done, or `AI?` to ask a question, and save the file.
+
+```ts
+// handle a missing user here AI!
+// why is this cached twice? AI?
+```
+
+Nothing runs until something subscribes and the [daemon](#the-daemon) is
+running. This agent in `.nanocoder/agents/ai-comments.md` is enough:
+
+```markdown
+---
+name: ai-comments
+description: Resolves AI! and AI? comments left in the code
+tools: [read_file, search_file_contents, string_replace]
+subscribe:
+  - kind: file.ai-comment
+    paths: ["src/**"]
+---
+
+Do what the comment asks, then delete the comment. For a question, replace
+the comment with a short answer.
+```
+
+The run is given the file, line, comment and the five lines on either side.
+Its result goes to the daemon log, so have the agent write any answer you want
+to see into the file.
+
+- The marker is case-sensitive, needs the `!` or `?`, and must end the
+  comment, with no code after it on that line. These comments count: `// …`, `# …`, `-- …`, `/* … */`,
+  `{/* … */}`, `<!-- … -->` and ` * …` lines inside a block comment.
+- Prose files (`.md`, `.mdx`, `.markdown`, `.txt`, `.rst`, `.adoc`), ignored
+  files and files over 1 MB are not scanned.
+- Only new markers fire. Those already in the project when the daemon starts
+  are left alone, and moving a comment does not fire it again.
+- Several markers run one at a time, in order. One that is gone by its turn,
+  because an earlier run resolved it, is skipped. Up to 50 wait per
+  subscription, and those still waiting when the daemon stops do not run.
 
 ### `confirm: true`
 
@@ -214,6 +258,7 @@ the daemon's job.
 
 ```
 nanocoder daemon start      # spawn the per-project daemon detached
+                            # (--foreground: stay attached until it stops)
 nanocoder daemon stop       # SIGTERM the daemon, wait for lockfile cleanup
 nanocoder daemon status     # running / not running, PID, uptime, socket, CI trust level
 nanocoder daemon logs       # tail .nanocoder/daemon.log (last 64KB)
@@ -234,11 +279,25 @@ the daemon child that owns `daemon.log` is spawned, so it goes to the
 `daemon start` command's own output — under an autostart service, wherever
 the service manager sends it — not to `daemon.log`.
 
+On macOS and Linux the service runs `daemon start --foreground`, so the
+service manager supervises the daemon itself: it starts at login, is restarted
+about 30 seconds after a crash or a refused start, and stays down after
+`nanocoder daemon stop` until the next login. `daemon uninstall` also stops a
+daemon that the service started. One that you started by hand keeps running
+until `daemon stop`. On Windows the task starts a detached daemon, so run
+`daemon stop` as well when you uninstall.
+
+A service does not read your shell profile. `daemon install` saves the absolute
+path of the command, your current `PATH`, and `NANOCODER_CONFIG_DIR`,
+`NANOCODER_DATA_DIR` and `NANOCODER_LOG_DIR` when they are set. It never saves
+API keys, so a key that your config reads as `$VAR` must come from the project's
+`.env` file. Run `daemon install` again after you move Node or Nanocoder.
+
 The daemon writes a JSON lockfile at `.nanocoder/daemon.json` (PID,
 socket path, start time) and an append-only log at
-`.nanocoder/daemon.log`. Stale lockfiles (PID no longer alive, or nothing
-listening on the recorded socket because the OS reused the PID) are
-reaped automatically on the next `daemon start` or `daemon status`.
+`.nanocoder/daemon.log`. Stale lockfiles (PID no longer alive, nothing
+listening on the recorded socket because the OS reused the PID, or a file
+that cannot be read) are reaped automatically on the next `daemon start` or `daemon status`.
 
 Auto-start ships for **macOS** (LaunchAgent under
 `~/Library/LaunchAgents/`), **Linux** (systemd user unit under
@@ -326,6 +385,11 @@ Flags:
 --yes             skip the trust prompt (for scripts and CI)
 --index <url>     use a different skills.json for name resolution
 ```
+
+To try one, the repository's
+[examples/](https://github.com/Nano-Collective/nanocoder/tree/main/examples)
+folder has tested bundles: from a checkout, run
+`nanocoder skills add ./examples/pr-reviewer`.
 
 Without `--subdir`, the manifest is looked for at the repo root, then at
 `skills/<name>/`, then across a one-directory-per-bundle layout. A repo with

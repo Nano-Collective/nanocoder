@@ -2,6 +2,7 @@ import chalk from 'chalk';
 import {getSyntaxTheme} from '@/config/themes';
 import {highlight} from '@/terminal/highlighter';
 import type {Colors} from '../types/markdown-parser.js';
+import {splitFences} from './fences.js';
 import {decodeHtmlEntities} from './html-entities.js';
 import {renderMarkdownTables} from './table-parser.js';
 
@@ -56,49 +57,39 @@ function _parseMarkdownCore(
 		_getPlaceholderPrefixes(decodedSource);
 
 	// Initialize markdown processing
-	let result = text;
+	let result: string;
 
 	const codeBlocks: string[] = [];
 	const inlineCodes: string[] = [];
 	const codeMarkers: string[] = [];
 	const inlineMarkers: string[] = [];
 
-	// Extract and protect fenced code blocks BEFORE HTML processing
-	result = result.replace(
-		/^([ \t]*)```([a-zA-Z0-9\-+#]+)?\n([\s\S]*?)^\1```/gm,
-		(_match, indent: string, lang: string | undefined, code: string) => {
-			const dedented = indent
-				? code
-						.split('\n')
-						.map(line =>
-							line.startsWith(indent) ? line.slice(indent.length) : line,
-						)
-						.join('\n')
-				: code;
+	// Extract and protect fenced code blocks BEFORE HTML processing.
+	result = splitFences(text)
+		.map(segment => {
+			if (segment.kind === 'text') return segment.text;
+			// Convert tabs to 2 spaces to prevent terminal rendering at 8-space
+			// width. Only blank lines are trimmed: the first line keeps its indent.
+			const code = segment.text
+				.replace(/^(?:[ \t]*\n)+/, '')
+				.trimEnd()
+				.replace(/\t/g, '  ');
+			const placeholder = `${codePrefix}${codeBlocks.length}__`;
+			codeMarkers.push(placeholder);
 			try {
-				// Convert tabs to 2 spaces to prevent terminal rendering at 8-space width
-				const codeStr = dedented.trim().replace(/\t/g, '  ');
-				// Apply syntax highlighting with detected language
-				const highlighted = highlight(codeStr, {
-					language: lang || 'plaintext',
-					theme: getSyntaxTheme(themeColors),
-				});
-				const placeholder = `${codePrefix}${codeBlocks.length}__`;
-				codeMarkers.push(placeholder);
-				codeBlocks.push(highlighted);
-				return placeholder;
+				codeBlocks.push(
+					highlight(code, {
+						language: segment.lang || 'plaintext',
+						theme: getSyntaxTheme(themeColors),
+					}),
+				);
 			} catch {
 				// Fallback to plain colored text if highlighting fails
-				const formatted = chalk.hex(themeColors.tool)(
-					dedented.trim().replace(/\t/g, '  '),
-				);
-				const placeholder = `${codePrefix}${codeBlocks.length}__`;
-				codeMarkers.push(placeholder);
-				codeBlocks.push(formatted);
-				return placeholder;
+				codeBlocks.push(chalk.hex(themeColors.tool)(code));
 			}
-		},
-	);
+			return placeholder;
+		})
+		.join('\n');
 
 	// Entity-encoded pipes decode into structural pipes before the table
 	// scan; hold them as placeholders so they stay cell content.
@@ -133,6 +124,19 @@ function _parseMarkdownCore(
 		return placeholder;
 	});
 
+	// Links [text](url). Before every other rule that emits ANSI codes, and
+	// never across one: the `[` that opens an escape code is not a link's.
+	result = result.replace(
+		/(?<!\x1b)\[([^\[\]\n\x1b]+)\]\(([^)\n\x1b]+)\)/g,
+		(_match, text, url) => {
+			return (
+				chalk.hex(themeColors.info).underline(text) +
+				' ' +
+				chalk.hex(themeColors.secondary)(`(${url})`)
+			);
+		},
+	);
+
 	// Step 4: Process markdown formatting (now safe from code interference)
 	// Process lists FIRST before italic, since * at start of line is a list, not italic
 	result = result.replace(/^([ \t]*)[-*]\s+(.+)$/gm, (_match, indent, text) => {
@@ -161,15 +165,6 @@ function _parseMarkdownCore(
 	// Headings (# Heading)
 	result = result.replace(/^(#{1,6})\s+(.+)$/gm, (_match, _hashes, text) => {
 		return chalk.hex(themeColors.primary).bold(text);
-	});
-
-	// Links [text](url)
-	result = result.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_match, text, url) => {
-		return (
-			chalk.hex(themeColors.info).underline(text) +
-			' ' +
-			chalk.hex(themeColors.secondary)(`(${url})`)
-		);
 	});
 
 	// Blockquotes (> text)

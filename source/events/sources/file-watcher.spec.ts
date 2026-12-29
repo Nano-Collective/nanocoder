@@ -4,7 +4,7 @@ import {join} from 'node:path';
 import test from 'ava';
 import {EventRouter} from '@/events/event-router';
 import type {Event, Subscription, SubscriptionDispatcher} from '@/events/types';
-import {FileWatcherSource} from './file-watcher';
+import {FileWatcherSource, refreshAiComment} from './file-watcher';
 
 console.log(`\nfile-watcher.spec.ts`);
 
@@ -511,9 +511,11 @@ test.serial('detectAiComments recognises each comment style for AI! and AI?', as
 				'<!-- html comment AI? -->',
 				' * javadoc line AI!',
 				'run(); // trailing comment AI?',
+				'  {/* jsx comment AI! */}',
+				'<p>{/* inline jsx comment AI? */ }',
 			].join('\n'),
 		);
-		await waitFor(() => aiCommentEvents(events).length >= 7);
+		await waitFor(() => aiCommentEvents(events).length >= 9);
 		const comments = aiCommentEvents(events).map(e => e.payload.comment);
 		t.deepEqual(comments, [
 			'slash comment',
@@ -523,6 +525,8 @@ test.serial('detectAiComments recognises each comment style for AI! and AI?', as
 			'html comment',
 			'javadoc line',
 			'trailing comment',
+			'jsx comment',
+			'inline jsx comment',
 		]);
 	} finally {
 		await cleanup();
@@ -735,6 +739,34 @@ test.serial('gitignore matcher handles edge paths, directory-only rules, and exp
 		await overrideSource.stop();
 	} finally {
 		await source.stop();
+		await rm(dir, {recursive: true, force: true});
+	}
+});
+
+test.serial('refreshAiComment follows a marker that moved and drops one that is gone', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'fw-ai-refresh-spec-'));
+	const event: AiCommentEvent = {
+		kind: 'file.ai-comment',
+		payload: {
+			file: 'a.ts',
+			comment: 'fix this',
+			marker: 'AI!',
+			line: 1,
+			context: '// fix this AI!',
+		},
+		at: Date.now(),
+	};
+	try {
+		await writeFile(join(dir, 'a.ts'), 'import x;\n// fix this AI!\nbody();\n');
+		const moved = await refreshAiComment(dir, event);
+		t.is(moved?.payload.line, 2);
+		t.true(moved?.payload.context.includes('import x;'));
+
+		await writeFile(join(dir, 'a.ts'), '// fix this AI?\nbody();\n');
+		t.is(await refreshAiComment(dir, event), null);
+		await rm(join(dir, 'a.ts'));
+		t.is(await refreshAiComment(dir, event), null);
+	} finally {
 		await rm(dir, {recursive: true, force: true});
 	}
 });

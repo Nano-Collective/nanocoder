@@ -18,6 +18,7 @@ import {
 	boundedToolResult,
 	externalSourceFor,
 	markSessionExternalContent,
+	marksExternalContent,
 } from '@/tools/runtime/external-content';
 import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
 import {createCancellationResults} from '@/tools/runtime/tool-cancellation';
@@ -94,6 +95,8 @@ export async function processToolUse(
 	)?.externalSource;
 
 	let handlerStarted = false;
+	let captureTimeline: TimelineManager | null = null;
+	let timelineCapture: TimelineCaptureContext = null;
 	try {
 		const toolRegistry =
 			options?.toolManager?.getToolRegistry() ?? toolRegistryGetter?.();
@@ -137,8 +140,6 @@ export async function processToolUse(
 		// Per-tool before-images, only for the interactive loop: it sets turnId
 		// so `/rewind` can put back exactly the files a turn touched. ACP wraps
 		// its own capture and never sets it here, so the two cannot double up.
-		let captureTimeline: TimelineManager | null = null;
-		let timelineCapture: TimelineCaptureContext = null;
 		if (options?.turnId && options.sessionId) {
 			try {
 				captureTimeline = getSessionTimeline(
@@ -161,22 +162,7 @@ export async function processToolUse(
 			}
 		}
 
-		const result = await (async () => {
-			try {
-				return await handler(parsedArgs, options);
-			} finally {
-				if (captureTimeline) {
-					try {
-						await finishTimelineCapture(
-							{timeline: captureTimeline},
-							timelineCapture,
-						);
-					} catch {
-						// Same: the tool already ran, a capture failure changes nothing.
-					}
-				}
-			}
-		})();
+		const result = await handler(parsedArgs, options);
 
 		// A handler may declare that this particular answer came from outside
 		// even though the tool itself is not an external source: `agent` does
@@ -249,7 +235,7 @@ export async function processToolUse(
 					options?.client,
 				);
 
-		if (externalSource) {
+		if (marksExternalContent(externalSource)) {
 			markSessionExternalContent(options?.sessionId);
 		}
 		return {
@@ -289,7 +275,7 @@ export async function processToolUse(
 		// A thrown failure from an external tool is framed like its output: the
 		// message usually carries the server's or the page's own words.
 		const externalSource = externalSourceFor(declaredSource, failedArgs);
-		if (externalSource) {
+		if (marksExternalContent(externalSource)) {
 			markSessionExternalContent(options?.sessionId);
 		}
 		return {
@@ -308,5 +294,17 @@ export async function processToolUse(
 			isError: true,
 			...(externalSource ? {externalSource} : {}),
 		};
+	} finally {
+		// Last, so the formatter and the hooks above count as part of the call.
+		if (captureTimeline) {
+			try {
+				await finishTimelineCapture(
+					{timeline: captureTimeline},
+					timelineCapture,
+				);
+			} catch {
+				// The tool already ran, a capture failure changes nothing.
+			}
+		}
 	}
 }

@@ -91,8 +91,14 @@ test('getDefaultConfigDir honors NANOCODER_CONFIG_DIR override', t => {
 });
 
 test('getDefaultConfigDir returns a path ending in "nanocoder"', t => {
-	const dir = getDefaultConfigDir();
-	t.true(dir.endsWith('nanocoder'), `got ${dir}`);
+	const previous = process.env.NANOCODER_CONFIG_DIR;
+	try {
+		delete process.env.NANOCODER_CONFIG_DIR;
+		const dir = getDefaultConfigDir();
+		t.true(dir.endsWith('nanocoder'), `got ${dir}`);
+	} finally {
+		if (previous !== undefined) process.env.NANOCODER_CONFIG_DIR = previous;
+	}
 });
 
 // ============================================================================

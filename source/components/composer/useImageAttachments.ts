@@ -1,4 +1,4 @@
-import {useCallback, useState} from 'react';
+import {useCallback, useRef, useState} from 'react';
 import {
 	extractImageReferences,
 	readClipboardImage,
@@ -41,9 +41,24 @@ export function collectDroppedImages(
  * Images waiting to go out with the next message. We never gate on a
  * model-capability heuristic: if the model can't see images it will say so
  * or error, which is clearer than an over-cautious warning on every attach.
+ *
+ * `sharedStore` keeps the list where it outlives this hook, like the draft
+ * text in useInputState.
  */
-export function useImageAttachments() {
-	const [attachments, setAttachments] = useState<ImageAttachment[]>([]);
+export function useImageAttachments(sharedStore?: {
+	current: ImageAttachment[];
+}) {
+	const localStoreRef = useRef<ImageAttachment[]>([]);
+	const storeRef = sharedStore ?? localStoreRef;
+	const [attachments, setSnapshot] = useState(storeRef.current);
+	/** Replace the whole list (restoring a draft or a queued message). */
+	const replace = useCallback(
+		(images: ImageAttachment[]) => {
+			storeRef.current = images;
+			setSnapshot(images);
+		},
+		[storeRef],
+	);
 
 	/**
 	 * Ctrl+V: attach the image on the system clipboard, if there is one. Text
@@ -54,23 +69,18 @@ export function useImageAttachments() {
 	const attachFromClipboard = useCallback(() => {
 		const image = readClipboardImage();
 		if (image) {
-			setAttachments(prev => [...prev, image]);
+			replace([...storeRef.current, image]);
 		}
-	}, []);
+	}, [replace, storeRef]);
 
 	/** Ctrl+X: drop the most recently added image. */
 	const removeLast = useCallback(() => {
-		setAttachments(prev => prev.slice(0, -1));
-	}, []);
-
-	/** Replace the whole list (restoring a draft or a queued message). */
-	const replace = useCallback((images: ImageAttachment[]) => {
-		setAttachments(images);
-	}, []);
+		replace(storeRef.current.slice(0, -1));
+	}, [replace, storeRef]);
 
 	const clear = useCallback(() => {
-		setAttachments([]);
-	}, []);
+		replace([]);
+	}, [replace]);
 
 	return {attachments, attachFromClipboard, removeLast, replace, clear};
 }

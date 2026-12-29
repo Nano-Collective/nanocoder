@@ -112,6 +112,67 @@ function measureCellWidth(cell: string): number {
 	return getRendererStringWidth()(cell);
 }
 
+function longestWordWidth(cell: string): number {
+	return Math.max(0, ...cell.split(/\s+/).map(measureCellWidth));
+}
+
+// Columns up to this wide keep their full content width, and longer words are
+// allowed to break, so one long column cannot crush the short ones.
+const PROTECTED_COLUMN_WIDTH = 20;
+
+/**
+ * Content width of each column, never wider than its content. When everything
+ * does not fit, short columns are kept whole first and the rest is shared
+ * between the long ones in proportion to what they are still missing.
+ */
+function planColumnWidths(
+	contentWidths: number[],
+	wordWidths: number[],
+	budget: number,
+): number[] {
+	const sum = (widths: number[]) => widths.reduce((a, b) => a + b, 0);
+	const natural = contentWidths.map(width => Math.max(1, width));
+	if (sum(natural) <= budget) return natural;
+
+	const wordFloors = natural.map((width, index) =>
+		Math.min(width, Math.max(1, wordWidths[index]), PROTECTED_COLUMN_WIDTH),
+	);
+	const wholeFloors = natural.map((width, index) =>
+		width <= PROTECTED_COLUMN_WIDTH ? width : wordFloors[index],
+	);
+	const widths = sum(wholeFloors) <= budget ? wholeFloors : wordFloors;
+
+	// Even one word per column is too much: narrow the widest columns.
+	for (let excess = sum(widths) - budget; excess > 0; excess--) {
+		widths[widths.indexOf(Math.max(...widths))]--;
+	}
+
+	const missing = natural.map((width, index) => width - widths[index]);
+	const spare = budget - sum(widths);
+	const totalMissing = sum(missing);
+	return widths.map(
+		(width, index) =>
+			width + Math.floor((missing[index] / totalMissing) * spare),
+	);
+}
+
+/** Split a word into pieces that fit `width`, after a separator if possible. */
+function breakLongWord(word: string, width: number): string[] {
+	const pieces: string[] = [];
+	let piece = '';
+	for (const {segment} of new Intl.Segmenter().segment(word)) {
+		if (piece !== '' && measureCellWidth(piece + segment) > width) {
+			const separator = piece.search(/[/\\_.,:;-][^/\\_.,:;-]*$/) + 1;
+			const cut = separator > piece.length / 2 ? separator : piece.length;
+			pieces.push(piece.slice(0, cut));
+			piece = piece.slice(cut);
+		}
+		piece += segment;
+	}
+	pieces.push(piece);
+	return pieces;
+}
+
 function getTableConstructor(): TableConstructor {
 	if (!tableConstructor) {
 		tableConstructor = createRequire(import.meta.url)(
@@ -225,46 +286,29 @@ export function parseMarkdownTable(
 	// that cannot fit, leave the markdown as-is rather than draw borders that wrap.
 	if (availableWidth < numCols * 3) return tableText;
 
-	// Natural width first: each column only as wide as its content. The table
-	// is never scaled up to the terminal; when the natural total does not fit,
-	// columns shrink proportionally to their content width.
-	const naturalWidths = contentWidths.map(
-		cellWidth => Math.max(1, cellWidth) + paddingWidth,
+	const contentBudget = availableWidth - paddingWidth * numCols;
+	const wordWidths = header.map((cell, colIdx) =>
+		Math.max(
+			...[cell, ...dataRows.map(row => row[colIdx] ?? '')].map(
+				longestWordWidth,
+			),
+		),
 	);
-	let colWidths: number[];
-	if (naturalWidths.reduce((a, b) => a + b, 0) <= availableWidth) {
-		colWidths = naturalWidths;
-	} else {
-		// Both sides of the ratio must use the same normalized scale, or
-		// empty columns take width away from real content.
-		const normalizedWidths = contentWidths.map(cellWidth =>
-			Math.max(1, cellWidth),
+	const cellWidths = planColumnWidths(contentWidths, wordWidths, contentBudget);
+	const colWidths = cellWidths.map(cellWidth => cellWidth + paddingWidth);
+	// cli-table3 truncates a word wider than its column with `…`; break it
+	// across lines instead so no cell content is lost.
+	const fitCell = (cell: string, colIdx: number) =>
+		cell.replace(/\S+/g, word =>
+			breakLongWord(word, cellWidths[colIdx] ?? 1).join('\n'),
 		);
-		const totalContentWidth = normalizedWidths.reduce((a, b) => a + b, 0);
-		const contentBudget = availableWidth - paddingWidth * numCols;
-		colWidths = normalizedWidths.map(
-			cellWidth =>
-				Math.max(
-					1,
-					Math.floor((cellWidth / totalContentWidth) * contentBudget),
-				) + paddingWidth,
-		);
-	}
-
-	// Take any remaining excess back from the widest columns, but keep every
-	// column at its three-column minimum (one content, two padding).
-	let excess = colWidths.reduce((a, b) => a + b, 0) - availableWidth;
-	while (excess > 0) {
-		const widest = Math.max(...colWidths);
-		if (widest <= 3) return tableText;
-		colWidths[colWidths.indexOf(widest)]--;
-		excess--;
-	}
 
 	// Create table with cli-table3 - full borders, alignment from the separator row
 	const Table = getTableConstructor();
 	const table = new Table({
-		head: header.map(cell => chalk.hex(themeColors.primary).bold(cell)),
+		head: header.map((cell, colIdx) =>
+			chalk.hex(themeColors.primary).bold(fitCell(cell, colIdx)),
+		),
 		colWidths: colWidths,
 		colAligns: alignments as ColumnAlignment[],
 		style: {
@@ -296,7 +340,7 @@ export function parseMarkdownTable(
 
 	// Add data rows - don't style them, let cli-table3 handle layout
 	for (const row of dataRows) {
-		table.push(row);
+		table.push(row.map(fitCell));
 	}
 
 	return table.toString();

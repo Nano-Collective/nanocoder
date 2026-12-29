@@ -1,6 +1,12 @@
 import type {FirewallViolation} from '@/types/firewall';
 
-const TEST_FILE_PATTERN = /\.(spec|test)\.[jt]sx?$/i;
+const SOURCE_FILE_PATTERN = /\.[cm]?[jt]sx?$/i;
+const TEST_FILE_PATTERN =
+	/(?:\.(?:spec|test)|(?:^|[\\/])__tests__[\\/].*)\.[cm]?[jt]sx?$/i;
+
+export function isTestFile(filePath: string): boolean {
+	return TEST_FILE_PATTERN.test(filePath);
+}
 
 /**
  * Strips comments and string literals across lines while preserving character offsets and line breaks.
@@ -120,7 +126,7 @@ function findAnyOccurrencesLexical(code: string): AnyOccurrence[] {
 	const occurrences: AnyOccurrence[] = [];
 
 	const anyPattern =
-		/(?::\s*any\b(?!\s*\[)|as\s+any\b(?!\s*\[)|[,<]\s*any\s*[,>]|\bany\s*\[\s*\])/g;
+		/(?::\s*any\b(?!\s*\[)|as\s+any\b(?!\s*\[)|[,<]\s*any\s*[,>]|(?<!\|)\|\s*any\b(?!\s*[[(.])|\bany\s*\[\s*\])/g;
 
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i];
@@ -152,7 +158,7 @@ export function detectAnyTypeInjections(
 	oldContent: string,
 	newContent: string,
 ): FirewallViolation[] {
-	if (!/\.[jt]sx?$/i.test(filePath) || oldContent.length === 0) {
+	if (!SOURCE_FILE_PATTERN.test(filePath) || oldContent.length === 0) {
 		return [];
 	}
 
@@ -208,72 +214,88 @@ export function detectAnyTypeInjections(
 // Rule 2: Deleted Test Block Detection
 // ============================================================================
 
-function extractTestTitlesLexical(code: string): string[] {
+interface TestTitle {
+	title: string;
+	/** `test.skip`, `it.todo`, `xit`: listed, but it no longer runs. */
+	skipped: boolean;
+}
+
+function extractTestTitlesLexical(code: string): TestTitle[] {
 	const cleaned = stripCommentsOnly(code);
-	const titles: string[] = [];
+	const titles: TestTitle[] = [];
 
+	// The optional group is the table of `test.each([...])('title', ...)`.
 	const testPattern =
-		/(?:\b(?:test|it)(?:\.[a-zA-Z0-9_$]+)*)\s*\(\s*(['"`])(.*?)\1/g;
+		/\b(x?(?:test|it)(?:\.[a-zA-Z0-9_$]+)*)(?:\s*\((?:[^()'"`]|'[^'\n]*'|"[^"\n]*"|\([^()]*\))*\)|\s*`[^`]*`)?\s*\(\s*(['"`])(.*?)\2/g;
 
-	let match = testPattern.exec(cleaned);
-	while (match !== null) {
-		if (match[2] !== undefined) {
-			titles.push(match[2].trim());
-		}
-		match = testPattern.exec(cleaned);
+	for (const match of cleaned.matchAll(testPattern)) {
+		titles.push({
+			title: (match[3] ?? '').trim(),
+			skipped: /^x|\.(?:skip|todo)\b/.test(match[1] ?? ''),
+		});
 	}
 
 	return titles;
 }
 
+/** Each title in `before` missing from `after`, once per missing copy. */
+function missingTitles(before: TestTitle[], after: TestTitle[]): string[] {
+	const remaining = new Map<string, number>();
+	for (const {title} of after) {
+		remaining.set(title, (remaining.get(title) ?? 0) + 1);
+	}
+	return before
+		.filter(({title}) => {
+			const left = remaining.get(title) ?? 0;
+			remaining.set(title, left - 1);
+			return left <= 0;
+		})
+		.map(({title}) => title);
+}
+
 /**
- * Detects deleted test blocks in test files, preserving multiplicity for duplicate titles.
+ * Detects deleted and newly skipped test blocks in test files, preserving
+ * multiplicity for duplicate titles.
  */
 export function detectDeletedTestBlocks(
 	filePath: string,
 	oldContent: string,
 	newContent: string,
 ): FirewallViolation[] {
-	if (!TEST_FILE_PATTERN.test(filePath)) {
+	if (!isTestFile(filePath)) {
 		return [];
 	}
 
 	const oldTitles = extractTestTitlesLexical(oldContent);
 	const newTitles = extractTestTitlesLexical(newContent);
+	const violations: FirewallViolation[] = [];
 
-	const oldCounts = new Map<string, number>();
-	for (const t of oldTitles) {
-		oldCounts.set(t, (oldCounts.get(t) || 0) + 1);
-	}
-
-	const newCounts = new Map<string, number>();
-	for (const t of newTitles) {
-		newCounts.set(t, (newCounts.get(t) || 0) + 1);
-	}
-
-	const deletedTitles: string[] = [];
-	for (const [title, count] of oldCounts.entries()) {
-		const newCount = newCounts.get(title) || 0;
-		if (newCount < count) {
-			const diff = count - newCount;
-			for (let i = 0; i < diff; i++) {
-				deletedTitles.push(title);
-			}
-		}
-	}
-
+	const deletedTitles = missingTitles(oldTitles, newTitles);
 	if (deletedTitles.length > 0) {
-		return [
-			{
-				rule: 'protect_test_cases',
-				filePath,
-				message: `Detected deletion of ${deletedTitles.length} test case(s).`,
-				details: `Deleted tests: ${deletedTitles.map(t => `"${t}"`).join(', ')}. Removing unit tests is blocked by firewall.`,
-			},
-		];
+		violations.push({
+			rule: 'protect_test_cases',
+			filePath,
+			message: `Detected deletion of ${deletedTitles.length} test case(s).`,
+			details: `Deleted tests: ${deletedTitles.map(t => `"${t}"`).join(', ')}. Removing unit tests is blocked by firewall.`,
+		});
 	}
 
-	return [];
+	const running = (titles: TestTitle[]) => titles.filter(t => !t.skipped);
+	const skippedTitles = missingTitles(running(oldTitles), running(newTitles));
+	for (const title of deletedTitles) {
+		const index = skippedTitles.indexOf(title);
+		if (index !== -1) skippedTitles.splice(index, 1);
+	}
+	if (skippedTitles.length > 0) {
+		violations.push({
+			rule: 'protect_test_cases',
+			filePath,
+			message: `Detected ${skippedTitles.length} test case(s) turned into skipped ones.`,
+			details: `Skipped tests: ${skippedTitles.map(t => `"${t}"`).join(', ')}. Disabling unit tests is blocked by firewall.`,
+		});
+	}
+
+	return violations;
 }
 
 // ============================================================================
@@ -286,11 +308,77 @@ interface ExportedItem {
 	signature: string;
 }
 
+/**
+ * The end of the type that starts at `start`. Without semicolons a type alias
+ * ends at the first line break that neither side continues, so what follows it
+ * (a function body, say) is not read as part of the type. `withStrings` is the
+ * same code with its string literals kept: blanked out, `| 'a'` looks unfinished.
+ */
+function typeEnd(code: string, withStrings: string, start: number): number {
+	let depth = 0;
+	for (let i = start; i < code.length; i++) {
+		const ch = code[i] as string;
+		if ('({[<'.includes(ch)) depth++;
+		else if (')}]'.includes(ch) || (ch === '>' && code[i - 1] !== '=')) depth--;
+		else if (depth > 0) continue;
+		else if (ch === ';') return i;
+		else if (ch === '\n') {
+			const unfinished = /(?:[=|&?:,]|=>|\b(?:extends|keyof|typeof))\s*$/;
+			const continues = /^\s*(?:[|&?:.[]|=>|extends\b)/;
+			if (
+				!unfinished.test(withStrings.slice(start, i)) &&
+				!continues.test(code.slice(i))
+			) {
+				return i;
+			}
+		}
+	}
+	return code.length;
+}
+
+/**
+ * The parameters and return type of an arrow function assigned at `start`
+ * (`= async (a: number): string =>`), or undefined for any other value.
+ */
+function arrowSignature(code: string, start: number): string | undefined {
+	const head = /^\s*=(?!>)\s*(?:async\b\s*)?(?=[<(]|[\w$]+\s*=>)/.exec(
+		code.slice(start, start + 200),
+	);
+	if (!head) return undefined;
+	const from = start + head[0].length;
+	let inReturnType = false;
+	let depth = 0;
+	for (let i = from; i < code.length; i++) {
+		const ch = code[i] as string;
+		if (depth === 0 && ch === '=' && code[i + 1] === '>') {
+			return normalizeWhitespace(code.slice(from, i));
+		}
+		if (depth === 0 && ch === ':') inReturnType = true;
+		if ('({[<'.includes(ch)) {
+			depth++;
+		} else if (')}]'.includes(ch) || (ch === '>' && code[i - 1] !== '=')) {
+			depth--;
+			// `(a + b) * c` is a value: only `=>`, a return type, or the
+			// parameters after `<T>` can follow here.
+			if (
+				depth === 0 &&
+				!inReturnType &&
+				!/^\s*(?:=>|:|\()/.test(code.slice(i + 1, i + 200))
+			) {
+				return undefined;
+			}
+		}
+		if (depth < 0 || (depth === 0 && ch === ';')) return undefined;
+	}
+	return undefined;
+}
+
 function extractExportSignaturesLexical(
 	code: string,
 ): Map<string, ExportedItem[]> {
 	const signatures = new Map<string, ExportedItem[]>();
 	const cleaned = stripCommentsAndStrings(code);
+	const withStrings = stripCommentsOnly(code);
 
 	// 1. Interfaces (contract includes members)
 	const interfacePattern =
@@ -307,11 +395,16 @@ function extractExportSignaturesLexical(
 
 	// 2. Type aliases (contract includes alias target)
 	const typePattern =
-		/(?:^|\n)[ \t]*export\s+(?:type)\s+([a-zA-Z0-9_$]+)([\s\S]*?)(?:;|\n(?=[ \t]*(?:export|$))|$)/g;
+		/(?:^|\n)[ \t]*export\s+(?:type)\s+([a-zA-Z0-9_$]+)(?=\s*[<=])/g;
 	match = typePattern.exec(cleaned);
 	while (match !== null) {
 		const name = match[1];
-		const header = normalizeWhitespace(match[0]);
+		const header = normalizeWhitespace(
+			cleaned.slice(
+				match.index,
+				typeEnd(cleaned, withStrings, typePattern.lastIndex),
+			),
+		);
 		const existing = signatures.get(name) || [];
 		existing.push({kind: 'type', name, signature: header});
 		signatures.set(name, existing);
@@ -352,7 +445,12 @@ function extractExportSignaturesLexical(
 		const name = match[1];
 		const type = match[2] ? normalizeWhitespace(match[2]) : 'inferred';
 		const existing = signatures.get(name) || [];
-		existing.push({kind: 'var', name, signature: `var ${name}: ${type}`});
+		const arrow = arrowSignature(cleaned, varPattern.lastIndex);
+		existing.push({
+			kind: 'var',
+			name,
+			signature: `var ${name}: ${type}${arrow === undefined ? '' : ` = ${arrow} =>`}`,
+		});
 		signatures.set(name, existing);
 		match = varPattern.exec(cleaned);
 	}
@@ -382,6 +480,25 @@ function extractExportSignaturesLexical(
 		match = blockPattern.exec(cleaned);
 	}
 
+	// 7. The default export, whatever its form
+	if (/(?:^|\n)[ \t]*export\s+default\b/.test(cleaned)) {
+		signatures.set('default', [
+			...(signatures.get('default') ?? []),
+			{kind: 'default', name: 'default', signature: 'export default'},
+		]);
+	}
+
+	// 8. Re-exports: export * from './x'. The module name is a string, so it is
+	// read from the original code at the same offset.
+	const starPattern =
+		/(?:^|\n)[ \t]*export\s+(?:type\s+)?\*(?:\s+as\s+[a-zA-Z0-9_$]+)?\s+from\b/g;
+	for (const star of cleaned.matchAll(starPattern)) {
+		const end = star.index + star[0].length;
+		const from = /^\s*(['"])(.*?)\1/.exec(code.slice(end))?.[2] ?? '';
+		const name = `${normalizeWhitespace(star[0]).replace(/^export /, '')} ${from}`;
+		signatures.set(name, [{kind: 'star', name, signature: name}]);
+	}
+
 	return signatures;
 }
 
@@ -394,12 +511,12 @@ export function detectExportSignatureModifications(
 	oldContent: string,
 	newContent: string,
 ): FirewallViolation[] {
-	if (!/\.[jt]sx?$/i.test(filePath)) {
+	if (!SOURCE_FILE_PATTERN.test(filePath)) {
 		return [];
 	}
 
 	// Skip test files for export signature check
-	if (TEST_FILE_PATTERN.test(filePath)) {
+	if (isTestFile(filePath)) {
 		return [];
 	}
 

@@ -74,6 +74,12 @@ export function parseRunPrompt(args: string[]): string | undefined {
 		if (VALUED_FLAGS.some(flag => arg.startsWith(`${flag}=`))) {
 			continue; // fused form carries its own value
 		}
+		// Short forms count only before the first prompt word: `run why does gcc -c
+		// fail` is a question about `-c`, not a request to continue a session.
+		if (promptArgs.length > 0 && (arg === '-c' || arg === '-r')) {
+			promptArgs.push(arg);
+			continue;
+		}
 		if (BARE_FLAGS.some(flag => arg === flag)) {
 			continue;
 		}
@@ -94,6 +100,43 @@ export function parseRunPrompt(args: string[]): string | undefined {
 export function argsBeforeRun(args: readonly string[]): readonly string[] {
 	const runCommandIndex = args.indexOf('run');
 	return runCommandIndex === -1 ? args : args.slice(0, runCommandIndex);
+}
+
+/**
+ * Where `--continue`/`-c` and `--resume`/`-r` were given, by the same rule
+ * `parseRunPrompt` uses: a short form after the first prompt word is text.
+ */
+export function findSessionFlags(args: readonly string[]): {
+	continueRequested: boolean;
+	/** Index of the resume flag in `args`, or -1. */
+	resumeIndex: number;
+} {
+	const runIndex = args.indexOf('run');
+	let shortFormsEnd = args.length;
+	for (let i = runIndex + 1; runIndex !== -1 && i < args.length; i++) {
+		const arg = args[i];
+		if (
+			VALUED_FLAGS.some(flag => arg === flag) ||
+			arg === '--resume' ||
+			arg === '-r'
+		) {
+			i++;
+		} else if (
+			!BARE_FLAGS.some(flag => arg === flag) &&
+			!VALUED_FLAGS.some(flag => arg.startsWith(`${flag}=`))
+		) {
+			shortFormsEnd = i;
+			break;
+		}
+	}
+	const options = args.slice(0, shortFormsEnd);
+	return {
+		continueRequested: args.includes('--continue') || options.includes('-c'),
+		resumeIndex: args.findIndex(
+			(arg, index) =>
+				arg === '--resume' || (arg === '-r' && index < shortFormsEnd),
+		),
+	};
 }
 
 /** The top-level `--version` / `-v` fast path: the flag before `run`. */
@@ -160,17 +203,29 @@ function sliceWholeCharacters(text: string, max: number): string {
  * the input was longer than the cap, without buffering a pipe of unbounded
  * size just to measure it. Stopping early destroys the stream, which hands the
  * writer a closed pipe instead of making it wait on a reader that has gone.
+ *
+ * `idle.onIdle` runs once if nothing has arrived after `idle.afterMs`: an open
+ * pipe that never sends anything or closes otherwise blocks with no output.
  */
 export async function readStdinText(
 	stream: AsyncIterable<string | Uint8Array>,
 	max: number,
+	idle?: {afterMs: number; onIdle: () => void},
 ): Promise<string> {
 	const decoder = new TextDecoder('utf-8');
 	let text = '';
-	for await (const chunk of stream) {
-		text +=
-			typeof chunk === 'string' ? chunk : decoder.decode(chunk, {stream: true});
-		if (text.length > max) break;
+	const timer = idle ? setTimeout(idle.onIdle, idle.afterMs) : undefined;
+	try {
+		for await (const chunk of stream) {
+			clearTimeout(timer);
+			text +=
+				typeof chunk === 'string'
+					? chunk
+					: decoder.decode(chunk, {stream: true});
+			if (text.length > max) break;
+		}
+	} finally {
+		clearTimeout(timer);
 	}
 	return text;
 }

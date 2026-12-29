@@ -162,6 +162,15 @@ test('formatCronHuman returns raw expression for #, L, ? and W fields', t => {
 	t.is(formatCronHuman('0 9 * * WED'), 'Wed at 9:00');
 });
 
+test('formatCronHuman returns raw expression for step day-of-month, weekday and offset minute steps', t => {
+	t.is(formatCronHuman('0 9 */2 * *'), '0 9 */2 * *');
+	t.is(formatCronHuman('0 9 * * */2'), '0 9 * * */2');
+	t.is(formatCronHuman('0 9 * * 1/2'), '0 9 * * 1/2');
+	t.is(formatCronHuman('5/10 */2 * * *'), '5/10 */2 * * *');
+	// A plain minute with a stepped hour is still described.
+	t.is(formatCronHuman('5 */2 * * *'), 'every 2 hours at minute 5');
+});
+
 test('formatCronHuman returns raw expression for unrecognized patterns', t => {
 	// Full specification with month and day-of-week
 	t.is(formatCronHuman('0 9 1 6 MON'), '0 9 1 6 MON');

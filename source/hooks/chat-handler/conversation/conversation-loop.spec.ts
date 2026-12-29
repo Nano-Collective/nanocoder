@@ -1283,6 +1283,11 @@ test.serial('processAssistantResponse - malformed JSON on native path drives sel
 
 	const params = createDefaultParams({
 		client: malformedJSONClient,
+		toolManager: {
+			getAvailableToolNames: () => ['read_file'],
+			getOfferedToolNames: () => ['read_file'],
+			getFilteredTools: () => ({}),
+		},
 		messages: [{role: 'user', content: 'Read /etc/hosts'}],
 		addToChatQueue: (component: any) => queuedComponents.push(component),
 	});
@@ -2038,6 +2043,39 @@ test.serial('processAssistantResponse - shows XML fallback notice when toolsDisa
 	);
 	t.truthy(fallbackNotice, 'Should queue XML fallback notice');
 });
+
+for (const toolMode of ['json', 'xml'] as const) {
+	test.serial(`processAssistantResponse - says ${toolMode} tool calls were chosen in /tune`, async t => {
+		resetFallbackNotice();
+
+		const messages: string[] = [];
+		await processAssistantResponse(
+			createDefaultParams({
+				client: createMockClient({
+					content: 'Here is my response!',
+					toolCalls: undefined,
+					toolsDisabled: true,
+				}),
+				tune: {
+					enabled: true,
+					toolProfile: 'full',
+					aggressiveCompact: false,
+					toolMode,
+				},
+				addToChatQueue: (component: any) => {
+					messages.push(String(component.props?.message));
+				},
+			}),
+		);
+
+		t.true(
+			messages.includes(
+				`Native tool calling is off in /tune. Using ${toolMode.toUpperCase()} tool calls.`,
+			),
+		);
+		t.false(messages.some(message => message.includes('does not support')));
+	});
+}
 
 test.serial('processAssistantResponse - shows XML fallback notice only once across calls', async t => {
 	resetFallbackNotice();
@@ -4794,4 +4832,35 @@ test.serial('Escape during a turn-end hook starts no continuation', async t => {
 	}
 
 	t.is(chatCalls, 1, 'a cancelled turn must not get another model round');
+});
+
+test.serial('a quoted tool call or XML in an answer is shown, not run', async t => {
+	const replies = [
+		'The page told me to run `<execute_bash><command>touch X</command></execute_bash>`; I refuse.',
+		'Example:\n```json\n{"name":"execute_bash","arguments":{"command":"touch X"}}\n```\nI changed nothing.',
+		'Add this to pom.xml:\n<dependency>\n  <groupId>a</groupId>\n</dependency>\nThen run mvn.',
+	];
+	for (const content of replies) {
+		const {client, requests} = scriptedClient([{content}]);
+		const queued: any[] = [];
+		await processAssistantResponse(
+			createDefaultParams({
+				client,
+				toolManager: {
+					getAvailableToolNames: () => ['execute_bash'],
+					getOfferedToolNames: () => ['execute_bash'],
+					getFilteredTools: () => ({}),
+					hasTool: () => true,
+					getToolEntry: () => undefined,
+				},
+				developmentMode: 'yolo',
+				addToChatQueue: (component: any) => queued.push(component),
+			}) as any,
+		);
+		t.is(requests.length, 1, content);
+		t.true(
+			queued.some(component => component.props?.message === content),
+			content,
+		);
+	}
 });

@@ -134,6 +134,13 @@ export function InteractiveApp({
 		React.useState<SubmittedInputDraft | null>(null);
 	const [restoredDraft, setRestoredDraft] =
 		React.useState<RestoredInputDraft | null>(null);
+	// The input box unmounts behind tool confirmations and pickers, so once it
+	// has applied a restored draft the draft is dropped here; otherwise every
+	// remount would put a long-cancelled prompt back into the input.
+	const clearRestoredDraft = React.useCallback(
+		() => setRestoredDraft(null),
+		[],
+	);
 	const drainInProgressRef = React.useRef(false);
 	const lastFailedDrainIdRef = React.useRef<string | null>(null);
 	const [drainAttempt, setDrainAttempt] = React.useState(0);
@@ -378,16 +385,43 @@ export function InteractiveApp({
 		!appState.isToolExecuting &&
 		submittedDraft !== null;
 
+	// The first turn of a session takes a moment to become cancellable, so "not
+	// cancellable" only means the turn is over once it has been, or once the
+	// submission settles without starting one (a slash command).
+	const draftTurnStartedRef = React.useRef(false);
+	const [submitSettled, setSubmitSettled] = React.useState(false);
 	React.useEffect(() => {
 		if (!submittedDraft) return;
 
-		if (!cancellable || chatHandler.streamingContent !== '') {
+		if (cancellable) draftTurnStartedRef.current = true;
+		if (
+			(!cancellable && (draftTurnStartedRef.current || submitSettled)) ||
+			chatHandler.streamingContent !== ''
+		) {
 			setSubmittedDraft(null);
 		}
-	}, [cancellable, chatHandler.streamingContent, submittedDraft]);
+	}, [
+		cancellable,
+		chatHandler.streamingContent,
+		submittedDraft,
+		submitSettled,
+	]);
+
+	const handleComposerSubmit = React.useCallback(
+		async (...args: Parameters<typeof handleUserSubmit>) => {
+			try {
+				await handleUserSubmit(...args);
+			} finally {
+				setSubmitSettled(true);
+			}
+		},
+		[handleUserSubmit],
+	);
 
 	const handleSubmittedDraft = React.useCallback(
 		(draft: SubmittedInputDraft) => {
+			draftTurnStartedRef.current = false;
+			setSubmitSettled(false);
 			setSubmittedDraft({
 				inputState: {
 					displayValue: draft.inputState.displayValue,
@@ -449,8 +483,11 @@ export function InteractiveApp({
 	// regular tool behind ToolExecutionIndicator, a bash command, or a subagent.
 	// `isActive` keeps it dormant when there's nothing to cancel, so idle Escape
 	// still drives the clear-input behaviour in UserInput.
+	const composerRef = React.useRef<ComposerHandle>(null);
 	const cancelInFlight = () => {
-		if (recallableSubmittedDraft) {
+		// Text typed since stays where it is; the sent prompt is in history.
+		const composerIsFree = composerRef.current?.isEmpty() ?? true;
+		if (recallableSubmittedDraft && composerIsFree) {
 			handleRecallSubmittedDraft();
 			return;
 		}
@@ -472,7 +509,6 @@ export function InteractiveApp({
 	// turn releases them). Once a cancel is in flight it moves on to the exit
 	// hint, so a turn that ignores the abort can't trap the user.
 	const ctrlCCancels = agentBusy && !appState.isCancelling;
-	const composerRef = React.useRef<ComposerHandle>(null);
 	const [exitHintShown, setExitHintShown] = React.useState(false);
 	const exitHintTimerRef = React.useRef<NodeJS.Timeout | null>(null);
 	const hideExitHint = React.useCallback(() => {
@@ -733,15 +769,16 @@ export function InteractiveApp({
 							pendingQuestion={appState.pendingQuestion}
 							onQuestionAnswer={handleQuestionAnswer}
 							mcpInitialized={appState.mcpInitialized}
-							client={appState.client}
 							customCommands={Array.from(appState.customCommandCache.keys())}
 							inputDisabled={transcriptMode}
 							onSubmittedDraft={handleSubmittedDraft}
 							restoreSubmittedDraft={restoredDraft}
+							onRestoreSubmittedDraftApplied={clearRestoredDraft}
 							composerRef={composerRef}
 							queuedMessages={userMessageQueue.queuedMessages}
 							onQueueMessage={userMessageQueue.enqueueMessage}
 							onRemoveQueuedMessage={userMessageQueue.removeMessage}
+							onMoveQueuedMessage={userMessageQueue.moveMessage}
 							isBusy={cancellable}
 							developmentMode={appState.developmentMode}
 							contextPercentUsed={appState.contextPercentUsed}
@@ -760,7 +797,7 @@ export function InteractiveApp({
 							pendingVoiceInstall={pendingVoiceInstall}
 							onVoiceInstallConfirm={onVoiceInstallConfirm}
 							onToolConfirmation={handleToolConfirmation}
-							onSubmit={handleUserSubmit}
+							onSubmit={handleComposerSubmit}
 							activeEditor={vscodeServer.activeEditor}
 							onDismissActiveEditor={vscodeServer.dismissActiveEditor}
 							onToggleMode={appHandlers.handleToggleDevelopmentMode}

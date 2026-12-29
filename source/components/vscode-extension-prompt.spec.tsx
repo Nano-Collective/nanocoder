@@ -345,3 +345,27 @@ test.serial('a failed install does not call onSkip after unmount', async t => {
 	timers.fireAll();
 	t.is(skipped(), 0);
 });
+
+test.serial('an editor with an older extension is offered the update', async t => {
+	const rendered = render(
+		<VSCodeExtensionPrompt
+			onComplete={() => t.fail('must not be treated as installed')}
+			onSkip={() => {}}
+			installer={{
+				...failingInstaller(),
+				getExtensionStatus: async () => [
+					{
+						cli: 'code',
+						available: true,
+						extensionInstalled: true,
+						extensionOutdated: true,
+					},
+				],
+			}}
+		/>,
+	);
+	const frame = () => rendered.lastFrame() ?? '';
+	await waitFor(() => frame().includes('Update the extension now?'));
+	t.true(frame().includes('code (Update available)'));
+	rendered.unmount();
+});

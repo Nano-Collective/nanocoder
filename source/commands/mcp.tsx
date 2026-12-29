@@ -41,6 +41,7 @@ export function MCP({toolManager}: MCPProps) {
 		(toolManager?.getServerNames?.() ?? toolManager?.getConnectedServers()) ||
 		[];
 	const authRequiredServers = toolManager?.getAuthRequiredMCPServers?.() || [];
+	const failedServers = toolManager?.getFailedMCPServers?.() || [];
 
 	return (
 		<TitledBoxWithPreferences
@@ -52,7 +53,9 @@ export function MCP({toolManager}: MCPProps) {
 			flexDirection="column"
 			marginBottom={1}
 		>
-			{connectedServers.length === 0 && authRequiredServers.length === 0 ? (
+			{connectedServers.length === 0 &&
+			authRequiredServers.length === 0 &&
+			failedServers.length === 0 ? (
 				<>
 					<Box marginBottom={1}>
 						<Text color={colors.text} bold>
@@ -192,6 +195,21 @@ export function MCP({toolManager}: MCPProps) {
 									• 🌐 <Text color={colors.primary}>{serverName}</Text>: sign in
 									with{' '}
 									<Text color={colors.primary}>/mcp login {serverName}</Text>
+								</Text>
+							))}
+						</Box>
+					)}
+
+					{failedServers.length > 0 && (
+						<Box flexDirection="column" marginBottom={1}>
+							<Text color={colors.error}>
+								Failed to connect ({failedServers.length}):
+							</Text>
+							{failedServers.map(server => (
+								<Text key={server.name} color={colors.text}>
+									• {getTransportIcon(server.transport)}{' '}
+									<Text color={colors.primary}>{server.name}</Text>:{' '}
+									{server.error}
 								</Text>
 							))}
 						</Box>

@@ -69,6 +69,20 @@ test('/mcp lists servers that require authentication', t => {
 	unmount();
 });
 
+test('/mcp lists servers that failed to connect with the reason', t => {
+	const toolManager = fakeToolManager({
+		getFailedMCPServers: () => [
+			{name: 'broken', transport: 'stdio', error: 'spawn nope ENOENT'},
+		],
+	});
+	const {lastFrame, unmount} = renderThemed(<MCP toolManager={toolManager} />);
+	const frame = lastFrame() ?? '';
+	t.regex(frame, /Failed to connect \(1\)/);
+	t.regex(frame, /broken.*spawn nope ENOENT/);
+	t.notRegex(frame, /No MCP servers connected/);
+	unmount();
+});
+
 test('/mcp with no servers keeps the empty-state help', t => {
 	const {lastFrame, unmount} = renderThemed(
 		<MCP toolManager={fakeToolManager()} />,

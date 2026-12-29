@@ -501,3 +501,18 @@ test('a paste at the caret between whitespace gains no separator', t => {
 
 	t.is(assemblePrompt(result), 'look at this: AAA\nBBB please');
 });
+
+test('handlePaste turns the CR line endings a terminal sends into newlines', t => {
+	for (const pasted of ['a = 1\rb = 2\rc = 3', 'a = 1\r\nb = 2\r\nc = 3']) {
+		const result = handlePaste(pasted, '', {}, 'bracketed', 0);
+		t.is(assemblePrompt(result!), 'a = 1\nb = 2\nc = 3');
+		t.is(result!.displayValue, '[Paste #1: 3 lines]');
+	}
+});
+
+test('handlePaste inserts one copied line without its line break', t => {
+	t.deepEqual(handlePaste('npm run build\r', 'run  now', {}, 'bracketed', 4), {
+		displayValue: 'run npm run build now',
+		placeholderContent: {},
+	});
+});

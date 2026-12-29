@@ -1,11 +1,12 @@
 import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {clearAppConfig, reloadAppConfig} from '@/config/index';
+import {clearAppConfig, getAppConfig, reloadAppConfig} from '@/config/index';
 import {setAutoCompactEnabled, setAutoCompactThreshold} from '@/conversation/compaction/auto-compact';
 import {resetSessionContextLimit, setSessionContextLimit} from '@/models/index';
 import test from 'ava';
 import {getRetryLimits} from '@/config/index';
+import {compressionBackup} from '@/conversation/compaction/compression-backup';
 import {
 	resetAutoCompactSession,
 	setAutoCompactStrategy,
@@ -205,7 +206,8 @@ test('onFinalAnswer can append messages and keep going', async t => {
 });
 
 test('a repeated-call stop names the valid calls it did not run', async t => {
-	const {run} = setup([call('a'), call('a'), call('a')]);
+	// One nudge first (the model is told what it keeps doing), then the stop.
+	const {run} = setup([call('a'), call('a'), call('a'), call('a')]);
 	const result = await run();
 	t.is(result.kind, 'guard-stop');
 	if (result.kind === 'guard-stop') {
@@ -344,6 +346,30 @@ test('whenever-no-native parses text tool calls on a native turn', async t => {
 	t.is(executedIds(history()).length, 1);
 });
 
+test('a native turn marks text calls beside prose as possible quotes', async t => {
+	const seen: Array<boolean | undefined> = [];
+	const {run} = setup(
+		[text(XML_PROBE), text(`Checking.\n${XML_PROBE}`), text('done')],
+		{
+			executeTools: async (toolCalls, context) => {
+				seen.push(context.mayBeQuotedCalls);
+				return {
+					kind: 'continue',
+					results: toolCalls.map(({id}) => ({
+						tool_call_id: id,
+						role: 'tool' as const,
+						name: 'probe',
+						content: 'ok',
+					})),
+				};
+			},
+		},
+		{policy: {textToolCalls: 'whenever-no-native'}},
+	);
+	await run();
+	t.deepEqual(seen, [undefined, true]);
+});
+
 test('whenever-no-native preserves markup beside echoed native calls', async t => {
 	const prose = 'Press <kbd>Ctrl</kbd>+<kbd>C</kbd>. Generic <T>x</T>.';
 	const echoed: Reply = {
@@ -467,7 +493,7 @@ test('repeatSignature emitted ignores calls that never reach history', async t =
 			},
 		],
 	};
-	const replies = () => [call('a'), withStray, call('a'), text('done')];
+	const replies = () => [call('a'), withStray, call('a'), call('a'), text('done')];
 
 	const all = await setup(replies()).run();
 	t.is(all.kind, 'completed');
@@ -543,12 +569,13 @@ test('onEmptyTurnsExhausted returning nothing stops at the cap', async t => {
 });
 
 test('onRepeatedToolCalls continue grants a fresh window and counts the total', async t => {
-	const asked: Array<{total: number; unrun: string[]}> = [];
+	const asked: Array<{guard: string; total: number; unrun: string[]}> = [];
 	const {run, history} = setup(
 		[call('a'), call('a'), call('a'), call('a'), call('a'), call('a')],
 		{
 			onRepeatedToolCalls: async info => {
 				asked.push({
+					guard: info.guard,
 					total: info.total,
 					unrun: info.unrunToolCalls.map(c => c.id),
 				});
@@ -558,10 +585,11 @@ test('onRepeatedToolCalls continue grants a fresh window and counts the total', 
 	);
 	const result = await run();
 	t.is(result.kind, 'guard-stop');
-	// Asked at the 3rd identical turn, then again 3 turns later (the 6th).
+	// Asked at the 3rd identical turn, then again 3 turns later (the 6th). The
+	// repeat cap is not nudged: the call that trips it is never run.
 	t.deepEqual(asked, [
-		{total: 3, unrun: ['a']},
-		{total: 6, unrun: ['a']},
+		{guard: 'repeated-tool-calls', total: 3, unrun: ['a']},
+		{guard: 'repeated-tool-calls', total: 6, unrun: ['a']},
 	]);
 	// The granted 3rd call ran, and so did the 4th and 5th.
 	t.is(executedIds(history()).length, 5);
@@ -572,6 +600,7 @@ test('a final-answer continue can reset the retry guards', async t => {
 		call('a'),
 		call('a'),
 		text('summary'),
+		call('a'),
 		call('a'),
 		text('done'),
 	];
@@ -1110,3 +1139,222 @@ test('postCompactionContext is restated into history when a compaction ran (#157
 		'the restated mode was sent on a later request',
 	);
 });
+
+// A turn whose single call names a path, so the failure cluster has a target
+// to key on while the arguments (a search string) change every turn.
+const editCall = (id: string, path: string, search: string): Reply => ({
+	choices: [
+		{
+			message: {
+				role: 'assistant',
+				content: '',
+				tool_calls: [
+					{id, function: {name: 'probe', arguments: {path, search}}},
+				],
+			},
+		},
+	],
+});
+
+test('a two-call cycle stops the run with tool-cycle', async t => {
+	// Six turns fill the cycle window; the model is nudged once there, and the
+	// seventh turn, still cycling, stops the run.
+	const {run} = setup([
+		call('a'),
+		call('b'),
+		call('a'),
+		call('b'),
+		call('a'),
+		call('b'),
+		call('a'),
+	]);
+	const result = await run();
+	t.is(result.kind, 'guard-stop');
+	if (result.kind === 'guard-stop') {
+		t.is(result.guard, 'tool-cycle');
+		t.regex(result.message, /cycling through 2 different tool calls/);
+	}
+});
+
+test('a cycle whose results change every round keeps running', async t => {
+	// Polling: the same two calls, but what they return moves along. Headless
+	// runs have nobody to ask, so stopping them would throw the job away.
+	let poll = 0;
+	const {run} = setup(
+		[call('a'), call('b'), call('a'), call('b'), call('a'), call('b'), text('done')],
+		{
+			executeTools: async calls => ({
+				kind: 'continue',
+				results: calls.map(toolCall => ({
+					...resultFor(toolCall),
+					content: `status ${poll}`,
+				})),
+			}),
+		},
+	);
+	poll = 1;
+	const result = await run();
+	t.is(result.kind, 'completed');
+});
+
+test('the same edit failing on the same file stops the run with tool-failure-cluster', async t => {
+	const {run} = setup(
+		[
+			editCall('e1', '/a.ts', 'first guess'),
+			editCall('e2', '/a.ts', 'second guess'),
+			editCall('e3', '/a.ts', 'third guess'),
+			editCall('e4', '/a.ts', 'fourth guess'),
+		],
+		{
+			executeTools: async calls => ({
+				kind: 'continue',
+				results: calls.map(toolCall => ({
+					...resultFor(toolCall),
+					content: 'Search block 1 was not found in file',
+					isError: true,
+				})),
+			}),
+		},
+	);
+	const result = await run();
+	t.is(result.kind, 'guard-stop');
+	if (result.kind === 'guard-stop') {
+		t.is(result.guard, 'tool-failure-cluster');
+		// Nudged at the 3rd failing turn, stopped at the 4th.
+		t.regex(result.message, /failed probe on \/a\.ts 4 times in a row/);
+	}
+});
+
+test('the failure cluster follows repeatedToolCallGuard off', async t => {
+	const {run} = setup(
+		[
+			editCall('e1', '/a.ts', 'first guess'),
+			editCall('e2', '/a.ts', 'second guess'),
+			editCall('e3', '/a.ts', 'third guess'),
+			text('done'),
+		],
+		{
+			executeTools: async calls => ({
+				kind: 'continue',
+				results: calls.map(toolCall => ({
+					...resultFor(toolCall),
+					content: 'Search block 1 was not found in file',
+					isError: true,
+				})),
+			}),
+		},
+		{policy: {repeatedToolCallGuard: false}},
+	);
+	t.deepEqual(await run(), {kind: 'completed', modelCalls: 4});
+});
+
+test('a loop nudge is sent once, then the run stops on the next trip', async t => {
+	// A cycle, not a repeat: the repeat cap stops the repeated call without
+	// running it, as it always has, and never nudges.
+	const nudges: string[] = [];
+	const {run, requests} = setup(
+		[call('a'), call('b'), call('a'), call('b'), call('a'), call('b'), call('a')],
+		{onLoopNudge: guard => nudges.push(guard)},
+	);
+	const result = await run();
+	t.deepEqual(nudges, ['tool-cycle']);
+	t.is(result.kind, 'guard-stop');
+	// The nudge is in the history the model sees on its next turn.
+	t.true(
+		requests.some(request =>
+			request.some(
+				message =>
+					message.role === 'user' &&
+					(message.content ?? '').includes('Do not repeat the same call again'),
+			),
+		),
+	);
+});
+
+for (const strategy of ['llm', 'mechanical', 'clearing'] as const) {
+	test(`compaction covers the rows the cap hides: ${strategy}`, async t => {
+		const config = getAppConfig();
+		const {sessions, autoCompact} = config;
+		config.sessions = {...sessions, maxMessages: 21} as typeof sessions;
+		config.autoCompact = {
+			enabled: true,
+			threshold: 50,
+			mode: 'conservative',
+			strategy: strategy === 'llm' ? 'llm' : 'mechanical',
+			notifyUser: false,
+			clearToolResults: strategy === 'clearing',
+		};
+		t.teardown(() => {
+			config.sessions = sessions;
+			config.autoCompact = autoCompact;
+			resetSessionContextLimit();
+			compressionBackup.clearBackup();
+		});
+		// Over the threshold; clearing alone brings it well back under.
+		setSessionContextLimit(4000);
+
+		let rows: Message[] = [];
+		for (let index = 0; index < 20; index++) {
+			rows.push(
+				{role: 'user', content: `question ${index}`},
+				{
+					role: 'assistant',
+					content: '',
+					tool_calls: [
+						{id: `c${index}`, function: {name: 'probe', arguments: {}}},
+					],
+				},
+				{
+					role: 'tool',
+					tool_call_id: `c${index}`,
+					name: 'probe',
+					content: `result ${index} ${'pad '.repeat(index < 15 ? 1000 : 100)}`,
+				},
+			);
+		}
+		const before = [...rows, {role: 'assistant', content: 'final'}];
+		const summaryUsage: unknown[] = [];
+		const seen: Message[][] = [];
+		const {run} = setup(
+			[],
+			{
+				history: {
+					get: () => rows,
+					set: next => {
+						rows = next;
+					},
+				},
+				compactOptions: () => ({provider: 'openai', model: 'fake-model'}),
+				onSummaryResponse: response => {
+					summaryUsage.push(response.choices[0]?.message.content);
+				},
+			},
+			{
+				client: makeClient([text('final'), text('the summary')], seen),
+			},
+		);
+		const result = await run();
+
+		t.deepEqual(
+			compressionBackup.getBackup()?.map(row => row.content),
+			before.map(row => row.content),
+			'/compact --restore brings every row back',
+		);
+		if (strategy === 'llm') {
+			t.true(JSON.stringify(seen[1]).includes('question 0'));
+			t.deepEqual(summaryUsage, ['the summary']);
+			t.is(result.modelCalls, 2);
+			return;
+		}
+		t.is(result.modelCalls, 1);
+		t.is(rows[0]?.content, 'question 0');
+		if (strategy === 'clearing') {
+			t.is(rows.length, before.length);
+			t.true(rows.some(row => row.content.startsWith('[result cleared: ')));
+			t.deepEqual(
+				rows.map(row => row.role),
+				before.map(row => row.role),
+			);
+		}
+	});
+}

@@ -37,6 +37,11 @@ export function shellQuote(value: string): string {
  * newlines would introduce another command. Reject those values instead of
  * silently changing them. Other cmd metacharacters stay literal inside the
  * surrounding double quotes.
+ *
+ * The program's argument parser reads backslashes that come right before a
+ * quote as escapes, so `"C:\dir\"` would swallow its closing quote and merge
+ * with the next argument. Those backslash runs are doubled; backslashes
+ * anywhere else are literal and stay as they are.
  */
 export function cmdQuote(value: string): string {
 	if (/[\0%\r\n]/.test(value)) {
@@ -44,7 +49,20 @@ export function cmdQuote(value: string): string {
 			'cmd.exe arguments cannot contain percent signs, carriage returns, newlines, or null bytes',
 		);
 	}
-	return `"${value.replaceAll('"', '""')}"`;
+	// One pass that counts backslashes, so a long run of them stays linear.
+	let escaped = '';
+	let slashes = 0;
+	for (const ch of value) {
+		if (ch === '\\') {
+			slashes++;
+			continue;
+		}
+		escaped +=
+			ch === '"' ? '\\'.repeat(slashes * 2) + '""' : '\\'.repeat(slashes) + ch;
+		slashes = 0;
+	}
+	escaped += '\\'.repeat(slashes * 2);
+	return `"${escaped}"`;
 }
 
 /**
@@ -140,11 +158,11 @@ const WORD_BREAK = /[\s;&|()<>]/;
 /**
  * One level of POSIX quoting. `code` is shell code (the top level, `$(...)`
  * or a backtick substitution, ended by `end`); `depth` counts nested parens
- * in code and braces in `${...}`.
+ * in code and braces in `${...}`. `arithmetic` also covers `[[ ... ]]`.
  */
 interface PosixFrame {
-	kind: 'code' | 'single' | 'ansi' | 'double' | 'param';
-	end?: ')' | '`';
+	kind: 'code' | 'single' | 'ansi' | 'double' | 'param' | 'arithmetic';
+	end?: ')' | '`' | '))' | ']' | ']]';
 	depth: number;
 }
 
@@ -163,9 +181,64 @@ const POSIX_REASON: Record<string, string> = {
 	backslash:
 		'follows a backslash, which escapes the opening quote added around the value',
 	dollar: "follows a $, which turns the value's quoting into $'...' escapes",
+	arithmetic:
+		'is inside an arithmetic expression or [[ ]] test, where an array subscript like a[$(cmd)] still runs a command even though the value is quoted',
 };
 
+// Where the shell reads the next word as a command name.
+const COMMAND_START =
+	'(?:^|[\\n;|&(`{!]|\\b(?:then|do|else|elif|if|while|until|builtin|command|time)\\s)[ \\t]*';
+const LET_ARGS = new RegExp(`${COMMAND_START}let\\s([^;\\n|&]*)`, 'g');
+const INTEGER_DECLARATION = new RegExp(
+	`${COMMAND_START}(?:(?:declare|typeset|local|export|readonly)\\s(?:[^;\\n|&]*\\s)?-\\w*i\\w*|integer)\\s([^;\\n|&]*)`,
+	'g',
+);
+const SUBSCRIPT_ASSIGNMENT = new RegExp(
+	`${COMMAND_START}[A-Za-z_]\\w*\\[([^\\]\\n]*)\\]\\+?=`,
+	'g',
+);
+
+/**
+ * Commands that evaluate their words as arithmetic without the `$(( ))` the
+ * main scan looks for: `let`, an assignment to an integer variable, and an
+ * array subscript. Returns the first placeholder in one. Works on the body as
+ * text, each placeholder standing in as `\0name\0`.
+ */
+function arithmeticCommandName(tokens: BodyToken[]): string | undefined {
+	const text = tokens
+		.map(token => {
+			if (token.kind === 'char') return token.c;
+			return token.kind === 'value' ? `\0${token.name}\0` : '';
+		})
+		.join('');
+	const nameIn = (words = '') => words.split('\0')[1];
+
+	for (const pattern of [LET_ARGS, INTEGER_DECLARATION, SUBSCRIPT_ASSIGNMENT]) {
+		for (const match of text.matchAll(pattern)) {
+			const name = nameIn(match[1]);
+			if (name) return name;
+		}
+	}
+	// `declare -i n` makes every later `n=...` arithmetic too.
+	for (const match of text.matchAll(INTEGER_DECLARATION)) {
+		for (const variable of (match[1] ?? '').match(/[A-Za-z_]\w*/g) ?? []) {
+			// `variable` is a shell identifier, so it holds no regex syntax.
+			// nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp
+			const assignment = new RegExp(
+				`(?:^|[\\s;|&(\`])${variable}\\+?=([^\\s;|&]*)`,
+				'g',
+			);
+			for (const assigned of text.matchAll(assignment)) {
+				const name = nameIn(assigned[1]);
+				if (name) return name;
+			}
+		}
+	}
+	return undefined;
+}
+
 function posixProblem(tokens: BodyToken[]): string | undefined {
+	const evaluated = arithmeticCommandName(tokens);
 	const stack: PosixFrame[] = [{kind: 'code', depth: 0}];
 	const sections: Array<{name: string; signature: string}> = [];
 	const pendingHeredocs: Array<{delimiter: string; stripTabs: boolean}> = [];
@@ -178,8 +251,34 @@ function posixProblem(tokens: BodyToken[]): string | undefined {
 		const token = tokens[index];
 		return token?.kind === 'char' ? token.c : undefined;
 	};
-	const fail = (name: string, reason: string) =>
-		`Placeholder {{ ${name} }} ${POSIX_REASON[reason]}. Values are already quoted for the shell, so don't wrap a placeholder in quotes. Use it bare, or assign it first (${name}={{ ${name} }}) and use "$${name}".`;
+	// `$(( … ))`, `$[ … ]`, `(( … ))` and `[[ … ]]` evaluate what they contain:
+	// an array subscript such as `a[$(cmd)]` runs `cmd` even though the value
+	// would otherwise be quoted, so a placeholder anywhere inside one is
+	// rejected. Returns how many characters open one here, having entered it.
+	const enterArithmetic = (onlyDollar: boolean): number => {
+		const at = (length: number) =>
+			Array.from({length}, (_, offset) => charAt(i + offset) ?? '').join('');
+		let end: PosixFrame['end'];
+		if (at(3) === '$((') end = '))';
+		else if (at(2) === '$[') end = ']';
+		else if (!onlyDollar && WORD_BREAK.test(prev)) {
+			if (at(2) === '((') end = '))';
+			else if (/^\[\[\s/.test(at(3))) end = ']]';
+		}
+		if (!end) return 0;
+		stack.push({kind: 'arithmetic', end, depth: 0});
+		return end === '))' && charAt(i) === '$' ? 3 : 2;
+	};
+
+	const fail = (name: string, reason: string) => {
+		const base = `Placeholder {{ ${name} }} ${POSIX_REASON[reason]}.`;
+		if (reason === 'arithmetic') {
+			return `${base} Assign the value to a variable first (${name}={{ ${name} }}), validate it is a plain number, then use "$${name}" inside the expression.`;
+		}
+		return `${base} Values are already quoted for the shell, so don't wrap a placeholder in quotes. Use it bare, or assign it first (${name}={{ ${name} }}) and use "$${name}".`;
+	};
+
+	if (evaluated) return fail(evaluated, 'arithmetic');
 
 	// Skip the bodies of here-documents that start on the line just ended.
 	const skipHeredocs = (): string | undefined => {
@@ -223,6 +322,9 @@ function posixProblem(tokens: BodyToken[]): string | undefined {
 		}
 
 		if (token.kind === 'value') {
+			if (stack.some(({kind}) => kind === 'arithmetic')) {
+				return fail(token.name, 'arithmetic');
+			}
 			if (frame.kind !== 'code') return fail(token.name, frame.kind);
 			if (prev === '$') return fail(token.name, 'dollar');
 			prev = "'";
@@ -249,6 +351,12 @@ function posixProblem(tokens: BodyToken[]): string | undefined {
 			if (c === '{') frame.depth++;
 			else if (c === '}' && frame.depth-- === 0) stack.pop();
 		} else if (frame.kind === 'double') {
+			const opened = enterArithmetic(true);
+			if (opened > 0) {
+				i += opened;
+				prev = '(';
+				continue;
+			}
 			if (c === '\\') {
 				i++;
 			} else if (c === '"') {
@@ -269,6 +377,35 @@ function posixProblem(tokens: BodyToken[]): string | undefined {
 				prev = 'x';
 				continue;
 			}
+			if (frame.kind === 'arithmetic') {
+				const {end = ''} = frame;
+				if (end === ']]') {
+					// Only as a word of its own: `[[:space:]]` in a pattern isn't it.
+					if (c === ']' && next === ']' && WORD_BREAK.test(prev)) {
+						stack.pop();
+						i += 2;
+						prev = ']';
+						continue;
+					}
+				} else if (c === (end === ']' ? '[' : '(')) {
+					frame.depth++;
+				} else if (c === end[0]) {
+					if (frame.depth > 0) {
+						frame.depth--;
+					} else if (end === ']' || next === ')') {
+						stack.pop();
+						i += end.length;
+						prev = c;
+						continue;
+					}
+				}
+			}
+			const opened = enterArithmetic(frame.kind === 'arithmetic');
+			if (opened > 0) {
+				i += opened;
+				prev = '(';
+				continue;
+			}
 			if (c === "'") {
 				stack.push({kind: prev === '$' ? 'ansi' : 'single', depth: 0});
 			} else if (c === '"') {
@@ -286,6 +423,8 @@ function posixProblem(tokens: BodyToken[]): string | undefined {
 				i += 2;
 				prev = '{';
 				continue;
+			} else if (frame.kind === 'arithmetic') {
+				// No subshells, comments or here-documents in here.
 			} else if (c === '(') {
 				frame.depth++;
 			} else if (c === ')') {

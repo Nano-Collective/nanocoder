@@ -6,6 +6,7 @@ import {render} from 'ink-testing-library';
 import React from 'react';
 import {getClosestConfigFile} from '../../config/index';
 import {promptHistory} from '../../prompt-history';
+import {pasteEvents} from '../../terminal/terminal-paste';
 import type {InputState} from '../../types/hooks';
 import {
 	findReverseMatch,
@@ -190,4 +191,15 @@ test.serial('arrows, Tab and other Ctrl/Meta keys are swallowed without changing
 	t.is(await s.key('b', {meta: true}), null);
 	t.is(s.search.query, 'a');
 	t.true(s.search.isActive);
+});
+
+test.serial('a paste goes into the query while the search is open', async t => {
+	await seedHistory(['git status', 'npm test']);
+	const s = setup();
+	t.teardown(s.unmount);
+	await s.start(state(''));
+	pasteEvents.emit('paste', 'git\r');
+	await new Promise(resolve => setTimeout(resolve, 20));
+	t.is(s.search.query, 'git');
+	t.is(s.search.match?.displayValue, 'git status');
 });

@@ -37,7 +37,7 @@ Browse our open issues. If you find an unassigned issue you'd like to work on, c
 
 ### Prerequisites
 
-- Node.js 22+
+- Node.js 22.19+
 - pnpm (managed via Corepack — see below)
 - Git
 
@@ -451,7 +451,7 @@ The `release-prepare.yml` workflow keeps a single open **"Version Packages"** PR
 
 To cut a release, review that PR and merge it whenever you want a release to go out. There is no manual version bump or changelog edit - the PR already contains both.
 
-Merging pushes the version bump to `main`, which `release.yml` detects (package.json version differs from npm) and publishes: npm, GitHub release, Discord, nix, and homebrew. Nothing else to do.
+Merging pushes the version bump to `main`, which `release.yml` detects (package.json version differs from npm) and publishes: npm, GitHub release, Discord, nix, and homebrew. Nothing else to do. If the run fails part way, re-run its failed jobs: a version already on npm is not published again, and the next push to `main` also finishes a version that has no GitHub release.
 
 > The Changesets action here runs **version-only** - it never publishes. `release.yml` remains the single source of truth for publishing. Do not add a `publish:` step to `release-prepare.yml`.
 
