@@ -688,3 +688,13 @@ test('parseMarkdown renders a link after a table', t => {
 	);
 	t.true(result.endsWith('┘\n\nSee docs (https://x.dev)'), result);
 });
+
+test('parseMarkdownParts shows fenced code exactly as written', t => {
+	const code = '# comment line\ndef f(*args, **kwargs):\n    "**not bold**"';
+	const parts = parseMarkdownParts(
+		`\`\`\`python title="x.py"\n${code}\n\`\`\``,
+		mockColors,
+		80,
+	);
+	t.is(stripAnsi(parts.map(p => p.content).join('')), code);
+});

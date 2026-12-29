@@ -4,6 +4,7 @@
  * `/copy code` copies just the last fenced code block from that response.
  */
 import {errorMsg, successMsg, warningMsg} from '@/components/message-factory';
+import {splitFences} from '@/markdown-parser/fences';
 import type {Command} from '@/types/commands';
 import type {Message} from '@/types/core';
 import {type ClipboardRoute, copyTextToClipboard} from '@/utils/clipboard';
@@ -18,58 +19,11 @@ function findLastAssistantContent(messages: Message[]): string | undefined {
 	return undefined;
 }
 
-/**
- * Extract raw bodies of fenced code blocks from markdown.
- *
- * Mirrors the fence recognition in `source/markdown-parser/index.ts`: both
- * fences must sit at the start of a line (after optional spaces/tabs only)
- * so fences nested inside a blockquote (`> ``` `) are not treated as
- * copyable code. Leading indentation on the opening fence is stripped from
- * each content line so indented fences (e.g. inside a list item) copy
- * cleanly. Matches the VS Code webview behaviour of copying the most
- * recent (last) block — callers pick `blocks[blocks.length - 1]`.
- */
+/** Raw bodies of the fenced code blocks, in reading order. */
 function extractCodeBlocks(markdown: string): string[] {
-	// Collected as [offset, code] and sorted by offset: running one pattern
-	// after the other would otherwise list every backtick block before every
-	// tilde block, so "the last block" and `/copy code <n>` would both point
-	// at the wrong text in a reply that mixes the two fence characters.
-	const found: Array<[number, string]> = [];
-	// The docs say this mirrors `source/markdown-parser/index.ts`, and the two
-	// have to agree or `/copy code <n>` counts a different set of blocks than
-	// the reader sees. Same shape as the parser's: either fence character, a
-	// run of three or more, closed by a run of at least the same character and
-	// length, and a free-form info string (`json title="a.json"`,
-	// `python:main.py`) instead of a bare language word.
-	//
-	// A backtick fence may not carry a backtick in its info string, so an
-	// inline ```` ```npm test``` ```` on a line does not open a block here
-	// either. The tilde fence has no such rule, so it keeps the free-form
-	// info string.
-	const patterns = [
-		/^([ \t]*)(`{3,})[^`\r\n]*\r?\n([\s\S]*?)^\1\2`*[ \t]*$/gm,
-		/^([ \t]*)(~{3,})[^\r\n]*\r?\n([\s\S]*?)^\1\2~*[ \t]*$/gm,
-	];
-	for (const pattern of patterns) {
-		let match: RegExpExecArray | null;
-		while ((match = pattern.exec(markdown)) !== null) {
-			const indent = match[1] ?? '';
-			let code = match[3] ?? '';
-			if (indent) {
-				code = code
-					.split('\n')
-					.map(line =>
-						line.startsWith(indent) ? line.slice(indent.length) : line,
-					)
-					.join('\n');
-			}
-			// The capture includes the newline before the closing fence; drop one
-			// trailing newline to match the webview's `textContent.replace(/\n$/, '')`.
-			code = code.replace(/\r?\n$/, '');
-			found.push([match.index, code]);
-		}
-	}
-	return found.sort((a, b) => a[0] - b[0]).map(([, code]) => code);
+	return splitFences(markdown)
+		.filter(segment => segment.kind === 'code')
+		.map(segment => segment.text);
 }
 
 function copiedMessage(

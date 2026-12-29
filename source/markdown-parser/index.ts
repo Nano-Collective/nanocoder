@@ -2,6 +2,7 @@ import chalk from 'chalk';
 import {getSyntaxTheme} from '@/config/themes';
 import {highlight} from '@/terminal/highlighter';
 import type {Colors} from '../types/markdown-parser.js';
+import {splitFences} from './fences.js';
 import {decodeHtmlEntities} from './html-entities.js';
 import {renderMarkdownTables} from './table-parser.js';
 
@@ -56,76 +57,39 @@ function _parseMarkdownCore(
 		_getPlaceholderPrefixes(decodedSource);
 
 	// Initialize markdown processing
-	let result = text;
+	let result: string;
 
 	const codeBlocks: string[] = [];
 	const inlineCodes: string[] = [];
 	const codeMarkers: string[] = [];
 	const inlineMarkers: string[] = [];
 
-	// Extract and protect fenced code blocks BEFORE HTML processing. CommonMark
-	// allows either fence character (``` or ~~~), any run of three or more, a
-	// free-form info string whose first word is the language, and CRLF line
-	// ends; a fence closes only with the same character and at least as many of
-	// them, which is why the closer is back-referenced.
-	//
-	// A backtick fence may not carry a backtick in its info string — that is
-	// what stops an inline ```` ```npm test``` ```` on a line from opening a
-	// block and swallowing the prose up to the next opener. A tilde fence has
-	// no such rule, so it keeps the free-form info string.
-	const protectFencedBlock = (
-		_match: string,
-		indent: string,
-		_fence: string,
-		info: string,
-		code: string,
-	) => {
-		const dedented = indent
-			? code
-					.split('\n')
-					.map(line =>
-						line.startsWith(indent) ? line.slice(indent.length) : line,
-					)
-					.join('\n')
-			: code;
-		// CommonMark: the info string is free-form; its first word is the
-		// language, so `python title="main.py"` and `python:main.py` both
-		// highlight as python.
-		const lang = info.trim().split(/[\s:]/)[0] ?? '';
-		try {
-			// Convert tabs to 2 spaces to prevent terminal rendering at 8-space width
-			const codeStr = dedented.trim().replace(/\t/g, '  ');
-			// Apply syntax highlighting with detected language
-			const highlighted = highlight(codeStr, {
-				language: lang || 'plaintext',
-				theme: getSyntaxTheme(themeColors),
-			});
+	// Extract and protect fenced code blocks BEFORE HTML processing.
+	result = splitFences(text)
+		.map(segment => {
+			if (segment.kind === 'text') return segment.text;
+			// Convert tabs to 2 spaces to prevent terminal rendering at 8-space
+			// width. Only blank lines are trimmed: the first line keeps its indent.
+			const code = segment.text
+				.replace(/^(?:[ \t]*\n)+/, '')
+				.trimEnd()
+				.replace(/\t/g, '  ');
 			const placeholder = `${codePrefix}${codeBlocks.length}__`;
 			codeMarkers.push(placeholder);
-			codeBlocks.push(highlighted);
+			try {
+				codeBlocks.push(
+					highlight(code, {
+						language: segment.lang || 'plaintext',
+						theme: getSyntaxTheme(themeColors),
+					}),
+				);
+			} catch {
+				// Fallback to plain colored text if highlighting fails
+				codeBlocks.push(chalk.hex(themeColors.tool)(code));
+			}
 			return placeholder;
-		} catch {
-			// Fallback to plain colored text if highlighting fails
-			const formatted = chalk.hex(themeColors.tool)(
-				dedented.trim().replace(/\t/g, '  '),
-			);
-			const placeholder = `${codePrefix}${codeBlocks.length}__`;
-			codeMarkers.push(placeholder);
-			codeBlocks.push(formatted);
-			return placeholder;
-		}
-	};
-	// The two fence characters run as separate patterns because only the
-	// backtick one forbids a backtick in its info string. The order does not
-	// matter: neither pattern can match a block the other already replaced.
-	result = result.replace(
-		/^([ \t]*)(`{3,})([^`\r\n]*)\r?\n([\s\S]*?)^\1\2`*[ \t]*$/gm,
-		protectFencedBlock,
-	);
-	result = result.replace(
-		/^([ \t]*)(~{3,})([^\r\n]*)\r?\n([\s\S]*?)^\1\2~*[ \t]*$/gm,
-		protectFencedBlock,
-	);
+		})
+		.join('\n');
 
 	// Entity-encoded pipes decode into structural pipes before the table
 	// scan; hold them as placeholders so they stay cell content.

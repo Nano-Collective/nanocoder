@@ -6,6 +6,7 @@ import {
 	type SharedToolCall,
 	type SharePayload,
 } from '@/commands/share-payload';
+import {splitFences} from '@/markdown-parser/fences';
 import {truncateText} from '@/utils/truncate-text';
 
 /**
@@ -70,63 +71,6 @@ const HTML_ESCAPES: Record<string, string> = {
 
 function escapeHtml(text: string): string {
 	return text.replace(/[&<>"']/g, char => HTML_ESCAPES[char] ?? char);
-}
-
-interface Segment {
-	kind: 'text' | 'code';
-	text: string;
-	lang: string;
-}
-
-const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})(.*)$/;
-const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})\s*$/;
-
-/**
- * Split markdown into prose and fenced code blocks. Only fences are
- * recognised; everything else stays as written. An unclosed fence runs to the
- * end of the message, as in CommonMark.
- */
-function splitFences(content: string): Segment[] {
-	const segments: Segment[] = [];
-	let text: string[] = [];
-	let code: string[] | null = null;
-	let fence = '';
-	let lang = '';
-
-	for (const line of content.split('\n')) {
-		if (code === null) {
-			const open = FENCE_OPEN.exec(line);
-			// A backtick fence's info string cannot contain a backtick, which
-			// keeps inline code such as ```x``` on one line from opening a block.
-			if (open && !(open[1].startsWith('`') && open[2].includes('`'))) {
-				if (text.length > 0) {
-					segments.push({kind: 'text', text: text.join('\n'), lang: ''});
-					text = [];
-				}
-				code = [];
-				fence = open[1];
-				lang = open[2].trim().split(/\s+/)[0] ?? '';
-				continue;
-			}
-			text.push(line);
-			continue;
-		}
-
-		const close = FENCE_CLOSE.exec(line);
-		if (close && close[1][0] === fence[0] && close[1].length >= fence.length) {
-			segments.push({kind: 'code', text: code.join('\n'), lang});
-			code = null;
-			continue;
-		}
-		code.push(line);
-	}
-
-	if (code !== null) {
-		segments.push({kind: 'code', text: code.join('\n'), lang});
-	} else if (text.length > 0) {
-		segments.push({kind: 'text', text: text.join('\n'), lang: ''});
-	}
-	return segments;
 }
 
 function renderText(text: string): string {
