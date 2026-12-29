@@ -67,6 +67,7 @@
 	"files": [
 		"dist",
 		"!dist/test-utils",
+		"!dist/review/*test-helpers*",
 		"schemas",
 		"source/app/prompts/sections",
 		"source/subagents/built-in",
