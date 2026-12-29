@@ -23,6 +23,7 @@ import {
 	wantsVersion,
 } from './run-prompt-args.js';
 import {isCiEnvironment} from './utils/ci-environment.js';
+import {exitAfterOutput} from './utils/drain-output.js';
 
 // Must run before chalk/Ink load (all heavy imports below are dynamic). chalk
 // ignores NO_COLOR, so translate it, and --no-color, to FORCE_COLOR=0.
@@ -71,23 +72,14 @@ const args = process.argv.slice(2);
 if (args[0] === 'storage') {
 	const {runStorageCli} = await import('@/storage/cli');
 	const exitCode = await runStorageCli(args.slice(1));
-	// process.exit() can discard buffered JSON when stdout is piped. Drain both
-	// streams before terminating; the remaining CLI must not boot after storage.
-	await Promise.all([
-		new Promise<void>(resolve =>
-			process.stdout.write('', 'utf8', () => resolve()),
-		),
-		new Promise<void>(resolve =>
-			process.stderr.write('', 'utf8', () => resolve()),
-		),
-	]);
-	process.exit(exitCode);
+	// The remaining CLI must not boot after storage.
+	await exitAfterOutput(exitCode);
 }
 
 // Handle --version/-v flag — fast path, no heavy imports
 if (wantsVersion(args)) {
 	console.log(version);
-	process.exit(0);
+	await exitAfterOutput(0);
 }
 
 // Handle `nanocoder daemon <sub>` — fast path, only loads the daemon
@@ -109,7 +101,7 @@ if (args[0] === 'daemon') {
 			'Usage: nanocoder daemon <start|stop|status|logs|install|uninstall>';
 		if (help) console.log(usage);
 		else console.error(usage);
-		process.exit(help ? 0 : 1);
+		await exitAfterOutput(help ? 0 : 1);
 	}
 	await loadProjectEnv();
 	const {runDaemonCli} = await import('@/daemon/cli');
@@ -119,7 +111,7 @@ if (args[0] === 'daemon') {
 		trustDirectory: args.includes('--trust-directory'),
 	});
 	if (result.output) console.log(result.output);
-	process.exit(result.exitCode);
+	await exitAfterOutput(result.exitCode);
 }
 
 // Handle `nanocoder verify --pr <n> [--post-review]` — fast path. Headless
@@ -132,7 +124,7 @@ if (args[0] === 'verify') {
 		projectRoot: process.cwd(),
 	});
 	if (result.output) console.log(result.output);
-	process.exit(result.exitCode);
+	await exitAfterOutput(result.exitCode);
 }
 
 // Handle `nanocoder skills <sub>` — fast path, only loads the skill
@@ -144,7 +136,7 @@ if (args[0] === 'skills') {
 		const help = !args[1] || args.includes('--help') || args.includes('-h');
 		if (help) console.log(SKILLS_CLI_USAGE);
 		else console.error(SKILLS_CLI_USAGE);
-		process.exit(help ? 0 : 1);
+		await exitAfterOutput(help ? 0 : 1);
 	}
 	const result = await runSkillsCli({
 		projectRoot: process.cwd(),
@@ -154,7 +146,7 @@ if (args[0] === 'skills') {
 		if (result.exitCode === 0) console.log(result.output);
 		else console.error(result.output);
 	}
-	process.exit(result.exitCode);
+	await exitAfterOutput(result.exitCode);
 }
 
 // Handle `nanocoder config <sub>` — fast path. Resolving the effective
@@ -171,7 +163,7 @@ if (args[0] === 'config') {
 	} else {
 		console.error(result.output);
 	}
-	process.exit(result.exitCode);
+	await exitAfterOutput(result.exitCode);
 }
 
 // Handle `nanocoder trust` — fast path. Reads and writes only the trust list in
@@ -187,7 +179,7 @@ if (args[0] === 'trust') {
 	} else {
 		console.error(result.output);
 	}
-	process.exit(result.exitCode);
+	await exitAfterOutput(result.exitCode);
 }
 
 // Handle `nanocoder init` without booting the interactive app. The shared
@@ -210,7 +202,7 @@ Examples:
   nanocoder init --preset nextjs
   nanocoder init --preset rust
   `);
-		process.exit(0);
+		await exitAfterOutput(0);
 	}
 
 	const [{validateInitArgs}, {parseInitArguments}, initializer] =
@@ -224,7 +216,7 @@ Examples:
 	const initArgsError = validateInitArgs(args);
 	if (initArgsError) {
 		console.error(initArgsError);
-		process.exit(1);
+		await exitAfterOutput(1);
 	}
 	try {
 		const options = parseInitArguments(args.slice(1));
@@ -239,7 +231,7 @@ Examples:
 		for (const file of result.preserved) {
 			console.log(`Preserved existing file: ${file}`);
 		}
-		process.exit(0);
+		await exitAfterOutput(0);
 	} catch (error) {
 		const message =
 			error instanceof Error ? error.message : 'Unknown initialization error';
@@ -248,7 +240,7 @@ Examples:
 				? ' Use nanocoder init --force to regenerate.'
 				: '';
 		console.error(`${message}${suffix}`);
-		process.exit(1);
+		await exitAfterOutput(1);
 	}
 }
 
@@ -266,7 +258,7 @@ if (args[0] === 'completion') {
 			console.log(result.output);
 		}
 	}
-	process.exit(result.exitCode);
+	await exitAfterOutput(result.exitCode);
 }
 
 // Keep subcommand help on a fast path so an MCP client never needs to load
@@ -277,7 +269,7 @@ if (
 ) {
 	const {MCP_SERVER_CLI_USAGE} = await import('./cli-args.js');
 	console.log(MCP_SERVER_CLI_USAGE);
-	process.exit(0);
+	await exitAfterOutput(0);
 }
 
 // Handle --help/-h flag — fast path, no heavy imports
@@ -433,7 +425,7 @@ Examples:
   nanocoder storage
   nanocoder storage --format json | jq .sections
   `);
-	process.exit(0);
+	await exitAfterOutput(0);
 }
 
 const {parseMcpServeArgs, validateCliArgs} = await import('./cli-args.js');
@@ -448,7 +440,7 @@ const cliArgsError = mcpServerMode
 	: validateCliArgs(args);
 if (cliArgsError) {
 	console.error(cliArgsError);
-	process.exit(1);
+	await exitAfterOutput(1);
 }
 
 // MCP serves as a dedicated stdio process. Keep it out of main() so profile
