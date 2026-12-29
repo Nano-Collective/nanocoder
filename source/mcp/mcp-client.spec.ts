@@ -2830,7 +2830,11 @@ test('getToolNameConflicts is empty when tool names are unique', t => {
 // Tests for MCPClient - tool result content blocks
 // ============================================================================
 
-const contentClient = (content: unknown[]) =>
+const contentClient = (
+	content: unknown[],
+	structuredContent?: unknown,
+	isError?: boolean,
+) =>
 	new SeamMCPClient({
 		async connect() {},
 		async listTools() {
@@ -2838,13 +2842,30 @@ const contentClient = (content: unknown[]) =>
 		},
 		getServerCapabilities: () => undefined,
 		async callTool() {
-			return {content};
+			return {
+				content,
+				...(structuredContent === undefined ? {} : {structuredContent}),
+				...(isError === undefined ? {} : {isError}),
+			};
 		},
 		async close() {},
 	});
 
 const callWithContent = async (content: unknown[]) => {
 	const client = contentClient(content);
+	try {
+		await client.connectToServer(httpServer);
+		return await client.callTool('blocks_tool', {});
+	} finally {
+		await client.disconnect();
+	}
+};
+
+const callWithStructuredContent = async (
+	structuredContent: unknown,
+	isError?: boolean,
+) => {
+	const client = contentClient([], structuredContent, isError);
 	try {
 		await client.connectToServer(httpServer);
 		return await client.callTool('blocks_tool', {});
@@ -2897,6 +2918,20 @@ test('MCPClient.callTool: keeps unknown blocks as JSON', async t => {
 
 test('MCPClient.callTool: keeps the no output message for empty content', async t => {
 	t.is(await callWithContent([]), 'Tool executed successfully (no output)');
+});
+
+test('MCPClient.callTool: serialises structured content when content is empty', async t => {
+	t.is(
+		await callWithStructuredContent({count: 2, items: ['a', 'b']}),
+		'{"count":2,"items":["a","b"]}',
+	);
+});
+
+test('MCPClient.callTool: preserves errors for structured content', async t => {
+	t.deepEqual(await callWithStructuredContent({error: 'bad'}, true), {
+		llmContent: '{"error":"bad"}',
+		isError: true,
+	});
 });
 
 test('MCPClient.callTool: measures data URL and wrapped base64 by decoded size', async t => {

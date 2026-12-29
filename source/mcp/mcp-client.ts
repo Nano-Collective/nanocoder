@@ -948,6 +948,23 @@ export class MCPClient {
 					return output(responseText);
 				}
 
+				// Some MCP servers return only structuredContent. Preserve it when
+				// there are no content blocks so callers do not lose the response.
+				if (result.structuredContent !== undefined) {
+					const responseText = JSON.stringify(result.structuredContent);
+
+					const finalMetrics = endMetrics(metrics);
+					this.logger.info('MCP tool execution completed', {
+						toolName,
+						structuredContent: true,
+						responseLength: responseText.length,
+						duration: `${finalMetrics.duration.toFixed(2)}ms`,
+						correlationId,
+					});
+
+					return output(responseText);
+				}
+
 				const finalMetrics = endMetrics(metrics);
 				this.logger.info('MCP tool execution completed (no output)', {
 					toolName,
