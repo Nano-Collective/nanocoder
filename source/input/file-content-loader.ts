@@ -167,7 +167,9 @@ export async function loadFileContent(
 
 		// Format with path header (no line numbers)
 		const formattedContent = formatFileContent(
-			selectedLines,
+			lineRange && !actualLineRange
+				? [`[Line ${lineRange.start} is past the end: ${totalLines} lines]`]
+				: selectedLines,
 			filePath,
 			actualLineRange,
 		);
