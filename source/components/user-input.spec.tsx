@@ -803,7 +803,9 @@ test('UserInput reports and restores submitted drafts with attachments', async t
 			displayValue: 'edit this request',
 			placeholderContent: {},
 		},
-		attachments: [{data: 'abc', mediaType: 'image/png'}],
+		attachments: [
+			{data: Buffer.from('abc').toString('base64'), mediaType: 'image/png'},
+		],
 	};
 
 	const {stdin, lastFrame, rerender, unmount} = render(
@@ -842,7 +844,7 @@ test('UserInput reports and restores submitted drafts with attachments', async t
 	);
 	await waitForFrame(lastFrame, /edit this request/);
 
-	t.regex(lastFrame()!, /\[image #1: image\]/);
+	t.regex(lastFrame()!, /\[image #1: image, 3 B\]/);
 	unmount();
 });
 

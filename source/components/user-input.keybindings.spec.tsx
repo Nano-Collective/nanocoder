@@ -395,19 +395,19 @@ binding(
 				id: 1,
 				inputState: {displayValue: 'with image', placeholderContent: {}},
 				attachments: [
-					{data: 'abc', mediaType: 'image/png'},
-					{data: 'def', mediaType: 'image/png'},
+					{data: Buffer.from('abc').toString('base64'), mediaType: 'image/png'},
+					{data: Buffer.from('defg').toString('base64'), mediaType: 'image/png'},
 				],
 			},
 		});
 		t.teardown(composer.unmount);
 
-		await waitForFrame(composer.lastFrame, /\[image #2: image\]/);
+		await waitForFrame(composer.lastFrame, /\[image #2: image, 4 B\]/);
 		await composer.press(KEY.ctrlX);
 		await waitForCondition(
 			() => !/\[image #2/.test(frameText(composer.lastFrame)),
 		);
-		t.regex(frameText(composer.lastFrame), /\[image #1: image\]/);
+		t.regex(frameText(composer.lastFrame), /\[image #1: image, 3 B\]/);
 
 		// Ctrl+V reads the system clipboard; whatever it holds, the key itself
 		// must never reach the text.
