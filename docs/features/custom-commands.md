@@ -142,6 +142,11 @@ Built-in variables are always available:
 - `{{cwd}}` - The session's working directory: the folder an ACP session was opened for, and wherever a `cd` has moved it
 - `{{command}}` - The command name
 - `{{args}}` - All arguments as a single string, exactly as typed (quotes and apostrophes preserved). Named positional parameters still receive shell-style parsed tokens
+- `{{date}}` - Today's local date as `YYYY-MM-DD`
+- `{{branch}}` - The current git branch of the session's working directory. Empty when the directory is not in a git repository or HEAD is detached, so a `{{# branch }}…{{/ branch }}` section drops cleanly
+- `{{project}}` - The name of the project root folder
+
+A parameter declared in `parameters` takes priority over `{{date}}`, `{{branch}}` or `{{project}}` when it has the same name.
 
 ### Optional arguments
 
