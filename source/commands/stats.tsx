@@ -21,7 +21,7 @@ import {generateKey} from '@/utils/key-generator';
 export const statsCommand: StatefulCommand = {
 	name: 'stats',
 	description:
-		'Show lifetime usage stats (sessions, prompts, tokens). Ranges: 7d, 3m, all-time; ←/→ to switch; use reset to clear',
+		'Show lifetime usage stats (sessions, prompts, tokens). Ranges: today, 7d, 3m, all-time; ←/→ to switch; use reset to clear',
 	run: async context => {
 		const trimmed = context.argText.trim();
 		const args = trimmed ? trimmed.split(/\s+/) : [];
@@ -29,7 +29,7 @@ export const statsCommand: StatefulCommand = {
 		if (resetArg === 'reset' || resetArg === '--reset') {
 			if (args.length !== 1) {
 				context.addToChatQueue(
-					errorMsg('Usage: /stats [7d|3m|all-time|reset]', 'stats-error'),
+					errorMsg('Usage: /stats [today|7d|3m|all-time|reset]', 'stats-error'),
 				);
 				return 'done';
 			}
@@ -63,6 +63,7 @@ export const statsCommand: StatefulCommand = {
 
 export function parseStatsRangeArg(args: string[]): StatsRange {
 	const raw = (args[0] ?? '').toLowerCase().trim();
+	if (raw === 'today') return 'today';
 	if (raw === '7d' || raw === '7') return '7d';
 	if (raw === '3m' || raw === '3' || raw === '90d') return '3m';
 	if (raw === 'all' || raw === 'all-time' || raw === 'alltime')
