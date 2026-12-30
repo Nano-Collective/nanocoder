@@ -248,6 +248,12 @@ Creates a new command file in `.nanocoder/commands/` and starts an AI-assisted s
 
 The `.md` extension is added automatically.
 
+Put a folder in the name to create a namespaced command. This creates `.nanocoder/commands/refactor/dry.md`, which you run as `/refactor:dry`:
+
+```bash
+/commands create refactor/dry
+```
+
 ## Examples
 
 ### Test Generator

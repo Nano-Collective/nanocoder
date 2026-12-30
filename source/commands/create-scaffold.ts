@@ -1,5 +1,5 @@
 import {existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
-import {join} from 'node:path';
+import {dirname, join} from 'node:path';
 import {errorMsg, successMsg} from '@/components/message-factory';
 import {getSubagentLoader} from '@/subagents/subagent-loader';
 import type {SubagentConfigWithSource} from '@/subagents/types';
@@ -19,12 +19,31 @@ interface FileCreateSpec {
 	existsNoun: string;
 	/** Noun for the "Created … " success message (e.g. 'agent file'). */
 	createdNoun: string;
+	/**
+	 * Whether the name may contain folders (`refactor/dry`). Only for a kind
+	 * whose loader reads subfolders; elsewhere the file would never load.
+	 */
+	allowFolders?: boolean;
 	/** Derive the in-file name from the base filename. Defaults to identity. */
 	deriveName?: (baseName: string) => string;
 	/** Build the file's initial contents from the safe filename + derived name. */
 	template: (safeName: string, derivedName: string) => string;
 	/** The chained prompt asking the AI to fill the scaffold in. */
 	aiPrompt: (safeName: string, derivedName: string) => string;
+}
+
+/** Why a name, split into its folders and filename, can't be used. */
+function findNameProblem(
+	parts: string[],
+	{entityName, allowFolders}: FileCreateSpec,
+): string | undefined {
+	if (parts.length > 1 && !allowFolders) {
+		return `Only files directly in .nanocoder/${entityName}/ are loaded, so the name can't contain a folder.`;
+	}
+	if (parts.some(part => part === '' || part === '.' || part === '..')) {
+		return 'A folder or file name can\'t be empty, "." or "..".';
+	}
+	return undefined;
 }
 
 /**
@@ -49,9 +68,21 @@ async function createScaffoldFile(
 		return 'done';
 	}
 
-	const safeName = fileName.endsWith('.md') ? fileName : `${fileName}.md`;
-	const targetDir = join(process.cwd(), '.nanocoder', entityName);
-	const filePath = join(targetDir, safeName);
+	const parts = fileName.replace(/\.md$/, '').split(/[\\/]/);
+	const nameProblem = findNameProblem(parts, spec);
+	if (nameProblem) {
+		onAddToChatQueue(
+			errorMsg(
+				`Invalid name "${fileName}". ${nameProblem}\nExample: /${entityName} create ${spec.usageExample}`,
+				`${entityName}-create-invalid-name`,
+			),
+		);
+		return 'done';
+	}
+
+	const baseName = parts.join('/');
+	const safeName = `${baseName}.md`;
+	const filePath = join(process.cwd(), '.nanocoder', entityName, safeName);
 
 	if (existsSync(filePath)) {
 		onAddToChatQueue(
@@ -63,9 +94,8 @@ async function createScaffoldFile(
 		return 'done';
 	}
 
-	mkdirSync(targetDir, {recursive: true});
+	mkdirSync(dirname(filePath), {recursive: true});
 
-	const baseName = safeName.replace(/\.md$/, '');
 	const derivedName = spec.deriveName ? spec.deriveName(baseName) : baseName;
 
 	writeFileSync(filePath, spec.template(safeName, derivedName), 'utf-8');
@@ -614,6 +644,16 @@ After writing all files, call the \`check_skill\` tool with \`name: ${name}\`. I
 Now: ask me what the skill should do, then design it.`;
 }
 
+/**
+ * The name the loader gives a command file: `refactor/dry.md` is run as
+ * `/refactor:dry`, and the directory command `deploy/deploy.md` as `/deploy`.
+ */
+function deriveCommandName(baseName: string): string {
+	const parts = baseName.split('/');
+	if (parts.at(-1) === parts.at(-2)) parts.pop();
+	return parts.join(':');
+}
+
 export async function createCommandFile(
 	name: string | undefined,
 	context: CommandContext,
@@ -625,6 +665,8 @@ export async function createCommandFile(
 			usageExample: 'review-code',
 			existsNoun: 'Command file',
 			createdNoun: 'commands file',
+			allowFolders: true,
+			deriveName: deriveCommandName,
 			template: (safeName, _commandBaseName) => `---
 description: ${safeName.replace(/\.md$/, '')} custom command
 ---
