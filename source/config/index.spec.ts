@@ -1751,6 +1751,51 @@ test.serial('invalid project sandbox does not fall through to global true', asyn
 	}
 });
 
+test.serial('mxcSandbox is read from the user-level config only', async t => {
+	const originalCwd = process.cwd();
+	const originalEnv = process.env.NANOCODER_CONFIG_DIR;
+	const projectDir = join(sandboxConfigTestDir, 'mxc-project');
+	const globalDir = join(sandboxConfigTestDir, 'mxc-global');
+	mkdirSync(projectDir, {recursive: true});
+	mkdirSync(globalDir, {recursive: true});
+	const write = (dir: string, nanocoder: object) =>
+		writeFileSync(
+			join(dir, 'agents.config.json'),
+			JSON.stringify({nanocoder}),
+			'utf-8',
+		);
+	try {
+		process.chdir(projectDir);
+		process.env.NANOCODER_CONFIG_DIR = globalDir;
+		const {reloadAppConfig: reload, getAppConfig} = await import('./index.js');
+
+		// A project can turn on the sandbox, but not MXC and its telemetry.
+		write(projectDir, {sandbox: true, mxcSandbox: true});
+		write(globalDir, {});
+		reload();
+		t.true(getAppConfig().sandbox);
+		t.false(getAppConfig().mxcSandbox);
+
+		write(globalDir, {mxcSandbox: 'true'});
+		reload();
+		t.false(getAppConfig().mxcSandbox);
+
+		// On its own it turns the sandbox on, on Windows only.
+		write(projectDir, {sandbox: false});
+		write(globalDir, {mxcSandbox: true});
+		reload();
+		t.true(getAppConfig().mxcSandbox);
+		t.is(getAppConfig().sandbox, process.platform === 'win32');
+	} finally {
+		process.chdir(originalCwd);
+		if (originalEnv !== undefined) {
+			process.env.NANOCODER_CONFIG_DIR = originalEnv;
+		} else {
+			delete process.env.NANOCODER_CONFIG_DIR;
+		}
+	}
+});
+
 test.serial('autoCommit defaults to off and reads true from project config', async t => {
 	const originalCwd = process.cwd();
 	const originalEnv = process.env.NANOCODER_CONFIG_DIR;

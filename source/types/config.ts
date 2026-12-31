@@ -498,6 +498,12 @@ export interface DiskNanocoderConfig {
 	retries?: Partial<RetryLimitsConfig>;
 	/** Confine execute_bash / !cmd with an OS jail. Off by default. */
 	sandbox?: boolean;
+	/**
+	 * Windows only: confine execute_bash / !cmd with Microsoft MXC, which is
+	 * installed separately and sends telemetry to Microsoft. Off by default.
+	 * Read only from the user-level config.
+	 */
+	mxcSandbox?: boolean;
 	/** Commit each successful agent file edit (only that file) with a generated Conventional Commit message. Off by default. */
 	autoCommit?: boolean;
 	/** Add a snapshot of the git repository (branch, upstream, status, recent commits) to the system prompt at session start. On by default; never added under the nano tool profile. */
@@ -698,8 +704,12 @@ export interface AppConfig {
 		subagentMaxTurns?: number;
 	};
 
-	// Confine execute_bash / !cmd with an OS jail (macOS sandbox-exec, Linux bwrap).
+	// Confine execute_bash / !cmd with an OS jail (macOS sandbox-exec, Linux bwrap,
+	// Windows MXC when mxcSandbox is on).
 	sandbox?: boolean;
+
+	// Windows opt-in to Microsoft MXC. User-level config only.
+	mxcSandbox?: boolean;
 
 	// Commit each successful agent file edit, one commit per edited file.
 	autoCommit?: boolean;

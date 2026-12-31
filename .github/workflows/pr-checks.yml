@@ -67,6 +67,13 @@ jobs:
       - name: Verify execute_bash cwd capture on Windows
         run: pnpm run test:ava source/services/bash-executor-cwd.spec.ts
 
+      # Hosted runners have no MXC, so this covers the refusals, not the jail.
+      - name: Verify the Windows sandbox opt-in
+        run: >-
+          pnpm run test:ava
+          source/services/bash-sandbox-mxc.spec.ts
+          source/services/bash-executor-sandbox.spec.ts
+
   # pnpm runs package.json scripts through cmd.exe on Windows, so POSIX-only
   # commands in the build script (mkdir -p, cp, chmod) break there. The shared
   # job only builds on Linux, so build on Windows here with no Unix shell.

@@ -8,22 +8,27 @@ import {
 	unlinkSync,
 } from 'node:fs';
 import {delimiter, join} from 'node:path';
+import {type MxcSpawnPlan, planMxcSpawn, spawnMxc} from './bash-sandbox-mxc.js';
 
 export type BashSpawnPlan =
 	| {bin: 'cmd'; args: string[]; detached: false}
 	| {bin: 'sh'; args: string[]; detached: true}
 	| {bin: 'sandbox-exec'; args: string[]; detached: true}
 	| {bin: 'bwrap'; bwrap: string; args: string[]; detached: true}
+	| MxcSpawnPlan
 	| {error: string};
 
 export type JailSpawnPlan = Extract<
 	BashSpawnPlan,
-	{bin: 'sandbox-exec' | 'bwrap'}
+	{bin: 'sandbox-exec' | 'bwrap' | 'mxc'}
 >;
 
 export function resolveJailRoot(root: string): string {
 	try {
-		return realpathSync(root);
+		// Only the native call resolves 8.3 names and letter case on Windows.
+		return process.platform === 'win32'
+			? realpathSync.native(root)
+			: realpathSync(root);
 	} catch {
 		return root;
 	}
@@ -328,6 +333,8 @@ type PlanInput = {
 	protectedMounts?: ProtectedMount[];
 	/** Defaults to /run/user/<uid> and the HOST_SOCKETS that exist. */
 	hostMasks?: HostMasks;
+	/** Windows only: set when the user opted in to MXC. */
+	mxc?: {shell: string; env: NodeJS.ProcessEnv};
 };
 
 export function planBashSpawn(
@@ -345,9 +352,22 @@ export function planBashSpawn(input: PlanInput): BashSpawnPlan {
 	}
 
 	if (platform === 'win32') {
-		return {
-			error: 'OS sandbox is not supported on Windows. Unset nanocoder.sandbox.',
-		};
+		if (!input.mxc) {
+			return {
+				error:
+					'OS sandbox is not supported on Windows without MXC. Unset nanocoder.sandbox, or turn on nanocoder.mxcSandbox: a separate opt-in, because MXC sends telemetry to Microsoft. See "OS sandbox" in the configuration docs.',
+			};
+		}
+		return planMxcSpawn({
+			...input.mxc,
+			spawnCommand,
+			cwd,
+			projectRoot,
+			tmpDir: input.tmpDir ?? '',
+			protectedPaths: PROTECTED_PROJECT_ENTRIES.map(({name}) =>
+				join(projectRoot, name),
+			),
+		});
 	}
 
 	if (platform === 'darwin') {
@@ -418,6 +438,7 @@ export function spawnPlanned(
 	plan: JailSpawnPlan,
 	options: {cwd: string; env?: NodeJS.ProcessEnv},
 ): ChildProcess {
+	if (plan.bin === 'mxc') return spawnMxc(plan);
 	const spawnOpts = {
 		cwd: options.cwd,
 		env: options.env,

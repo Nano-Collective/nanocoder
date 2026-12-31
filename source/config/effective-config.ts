@@ -618,6 +618,14 @@ function blockSpecs(cwd?: string): BlockSpec[] {
 			leaf: true,
 		},
 		{
+			path: ['nanocoder', 'mxcSandbox'],
+			file: agents,
+			effective: config.mxcSandbox,
+			leaf: true,
+			// Only the user-level file may turn on MXC, which sends telemetry.
+			layers: ['global'],
+		},
+		{
 			path: ['nanocoder', 'autoCommit'],
 			file: agents,
 			effective: config.autoCommit,

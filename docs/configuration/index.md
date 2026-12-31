@@ -247,7 +247,7 @@ Each profile can specify:
 - `provider` (string): AI provider name (from configured providers)
 - `model` (string): Model ID for the provider
 - `mode` (string): Starting development mode (`normal`, `auto-accept`, `yolo`, `plan`, `architect`)
-- Any `nanocoder.*` settings: `autoCompact`, `hooks`, `formatters`, `alwaysAllow`, `disabledTools`, `sandbox`, `firewall`, `retries`, `tune`, `systemPrompt`, etc. (`instructionFiles` is user-level only.)
+- Any `nanocoder.*` settings: `autoCompact`, `hooks`, `formatters`, `alwaysAllow`, `disabledTools`, `sandbox`, `firewall`, `retries`, `tune`, `systemPrompt`, etc. (`instructionFiles` and `mxcSandbox` are user-level only.)
 - Profile-specific `providers` array, merged into the available providers when the profile is active
 - Profile-specific `mcpServers` object keyed by server name, with the same server fields as [`.mcp.json`](mcp-configuration.md#named-profiles). Only servers in the active profile are loaded from `agents.config.json`.
 
@@ -400,7 +400,7 @@ When on:
 
 - **macOS** — `sandbox-exec` (deprecated by Apple, still present): no network; writes allowed in the project root, a per-command temp dir (`TMPDIR`), the Darwin user temp dir (bare `mktemp` ignores `TMPDIR`), and `/tmp` / `/private/tmp`. Apple Events, LaunchServices and launchd jobs are denied, so `open`, `osascript` and `launchctl` cannot start apps outside the jail. Reads are not restricted (`allow default`), so `cat ~/.ssh/id_rsa` still works and stdout still reaches the model. Other system services reachable over Mach IPC are not filtered.
 - **Linux** — `bwrap` from `PATH` (bubblewrap): no network; `--ro-bind / /` plus a writable bind of the project and a per-command temp dir, plus `--tmpfs /tmp`. The per-user runtime dir (`/run/user/<uid>`: session D-Bus, systemd user manager, rootless Docker/Podman) is hidden, and the Docker, Podman and system D-Bus sockets under `/run` are masked. Same read caveat as macOS. If `bwrap` is missing, or present but cannot create a user namespace (`--unshare-net`), the tool returns an error and does **not** fall through to unsandboxed bash.
-- **Windows** — not supported in this version. The tool returns an error if the flag is on.
+- **Windows** — needs a separate opt-in to Microsoft MXC, see [Windows (MXC)](#windows-mxc). With only `nanocoder.sandbox` on, the tool returns an error and the command does not run.
 
 Inside the project, `.git`, `.nanocoder/`, `agents.config.json` and `.mcp.json` stay read-only, and can't be created if missing. Git runs hooks and config-named programs (such as `core.fsmonitor`) from `.git`, and nanocoder loads plugins, tools, lifecycle hooks and MCP server commands from the others, all outside the jail. So `git add`, `git commit`, `git checkout` and similar fail inside sandboxed `execute_bash`; use the git tools, which run outside it and ask for approval. On Linux a missing entry is covered by an empty placeholder that bwrap creates in the project and nanocoder removes once the command, and anything it left running in the background, has exited.
 
@@ -409,6 +409,29 @@ This is not a full confinement or a secrets boundary. Network is blocked and wri
 Timeouts and cancel are unchanged. This does not sandbox custom tools or MCP.
 
 Commands also get a trimmed environment. With or without the sandbox, `execute_bash` and `!command` never see nanocoder's own credentials: any variable whose value is a configured provider `apiKey` or `nanocoderTools.webSearch.apiKey` (so the variable an `apiKey: "$VAR"` reference reads from), and `NANOCODER_PROVIDERS`. Keys shorter than 16 characters, such as `"ollama"`, are treated as placeholders and left alone. With the sandbox on, the well-known provider variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` and similar) are removed as well. Anything else, such as `GH_TOKEN` for `gh`, is passed through. If a project script needs the same key nanocoder uses, export it under another name in the command.
+
+#### Windows (MXC)
+
+On Windows the jail is [MXC](https://github.com/microsoft/mxc), Microsoft's open-source sandbox. It is off by default and has its own setting, because **official MXC builds send [required telemetry](https://github.com/microsoft/mxc/blob/main/docs/telemetry.md) to Microsoft that cannot be turned off**. `nanocoder.sandbox` alone never starts it.
+
+1. Update Windows 11 to build 26100.9278 (24H2), 26200.9278 (25H2), 26300.9550 or 28000.2804 (26H1), or later.
+2. Get MXC: `mxc-release-binaries.zip` from the [MXC releases](https://github.com/microsoft/mxc/releases), or the npm package `@microsoft/mxc-sdk`. Keep it outside your projects.
+3. Set the `MXC_BIN_DIR` environment variable to the folder that holds `x64\wxc-exec.exe` (or `arm64\wxc-exec.exe`), or put `wxc-exec.exe` on `PATH`.
+4. Turn it on in your **user-level** `agents.config.json`. A project's own config and profiles cannot set it.
+
+```json
+{
+  "nanocoder": {
+    "mxcSandbox": true
+  }
+}
+```
+
+On Windows this turns the sandbox on for every project, whatever `nanocoder.sandbox` says. It has no effect on macOS and Linux. The rules are the same as above: no network, writes only in the project and a per-command temp dir (`TEMP` / `TMP`), `.git` and nanocoder's config files read-only, and reads not restricted.
+
+If MXC is missing, Windows is too old, or the rules cannot be enforced, the command does not run. It is never run without the sandbox. That includes projects on a network drive, a `.git` or config entry that is a link, a `ComSpec` other than `cmd.exe`, and commands whose environment variables are too large to pass to MXC (more than about 20,000 characters in total).
+
+A process that a command leaves running, for example with `start`, ends with that command. Background jobs started through `execute_bash` keep running as usual.
 
 ### Auto-commit
 
