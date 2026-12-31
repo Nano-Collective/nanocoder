@@ -1,17 +1,19 @@
 import {existsSync} from 'fs';
+import {execFileSync} from 'node:child_process';
+import {tmpdir} from 'node:os';
 import * as path from 'path';
-import type {Message} from '@/types/core';
 import test from 'ava';
 import * as fs from 'fs/promises';
+import {MAX_CHECKPOINT_FILES} from '@/constants';
 import {describeCheckpointGaps} from '@/services/checkpoint-utils';
 import {
 	resetSessionCwd,
 	setProjectRoot,
 	setSessionCwd,
 } from '@/services/session-cwd';
+import type {Message} from '@/types/core';
 import {appendTurnContext} from '@/utils/turn-context';
 import {CheckpointManager} from './checkpoint-manager';
-import {execFileSync} from 'node:child_process';
 // Helper to create a temporary directory for tests
 async function createTempDir(): Promise<string> {
 	const tempDir = path.join(
@@ -1285,6 +1287,61 @@ test.serial(
 );
 
 test.serial(
+	'CheckpointManager restore undoes edits and deletions to clean tracked files and deletes files created after save',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			const git = (args: string[]): string =>
+				execFileSync('git', args, {
+					cwd: tempDir,
+					encoding: 'utf8',
+				});
+
+			git(['init', '-q']);
+			git(['config', 'user.name', 'Test User']);
+			git(['config', 'user.email', 'test@example.com']);
+
+			const appPath = path.join(tempDir, 'app.ts');
+			const deletedLaterPath = path.join(tempDir, 'deleted-later.ts');
+			await fs.writeFile(appPath, 'working version\n', 'utf8');
+			await fs.writeFile(deletedLaterPath, 'still here\n', 'utf8');
+			git(['add', 'app.ts', 'deleted-later.ts']);
+			git(['commit', '-q', '-m', 'initial']);
+
+			const manager = new CheckpointManager(tempDir);
+			await manager.saveCheckpoint(
+				'before-refactor',
+				createMockMessages(2),
+				'TestProvider',
+				'test-model',
+			);
+
+			// Clean tracked edit, clean tracked deletion, and post-checkpoint files
+			await fs.writeFile(appPath, 'agent refactor that broke things\n', 'utf8');
+			await fs.rm(deletedLaterPath);
+			const newPath = path.join(tempDir, 'new.ts');
+			const nestedNewPath = path.join(tempDir, 'sub', 'added.ts');
+			await fs.writeFile(newPath, 'export const added = 1;\n', 'utf8');
+			await fs.mkdir(path.dirname(nestedNewPath), {recursive: true});
+			await fs.writeFile(nestedNewPath, 'export const nested = 2;\n', 'utf8');
+
+			const data = await manager.loadCheckpoint('before-refactor', {
+				validateIntegrity: true,
+			});
+			const gaps = await manager.restoreFiles(data);
+
+			t.deepEqual(gaps, []);
+			t.is(await fs.readFile(appPath, 'utf8'), 'working version\n');
+			t.is(await fs.readFile(deletedLaterPath, 'utf8'), 'still here\n');
+			t.false(existsSync(newPath));
+			t.false(existsSync(nestedNewPath));
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
 	'CheckpointManager resolves paths against session cwd after cd without duplicating snapshots',
 	async t => {
 		const tempDir = await createTempDir();
@@ -1330,6 +1387,105 @@ test.serial(
 			t.is(await fs.readFile(fileC, 'utf-8'), 'ORIGINAL C\n');
 		} finally {
 			resetSessionCwd();
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
+	'CheckpointManager restore preserves dirty/untracked files, clean binaries, filesMissing, and ignores post-save commits',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			const git = (args: string[]): string =>
+				execFileSync('git', args, {
+					cwd: tempDir,
+					encoding: 'utf8',
+				});
+
+			git(['init', '-q']);
+			git(['config', 'user.name', 'Test User']);
+			git(['config', 'user.email', 'test@example.com']);
+
+			await fs.writeFile(path.join(tempDir, '.gitignore'), '*.ignored\n', 'utf8');
+			await fs.writeFile(path.join(tempDir, 'clean.ts'), 'clean v1\n', 'utf8');
+			await fs.writeFile(path.join(tempDir, 'dirty.ts'), 'committed v1\n', 'utf8');
+			await fs.writeFile(
+				path.join(tempDir, 'deleted-before.ts'),
+				'delete before cp\n',
+				'utf8',
+			);
+			await fs.writeFile(path.join(tempDir, 'logo.png'), BINARY_FIXTURE);
+			git(['add', '.']);
+			git(['commit', '-q', '-m', 'baseline']);
+
+			// Working tree edits active when checkpoint is taken:
+			await fs.writeFile(path.join(tempDir, 'dirty.ts'), 'dirty at cp\n', 'utf8');
+			await fs.writeFile(
+				path.join(tempDir, 'untracked.ts'),
+				'untracked at cp\n',
+				'utf8',
+			);
+			await fs.rm(path.join(tempDir, 'deleted-before.ts'));
+
+			const manager = new CheckpointManager(tempDir);
+			await manager.saveCheckpoint(
+				'mixed-git',
+				createMockMessages(2),
+				'TestProvider',
+				'test-model',
+			);
+
+			// Mutate everything afterwards, commit part of it, delete a clean file, and create ignored output.
+			await fs.writeFile(path.join(tempDir, 'dirty.ts'), 'dirty after\n', 'utf8');
+			await fs.writeFile(
+				path.join(tempDir, 'untracked.ts'),
+				'untracked after\n',
+				'utf8',
+			);
+			await fs.writeFile(
+				path.join(tempDir, 'deleted-before.ts'),
+				'resurrected\n',
+				'utf8',
+			);
+			await fs.writeFile(
+				path.join(tempDir, 'logo.png'),
+				Buffer.from('corrupted binary'),
+			);
+			await fs.rm(path.join(tempDir, 'clean.ts'));
+			await fs.writeFile(
+				path.join(tempDir, 'committed-later.ts'),
+				'later commit\n',
+				'utf8',
+			);
+			await fs.writeFile(
+				path.join(tempDir, 'keep.ignored'),
+				'leave ignored alone\n',
+				'utf8',
+			);
+			git(['add', 'committed-later.ts', 'dirty.ts']);
+			git(['commit', '-q', '-m', 'post-checkpoint commit']);
+
+			const data = await manager.loadCheckpoint('mixed-git', {
+				validateIntegrity: true,
+			});
+			const gaps = await manager.restoreFiles(data);
+
+			t.deepEqual(gaps, []);
+			t.is(await fs.readFile(path.join(tempDir, 'dirty.ts'), 'utf8'), 'dirty at cp\n');
+			t.is(
+				await fs.readFile(path.join(tempDir, 'untracked.ts'), 'utf8'),
+				'untracked at cp\n',
+			);
+			t.false(existsSync(path.join(tempDir, 'deleted-before.ts')));
+			t.deepEqual(await fs.readFile(path.join(tempDir, 'logo.png')), BINARY_FIXTURE);
+			t.is(await fs.readFile(path.join(tempDir, 'clean.ts'), 'utf8'), 'clean v1\n');
+			t.false(existsSync(path.join(tempDir, 'committed-later.ts')));
+			t.is(
+				await fs.readFile(path.join(tempDir, 'keep.ignored'), 'utf8'),
+				'leave ignored alone\n',
+			);
+		} finally {
 			await cleanupTempDir(tempDir);
 		}
 	},
@@ -1383,6 +1539,51 @@ test.serial(
 );
 
 test.serial(
+	'CheckpointManager restore removes files created after save in an unborn git repo',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			const git = (args: string[]): string =>
+				execFileSync('git', args, {
+					cwd: tempDir,
+					encoding: 'utf8',
+				});
+
+			git(['init', '-q']);
+			git(['config', 'user.name', 'Test User']);
+			git(['config', 'user.email', 'test@example.com']);
+
+			await fs.writeFile(path.join(tempDir, 'staged.ts'), 'v1\n', 'utf8');
+			git(['add', 'staged.ts']);
+
+			const manager = new CheckpointManager(tempDir);
+			await manager.saveCheckpoint(
+				'unborn-cp',
+				createMockMessages(2),
+				'TestProvider',
+				'test-model',
+			);
+
+			await fs.writeFile(path.join(tempDir, 'staged.ts'), 'v2\n', 'utf8');
+			await fs.writeFile(path.join(tempDir, 'later-untracked.ts'), 'remove me\n', 'utf8');
+			await fs.writeFile(path.join(tempDir, 'later-committed.ts'), 'remove too\n', 'utf8');
+			git(['add', 'later-committed.ts']);
+			git(['commit', '-q', '-m', 'first commit after cp']);
+
+			const data = await manager.loadCheckpoint('unborn-cp');
+			const gaps = await manager.restoreFiles(data);
+
+			t.deepEqual(gaps, []);
+			t.is(await fs.readFile(path.join(tempDir, 'staged.ts'), 'utf8'), 'v1\n');
+			t.false(existsSync(path.join(tempDir, 'later-untracked.ts')));
+			t.false(existsSync(path.join(tempDir, 'later-committed.ts')));
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
 	'CheckpointManager.extendCheckpoint does not snapshot a newly created file from filesMissing under another spelling',
 	async t => {
 		const tempDir = await createTempDir();
@@ -1423,6 +1624,48 @@ test.serial(
 );
 
 test.serial(
+	'CheckpointManager reports a gap instead of clobbering uncommitted files when truncated or commit is missing',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			const git = (args: string[]): string =>
+				execFileSync('git', args, {
+					cwd: tempDir,
+					encoding: 'utf8',
+				});
+
+			git(['init', '-q']);
+			git(['config', 'user.name', 'Test User']);
+			git(['config', 'user.email', 'test@example.com']);
+
+			await fs.writeFile(path.join(tempDir, 'app.ts'), 'v1\n', 'utf8');
+			git(['add', 'app.ts']);
+			git(['commit', '-q', '-m', 'initial']);
+
+			const manager = new CheckpointManager(tempDir);
+			await manager.saveCheckpoint(
+				'missing-commit',
+				createMockMessages(2),
+				'TestProvider',
+				'test-model',
+			);
+
+			await fs.writeFile(path.join(tempDir, 'app.ts'), 'edited\n', 'utf8');
+			const loaded = await manager.loadCheckpoint('missing-commit');
+			// Simulate a pruned/non-existent commit hash
+			loaded.metadata.gitCommitHash = '0000000000000000000000000000000000000000';
+
+			const gaps = await manager.restoreFiles(loaded);
+			t.is(gaps.length, 1);
+			t.regex(gaps[0]!, /0000000.*could not be found/i);
+			t.is(await fs.readFile(path.join(tempDir, 'app.ts'), 'utf8'), 'edited\n');
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
 	'CheckpointManager prunes the oldest checkpoints of one provider and prefix',
 	async t => {
 		const tempDir = await createTempDir();
@@ -1440,6 +1683,59 @@ test.serial(
 			t.deepEqual(left, ['my-checkpoint', 'trigger-4', 'trigger-5']);
 			// Pruning again keeps the same newest ones.
 			t.deepEqual(await manager.pruneCheckpoints('trigger', 'trigger-', 2), []);
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
+	'CheckpointManager restore recovers tracked file during an unmerged conflict (status U)',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			const git = (args: string[]): string =>
+				execFileSync('git', args, {
+					cwd: tempDir,
+					encoding: 'utf8',
+				});
+
+			git(['init', '-q']);
+			git(['config', 'user.name', 'Test User']);
+			git(['config', 'user.email', 'test@example.com']);
+
+			await fs.writeFile(path.join(tempDir, 'shared.ts'), 'base\n', 'utf8');
+			git(['add', 'shared.ts']);
+			git(['commit', '-q', '-m', 'base']);
+
+			git(['checkout', '-q', '-b', 'side']);
+			await fs.writeFile(path.join(tempDir, 'shared.ts'), 'side\n', 'utf8');
+			git(['commit', '-q', '-am', 'side']);
+
+			git(['checkout', '-q', '-']);
+			await fs.writeFile(path.join(tempDir, 'shared.ts'), 'ours\n', 'utf8');
+			git(['commit', '-q', '-am', 'ours']);
+
+			const manager = new CheckpointManager(tempDir);
+			await manager.saveCheckpoint(
+				'before-merge',
+				createMockMessages(2),
+				'TestProvider',
+				'test-model',
+			);
+
+			// Create a merge conflict on shared.ts
+			try {
+				git(['merge', 'side']);
+			} catch {
+				// Expected conflict exit code
+			}
+
+			const data = await manager.loadCheckpoint('before-merge');
+			const gaps = await manager.restoreFiles(data);
+
+			t.deepEqual(gaps, []);
+			t.is(await fs.readFile(path.join(tempDir, 'shared.ts'), 'utf8'), 'ours\n');
 		} finally {
 			await cleanupTempDir(tempDir);
 		}
@@ -1465,6 +1761,53 @@ test.serial(
 			t.deepEqual(deleted.sort(), ['trigger-1', 'trigger-2']);
 			const left = (await manager.listCheckpoints()).map(c => c.name).sort();
 			t.deepEqual(left, ['my-important', 'trigger-3', 'trigger-mine']);
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
+	'CheckpointManager works in a subdirectory of a git repository without touching parent files',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			const git = (args: string[]): string =>
+				execFileSync('git', args, {
+					cwd: tempDir,
+					encoding: 'utf8',
+				});
+
+			git(['init', '-q']);
+			git(['config', 'user.name', 'Test User']);
+			git(['config', 'user.email', 'test@example.com']);
+
+			const pkgDir = path.join(tempDir, 'pkg');
+			await fs.mkdir(pkgDir, {recursive: true});
+			await fs.writeFile(path.join(tempDir, 'root.ts'), 'root v1\n', 'utf8');
+			await fs.writeFile(path.join(pkgDir, 'mod.ts'), 'pkg v1\n', 'utf8');
+			git(['add', '.']);
+			git(['commit', '-q', '-m', 'initial']);
+
+			const manager = new CheckpointManager(pkgDir);
+			await manager.saveCheckpoint(
+				'pkg-cp',
+				createMockMessages(2),
+				'TestProvider',
+				'test-model',
+			);
+
+			await fs.writeFile(path.join(tempDir, 'root.ts'), 'root v2\n', 'utf8');
+			await fs.writeFile(path.join(pkgDir, 'mod.ts'), 'pkg v2\n', 'utf8');
+			await fs.writeFile(path.join(pkgDir, 'created.ts'), 'new\n', 'utf8');
+
+			const data = await manager.loadCheckpoint('pkg-cp');
+			const gaps = await manager.restoreFiles(data);
+
+			t.deepEqual(gaps, []);
+			t.is(await fs.readFile(path.join(pkgDir, 'mod.ts'), 'utf8'), 'pkg v1\n');
+			t.false(existsSync(path.join(pkgDir, 'created.ts')));
+			t.is(await fs.readFile(path.join(tempDir, 'root.ts'), 'utf8'), 'root v2\n');
 		} finally {
 			await cleanupTempDir(tempDir);
 		}
@@ -1521,6 +1864,140 @@ test.serial(
 );
 
 test.serial(
+	'CheckpointManager truncated scan does not clobber dirty files beyond MAX_CHECKPOINT_FILES and non-git workspaces report gaps',
+	async t => {
+		const gitDir = await createTempDir();
+		const nonGitDir = await fs.mkdtemp(path.join(tmpdir(), 'nanocoder-nongit-'));
+		try {
+			const git = (args: string[]): string =>
+				execFileSync('git', args, {
+					cwd: gitDir,
+					encoding: 'utf8',
+				});
+
+			git(['init', '-q']);
+			git(['config', 'user.name', 'Test User']);
+			git(['config', 'user.email', 'test@example.com']);
+
+			const totalFiles = MAX_CHECKPOINT_FILES + 3;
+			for (let i = 0; i < totalFiles; i++) {
+				await fs.writeFile(
+					path.join(gitDir, `file-${String(i).padStart(2, '0')}.txt`),
+					'committed\n',
+					'utf8',
+				);
+			}
+			git(['add', '.']);
+			git(['commit', '-q', '-m', 'many files']);
+
+			// Modify every file before checkpoint so scan hits MAX_CHECKPOINT_FILES
+			for (let i = 0; i < totalFiles; i++) {
+				await fs.writeFile(
+					path.join(gitDir, `file-${String(i).padStart(2, '0')}.txt`),
+					'uncommitted work\n',
+					'utf8',
+				);
+			}
+
+			const gitManager = new CheckpointManager(gitDir);
+			const meta = await gitManager.saveCheckpoint(
+				'truncated-cp',
+				createMockMessages(2),
+				'TestProvider',
+				'test-model',
+			);
+			t.is(meta.workspaceTracking, 'truncated');
+
+			const loadedGit = await gitManager.loadCheckpoint('truncated-cp');
+			const truncGaps = await gitManager.restoreFiles(loadedGit);
+			t.true(truncGaps.length >= 1);
+			// Every dirty file beyond the cap must keep its uncommitted content.
+			for (let i = 0; i < totalFiles; i++) {
+				t.is(
+					await fs.readFile(
+						path.join(gitDir, `file-${String(i).padStart(2, '0')}.txt`),
+						'utf8',
+					),
+					'uncommitted work\n',
+				);
+			}
+
+			const nonGitManager = new CheckpointManager(nonGitDir);
+			const nonGitMeta = await nonGitManager.saveCheckpoint(
+				'nongit-cp',
+				createMockMessages(2),
+				'TestProvider',
+				'test-model',
+			);
+			t.is(nonGitMeta.workspaceTracking, 'unavailable');
+			const loadedNonGit = await nonGitManager.loadCheckpoint('nongit-cp');
+			const nonGitGaps = await nonGitManager.restoreFiles(loadedNonGit);
+			t.is(nonGitGaps.length, 1);
+			t.regex(nonGitGaps[0]!, /Git was not available/);
+		} finally {
+			await cleanupTempDir(gitDir);
+			await cleanupTempDir(nonGitDir);
+		}
+	},
+);
+
+async function createGitWorkspace(): Promise<{
+	tempDir: string;
+	git: (args: string[]) => string;
+}> {
+	const tempDir = await createTempDir();
+	const git = (args: string[]): string =>
+		execFileSync('git', args, {
+			cwd: tempDir,
+			encoding: 'utf8',
+		});
+	git(['init', '-q']);
+	git(['config', 'user.name', 'Test User']);
+	git(['config', 'user.email', 'test@example.com']);
+	return {tempDir, git};
+}
+
+test.serial(
+	'CheckpointManager rejects tampered metadata paths escaping checkpoint/workspace',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			const manager = new CheckpointManager(tempDir);
+			await manager.saveCheckpoint(
+				'tampered-cp',
+				createMockMessages(2),
+				'TestProvider',
+				'test-model',
+			);
+
+			const metadataPath = path.join(
+				tempDir,
+				'.nanocoder',
+				'checkpoints',
+				'tampered-cp',
+				'metadata.json',
+			);
+			const meta = JSON.parse(await fs.readFile(metadataPath, 'utf8'));
+			meta.filesChanged = ['../outside.txt', '.'];
+			await fs.writeFile(metadataPath, JSON.stringify(meta, null, 2), 'utf8');
+
+			const validation = await manager.validateCheckpoint('tampered-cp');
+			t.true(validation.valid);
+			t.true(validation.warnings?.some(w => w.includes('filesChanged')) ?? false);
+
+			const loaded = await manager.loadCheckpoint('tampered-cp');
+			t.is(loaded.fileSnapshots.size, 0);
+
+			loaded.metadata.filesMissing = ['../outside-delete.txt'];
+			const gaps = await manager.restoreFiles(loaded);
+			t.true(gaps.some(g => g.includes('outside-delete.txt')));
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
 	'CheckpointManager restores a deleted script as executable',
 	async t => {
 		if (process.platform === 'win32') {
@@ -1566,6 +2043,401 @@ test.serial(
 			t.is(await fs.readFile(path.join(dir, 'later.txt'), 'utf-8'), 'user work');
 		} finally {
 			await cleanupTempDir(dir);
+		}
+	},
+);
+
+test.serial(
+	'CheckpointManager validateRestorePath failure prevents deleting post-checkpoint files',
+	async t => {
+		const {tempDir, git} = await createGitWorkspace();
+		try {
+			await fs.writeFile(path.join(tempDir, 'app.ts'), 'v1\n', 'utf8');
+			git(['add', 'app.ts']);
+			git(['commit', '-q', '-m', 'init']);
+
+			const manager = new CheckpointManager(tempDir);
+			await manager.saveCheckpoint(
+				'validate-first',
+				createMockMessages(2),
+				'TestProvider',
+				'test-model',
+			);
+
+			const created = path.join(tempDir, 'keep-me-on-error.ts');
+			await fs.writeFile(created, 'new work\n', 'utf8');
+
+			const loaded = await manager.loadCheckpoint('validate-first');
+			loaded.fileSnapshots.set('../escape.txt', Buffer.from('nope'));
+
+			await t.throwsAsync(manager.restoreWorkspaceFiles(loaded), {
+				message: /Cannot restore files/,
+			});
+			t.true(
+				existsSync(created),
+				'post-checkpoint files must not be deleted when restore validation fails',
+			);
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
+	'CheckpointManager preserves Architect explicit scope, legacy metadata, missing commit hash gap, and restore counts',
+	async t => {
+		const {tempDir, git} = await createGitWorkspace();
+		try {
+			await fs.writeFile(path.join(tempDir, 'clean.ts'), 'clean v1\n', 'utf8');
+			await fs.writeFile(path.join(tempDir, 'scoped.ts'), 'scoped v1\n', 'utf8');
+			git(['add', '.']);
+			git(['commit', '-q', '-m', 'init']);
+
+			const manager = new CheckpointManager(tempDir);
+			// Explicit modifiedFiles (Architect mode) must leave workspaceTracking unset
+			const explicitMeta = await manager.saveCheckpoint(
+				'explicit-scope',
+				createMockMessages(2),
+				'TestProvider',
+				'test-model',
+				['scoped.ts'],
+			);
+			t.is(explicitMeta.workspaceTracking, undefined);
+			t.is(explicitMeta.gitCommitHash, undefined);
+
+			await fs.writeFile(path.join(tempDir, 'clean.ts'), 'clean user edit\n', 'utf8');
+			await fs.writeFile(path.join(tempDir, 'scoped.ts'), 'scoped edit\n', 'utf8');
+			await fs.writeFile(path.join(tempDir, 'unrelated.ts'), 'keep\n', 'utf8');
+
+			const explicitLoaded = await manager.loadCheckpoint('explicit-scope');
+			const explicitResult = await manager.restoreWorkspaceFiles(explicitLoaded);
+			t.deepEqual(explicitResult, {
+				gaps: [],
+				restoredCount: 1,
+				removedCount: 0,
+				deletedPaths: [],
+			});
+			t.is(await fs.readFile(path.join(tempDir, 'scoped.ts'), 'utf8'), 'scoped v1\n');
+			t.is(await fs.readFile(path.join(tempDir, 'clean.ts'), 'utf8'), 'clean user edit\n');
+			t.true(existsSync(path.join(tempDir, 'unrelated.ts')));
+
+			// Restore with missing gitCommitHash on git-head metadata reports a gap
+			await manager.saveCheckpoint(
+				'missing-hash',
+				createMockMessages(2),
+				'TestProvider',
+				'test-model',
+			);
+			const missingHashLoaded = await manager.loadCheckpoint('missing-hash');
+			delete missingHashLoaded.metadata.gitCommitHash;
+			const missingHashGaps = await manager.restoreFiles(missingHashLoaded);
+			t.true(
+				missingHashGaps.some(g => g.includes('missing its recorded git commit hash')),
+			);
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
+	'CheckpointManager restores tracked gitignored files, skips nested repos cleanly, and honors gitattributes eol filters',
+	async t => {
+		const {tempDir, git} = await createGitWorkspace();
+		try {
+			await fs.writeFile(
+				path.join(tempDir, '.gitattributes'),
+				'crlf.txt text eol=crlf\n',
+				'utf8',
+			);
+			await fs.writeFile(path.join(tempDir, '.gitignore'), 'tracked.ignored\n', 'utf8');
+			await fs.writeFile(path.join(tempDir, 'tracked.ignored'), 'ignored v1\n', 'utf8');
+			await fs.writeFile(path.join(tempDir, 'crlf.txt'), 'line1\r\nline2\r\n', 'utf8');
+			git(['add', '-f', '.gitattributes', '.gitignore', 'tracked.ignored', 'crlf.txt']);
+			git(['commit', '-q', '-m', 'init']);
+
+			const manager = new CheckpointManager(tempDir);
+			await manager.saveCheckpoint(
+				'filters-and-nested',
+				createMockMessages(2),
+				'TestProvider',
+				'test-model',
+			);
+
+			await fs.writeFile(path.join(tempDir, 'tracked.ignored'), 'ignored v2\n', 'utf8');
+			await fs.writeFile(path.join(tempDir, 'crlf.txt'), 'changed\r\n', 'utf8');
+			await fs.writeFile(path.join(tempDir, 'created.ts'), 'temp\n', 'utf8');
+
+			// Nested git repo created after checkpoint must not be wiped
+			const nestedRepo = path.join(tempDir, 'nested-repo');
+			await fs.mkdir(nestedRepo, {recursive: true});
+			execFileSync('git', ['init', '-q'], {cwd: nestedRepo});
+			await fs.writeFile(path.join(nestedRepo, 'README.md'), 'nested\n', 'utf8');
+
+			const loaded = await manager.loadCheckpoint('filters-and-nested');
+			const result = await manager.restoreWorkspaceFiles(loaded);
+
+			t.true(existsSync(path.join(nestedRepo, 'README.md')));
+			t.true(result.gaps.some(g => g.includes('nested-repo')));
+			t.false(existsSync(path.join(tempDir, 'created.ts')));
+			t.is(result.removedCount, 1);
+			t.is(
+				await fs.readFile(path.join(tempDir, 'tracked.ignored'), 'utf8'),
+				'ignored v1\n',
+			);
+			t.deepEqual(
+				await fs.readFile(path.join(tempDir, 'crlf.txt')),
+				Buffer.from('line1\r\nline2\r\n', 'utf8'),
+			);
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
+	'CheckpointManager preserves dirty tracked-gitignored files across save and restore',
+	async t => {
+		const {tempDir, git} = await createGitWorkspace();
+		try {
+			await fs.writeFile(
+				path.join(tempDir, '.gitignore'),
+				'tracked.ignored\n',
+				'utf8',
+			);
+			await fs.writeFile(
+				path.join(tempDir, 'tracked.ignored'),
+				'head v1\n',
+				'utf8',
+			);
+			git(['add', '-f', '.gitignore', 'tracked.ignored']);
+			git(['commit', '-q', '-m', 'init']);
+
+			await fs.writeFile(
+				path.join(tempDir, 'tracked.ignored'),
+				'dirty checkpoint v2\n',
+				'utf8',
+			);
+
+			const manager = new CheckpointManager(tempDir);
+			await manager.saveCheckpoint(
+				'dirty-tracked-ignored',
+				createMockMessages(2),
+				'TestProvider',
+				'test-model',
+			);
+
+			await fs.writeFile(
+				path.join(tempDir, 'tracked.ignored'),
+				'post-checkpoint v3\n',
+				'utf8',
+			);
+
+			const loaded = await manager.loadCheckpoint('dirty-tracked-ignored');
+			t.true(loaded.metadata.filesChanged.includes('tracked.ignored'));
+
+			const result = await manager.restoreWorkspaceFiles(loaded);
+			t.deepEqual(result.gaps, []);
+			t.is(result.removedCount, 0);
+			t.true(result.restoredCount >= 1);
+			t.is(
+				await fs.readFile(path.join(tempDir, 'tracked.ignored'), 'utf8'),
+				'dirty checkpoint v2\n',
+			);
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
+	'CheckpointManager preserves force-staged gitignored files on unborn HEAD',
+	async t => {
+		const {tempDir, git} = await createGitWorkspace();
+		try {
+			await fs.writeFile(
+				path.join(tempDir, '.gitignore'),
+				'staged.ignored\nuntracked.ignored\n',
+				'utf8',
+			);
+			await fs.writeFile(
+				path.join(tempDir, 'staged.ignored'),
+				'staged v1\n',
+				'utf8',
+			);
+			await fs.writeFile(
+				path.join(tempDir, 'untracked.ignored'),
+				'leave alone\n',
+				'utf8',
+			);
+			git(['add', '.gitignore']);
+			git(['add', '-f', 'staged.ignored']);
+
+			const manager = new CheckpointManager(tempDir);
+			await manager.saveCheckpoint(
+				'unborn-forced-ignored',
+				createMockMessages(2),
+				'TestProvider',
+				'test-model',
+			);
+
+			await fs.writeFile(
+				path.join(tempDir, 'staged.ignored'),
+				'edited v2\n',
+				'utf8',
+			);
+
+			const loaded = await manager.loadCheckpoint('unborn-forced-ignored');
+			t.is(loaded.metadata.workspaceTracking, 'git-unborn');
+			t.true(loaded.metadata.filesChanged.includes('staged.ignored'));
+
+			const result = await manager.restoreWorkspaceFiles(loaded);
+			t.deepEqual(result.gaps, []);
+			t.is(result.removedCount, 0);
+			t.true(result.restoredCount >= 2);
+			t.is(
+				await fs.readFile(path.join(tempDir, 'staged.ignored'), 'utf8'),
+				'staged v1\n',
+			);
+			t.is(
+				await fs.readFile(path.join(tempDir, 'untracked.ignored'), 'utf8'),
+				'leave alone\n',
+			);
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
+	'CheckpointManager skips tampered non-string metadata paths and labels unsafe removals clearly',
+	async t => {
+		const {tempDir, git} = await createGitWorkspace();
+		try {
+			await fs.writeFile(path.join(tempDir, 'app.ts'), 'v1\n', 'utf8');
+			git(['add', 'app.ts']);
+			git(['commit', '-q', '-m', 'init']);
+
+			const manager = new CheckpointManager(tempDir);
+			await manager.saveCheckpoint(
+				'tampered-types',
+				createMockMessages(2),
+				'TestProvider',
+				'test-model',
+			);
+
+			const metadataPath = path.join(
+				tempDir,
+				'.nanocoder',
+				'checkpoints',
+				'tampered-types',
+				'metadata.json',
+			);
+			const metadata = JSON.parse(await fs.readFile(metadataPath, 'utf8'));
+			metadata.filesChanged = [42, ...metadata.filesChanged];
+			metadata.filesMissing = [null, '../outside.txt'];
+			await fs.writeFile(
+				metadataPath,
+				JSON.stringify(metadata, null, 2),
+				'utf8',
+			);
+
+			const validation = await manager.validateCheckpoint('tampered-types');
+			t.true(validation.warnings.some(w => w.includes('42')));
+			t.true(validation.warnings.some(w => w.includes('null')));
+
+			const loaded = await manager.loadCheckpoint('tampered-types');
+			const result = await manager.restoreWorkspaceFiles(loaded);
+			t.true(
+				result.gaps.some(g =>
+					g.includes(
+						'post-checkpoint deletion path(s) resolved outside the workspace and were NOT deleted',
+					),
+				),
+			);
+			t.true(result.gaps.some(g => g.includes('../outside.txt')));
+			t.is(result.removedCount, 0);
+
+			// Non-array skippedFiles must fail validation cleanly without crashing restoreWorkspaceFiles
+			metadata.filesChanged = metadata.filesChanged.filter(
+				(f: unknown) => typeof f === 'string',
+			);
+			metadata.filesMissing = [];
+			metadata.skippedFiles = {bad: true};
+			await fs.writeFile(
+				metadataPath,
+				JSON.stringify(metadata, null, 2),
+				'utf8',
+			);
+
+			const badSkippedValidation =
+				await manager.validateCheckpoint('tampered-types');
+			t.false(badSkippedValidation.valid);
+			t.true(
+				badSkippedValidation.errors.some(e =>
+					e.includes('Invalid metadata.skippedFiles: expected an array'),
+				),
+			);
+
+			const loadedBadSkipped = await manager.loadCheckpoint('tampered-types');
+			const badSkippedResult =
+				await manager.restoreWorkspaceFiles(loadedBadSkipped);
+			t.is(badSkippedResult.removedCount, 0);
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+test.serial(
+	'CheckpointManager leaves submodules added after checkpoint in place and reports a gap',
+	async t => {
+		const {tempDir, git} = await createGitWorkspace();
+		const {tempDir: subOrigin, git: subGit} = await createGitWorkspace();
+		try {
+			await fs.writeFile(path.join(subOrigin, 'sub.txt'), 'submodule v1\n', 'utf8');
+			subGit(['add', 'sub.txt']);
+			subGit(['commit', '-q', '-m', 'sub init']);
+
+			await fs.writeFile(path.join(tempDir, 'app.ts'), 'v1\n', 'utf8');
+			git(['add', 'app.ts']);
+			git(['commit', '-q', '-m', 'init']);
+
+			const manager = new CheckpointManager(tempDir);
+			await manager.saveCheckpoint(
+				'before-submodule',
+				createMockMessages(2),
+				'TestProvider',
+				'test-model',
+			);
+
+			await fs.writeFile(path.join(tempDir, 'app.ts'), 'v2\n', 'utf8');
+			git([
+				'-c',
+				'protocol.file.allow=always',
+				'submodule',
+				'add',
+				'-q',
+				subOrigin,
+				'thesub',
+			]);
+			git(['commit', '-q', '-m', 'add submodule']);
+
+			const loaded = await manager.loadCheckpoint('before-submodule');
+			const result = await manager.restoreWorkspaceFiles(loaded);
+
+			t.is(await fs.readFile(path.join(tempDir, 'app.ts'), 'utf8'), 'v1\n');
+			t.false(existsSync(path.join(tempDir, '.gitmodules')));
+			t.is(
+				(
+					await fs.readFile(path.join(tempDir, 'thesub', 'sub.txt'), 'utf8')
+				).trim(),
+				'submodule v1',
+			);
+			t.true(result.gaps.some(g => g.includes('thesub')));
+		} finally {
+			await cleanupTempDir(tempDir);
+			await cleanupTempDir(subOrigin);
 		}
 	},
 );

@@ -1,30 +1,22 @@
-import {execFileSync} from 'child_process';
 import {existsSync, lstatSync, realpathSync} from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import {MAX_CHECKPOINT_FILES} from '@/constants';
+import {
+	GIT_OUTPUT_MAX_BUFFER,
+	isMaxBufferError,
+	isNanocoderStatePath,
+} from '@/services/git-baseline';
+import {
+	execGitReadOnlyBufferSync,
+	execGitReadOnlySync,
+} from '@/tools/git/utils';
 import type {CaptureResult} from '@/types/checkpoint';
 import {formatError} from '@/utils/error-formatter';
 import {loadGitignore} from '@/utils/fs/gitignore-loader';
 import {isPathInside, realResolvedPrefix} from '@/utils/fs/path-validation';
 import {getLogger} from '@/utils/logging';
 import {notifyWarning} from '@/utils/message-queue-core';
-
-/**
- * Nanocoder's own runtime state under `.nanocoder/`. Unless a repo gitignores
- * it, git reports all of it as untracked, so every checkpoint snapshotted the
- * earlier checkpoints (0, 2, 6, 14, 30 files...) until the file cap crowded
- * out the user's real changes, and restoring one wrote stale checkpoint and
- * timeline data back over the live store. Plan graphs are runtime state too, so
- * a checkpoint must not resurrect an old graph over the live one. User content
- * under `.nanocoder/` (commands, agents, tools, skills) is still captured.
- */
-const NANOCODER_STATE_PATH =
-	/^\.nanocoder\/(?:checkpoints\/|timeline\/|timeline\.|plans\/|daemon\.)/;
-
-function isNanocoderStatePath(file: string): boolean {
-	return NANOCODER_STATE_PATH.test(file.replace(/\\/g, '/'));
-}
 
 /**
  * `git diff --name-only HEAD` lists files deleted in the working tree, so a
@@ -42,29 +34,6 @@ function isMissingFile(error: unknown): boolean {
 }
 
 /**
- * Output cap for the `git` listings in `getModifiedFilesResult`. Node's
- * `execFileSync` defaults to 1 MB, and `git ls-files --others` on ~30,000
- * untracked files is ~1.28 MB, so the default throws ENOBUFS and the whole
- * scan was misread as "git not available". 64 MB covers that listing by a
- * wide margin; anything larger still falls back to the tracked files below
- * instead of an empty checkpoint.
- */
-const GIT_OUTPUT_MAX_BUFFER = 64 * 1024 * 1024;
-
-/**
- * An `execFileSync` output that outgrew `maxBuffer` throws with code
- * ENOBUFS. That is a listing too large to hold, not a missing git binary,
- * so the caller must not treat it as "git not available".
- */
-function isMaxBufferError(error: unknown): boolean {
-	return (
-		typeof error === 'object' &&
-		error !== null &&
-		(error as NodeJS.ErrnoException).code === 'ENOBUFS'
-	);
-}
-
-/**
  * Service for capturing and restoring file snapshots for checkpoints
  */
 export class FileSnapshotService {
@@ -75,17 +44,36 @@ export class FileSnapshotService {
 	}
 
 	/**
-	 * Is `absolutePath` inside the workspace?
+	 * Is `absolutePath` a file/child strictly inside the workspace root?
 	 *
-	 * Snapshot keys are `path.relative(workspaceRoot, file)`, so anything
-	 * outside the workspace is keyed `../..` and would escape the checkpoint's
-	 * files directory when joined onto it. The same rule guards capture,
-	 * restore and delete, which is why it lives here rather than at each of
-	 * the three call sites.
+	 * Rejects `workspaceRoot` itself (`relative === ''`) as well as escapes
+	 * (`relative === '..'` or starting with `..` + sep), while still allowing
+	 * dotfile names like `..env` inside the workspace.
 	 */
 	private isInsideWorkspace(absolutePath: string): boolean {
 		const relative = path.relative(this.workspaceRoot, absolutePath);
-		return !relative.startsWith('..') && !path.isAbsolute(relative);
+		return (
+			relative !== '' &&
+			relative !== '..' &&
+			!relative.startsWith(`..${path.sep}`) &&
+			!path.isAbsolute(relative)
+		);
+	}
+
+	/**
+	 * Public guard for callers (such as CheckpointManager) that normalize and
+	 * validate stored metadata paths against the workspace root.
+	 */
+	isRelativePathSafe(relativePath: string): boolean {
+		if (
+			typeof relativePath !== 'string' ||
+			!relativePath ||
+			path.isAbsolute(relativePath)
+		) {
+			return false;
+		}
+		const absolutePath = path.resolve(this.workspaceRoot, relativePath); // nosemgrep
+		return this.isInsideWorkspace(absolutePath);
 	}
 
 	/**
@@ -173,7 +161,11 @@ export class FileSnapshotService {
 				fs.realpath(existing),
 			]);
 			const relative = path.relative(realRoot, realExisting);
-			if (relative.startsWith('..') || path.isAbsolute(relative)) {
+			if (
+				relative === '..' ||
+				relative.startsWith(`..${path.sep}`) ||
+				path.isAbsolute(relative)
+			) {
 				throw new Error(
 					`Refusing to follow a symlink outside the workspace: ${relativePath}`,
 				);
@@ -303,6 +295,7 @@ export class FileSnapshotService {
 	async restoreFilesDetailed(
 		snapshots: Map<string, Buffer>,
 		executable: readonly string[] = [],
+		modeOverrides?: ReadonlyMap<string, number>,
 	): Promise<{restored: string[]; failed: string[]; errors: string[]}> {
 		const restored: string[] = [];
 		const failed: string[] = [];
@@ -325,9 +318,20 @@ export class FileSnapshotService {
 				const directory = path.dirname(absolutePath);
 
 				await fs.mkdir(directory, {recursive: true});
-				await fs.writeFile(absolutePath, snapshot, {
-					mode: executable.includes(relativePath) ? 0o777 : 0o666,
-				});
+
+				const modeOverride = modeOverrides?.get(relativePath);
+				const createMode =
+					modeOverride !== undefined
+						? modeOverride === 0o755
+							? 0o777
+							: 0o666
+						: executable.includes(relativePath)
+							? 0o777
+							: 0o666;
+				await fs.writeFile(absolutePath, snapshot, {mode: createMode});
+				if (modeOverride !== undefined && process.platform !== 'win32') {
+					await fs.chmod(absolutePath, modeOverride);
+				}
 				restored.push(relativePath);
 			} catch (error) {
 				const reason = formatError(error);
@@ -349,8 +353,13 @@ export class FileSnapshotService {
 	async restoreFiles(
 		snapshots: Map<string, Buffer>,
 		executable?: readonly string[],
+		modeOverrides?: ReadonlyMap<string, number>,
 	): Promise<void> {
-		const {errors} = await this.restoreFilesDetailed(snapshots, executable);
+		const {errors} = await this.restoreFilesDetailed(
+			snapshots,
+			executable,
+			modeOverrides,
+		);
 		if (errors.length > 0) {
 			throw new Error(`Failed to restore some files:\n${errors.join('\n')}`);
 		}
@@ -364,8 +373,12 @@ export class FileSnapshotService {
 	 * the file absent and it is. Only real failures (permissions, a directory
 	 * in the way) are collected and thrown together, matching `restoreFiles`.
 	 */
-	async removeFiles(relativePaths: string[]): Promise<void> {
+	async removeFiles(
+		relativePaths: string[],
+	): Promise<{removedCount: number; removedPaths: string[]}> {
 		const errors: string[] = [];
+		let removedCount = 0;
+		const removedPaths: string[] = [];
 
 		for (const relativePath of relativePaths) {
 			try {
@@ -380,7 +393,12 @@ export class FileSnapshotService {
 				}
 				await this.assertResolvesInsideWorkspace(absolutePath, relativePath);
 
+				const existed = await fs.lstat(absolutePath).catch(() => null);
 				await fs.rm(absolutePath, {force: true});
+				if (existed) {
+					removedCount++;
+					removedPaths.push(relativePath);
+				}
 			} catch (error) {
 				errors.push(`Failed to remove ${relativePath}: ${formatError(error)}`);
 			}
@@ -389,6 +407,8 @@ export class FileSnapshotService {
 		if (errors.length > 0) {
 			throw new Error(`Failed to remove some files:\n${errors.join('\n')}`);
 		}
+
+		return {removedCount, removedPaths};
 	}
 
 	/**
@@ -443,17 +463,16 @@ export class FileSnapshotService {
 			// Match ls-files' workspace-relative paths when launched below the
 			// repo root, excluding changes outside this workspace.
 			let modifiedOutput = '';
+			const gitExecOpts = {
+				cwd: this.workspaceRoot,
+				timeoutMs: 30_000,
+				maxBuffer,
+			};
 			try {
-				modifiedOutput = execFileSync(
-					'git',
-					['diff', '--name-only', '-z', '--relative', 'HEAD'],
-					{
-						cwd: this.workspaceRoot,
-						encoding: 'utf-8',
-						stdio: ['pipe', 'pipe', 'pipe'],
-						maxBuffer,
-					},
-				);
+				modifiedOutput = execGitReadOnlyBufferSync(
+					['diff', '--relative', '--name-only', '-z', 'HEAD'],
+					gitExecOpts,
+				).toString('utf-8');
 			} catch (error) {
 				// Only an unborn HEAD may fall back to the index. Any other failure
 				// (buffer overflow, a broken repo) would silently drop unstaged
@@ -464,16 +483,10 @@ export class FileSnapshotService {
 				// starts fully populated), and `git ls-files --others` excludes
 				// anything already staged. Diff the index so a staged tree is
 				// captured rather than silently skipped.
-				modifiedOutput = execFileSync(
-					'git',
-					['diff', '--name-only', '-z', '--relative', '--cached'],
-					{
-						cwd: this.workspaceRoot,
-						encoding: 'utf-8',
-						stdio: ['pipe', 'pipe', 'pipe'],
-						maxBuffer,
-					},
-				);
+				modifiedOutput = execGitReadOnlyBufferSync(
+					['diff', '--relative', '--name-only', '-z', '--cached'],
+					gitExecOpts,
+				).toString('utf-8');
 			}
 
 			// A generated-output folder can hold tens of thousands of untracked
@@ -483,16 +496,10 @@ export class FileSnapshotService {
 			let untrackedFiles: string[] = [];
 			let untrackedOverflowed = false;
 			try {
-				const untrackedOutput = execFileSync(
-					'git',
+				const untrackedOutput = execGitReadOnlyBufferSync(
 					['ls-files', '--others', '--exclude-standard', '-z'],
-					{
-						cwd: this.workspaceRoot,
-						encoding: 'utf-8',
-						stdio: ['pipe', 'pipe', 'pipe'],
-						maxBuffer,
-					},
-				);
+					gitExecOpts,
+				).toString('utf-8');
 				untrackedFiles = untrackedOutput
 					? untrackedOutput.split('\0').filter(Boolean)
 					: [];
@@ -517,15 +524,17 @@ export class FileSnapshotService {
 				? modifiedOutput.split('\0').filter(Boolean)
 				: [];
 
-			const allFiles = [...new Set([...modifiedFiles, ...untrackedFiles])];
-
 			// .nanocoderignore only hides files from the model's view; a file the
 			// user hid from listings must still be snapshotted, or restoring a
 			// checkpoint would silently leave its changes in place.
+			// Tracked files matched by .gitignore must also remain captured, because
+			// git continues tracking them (and baseline restore reverts them).
 			const ig = loadGitignore(this.workspaceRoot, {nanocoderIgnore: false});
-			const filtered = allFiles.filter(
-				file => !ig.ignores(file) && !isNanocoderStatePath(file),
+			const filteredUntracked = untrackedFiles.filter(
+				file => !ig.ignores(file),
 			);
+			const allFiles = [...new Set([...modifiedFiles, ...filteredUntracked])];
+			const filtered = allFiles.filter(file => !isNanocoderStatePath(file));
 
 			if (filtered.length > MAX_CHECKPOINT_FILES) {
 				notifyWarning(
@@ -575,10 +584,8 @@ export class FileSnapshotService {
 	 */
 	getHeadCommit(): string | null {
 		try {
-			const output = execFileSync('git', ['rev-parse', 'HEAD'], {
+			const output = execGitReadOnlySync(['rev-parse', 'HEAD'], {
 				cwd: this.workspaceRoot,
-				encoding: 'utf-8',
-				stdio: ['pipe', 'pipe', 'pipe'],
 			});
 			return output.trim() || null;
 		} catch {
@@ -597,9 +604,10 @@ export class FileSnapshotService {
 	getHeadContent(relativePath: string): Buffer | null {
 		try {
 			// The ./ prefix makes Git resolve the path from cwd, not the repo root.
-			return execFileSync('git', ['show', `HEAD:./${relativePath}`], {
+			return execGitReadOnlyBufferSync(['show', `HEAD:./${relativePath}`], {
 				cwd: this.workspaceRoot,
-				stdio: ['pipe', 'pipe', 'pipe'],
+				timeoutMs: 30_000,
+				maxBuffer: GIT_OUTPUT_MAX_BUFFER,
 			});
 		} catch {
 			return null;
@@ -609,14 +617,9 @@ export class FileSnapshotService {
 	/** Whether HEAD records the file as executable. */
 	isExecutableInHead(relativePath: string): boolean {
 		try {
-			const entry = execFileSync(
-				'git',
+			const entry = execGitReadOnlySync(
 				['--literal-pathspecs', 'ls-tree', 'HEAD', '--', relativePath],
-				{
-					cwd: this.workspaceRoot,
-					encoding: 'utf-8',
-					stdio: ['pipe', 'pipe', 'pipe'],
-				},
+				{cwd: this.workspaceRoot},
 			);
 			return entry.startsWith('100755');
 		} catch {
@@ -663,6 +666,19 @@ export class FileSnapshotService {
 
 		for (const relativePath of snapshots.keys()) {
 			const absolutePath = path.resolve(this.workspaceRoot, relativePath); // nosemgrep
+			if (!this.isInsideWorkspace(absolutePath)) {
+				errors.push(
+					`Refusing to restore path outside workspace: ${relativePath}`,
+				);
+				continue;
+			}
+			try {
+				await this.assertResolvesInsideWorkspace(absolutePath, relativePath);
+				await this.assertNotSymlink(absolutePath, relativePath);
+			} catch (error) {
+				errors.push(formatError(error));
+				continue;
+			}
 			const directory = path.dirname(absolutePath);
 
 			try {

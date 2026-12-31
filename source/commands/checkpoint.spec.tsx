@@ -1,4 +1,11 @@
-import {existsSync, mkdtempSync, rmSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
+import {
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {renderWithTheme} from '@/test-utils/render-with-theme';
@@ -298,3 +305,58 @@ test('checkpointCommand help includes examples', async t => {
 
 	t.true(output.includes('Example'));
 });
+
+test.serial(
+	'checkpointCommand create and load undo edits to clean tracked files and remove created files',
+	async t => {
+		const git = (args: string[]) =>
+			execFileSync('git', args, {cwd: workspace, encoding: 'utf8'});
+
+		git(['init', '-q']);
+		git(['config', 'user.name', 'Test User']);
+		git(['config', 'user.email', 'test@example.com']);
+
+		const appPath = join(workspace, 'app.ts');
+		const newPath = join(workspace, 'new.ts');
+		writeFileSync(appPath, 'working version\n', 'utf8');
+		git(['add', 'app.ts']);
+		git(['commit', '-q', '-m', 'initial']);
+
+		try {
+			const messages = createMockMessages(2);
+			const createResult = await runCheckpointSubcommand(
+				['create', 'before-refactor'],
+				messages,
+				mockMetadata,
+			);
+			const createOutput =
+				renderWithTheme(createResult as React.ReactElement).lastFrame() || '';
+			t.true(createOutput.includes("Checkpoint 'before-refactor' created"));
+
+			writeFileSync(appPath, 'broken refactor\n', 'utf8');
+			writeFileSync(newPath, 'export const added = 1;\n', 'utf8');
+
+			const loadResult = await runCheckpointSubcommand(
+				['load', 'before-refactor'],
+				messages,
+				mockMetadata,
+			);
+			const loadOutput =
+				renderWithTheme(loadResult as React.ReactElement).lastFrame() || '';
+
+			t.true(loadOutput.includes('restored successfully'));
+			t.true(loadOutput.includes('created after the checkpoint deleted'));
+			t.is(readFileSync(appPath, 'utf8'), 'working version\n');
+			t.false(existsSync(newPath));
+		} finally {
+			await runCheckpointSubcommand(
+				['delete', 'before-refactor'],
+				[],
+				mockMetadata,
+			);
+			rmSync(join(workspace, '.git'), {recursive: true, force: true});
+			rmSync(appPath, {force: true});
+			rmSync(newPath, {force: true});
+		}
+	},
+);

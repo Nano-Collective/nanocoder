@@ -15,6 +15,7 @@ import {CheckpointManager} from '@/services/checkpoint-manager';
 import {
 	describeDeletedFiles,
 	describeGapsMessage,
+	formatRestoreCountsSummary,
 } from '@/services/checkpoint-utils';
 import type {
 	CommandCompletion,
@@ -102,12 +103,24 @@ async function createCheckpoint(
 		);
 
 		const captured = checkpointMetadata.filesChanged;
+		const missingCount = checkpointMetadata.filesMissing?.length ?? 0;
+		const trackingSuffix = checkpointMetadata.gitCommitHash
+			? ` (clean files tracked via git commit ${checkpointMetadata.gitCommitHash.slice(0, 7)})`
+			: '';
 		const filesLine =
 			captured.length === 0
-				? 'No modified files to capture'
+				? checkpointMetadata.workspaceTracking === 'unavailable'
+					? 'No modified files captured (git unavailable)'
+					: missingCount > 0
+						? `${missingCount} deleted file(s) tracked${trackingSuffix}`
+						: checkpointMetadata.gitCommitHash
+							? `Clean working tree (tracked via git commit ${checkpointMetadata.gitCommitHash.slice(0, 7)})`
+							: checkpointMetadata.workspaceTracking === 'git-unborn'
+								? 'No files present (tracking workspace via git)'
+								: 'No modified files to capture'
 				: `${captured.length} files captured: ${captured.slice(0, 3).join(', ')}${
 						captured.length > 3 ? '...' : ''
-					}`;
+					}${trackingSuffix}`;
 
 		return successMsg(
 			`Checkpoint '${checkpointMetadata.name}' created successfully
@@ -170,8 +183,13 @@ async function loadCheckpoint(
 				validateIntegrity: true,
 			});
 
-			const deleted = manager.filesToDelete(checkpointData);
-			const gaps = await manager.restoreFiles(checkpointData);
+			const {gaps, restoredCount, removedCount, deletedPaths} =
+				await manager.restoreWorkspaceFiles(checkpointData);
+
+			const removedLine =
+				removedCount > 0
+					? `\n  • ${removedCount} file(s) created after the checkpoint deleted`
+					: '';
 
 			return React.createElement(
 				React.Fragment,
@@ -184,17 +202,17 @@ async function loadCheckpoint(
 				React.createElement(InfoMessage, {
 					key: 'details',
 					message: `Restored checkpoint:
-  • ${checkpointData.fileSnapshots.size} file(s) restored to workspace
+  • ${restoredCount} file(s) restored to workspace${removedLine}
   • Provider: ${checkpointData.metadata.provider.name} (${
 		checkpointData.metadata.provider.model
 	})
   • Created: ${new Date(checkpointData.metadata.timestamp).toLocaleString()}`,
 					hideBox: true,
 				}),
-				deleted.length > 0
+				deletedPaths.length > 0
 					? React.createElement(WarningMessage, {
 							key: 'deleted',
-							message: describeDeletedFiles(deleted),
+							message: describeDeletedFiles(deletedPaths),
 							hideBox: true,
 						})
 					: null,
@@ -260,19 +278,27 @@ async function loadCheckpoint(
 							validateIntegrity: true,
 						});
 
-						const deleted = manager.filesToDelete(checkpointData);
-						const gaps = await manager.restoreFiles(checkpointData);
+						const {gaps, restoredCount, removedCount, deletedPaths} =
+							await manager.restoreWorkspaceFiles(checkpointData);
+
+						const countsSummary = formatRestoreCountsSummary({
+							restoredCount,
+							removedCount,
+						});
 
 						addToMessageQueue(
 							successMsg(
-								`✓ Checkpoint '${selectedName}' restored successfully`,
+								`✓ Checkpoint '${selectedName}' restored successfully${countsSummary}`,
 								'restore-success',
 							),
 						);
 
-						if (deleted.length > 0) {
+						if (deletedPaths.length > 0) {
 							addToMessageQueue(
-								warningMsg(describeDeletedFiles(deleted), 'restore-deleted'),
+								warningMsg(
+									describeDeletedFiles(deletedPaths),
+									'restore-deleted',
+								),
 							);
 						}
 

@@ -14,6 +14,16 @@ export interface CaptureResult {
 	executable: string[];
 }
 
+/**
+ * How clean tracked files and newly created files were covered when a
+ * workspace-wide checkpoint (no explicit `modifiedFiles`) was captured.
+ */
+export type WorkspaceTrackingMode =
+	| 'git-head'
+	| 'git-unborn'
+	| 'truncated'
+	| 'unavailable';
+
 export interface CheckpointMetadata {
 	name: string;
 	timestamp: string; // ISO 8601 format
@@ -28,7 +38,8 @@ export interface CheckpointMetadata {
 		model: string;
 	};
 	description?: string; // Optional: first message or custom
-	gitCommitHash?: string; // Optional: for future git integration
+	gitCommitHash?: string; // HEAD commit recorded for workspace-wide checkpoints
+	workspaceTracking?: WorkspaceTrackingMode;
 	// A checkpoint can come out incomplete two ways: a file was unreadable at
 	// capture (an editor or antivirus holding a lock, permissions), or the
 	// MAX_CHECKPOINT_FILES cap dropped files before capture began. Both are
@@ -42,6 +53,13 @@ export interface CheckpointMetadata {
 	// Captured files that had their executable bit set, so recreating a deleted
 	// script leaves it runnable.
 	executableFiles?: string[];
+}
+
+export interface CheckpointRestoreResult {
+	gaps: string[];
+	restoredCount: number;
+	removedCount: number;
+	deletedPaths: string[];
 }
 
 export interface CheckpointConversation {

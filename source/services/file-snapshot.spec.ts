@@ -505,6 +505,40 @@ test.serial('FileSnapshotService refuses to restore outside the workspace', asyn
 	}
 });
 
+test.serial(
+	'FileSnapshotService rejects workspace root key "." and escaped validateRestorePath dirs while allowing "..env"',
+	async t => {
+		const tempDir = await createTempDir();
+		try {
+			const service = new FileSnapshotService(tempDir);
+
+			await t.throwsAsync(
+				service.restoreFiles(new Map([['.', Buffer.from('nope')]])),
+				{message: /outside workspace/},
+			);
+			await t.throwsAsync(service.removeFiles(['.']), {
+				message: /outside workspace/,
+			});
+			t.true(existsSync(tempDir));
+
+			const escapedDir = path.join(path.dirname(tempDir), 'escaped-dir-check');
+			const validation = await service.validateRestorePath(
+				new Map([['../escaped-dir-check/file.txt', Buffer.from('nope')]]),
+			);
+			t.false(validation.valid);
+			t.false(existsSync(escapedDir));
+
+			await service.restoreFiles(new Map([['..env', Buffer.from('SECRET=1\n')]]));
+			t.is(
+				await fs.readFile(path.join(tempDir, '..env'), 'utf8'),
+				'SECRET=1\n',
+			);
+		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
 test.serial('FileSnapshotService reports whether a scan was truncated', async t => {
 	const tempDir = await createTempDir();
 	try {
@@ -1290,6 +1324,130 @@ test.serial(
 			// Earlier checkpoints must not be snapshotted into the next one.
 			t.deepEqual(files, ['.nanocoder/commands/check.md', 'src/app.ts']);
 		} finally {
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+const symlinkTest = process.platform === 'win32' ? test.skip : test.serial;
+
+symlinkTest(
+	'validateRestorePath and restoreFiles refuse to write through a leaf symlink to an external target',
+	async t => {
+		const tempDir = await createTempDir();
+		const outsideFile = path.join(
+			tempDir,
+			'..',
+			`outside-leaf-${Date.now()}.txt`,
+		);
+		try {
+			await fs.writeFile(outsideFile, 'external-secret', 'utf-8');
+			chmodSync(outsideFile, 0o444);
+			await fs.symlink(outsideFile, path.join(tempDir, 'leaf.txt'));
+
+			const service = new FileSnapshotService(tempDir);
+			const snapshots = new Map([['leaf.txt', Buffer.from('restored-text')]]);
+
+			const validation = await service.validateRestorePath(snapshots);
+			t.false(validation.valid);
+			t.true(
+				validation.errors.some(e => e.includes('Refusing to')),
+			);
+
+			await t.throwsAsync(() => service.restoreFiles(snapshots), {
+				message: /Refusing to/,
+			});
+
+			const stat = await fs.lstat(path.join(tempDir, 'leaf.txt'));
+			t.true(stat.isSymbolicLink());
+			t.is(await fs.readFile(outsideFile, 'utf-8'), 'external-secret');
+		} finally {
+			try {
+				chmodSync(outsideFile, 0o644);
+			} catch {
+				// Ignore cleanup permission reset error
+			}
+			await fs.rm(outsideFile, {force: true});
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+symlinkTest(
+	'removeFiles refuses external leaf symlinks and unlinks in-workspace leaf symlinks safely',
+	async t => {
+		const tempDir = await createTempDir();
+		const outsideFile = path.join(
+			tempDir,
+			'..',
+			`outside-remove-${Date.now()}.txt`,
+		);
+		const insideTarget = path.join(tempDir, 'inside.txt');
+		try {
+			await fs.writeFile(outsideFile, 'keep-me', 'utf-8');
+			await fs.writeFile(insideTarget, 'inside-target', 'utf-8');
+			await fs.symlink(outsideFile, path.join(tempDir, 'outside-leaf.txt'));
+			await fs.symlink(insideTarget, path.join(tempDir, 'inside-leaf.txt'));
+
+			const service = new FileSnapshotService(tempDir);
+			await t.throwsAsync(() => service.removeFiles(['outside-leaf.txt']), {
+				message: /Refusing to follow a symlink outside the workspace/,
+			});
+			t.true(existsSync(path.join(tempDir, 'outside-leaf.txt')));
+			t.is(await fs.readFile(outsideFile, 'utf-8'), 'keep-me');
+
+			const result = await service.removeFiles(['inside-leaf.txt']);
+			t.is(result.removedCount, 1);
+			t.false(existsSync(path.join(tempDir, 'inside-leaf.txt')));
+			t.is(await fs.readFile(insideTarget, 'utf-8'), 'inside-target');
+		} finally {
+			await fs.rm(outsideFile, {force: true});
+			await cleanupTempDir(tempDir);
+		}
+	},
+);
+
+symlinkTest(
+	'validateRestorePath, restoreFiles, and removeFiles reject paths traversing an external ancestor symlink',
+	async t => {
+		const tempDir = await createTempDir();
+		const outsideDir = path.join(
+			tempDir,
+			'..',
+			`outside-dir-${Date.now()}`,
+		);
+		try {
+			await fs.mkdir(outsideDir, {recursive: true});
+			const outsideTarget = path.join(outsideDir, 'secret.txt');
+			await fs.writeFile(outsideTarget, 'original', 'utf-8');
+			await fs.symlink(outsideDir, path.join(tempDir, 'linked-dir'));
+
+			const service = new FileSnapshotService(tempDir);
+			const snapshots = new Map([
+				['linked-dir/secret.txt', Buffer.from('overwritten')],
+			]);
+
+			const validation = await service.validateRestorePath(snapshots);
+			t.false(validation.valid);
+			t.true(
+				validation.errors.some(e =>
+					e.includes('Refusing to follow a symlink outside the workspace'),
+				),
+			);
+
+			await t.throwsAsync(() => service.restoreFiles(snapshots), {
+				message: /Refusing to follow a symlink outside the workspace/,
+			});
+			await t.throwsAsync(
+				() => service.removeFiles(['linked-dir/secret.txt']),
+				{
+					message: /Refusing to follow a symlink outside the workspace/,
+				},
+			);
+
+			t.is(await fs.readFile(outsideTarget, 'utf-8'), 'original');
+		} finally {
+			await cleanupTempDir(outsideDir);
 			await cleanupTempDir(tempDir);
 		}
 	},
