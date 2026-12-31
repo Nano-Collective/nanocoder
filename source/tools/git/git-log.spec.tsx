@@ -262,13 +262,13 @@ test.serial(
 );
 
 test.serial(
-	'git_log reports the branch when it has no matching commits',
+	'git_log reports an unknown branch as an error',
 	async t => {
 		const result = await runInRepoWithFeatureBranch({
 			branch: 'does-not-exist',
 		});
 
-		t.is(result, 'No commits found matching filters: branch: does-not-exist');
+		t.is(result, 'Error: Unknown branch or revision: does-not-exist');
 	},
 );
 

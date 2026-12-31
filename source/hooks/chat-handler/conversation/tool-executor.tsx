@@ -215,6 +215,8 @@ export const displayExecutedTool = async (
 				toolManager,
 				addToChatQueue,
 				true,
+				expandId,
+				bashState,
 			);
 		} else if (options.nonInteractiveMode) {
 			await displayToolResult(

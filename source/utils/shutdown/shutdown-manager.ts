@@ -1,5 +1,6 @@
 import nodeProcess from 'node:process';
 
+import {settleExitCode} from '@/utils/drain-output';
 import {loggerProvider} from '@/utils/logging/logger-provider';
 import type {ShutdownHandler, ShutdownManagerOptions} from './types';
 
@@ -136,7 +137,9 @@ export class ShutdownManager {
 
 		await Promise.race([shutdownPromise, timeoutPromise]);
 
-		nodeProcess.exit(this.exitCode);
+		// Read after the wait: a failure reported meanwhile still counts.
+		const settled = await settleExitCode(this.exitCode);
+		nodeProcess.exit(this.exitCode || settled);
 	}
 
 	/**

@@ -3,7 +3,7 @@ import {dirname, isAbsolute, relative, resolve} from 'node:path';
 
 import {getAppConfig} from '@/config/index';
 import {getToolFileArg} from '@/services/lifecycle-hooks';
-import {getSafeSessionCwd} from '@/services/session-cwd';
+import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
 import {stripThinkTags} from '@/tool-calling/index';
 import {COMMIT_SYSTEM_PROMPT} from '@/tools/git/commit-prompt';
 import {execGit, truncateDiff} from '@/tools/git/utils';
@@ -121,6 +121,16 @@ async function commitFile(
 		return null; // Not a git repository: nothing to commit into.
 	}
 
+	// A sandboxed command can create a repository in a subfolder, with hooks and
+	// filters that a commit there would run outside the jail. Only the project's
+	// own `.git` is write-protected in the jail, so commit nowhere else.
+	if (getAppConfig().sandbox && root !== (await projectRepositoryRoot())) {
+		notifyWarning(
+			`Auto-commit skipped for ${absPath}: with the sandbox on, only the project's own repository is committed to.`,
+		);
+		return null;
+	}
+
 	// --literal-pathspecs: `--` only ends option parsing, so without it a file
 	// named `[ab].txt` is a glob that also matches `a.txt` and `b.txt`, and
 	// `git commit -- <path>` would sweep the user's edits to those in too.
@@ -226,6 +236,19 @@ async function commitFile(
 	} catch (error) {
 		await restoreIndex();
 		throw error;
+	}
+}
+
+async function projectRepositoryRoot(): Promise<string | null> {
+	try {
+		return await execGit([
+			'-C',
+			getProjectRoot(),
+			'rev-parse',
+			'--show-toplevel',
+		]);
+	} catch {
+		return null;
 	}
 }
 

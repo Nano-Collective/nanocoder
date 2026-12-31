@@ -160,6 +160,35 @@ function buildOpenRouterBlock(
 	return Object.keys(block).length > 0 ? block : undefined;
 }
 
+/** The form answers that describe a saved provider, for editing it. */
+export function providerAnswers(
+	provider: ProviderConfig,
+): Record<string, string> {
+	const routing = provider.openrouter?.provider;
+	const answers: Record<string, unknown> = {
+		providerName: provider.name,
+		baseUrl: provider.baseUrl,
+		apiKey: provider.apiKey,
+		model: provider.models?.join(', '),
+		organizationId: provider.organizationId,
+		requestTimeout: provider.requestTimeout,
+		serviceTier: provider.openrouter?.service_tier,
+		reasoningEffort: provider.openrouter?.reasoning?.effort,
+		sortBy: routing?.sort,
+		providerOrder: routing?.order?.join(', '),
+		allowFallbacks: routing?.allow_fallbacks,
+		zdr: routing?.zdr,
+		fallbackModels: provider.openrouter?.models?.join(', '),
+	};
+	return Object.fromEntries(
+		Object.entries(answers).flatMap(([name, value]) =>
+			['string', 'number', 'boolean'].includes(typeof value) && value !== ''
+				? [[name, String(value)]]
+				: [],
+		),
+	);
+}
+
 /**
  * Local model server (Ollama, llama.cpp, MLX, LM Studio): provider name +
  * base URL + models, no API key. `configFallbackName` defaults to the field

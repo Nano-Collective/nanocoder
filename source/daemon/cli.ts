@@ -39,7 +39,12 @@ import {
 	isFullCommitTrustConfirmed,
 	recordFullCommitTrustConfirmed,
 } from './full-commit-trust';
-import {getLockfilePath, readLiveLockfile, readLockfile} from './lockfile';
+import {
+	type DaemonLock,
+	getLockfilePath,
+	readLiveLockfile,
+	readLockfile,
+} from './lockfile';
 
 function getLogPath(projectRoot: string): string {
 	return join(projectRoot, '.nanocoder', 'daemon.log');
@@ -320,6 +325,22 @@ async function uninstallCommand(
 	return {exitCode: 0, output: result.message};
 }
 
+function alreadyRunning(
+	live: DaemonLock,
+	requestedTrust: TrustLevel | undefined,
+): DaemonCliResult {
+	const current = isTrustLevel(live.ciTrustLevel)
+		? ` CI trust level: ${live.ciTrustLevel}.`
+		: '';
+	const notApplied = requestedTrust
+		? ` --trust ${requestedTrust} was not applied; run \`nanocoder daemon stop\` and start it again to change the level.`
+		: '';
+	return {
+		exitCode: 0,
+		output: `Daemon already running (pid ${live.pid}).${current}${notApplied}`,
+	};
+}
+
 async function start(opts: DaemonCliOptions): Promise<DaemonCliResult> {
 	const parsed = parseStartArgs(opts.args ?? []);
 	if ('error' in parsed) {
@@ -328,16 +349,7 @@ async function start(opts: DaemonCliOptions): Promise<DaemonCliResult> {
 
 	const live = await readLiveLockfile(opts.projectRoot);
 	if (live) {
-		const current = isTrustLevel(live.ciTrustLevel)
-			? ` CI trust level: ${live.ciTrustLevel}.`
-			: '';
-		const notApplied = parsed.trustLevel
-			? ` --trust ${parsed.trustLevel} was not applied; run \`nanocoder daemon stop\` and start it again to change the level.`
-			: '';
-		return {
-			exitCode: 0,
-			output: `Daemon already running (pid ${live.pid}).${current}${notApplied}`,
-		};
+		return alreadyRunning(live, parsed.trustLevel);
 	}
 
 	// The daemon loads every .nanocoder/agents|commands|tools/*.md and
@@ -464,6 +476,12 @@ async function start(opts: DaemonCliOptions): Promise<DaemonCliResult> {
 			output:
 				'Daemon process spawned but did not write a lockfile within 5s. Check the daemon log.',
 		};
+	}
+
+	// Another `daemon start` got there first and the process spawned here has
+	// bowed out: the running daemon is not this one, nor its trust level.
+	if (child.pid !== undefined && lock.pid !== child.pid) {
+		return alreadyRunning(lock, parsed.trustLevel);
 	}
 
 	return {
@@ -711,7 +729,7 @@ function launchSelfHosted(
 async function waitForLockfile(
 	projectRoot: string,
 	timeoutMs: number,
-): Promise<{pid: number; socketPath: string} | null> {
+): Promise<DaemonLock | null> {
 	const deadline = Date.now() + timeoutMs;
 	const path = getLockfilePath(projectRoot);
 	while (Date.now() < deadline) {
@@ -725,7 +743,7 @@ async function waitForLockfile(
 			// real path is written, or the caller would report success for a
 			// daemon whose socket does not exist.
 			if (live && live.socketPath !== '') {
-				return {pid: live.pid, socketPath: live.socketPath};
+				return live;
 			}
 		}
 		await new Promise(r => setTimeout(r, 50));

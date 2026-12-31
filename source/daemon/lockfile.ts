@@ -19,6 +19,7 @@ import {
 	open as openFile,
 	readFile,
 	rename,
+	stat,
 	unlink,
 	writeFile,
 } from 'node:fs/promises';
@@ -26,6 +27,14 @@ import {createConnection} from 'node:net';
 import {tmpdir} from 'node:os';
 import {dirname, join, posix} from 'node:path';
 import {ensureNanocoderGitignore} from '@/utils/fs/ensure-nanocoder-gitignore';
+
+const UNREADABLE_LOCKFILE_GRACE_MS = 2000;
+
+/**
+ * How long a claim may go without a socket path. Far longer than a boot takes,
+ * so one this old belongs to a start that died, whoever has its PID now.
+ */
+const STARTUP_CLAIM_MAX_AGE_MS = 5 * 60 * 1000;
 
 export interface DaemonLock {
 	pid: number;
@@ -159,7 +168,7 @@ export async function writeLockfile(lock: DaemonLock): Promise<void> {
  *
  * Returns false when another caller holds the claim.
  */
-export async function claimLockfile(lock: DaemonLock): Promise<boolean> {
+async function claimLockfile(lock: DaemonLock): Promise<boolean> {
 	await ensureNanocoderGitignore(lock.projectRoot);
 
 	const path = getLockfilePath(lock.projectRoot);
@@ -182,6 +191,23 @@ export async function claimLockfile(lock: DaemonLock): Promise<boolean> {
 }
 
 /**
+ * `claimLockfile`, waiting out an unreadable lockfile. That is either a claim
+ * another start is writing right now or debris, and only its age tells them
+ * apart, so a start that finds a fresh one has to look again.
+ */
+export async function claimLockfileOrFindHolder(
+	lock: DaemonLock,
+): Promise<{claimed: boolean; holder: DaemonLock | null}> {
+	const deadline = Date.now() + UNREADABLE_LOCKFILE_GRACE_MS + 1000;
+	for (;;) {
+		if (await claimLockfile(lock)) return {claimed: true, holder: null};
+		const holder = await claimLockfileIfLive(lock.projectRoot);
+		if (holder || Date.now() > deadline) return {claimed: false, holder};
+		await new Promise(resolve => setTimeout(resolve, 50));
+	}
+}
+
+/**
  * Describe the daemon that holds the claim, for the "already running" error.
  *
  * The claim may have been taken moments ago by a start that has not reached
@@ -195,11 +221,16 @@ export async function claimLockfileIfLive(
 	projectRoot: string,
 ): Promise<DaemonLock | null> {
 	const lock = await readLockfile(projectRoot);
-	if (!lock) return null;
-	// A claim with no socket path yet is live as long as its process is.
+	if (!lock) {
+		await reapUnreadableLockfileIfStale(projectRoot);
+		return null;
+	}
+	// A claim with no socket path yet is live as long as its process is, until
+	// it is too old to still be starting.
 	const startingUp = lock.socketPath === '';
 	if (
 		!isProcessAlive(lock.pid) ||
+		(startingUp && isExpiredClaim(lock)) ||
 		(!startingUp && (await isIpcEndpointGone(lock.socketPath)))
 	) {
 		await removeLockfile(projectRoot, lock.pid);
@@ -279,6 +310,38 @@ function isIpcEndpointGone(
 	});
 }
 
+function isExpiredClaim(lock: DaemonLock): boolean {
+	return Date.now() - lock.startedAt > STARTUP_CLAIM_MAX_AGE_MS;
+}
+
+/**
+ * Remove a lockfile that exists but cannot be parsed as a valid lock.
+ * A grace period avoids deleting a file that is being written by a legacy
+ * or in-progress non-atomic claim. Current writes are atomic (tmp+rename),
+ * so an unreadable final-path lockfile is normally stale or manual debris.
+ */
+async function reapUnreadableLockfileIfStale(
+	projectRoot: string,
+	graceMs = UNREADABLE_LOCKFILE_GRACE_MS,
+): Promise<void> {
+	const path = getLockfilePath(projectRoot);
+	let fileStat;
+	try {
+		fileStat = await stat(path);
+	} catch {
+		return;
+	}
+	if (Date.now() - fileStat.mtimeMs < graceMs) {
+		return;
+	}
+	try {
+		await unlink(path);
+	} catch {
+		// Best-effort: leave the file for the next attempt rather than
+		// turning stale-lock cleanup into a hard start failure.
+	}
+}
+
 /**
  * Read the lockfile and verify the daemon is actually running. Removes
  * stale lockfiles as a side effect so subsequent `daemon start` calls
@@ -294,13 +357,17 @@ export async function readLiveLockfile(
 	{verifyIpc = true}: {verifyIpc?: boolean} = {},
 ): Promise<DaemonLock | null> {
 	const lock = await readLockfile(projectRoot);
-	if (!lock) return null;
+	if (!lock) {
+		await reapUnreadableLockfileIfStale(projectRoot);
+		return null;
+	}
 	// A claim with no socket path yet is a start that has not reached its IPC
 	// listen; its endpoint does not exist and must not be read as "gone".
 	// Reaping it here would delete the claim of a daemon that is starting.
 	const startingUp = lock.socketPath === '';
 	if (
 		!isProcessAlive(lock.pid) ||
+		(startingUp && isExpiredClaim(lock)) ||
 		(verifyIpc && !startingUp && (await isIpcEndpointGone(lock.socketPath)))
 	) {
 		await removeLockfile(projectRoot, lock.pid);

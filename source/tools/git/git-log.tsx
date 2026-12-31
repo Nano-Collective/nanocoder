@@ -12,7 +12,7 @@ import type {NanocoderToolExport} from '@/types/core';
 import {jsonSchema, tool} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
 import {normalizeMaxResults} from '@/utils/fs/file-search';
-import {getCommits, getCurrentBranch} from './utils';
+import {execGitReadOnly, getCommits, getCurrentBranch} from './utils';
 
 // ============================================================================
 // Types
@@ -66,6 +66,13 @@ const executeGitLog = async (args: GitLogInput): Promise<string> => {
 		});
 
 		if (commits.length === 0) {
+			if (args.branch) {
+				try {
+					await execGitReadOnly(['rev-list', '-n', '1', args.branch, '--']);
+				} catch {
+					return `Error: Unknown branch or revision: ${args.branch}`;
+				}
+			}
 			const filters: string[] = [];
 			if (args.branch) filters.push(`branch: ${args.branch}`);
 			if (args.author) filters.push(`author: ${args.author}`);

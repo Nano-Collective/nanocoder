@@ -40,9 +40,11 @@ Attachments are images you send. The model can also look at an image in your pro
 
 The same formats and the **10 MB** limit apply. If the model does not accept image input, the tool result says the image was not sent. For models that no listing describes (most local models), Nanocoder still tries to send the image; if the provider refuses it, the request is retried without images.
 
+A file that has an image extension but no image data (a Git LFS pointer, a failed download) is reported to the model as an error instead of being sent. If the provider says it could not process an image, for example because the file is damaged, Nanocoder retries without that image and leaves it out of later requests to the same model, with a note in its place.
+
 ## Supported Formats
 
-PNG, JPEG, GIF, and WebP are accepted (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`). Each image must be **10 MB or smaller**; larger files are skipped.
+PNG, JPEG, GIF, and WebP are accepted (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`). Each image must be **10 MB or smaller**; larger files, and files whose contents are not one of these formats, are skipped.
 
 Whether the image is actually understood depends on the model — attach images only when your provider/model supports vision. If a model can't accept images, it will report or error on its own.
 

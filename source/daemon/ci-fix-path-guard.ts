@@ -16,6 +16,11 @@ const RESTRICTED_DIRS = new Set([
 	'.husky',
 	'.githooks',
 	'.nanocoder',
+	// Other CI systems, and yarn's vendored release and plugins.
+	'.circleci',
+	'.buildkite',
+	'.gitlab',
+	'.yarn',
 ]);
 
 const RESTRICTED_FILES = new Set([
@@ -37,7 +42,36 @@ const RESTRICTED_FILES = new Set([
 	'uv.lock',
 	'composer.lock',
 	'go.sum',
+	// Package manager config and hooks: registries, scripts, version overrides.
+	'.npmrc',
+	'.yarnrc',
+	'.yarnrc.yml',
+	'.pnpmfile.cjs',
+	'.pnpmfile.mjs',
+	'pnpm-workspace.yaml',
+	'bunfig.toml',
+	// Manifests and build files that name what an install or build runs.
+	'pyproject.toml',
+	'setup.py',
+	'Pipfile',
+	'Pipfile.lock',
+	'Cargo.toml',
+	'build.rs',
+	'go.mod',
+	'Gemfile',
+	'composer.json',
+	'Makefile',
+	'makefile',
+	'GNUmakefile',
+	'Jenkinsfile',
+	'.travis.yml',
+	'azure-pipelines.yml',
+	'bitbucket-pipelines.yml',
 ]);
+
+/** Files that come in variants, such as `requirements-dev.txt`. */
+const RESTRICTED_NAME =
+	/^(?:requirements.*\.txt|(?:.+\.)?Dockerfile(?:\..+)?|(?:docker-)?compose(?:\..+)?\.ya?ml)$/i;
 
 /** package.json fields whose change runs different code on install or test. */
 const PACKAGE_EXECUTION_FIELDS = [
@@ -63,7 +97,7 @@ export function restrictedPathReason(path: string): string | undefined {
 	// .gitattributes, .gitmodules, .gitignore and the like: git config by
 	// another name (filter drivers, submodule URLs).
 	if (name.startsWith('.git')) return name;
-	if (RESTRICTED_FILES.has(name)) return name;
+	if (RESTRICTED_FILES.has(name) || RESTRICTED_NAME.test(name)) return name;
 	return undefined;
 }
 

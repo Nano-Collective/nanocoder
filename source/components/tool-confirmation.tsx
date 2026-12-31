@@ -5,6 +5,7 @@ import {StyledSelectInput} from '@/components/ui/styled-select-input';
 import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
 import {useTerminalWidth} from '@/hooks/useTerminalWidth';
 import {useTheme} from '@/hooks/useTheme';
+import {TYPING_GUARD_HINT, useTypingGuard} from '@/hooks/useTypingGuard';
 import {getToolManager} from '@/message-handler';
 import {getFileMutationCheckpointWarning} from '@/tools/approval-policy';
 import {
@@ -51,6 +52,8 @@ export default function ToolConfirmation({
 	// settled. The Yes/No selector stays unmounted until then so Enter cannot
 	// approve a call before it has been checked and shown. Escape still cancels.
 	const [isChecking, setIsChecking] = React.useState(true);
+
+	const typingGuard = useTypingGuard(!isChecking);
 
 	// One answer per request. The queue in useGlobalHandlerQueues resolves its
 	// head on every answer, so a second answer for a request that is already
@@ -192,10 +195,13 @@ export default function ToolConfirmation({
 	}, [toolCall, toolManager, colors.error]);
 
 	// Handle escape key to cancel
-	useInput((_inputChar, key) => {
+	useInput((inputChar, key) => {
 		if (key.escape) {
 			answerOnce(onCancel);
+			return;
 		}
+		// Until the selector mounts and takes over, still notice typing.
+		if (isChecking && !key.return) typingGuard.accepts(inputChar, key);
 	});
 
 	// Auto-handle formatter crashes without user interaction. Schema-validation
@@ -302,9 +308,16 @@ export default function ToolConfirmation({
 							</Text>
 						</Box>
 
-						<StyledSelectInput items={options} onSelect={handleSelect} />
+						<StyledSelectInput
+							items={options}
+							onSelect={handleSelect}
+							typingGuard={typingGuard}
+						/>
 
-						<Box marginTop={1}>
+						<Box marginTop={1} flexDirection="column">
+							{typingGuard.isLocked && (
+								<Text color={colors.warning}>{TYPING_GUARD_HINT}</Text>
+							)}
 							<Text color={colors.secondary}>Press Escape to cancel</Text>
 						</Box>
 					</>

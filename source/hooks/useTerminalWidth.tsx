@@ -4,9 +4,10 @@ import {DEFAULT_TERMINAL_COLUMNS, DEFAULT_TERMINAL_WIDTH} from '@/constants';
 
 type TerminalSize = 'narrow' | 'normal' | 'wide';
 
-// Calculate box width (leave some padding and ensure minimum width)
+// Calculate box width. Always inside the terminal: a box wider than that has
+// its right border and the end of every line cut off or wrapped.
 export const calculateBoxWidth = (columns: number) =>
-	Math.max(Math.min(columns - 4, DEFAULT_TERMINAL_WIDTH), 40);
+	Math.max(Math.min(columns - 4, DEFAULT_TERMINAL_WIDTH), 1);
 
 const computeColumns = () => process.stdout.columns || DEFAULT_TERMINAL_COLUMNS;
 

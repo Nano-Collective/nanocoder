@@ -3,7 +3,9 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import * as os from 'os';
+import { fileURLToPath } from 'url';
 import { SettingsManager } from './settings-manager';
+import { VALID_MODES } from '../../../source/app/types';
 
 // Create a mock output channel
 const mockOutputChannel = {
@@ -365,4 +367,40 @@ test.serial('SettingsManager - layers the project agents.config.json over the gl
 		fs.rmSync(globalDir, { recursive: true, force: true });
 		fs.rmSync(project, { recursive: true, force: true });
 	});
+});
+
+test.serial('SettingsManager - defaultMode covers architect, and reads as not set when it has no valid value', (t) => {
+	const manager = new SettingsManager(mockOutputChannel);
+	const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nanocoder-test-'));
+	const globalDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nanocoder-test-'));
+	(manager as any).getGlobalConfigDir = () => globalDir;
+	const file = path.join(projectDir, 'agents.config.json');
+	const read = () => manager.readSettings(projectDir).defaultMode;
+	const write = (dir: string, defaultMode: unknown) =>
+		fs.writeFileSync(path.join(dir, 'agents.config.json'), JSON.stringify({nanocoder: {defaultMode}}));
+
+	write(projectDir, 'bogus');
+	t.is(read(), null);
+	write(globalDir, 'plan');
+	t.is(read(), 'plan', 'an unknown project value falls through to the global one, as in the CLI');
+
+	t.true(manager.updateSetting(projectDir, 'defaultMode', 'architect').success);
+	t.is(read(), 'architect');
+
+	t.true(manager.updateSetting(projectDir, 'defaultMode', null).success);
+	t.false('defaultMode' in JSON.parse(fs.readFileSync(file, 'utf8')).nanocoder);
+
+	fs.rmSync(projectDir, { recursive: true, force: true });
+	fs.rmSync(globalDir, { recursive: true, force: true });
+});
+
+test('Settings panel - offers every default mode the CLI accepts, plus not set', (t) => {
+	const media = fileURLToPath(new URL('../media', import.meta.url));
+	const html = fs.readFileSync(path.join(media, 'chat-panel.html'), 'utf8');
+	const select = /<select id="setting-defaultMode"[\s\S]*?<\/select>/.exec(html)?.[0] ?? '';
+	const values = [...select.matchAll(/value="([^"]*)"/g)].map(match => match[1]);
+	t.deepEqual(values.sort(), ['', ...VALID_MODES].sort());
+	t.true(
+		fs.readFileSync(path.join(media, 'chat-panel.js'), 'utf8').includes("modeSelect.value = settings.defaultMode ?? ''"),
+	);
 });

@@ -7,10 +7,13 @@
  * env var is set before that module is first evaluated, so the spec never
  * reads or writes the developer's real config files.
  */
-import {mkdtempSync} from 'node:fs';
+import {mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
-process.env.NANOCODER_CONFIG_DIR = mkdtempSync(
-	join(tmpdir(), 'nanocoder-isolated-config-'),
-);
+const configDir = mkdtempSync(join(tmpdir(), 'nanocoder-isolated-config-'));
+process.env.NANOCODER_CONFIG_DIR = configDir;
+
+process.on('exit', () => {
+	rmSync(configDir, {recursive: true, force: true});
+});

@@ -3,6 +3,7 @@ import test from 'ava';
 import {
 	argsBeforeRun,
 	composePromptWithStdin,
+	findSessionFlags,
 	parseRunPrompt,
 	readStdinText,
 	STDIN_PROMPT_FILE,
@@ -102,6 +103,28 @@ test('session flags and resume id are stripped from the run prompt', t => {
 	t.is(parseRunPrompt(['run', '-c', 'next step']), 'next step');
 	t.is(parseRunPrompt(['run', '--resume', 'last', 'next step']), 'next step');
 	t.is(parseRunPrompt(['run', '-r', 'abc123', 'next step']), 'next step');
+});
+
+test('short session flags inside the prompt are prompt text', t => {
+	for (const flag of ['-c', '-r']) {
+		const args = ['--plain', 'run', '--json', 'why', 'does', 'gcc', flag, 'fail'];
+		t.is(parseRunPrompt(args), `why does gcc ${flag} fail`);
+		t.deepEqual(findSessionFlags(args), {
+			continueRequested: false,
+			resumeIndex: -1,
+		});
+	}
+});
+
+test('session flags are found before the prompt, and long forms anywhere', t => {
+	t.true(findSessionFlags(['-c', 'run', 'next']).continueRequested);
+	t.true(
+		findSessionFlags(['run', '--mode', 'yolo', '-c', 'next']).continueRequested,
+	);
+	t.true(findSessionFlags(['run', 'next', '--continue']).continueRequested);
+	t.is(findSessionFlags(['run', '-r', 'last', 'next']).resumeIndex, 1);
+	t.is(findSessionFlags(['run', 'next', '--resume', 'last']).resumeIndex, 2);
+	t.is(findSessionFlags(['-r', '2']).resumeIndex, 0);
 });
 
 test('readStdinText joins chunks', async t => {

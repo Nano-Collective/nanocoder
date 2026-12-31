@@ -37,7 +37,9 @@ function isLocalHostname(hostname: string): boolean {
 		!host.includes('.') ||
 		host.endsWith('.localhost') ||
 		host.endsWith('.local') ||
-		host === 'host.docker.internal'
+		host.endsWith('.lan') ||
+		host.endsWith('.internal') ||
+		host.endsWith('.home.arpa')
 	);
 }
 

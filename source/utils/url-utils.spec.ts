@@ -49,6 +49,22 @@ test('isLocalURL returns true for http://[::1]:11434/v1', t => {
 	t.true(isLocalURL('http://[::1]:11434/v1'));
 });
 
+test('isLocalURL covers names that only resolve on a private network', t => {
+	for (const host of [
+		'gpu.lan',
+		'ai.internal',
+		'llm.corp.internal',
+		'nas.home.arpa',
+		'studio.local',
+		'gpu-box',
+	]) {
+		t.true(isLocalURL(`http://${host}:8000/v1`), host);
+	}
+	for (const host of ['lan.example.com', 'gpu.lan.example.com', 'mylan.ai']) {
+		t.false(isLocalURL(`https://${host}/v1`), host);
+	}
+});
+
 // ============================================================================
 // isLocalURL - remote URLs
 // ============================================================================

@@ -68,10 +68,10 @@ export default memo(function StreamingReasoning({
 				</Text>
 				{expand ? (
 					<Text>
-						{'  '}~{tokens.toLocaleString()} tokens · {tokPerSec} tok/s
+						{'  '}~{tokens.toLocaleString('en-US')} tokens · {tokPerSec} tok/s
 					</Text>
 				) : nonInteractive ? null : (
-					<Text color={colors.secondary}>{'  '}ctrl+n to expand</Text>
+					<Text color={colors.secondary}>{'  '}Ctrl+N to expand</Text>
 				)}
 			</Box>
 			{expand && (

@@ -476,6 +476,43 @@ test('runAcpConversation - strips <think> blocks from ACP chat chunks and sessio
 	t.is(assistant?.content, 'The answer.');
 });
 
+test('runAcpConversation - a mention of the <think> tag does not cut the reply', async t => {
+	const reply =
+		'Wrap it in a <think> tag, or `<think>` in code.\n\nThat is all.';
+	const {conn, updates} = createMockConn();
+	const session = createMockSession(conn);
+	const client = {
+		chat: async (_msgs: any, _tools: any, callbacks: any) => {
+			for (const token of `<think>plan</think>${reply}`) {
+				callbacks.onToken(token);
+			}
+			return {
+				choices: [{message: {content: `<think>plan</think>${reply}`}}],
+			};
+		},
+	} as unknown as LLMClient;
+
+	await runAcpConversation({
+		session,
+		client,
+		toolManager: createMockToolManager() as any,
+		conn,
+		nonInteractiveAlwaysAllow: [],
+	});
+
+	const shown = updates
+		.filter((u: any) => u.update.sessionUpdate === 'agent_message_chunk')
+		.map((u: any) => u.update.content.text)
+		.join('');
+	t.is(shown, reply);
+	t.is(
+		[...session.messages]
+			.reverse()
+			.find((message: any) => message.role === 'assistant')?.content,
+		reply,
+	);
+});
+
 test('runAcpConversation - a reserve plan does not keep a <think> block', async t => {
 	const {conn, updates} = createMockConn();
 	const session = createMockSession(conn, {
@@ -2717,7 +2754,10 @@ test('runAcpConversation - captures a timeline checkpoint for write_file', async
 	};
 
 	setToolRegistryGetter(() => ({
-		write_file: async () => 'Wrote a.ts',
+		write_file: async () => {
+			writeFileSync(join(cwd, 'a.ts'), 'after');
+			return 'Wrote a.ts';
+		},
 	}));
 
 	let callCount = 0;

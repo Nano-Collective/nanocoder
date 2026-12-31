@@ -33,6 +33,9 @@ function rangeStartKey(
 	ledgerCreatedAt?: number,
 ): string {
 	const today = toLocalDateKey(now);
+	if (range === 'today') {
+		return today;
+	}
 	if (range === '7d') {
 		return addLocalDays(today, -6);
 	}
@@ -168,6 +171,7 @@ export function computeTopPairs(
 
 /**
  * Build cumulative series for the chart.
+ * - today: no chart (single day)
  * - 7d: one point per day
  * - 3m / all-time: one point per month in the window
  */
@@ -179,6 +183,7 @@ export function computeCumulative(
 	monthly?: MonthlyStats[],
 	lifetimeTokens?: number,
 ): CumulativePoint[] {
+	if (range === 'today') return [];
 	const start = rangeStartKey(range, now, ledgerCreatedAt);
 	const end = toLocalDateKey(now);
 	const byDate = new Map(days.map(d => [d.date, d.tokens]));

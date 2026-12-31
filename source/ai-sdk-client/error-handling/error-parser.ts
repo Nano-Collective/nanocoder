@@ -1,4 +1,5 @@
 import {APICallError} from 'ai';
+import {hasProxyEnv} from '@/utils/proxy-env';
 import {extractRootError} from './error-extractor.js';
 
 interface APIErrorContext {
@@ -336,7 +337,10 @@ function parseAPIErrorInternal(
 		const cause = networkCode ? ` (${networkCode})` : '';
 		return (
 			`Connection failed: Could not reach ${providerDetails(context)}` +
-			`${cause}. ${hint} Check baseUrl in your provider configuration.`
+			`${cause}. ${hint} Check baseUrl in your provider configuration.` +
+			(hasProxyEnv()
+				? ' HTTP_PROXY or HTTPS_PROXY is set: add the host to NO_PROXY if it must be reached directly.'
+				: '')
 		);
 	}
 

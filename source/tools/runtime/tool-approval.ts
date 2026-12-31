@@ -1,5 +1,46 @@
+import {posix, resolve} from 'node:path';
 import {isNanocoderToolAlwaysAllowed} from '@/config/nanocoder-tools-config';
+import {getSafeSessionCwd} from '@/services/session-cwd';
 import type {DevelopmentMode} from '@/types/core';
+import {realResolvedPrefix} from '@/utils/fs/path-validation';
+
+/**
+ * `.git` as a path segment, in any case and in the spellings Windows opens as
+ * the same folder (the 8.3 name, trailing dots or spaces, a stream suffix).
+ * `.gitignore`, `.gitattributes`, `.gitmodules` and `.github/` don't match.
+ */
+const GIT_DIR_SEGMENT = /^(?:\.git|git~\d)[. ]*(?::.*)?$/i;
+
+function hasGitDirSegment(path: string): boolean {
+	return posix
+		.normalize(path.replaceAll('\\', '/'))
+		.split('/')
+		.some(segment => GIT_DIR_SEGMENT.test(segment));
+}
+
+/**
+ * True when a path points to `.git` or anything inside `.git/`, as written or
+ * through a symlink. Git runs commands named by its config and hooks, so a
+ * write there is worth as much as a shell command.
+ */
+function isGitInternalPath(value: unknown): boolean {
+	if (typeof value !== 'string' || value.length === 0) return false;
+	if (hasGitDirSegment(value)) return true;
+	try {
+		return hasGitDirSegment(
+			realResolvedPrefix(resolve(getSafeSessionCwd(), value)),
+		);
+	} catch {
+		// A symlink loop: the tool itself refuses the path.
+		return false;
+	}
+}
+
+function targetsGitInternalPath(args: unknown): boolean {
+	if (!args || typeof args !== 'object') return false;
+	const {path, file_path, destination} = args as Record<string, unknown>;
+	return [path, file_path, destination].some(isGitInternalPath);
+}
 
 /**
  * Every tool whose approval runs through `createFileToolApproval`, which is
@@ -40,8 +81,10 @@ interface FileToolApprovalOptions<Args> {
 /**
  * Creates an approval policy for file-mutation tools.
  * Returns false (no approval) if the tool is always-allowed or the current
- * mode is auto-accept/headless/architect; otherwise requires approval. In
- * auto-accept, a call `isIrreversible` flags still requires approval.
+ * mode is auto-accept/headless/architect; otherwise requires approval. A call
+ * that writes under `.git/` still asks in auto-accept and architect, which both
+ * ask before bash too (headless doesn't, so there it would guard nothing), and
+ * auto-accept also asks for a call `isIrreversible` flags.
  * `alwaysAllow` deliberately wins over `isIrreversible`: pre-authorizing a
  * tool covers all of its calls. resolveToolApproval checks the list before it
  * reaches this policy, and the check here covers callers that skip it. (Yolo
@@ -58,7 +101,11 @@ export function createFileToolApproval<Args = unknown>(
 
 	return (args, mode) => {
 		if (isNanocoderToolAlwaysAllowed(toolName)) return false;
-		if (mode === 'auto-accept') return isIrreversible?.(args) ?? false;
-		return mode !== 'headless' && mode !== 'architect';
+		if (mode === 'headless') return false;
+		if (mode === 'architect') return targetsGitInternalPath(args);
+		if (mode === 'auto-accept') {
+			return targetsGitInternalPath(args) || (isIrreversible?.(args) ?? false);
+		}
+		return true;
 	};
 }

@@ -1,5 +1,5 @@
 import {stripThinkTags} from '@/tool-calling/index';
-import type {LLMClient, Message} from '@/types/core';
+import type {LLMChatResponse, LLMClient, Message} from '@/types/core';
 import type {Tokenizer} from '@/types/tokenization';
 import {stripTurnContext} from '@/utils/turn-context';
 import {isModelFacing} from '../message-visibility';
@@ -25,6 +25,8 @@ export interface SummariseWithLLMParams {
 	 * an unbounded stack of summaries.
 	 */
 	anchorTokenBudget?: number;
+	/** Called once the request settles, with the response unless it threw. */
+	onCall?: (response?: LLMChatResponse) => Promise<void> | void;
 }
 
 /**
@@ -101,6 +103,7 @@ export async function summariseWithLLM(
 		keepRecentMessages = COMPRESSION_CONSTANTS.DEFAULT_KEEP_RECENT_MESSAGES,
 		signal,
 		anchorTokenBudget,
+		onCall,
 	} = params;
 
 	// Determine where the verbatim "recent" tail begins. Walk the boundary
@@ -175,8 +178,10 @@ export async function summariseWithLLM(
 	try {
 		response = await client.chat(summariserMessages, {}, {}, signal);
 	} catch {
+		await onCall?.();
 		return {messages: null, reason: 'failed'};
 	}
+	await onCall?.(response);
 
 	let summaryContent = stripThinkTags(
 		response?.choices?.[0]?.message?.content ?? '',

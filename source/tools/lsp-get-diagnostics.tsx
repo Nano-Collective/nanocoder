@@ -226,6 +226,9 @@ const executeGetDiagnostics = async (
 		const diagnostics = await lspManager.getDiagnostics(args.path);
 
 		if (diagnostics.length === 0) {
+			if (lspManager.diagnosticsUnanswered(args.path)) {
+				return `The language server has not reported on ${args.path} yet, so it is unknown whether the file has problems. Try again shortly, or check it with the project's own build or lint command.`;
+			}
 			return `No diagnostics found for ${args.path}`;
 		}
 

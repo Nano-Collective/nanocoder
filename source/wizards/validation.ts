@@ -1,11 +1,6 @@
 import {TIMEOUT_PROVIDER_CONNECTION_MS} from '@/constants';
 import {isLocalURL} from '@/utils/url-utils';
-import type {
-	ModeProviderConfig,
-	OpenRouterParameters,
-	ProviderConfig,
-	SdkProvider,
-} from '../types/config';
+import type {ModeProviderConfig, ProviderConfig} from '../types/config';
 import type {DevelopmentMode} from '../types/core';
 import type {McpServerConfig} from './templates/mcp-templates';
 
@@ -147,125 +142,56 @@ export async function testProviderConnection(
 	}
 }
 
-/**
- * Provider configuration object format (for agents.config.json)
- */
-interface ProviderConfigObject {
-	nanocoder: {
-		providers: Array<{
-			name: string;
-			models: string[];
-			baseUrl?: string;
-			apiKey?: string;
-			caCertPath?: string;
-			organizationId?: string;
-			timeout?: number;
-			sdkProvider?: SdkProvider;
-			openrouter?: OpenRouterParameters;
-		}>;
-		modeProviders?: Partial<Record<DevelopmentMode, ModeProviderConfig>>;
-	};
-}
-
 export interface ProviderWizardState {
 	providers: ProviderConfig[];
 	modeProviders?: Partial<Record<DevelopmentMode, ModeProviderConfig>>;
 }
 
-/**
- * MCP configuration object format (for .mcp.json)
- * Uses Claude Code object format
- */
-interface McpConfigObject {
-	mcpServers: Record<string, McpServerConfig>;
+function asObject(value: unknown): Record<string, unknown> {
+	return typeof value === 'object' && value !== null && !Array.isArray(value)
+		? (value as Record<string, unknown>)
+		: {};
 }
 
 /**
- * Builds the provider configuration object for agents.config.json
+ * Builds the agents.config.json content: `current` (the file as it is now)
+ * with its providers and mode providers replaced. Every other setting, and
+ * every provider field the wizard doesn't know, is kept.
  */
 export function buildProviderConfigObject(
 	state: ProviderWizardState,
-): ProviderConfigObject {
-	const config: ProviderConfigObject = {
+	current?: unknown,
+) {
+	const root = asObject(current);
+	const {modeProviders: _replaced, ...settings} = asObject(root.nanocoder);
+	return {
+		...root,
 		nanocoder: {
-			providers: state.providers.map(p => {
-				const providerConfig: {
-					name: string;
-					models: string[];
-					baseUrl?: string;
-					apiKey?: string;
-					caCertPath?: string;
-					organizationId?: string;
-					timeout?: number;
-					sdkProvider?: SdkProvider;
-					extraBody?: Record<string, unknown>;
-					openrouter?: OpenRouterParameters;
-				} = {
-					name: p.name,
-					models: p.models,
-				};
-
-				if (p.baseUrl) {
-					providerConfig.baseUrl = p.baseUrl;
-				}
-
-				if (p.apiKey) {
-					providerConfig.apiKey = p.apiKey;
-				}
-
-				if (p.caCertPath) {
-					providerConfig.caCertPath = p.caCertPath;
-				}
-
-				if (p.organizationId) {
-					providerConfig.organizationId = p.organizationId;
-				}
-
-				if (p.timeout) {
-					providerConfig.timeout = p.timeout;
-				}
-
-				if (p.sdkProvider) {
-					providerConfig.sdkProvider = p.sdkProvider;
-				}
-
-				if (p.extraBody) {
-					providerConfig.extraBody = p.extraBody;
-				}
-
-				if (p.openrouter) {
-					providerConfig.openrouter = p.openrouter;
-				}
-
-				return providerConfig;
-			}),
+			...settings,
+			providers: state.providers,
+			...(state.modeProviders && Object.keys(state.modeProviders).length > 0
+				? {modeProviders: state.modeProviders}
+				: {}),
 		},
 	};
-
-	if (state.modeProviders && Object.keys(state.modeProviders).length > 0) {
-		config.nanocoder.modeProviders = state.modeProviders;
-	}
-
-	return config;
 }
 
 /**
- * Builds the MCP configuration object for .mcp.json
- * Uses Claude Code object format (servers as object keys)
+ * Builds the .mcp.json content (Claude Code format, servers as object keys):
+ * `current` with its servers replaced. A server someone disabled stays
+ * disabled; one the wizard adds is enabled.
  */
 export function buildMcpConfigObject(
 	mcpServers: Record<string, McpServerConfig>,
-): McpConfigObject {
-	// Add enabled flag to all servers configured via wizard
-	const serversWithEnabled: Record<string, McpServerConfig> = {};
-	for (const [key, server] of Object.entries(mcpServers)) {
-		serversWithEnabled[key] = {
-			...server,
-			enabled: true, // Default to enabled for wizard configurations
-		};
-	}
-
+	current?: unknown,
+) {
 	return {
-		mcpServers: serversWithEnabled,
+		...asObject(current),
+		mcpServers: Object.fromEntries(
+			Object.entries(mcpServers).map(([key, server]) => [
+				key,
+				{...server, enabled: server.enabled ?? true},
+			]),
+		) as Record<string, McpServerConfig>,
 	};
 }

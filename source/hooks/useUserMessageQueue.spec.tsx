@@ -226,3 +226,67 @@ test('useUserMessageQueue removes a queued message by id', async t => {
 	);
 	result.unmount();
 });
+
+const tick = () => new Promise(resolve => setTimeout(resolve, 20));
+
+async function queueOf(...names: string[]) {
+	const result = await renderHook();
+	for (const name of names) {
+		result.hook.enqueueMessage({message: name, displayValue: name});
+	}
+	await tick();
+	const order = () => result.hook.queuedMessages.map(m => m.message);
+	const idOf = (name: string) =>
+		result.hook.queuedMessages.find(m => m.message === name)!.id;
+	return {result, order, idOf};
+}
+
+test('moveMessage swaps neighbours, keeps the objects and stops at the ends', async t => {
+	const {result, order, idOf} = await queueOf('a', 'b', 'c');
+	const [a, b] = result.hook.queuedMessages;
+
+	result.hook.moveMessage(idOf('b'), 'earlier');
+	await tick();
+	t.deepEqual(order(), ['b', 'a', 'c']);
+	t.is(result.hook.queuedMessages[0], b);
+	t.is(result.hook.queuedMessages[1], a);
+
+	result.hook.moveMessage(idOf('b'), 'earlier');
+	result.hook.moveMessage(idOf('c'), 'later');
+	result.hook.moveMessage('missing', 'later');
+	await tick();
+	t.deepEqual(order(), ['b', 'a', 'c']);
+
+	const sent: string[] = [];
+	await result.hook.drainNextMessage(message => {
+		sent.push(message.message);
+		return true;
+	});
+	t.deepEqual(sent, ['b']);
+	result.unmount();
+});
+
+for (const succeeds of [true, false]) {
+	test(`moveMessage during a pending dispatch that ${succeeds ? 'succeeds' : 'fails'}`, async t => {
+		const {result, order, idOf} = await queueOf('a', 'b', 'c');
+		const dispatching = idOf('a');
+		let finish!: (value: boolean) => void;
+		const drain = result.hook.drainNextMessage(
+			() =>
+				new Promise<boolean>(resolve => {
+					finish = resolve;
+				}),
+		);
+
+		result.hook.moveMessage(dispatching, 'later');
+		result.hook.moveMessage(idOf('c'), 'earlier');
+		await tick();
+		t.deepEqual(order(), ['c', 'b']);
+
+		finish(succeeds);
+		await drain;
+		await tick();
+		t.deepEqual(order(), succeeds ? ['c', 'b'] : ['a', 'c', 'b']);
+		result.unmount();
+	});
+}

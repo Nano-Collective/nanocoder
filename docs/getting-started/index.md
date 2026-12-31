@@ -28,7 +28,7 @@ Welcome to Nanocoder! This section covers everything you need to install, config
 
 On the first interactive setup, Nanocoder checks for local model servers on loopback ports 11434, 1234, and 8080. It also checks whether `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or `GROQ_API_KEY` is set in the launch environment.
 
-Apply the detected providers to your user config or the current project, or choose **Configure manually**. First-run setup filters out known embedding and reranking models and skips local servers with no models left. Hosted providers use the template's default models. Setup detects API keys by their environment variables and saves references to those variables. The keys are unverified, so keep valid values in the environment when you launch Nanocoder.
+Apply the detected providers to your user config or the current project, or choose **Configure manually**. First-run setup filters out known embedding and reranking models and Ollama `:cloud` models, which run on ollama.com, and skips local servers with no models left. Hosted providers use the template's default models. Setup detects API keys by their environment variables and saves references to those variables. The keys are unverified, so keep valid values in the environment when you launch Nanocoder.
 
 ## CLI Options
 
@@ -61,7 +61,7 @@ nanocoder -h
 | `--no-plain` | | Force the Ink runtime even in CI and non-TTY environments |
 | `--json` | | Emit a single structured JSON object to `stdout` on completion instead of streamed text. Supported by `run` and `review`, even in a terminal: `run` uses the plain runtime and `review` runs headless. Incompatible with `--acp` and `--vscode`; `run --json` is also incompatible with `--no-plain` |
 | `--output-format` | | Set the `stdout` format, `text` or `json`. Synonym for `--json` |
-| `--json-schema <file|JSON>` | | Validate the final answer from `run` against a JSON Schema file or inline JSON. Invalid answers are retried; always uses the plain runtime |
+| `--json-schema <file\|JSON>` | | Validate the final answer from `run` against a JSON Schema file or inline JSON. Invalid answers are retried; always uses the plain runtime |
 | `--context-max` | | Set maximum context length in tokens (supports positive integer or decimal values, k/K, and m/M suffixes) |
 | `--mode` | | Start in a specific [development mode](../features/development-modes.md) - `normal`, `auto-accept`, `yolo`, `plan`, or `architect`. Defaults to `auto-accept` for `run` mode; interactive sessions use `defaultMode` from `agents.config.json` if set, otherwise `normal`. |
 | `--trust-directory` | | Skip the first-run directory trust prompt for this run only. Valid with `run`, `review`, `nanocoder daemon start`, `nanocoder verify` and `--acp`; ignored (with a warning) in interactive mode. The trust is ephemeral - `trustedDirectories` in your preferences file is not modified. See [Directory trust](#directory-trust) |
@@ -69,6 +69,7 @@ nanocoder -h
 | `--no-alt-screen` | | Disable fullscreen mode and force inline mode (main screen, chat history in the terminal's native scrollback). |
 | `--mouse` | | In fullscreen mode, the mouse wheel scrolls the chat viewport; select text with Shift+drag (Option+drag in iTerm2). Enabled by default. |
 | `--no-mouse` | | Disable mouse reporting in fullscreen mode: native text selection works directly, but the wheel no longer scrolls chat history. |
+| `--no-title` | | Leave the terminal window/tab title untouched. By default the interactive TUI shows `nanocoder: <project> (<state>)` and restores the previous title on exit. See [Terminal Title](../configuration/index.md#terminal-title). |
 | `--prompt-file <path>` | | Read the `run` prompt from a file instead of the command line. Takes precedence over a positional prompt. Pass `-` to read it from stdin (`git diff \| nanocoder run --prompt-file -`). Use it for large prompts: Linux caps a single argument at 128 KiB, and anything bigger fails to launch with `E2BIG`. Only valid with `run`. |
 | `--allowed-tools <names>` | | Offer only these tools for this run, comma-separated. Accepts built-in, custom and MCP tool names, plus `*` globs (`read_file,search_*`). Unknown names are an error listing the valid tools. See Tool Access Flags below. |
 | `--disallowed-tools <names>` | | Remove these tools for this run, comma-separated. Deny wins over `--allowed-tools`. Unknown names are an error. See Tool Access Flags below. |

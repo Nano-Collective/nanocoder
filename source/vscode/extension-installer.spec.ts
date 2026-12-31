@@ -1,10 +1,13 @@
+import {readFileSync} from 'node:fs';
 import test from 'ava';
 import {
+	BUNDLED_EXTENSION_VERSION,
 	getExtensionStatus,
 	getVsixPath,
 	installExtension,
 	isExtensionInstalled,
 	isVSCodeCliAvailable,
+	parseExtensionList,
 } from './extension-installer.js';
 
 // ============================================================================
@@ -176,5 +179,44 @@ test('getVsixPath has correct return type when successful', t => {
 	} catch {
 		// Expected if VSIX doesn't exist
 		t.pass();
+	}
+});
+
+// ============================================================================
+// Outdated extension
+// ============================================================================
+
+test('the bundled extension version matches plugins/vscode/package.json', t => {
+	const manifest = JSON.parse(
+		readFileSync(
+			new URL('../../plugins/vscode/package.json', import.meta.url),
+			'utf8',
+		),
+	);
+	t.is(BUNDLED_EXTENSION_VERSION, manifest.version);
+});
+
+test('parseExtensionList tells a missing, an older and a current extension apart', t => {
+	const list = (line: string) =>
+		parseExtensionList(`esbenp.prettier-vscode@11.0.0\n${line}\nother.ext@1.0.0\n`);
+
+	t.deepEqual(list('someone.else@0.1.0'), {
+		extensionInstalled: false,
+		extensionOutdated: false,
+	});
+	t.deepEqual(list('nanocollective.nanocoder-vscode@0.4.0'), {
+		extensionInstalled: true,
+		extensionOutdated: true,
+	});
+	for (const current of [
+		`NanoCollective.nanocoder-vscode@${BUNDLED_EXTENSION_VERSION}\r`,
+		'nanocollective.nanocoder-vscode@99.0.0',
+		// An editor that prints no version is left alone.
+		'nanocollective.nanocoder-vscode',
+	]) {
+		t.deepEqual(list(current), {
+			extensionInstalled: true,
+			extensionOutdated: false,
+		});
 	}
 });

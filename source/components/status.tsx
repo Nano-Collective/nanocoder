@@ -232,8 +232,8 @@ export default memo(function Status({
 					{contextUsage && contextUsage.contextLimit && (
 						<Text color={colors.info}>
 							<Text bold={true}>Context: </Text>
-							{contextUsage.currentTokens.toLocaleString()}/
-							{contextUsage.contextLimit.toLocaleString()} (
+							{contextUsage.currentTokens.toLocaleString('en-US')}/
+							{contextUsage.contextLimit.toLocaleString('en-US')} (
 							{Math.round(contextUsage.percentUsed)}%)
 						</Text>
 					)}
@@ -397,8 +397,8 @@ export default memo(function Status({
 						<Box flexDirection="column">
 							<Text color={colors.info}>
 								<Text bold={true}>Context: </Text>
-								{contextUsage.currentTokens.toLocaleString()}/
-								{contextUsage.contextLimit.toLocaleString()} tokens (
+								{contextUsage.currentTokens.toLocaleString('en-US')}/
+								{contextUsage.contextLimit.toLocaleString('en-US')} tokens (
 								{Math.round(contextUsage.percentUsed)}%)
 							</Text>
 							{contextUsage.percentUsed >= 60 && (

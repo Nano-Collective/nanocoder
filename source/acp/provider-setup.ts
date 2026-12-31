@@ -1,5 +1,5 @@
 import {join} from 'node:path';
-import {Agent, type Dispatcher, fetch as directFetch} from 'undici';
+import {type Dispatcher, fetch as directFetch} from 'undici';
 import {appendConfiguredProvider} from '@/acp/add-provider';
 import {
 	type VerificationError,
@@ -10,6 +10,7 @@ import {
 	loadAllProviderConfigs,
 } from '@/config/mcp-config-loader';
 import {getConfigPath} from '@/config/paths';
+import {createDispatcher} from '@/utils/proxy-dispatcher';
 import {
 	PROVIDER_TEMPLATES,
 	type ProviderTemplate,
@@ -171,7 +172,7 @@ export async function setupProvider(
 				: config.sdkProvider === 'google' || config.sdkProvider === 'anthropic'
 					? config.sdkProvider
 					: 'openai-compatible';
-		const dispatcher = new Agent({maxResponseSize: 2 * 1024 * 1024});
+		const dispatcher = createDispatcher({maxResponseSize: 2 * 1024 * 1024});
 		const result = await fetchModels(config.baseUrl, api, credential, {
 			signal: AbortSignal.timeout(12000),
 			request: (endpoint, {method, headers, signal}) =>

@@ -1,7 +1,8 @@
 import type {Key} from 'ink';
-import {useRef, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import {isComposerKey} from '@/components/composer/keymap';
 import {promptHistory} from '@/prompt-history';
+import {pasteEvents} from '@/terminal/terminal-paste';
 import type {InputState} from '@/types/hooks';
 
 /**
@@ -67,6 +68,20 @@ export function useReverseSearch() {
 		setQuery(nextQuery);
 		showMatch(findReverseMatch(history, nextQuery, history.length - 1));
 	};
+
+	// A bracketed paste never reaches handleKey. Read through a ref so it adds
+	// to the query as of now, not as of the render that subscribed.
+	const pasteRef = useRef<(payload: string) => void>(() => {});
+	pasteRef.current = payload =>
+		searchFor(query + payload.replace(/\s+/g, ' ').trim());
+	useEffect(() => {
+		if (!isActive) return;
+		const handlePaste = (payload: string) => pasteRef.current(payload);
+		pasteEvents.on('paste', handlePaste);
+		return () => {
+			pasteEvents.off('paste', handlePaste);
+		};
+	}, [isActive]);
 
 	const exit = () => {
 		setIsActive(false);

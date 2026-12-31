@@ -324,3 +324,23 @@ test("targetBranch in the subagent task context is the PR's base branch, not the
 	t.is(result.exitCode, 0);
 	t.is(receivedTargetBranch, 'release/1.0');
 });
+
+test('--provider and --model accept what the main CLI accepts, spaced or fused', async t => {
+	const seen: unknown[] = [];
+	const deps = baseDeps({
+		initializePlain: async options => {
+			seen.push([options.cliProvider, options.cliModel]);
+			return FAKE_INIT;
+		},
+	});
+	const spaced = ['--pr', '1', '--provider', 'GitHub Copilot', '--model', 'a@b+c'];
+	const fused = ['--pr=1', '--provider=ChatGPT / Codex', '--model=qwen2.5:7b'];
+	t.is((await runVerifyCli(spaced, {projectRoot: '.'}, deps)).exitCode, 0);
+	t.is((await runVerifyCli(fused, {projectRoot: '.'}, deps)).exitCode, 0);
+	t.deepEqual(seen, [
+		['GitHub Copilot', 'a@b+c'],
+		['ChatGPT / Codex', 'qwen2.5:7b'],
+	]);
+	const bad = await runVerifyCli(['--pr', '1', '--provider', 'x;y'], {projectRoot: '.'}, deps);
+	t.is(bad.exitCode, 1);
+});

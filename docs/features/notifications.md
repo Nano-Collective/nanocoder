@@ -26,9 +26,55 @@ set -g monitor-bell on
 set -g bell-action any
 ```
 
+## Delivery Method
+
+The `method` option chooses how a notification reaches you:
+
+| Method | Delivery |
+|--------|----------|
+| `auto` (default) | The OS notifier below. Over SSH (`SSH_CONNECTION` or `SSH_TTY` is set) it uses `terminal` instead, because the OS notifier would fire on the remote host. |
+| `os` | The OS notifier on the machine Nanocoder runs on. |
+| `terminal` | An escape sequence written to the terminal, which shows a desktop notification on the machine you are sitting at, even over SSH or inside a dev container. |
+| `bell` | Only the terminal bell (BEL). |
+| `command` | Runs the shell command in `command`, with the title and message in the `NANOCODER_NOTIFICATION_TITLE` and `NANOCODER_NOTIFICATION_MESSAGE` environment variables. |
+
+### Terminal Notifications
+
+`terminal` picks the escape sequence from the terminal Nanocoder detects through `TERM_PROGRAM`, `TERM`, `KITTY_WINDOW_ID` and `WT_SESSION`:
+
+| Terminal | Sequence |
+|----------|----------|
+| Kitty | OSC 99 |
+| WezTerm, Ghostty, foot, rxvt-unicode | OSC 777 (title and body) |
+| iTerm2, Windows Terminal and any terminal not detected | OSC 9 |
+
+Control characters are removed from the title and message before they are written, so text in a message cannot inject its own escape sequences. Nothing is written when stdout is not a TTY.
+
+Inside tmux the sequence is wrapped in tmux's DCS passthrough. tmux drops it unless passthrough is allowed, so add this to `~/.tmux.conf`:
+
+```
+set -g allow-passthrough on
+```
+
+### Custom Command
+
+`command` lets you send notifications anywhere a shell command can reach, such as [ntfy](https://ntfy.sh), a phone push service or a sound player:
+
+```json
+{
+  "notifications": {
+    "enabled": true,
+    "method": "command",
+    "command": "curl -s -H \"Title: $NANOCODER_NOTIFICATION_TITLE\" -d \"$NANOCODER_NOTIFICATION_MESSAGE\" ntfy.sh/my-topic"
+  }
+}
+```
+
+`command` is only read from your global preferences file. A project-level `nanocoder-preferences.json` comes with the repository, so a `command` set there is ignored and the one from your global file is used instead.
+
 ## How It Works
 
-Nanocoder uses native OS notification APIs — no bundled binaries or external dependencies.
+With the `os` method (and `auto` outside SSH), Nanocoder uses native OS notification APIs — no bundled binaries or external dependencies.
 
 | Platform | Method | Icon Support |
 |----------|--------|:------------:|
@@ -79,6 +125,8 @@ Notification preferences are stored in `nanocoder-preferences.json` under the to
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `enabled` | boolean | `false` | Master toggle for all notifications |
+| `method` | string | `"auto"` | How notifications are delivered: `auto`, `os`, `terminal`, `bell` or `command` (see [Delivery Method](#delivery-method)) |
+| `command` | string | — | Shell command run by the `command` method, with the title and message in `NANOCODER_NOTIFICATION_TITLE` and `NANOCODER_NOTIFICATION_MESSAGE` |
 | `sound` | boolean | `false` | Play a sound with each notification (macOS only; Linux and Windows use the system's default notification behaviour) |
 | `bell` | boolean | `false` | Also write a terminal bell (BEL) to stdout — skipped when stdout is not a TTY |
 | `events.toolConfirmation` | boolean | `true` | Notify when a tool needs approval |

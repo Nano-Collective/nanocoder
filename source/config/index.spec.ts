@@ -239,6 +239,9 @@ test('getClosestConfigFile creates default config if none exists', t => {
 test('getClosestConfigFile prefers cwd config over home config', t => {
 	const fileName = 'test-priority.json';
 	const cwdConfig = join(process.cwd(), fileName);
+	// An explicit config dir skips the cwd lookup.
+	const previousConfigDir = process.env.NANOCODER_CONFIG_DIR;
+	delete process.env.NANOCODER_CONFIG_DIR;
 
 	// Create a config in cwd
 	writeFileSync(cwdConfig, JSON.stringify({test: 'cwd'}), 'utf-8');
@@ -252,6 +255,9 @@ test('getClosestConfigFile prefers cwd config over home config', t => {
 		const content = JSON.parse(readFileSync(configPath, 'utf-8'));
 		t.deepEqual(content, {test: 'cwd'});
 	} finally {
+		if (previousConfigDir !== undefined) {
+			process.env.NANOCODER_CONFIG_DIR = previousConfigDir;
+		}
 		// Clean up
 		if (existsSync(cwdConfig)) {
 			rmSync(cwdConfig, {force: true});
@@ -1122,6 +1128,26 @@ test.serial('modeProviders ignores unknown model for provider', async t => {
 	);
 });
 
+test.serial('modeProviders accepts a ChatGPT model that only discovery lists', async t => {
+	await withModeProvidersConfig(
+		'codex-discovered',
+		{
+			nanocoder: {
+				providers: [
+					{name: 'ChatGPT', sdkProvider: 'chatgpt-codex', models: ['listed']},
+				],
+				modeProviders: {plan: {provider: 'ChatGPT', model: 'discovered'}},
+			},
+		},
+		modeProviders => {
+			t.deepEqual(modeProviders?.plan, {
+				provider: 'ChatGPT',
+				model: 'discovered',
+			});
+		},
+	);
+});
+
 test.serial('modeProviders accepts model if provider has empty models list', async t => {
 	await withModeProvidersConfig(
 		'empty-models-list',
@@ -1775,6 +1801,39 @@ test.serial('non-boolean autoCommit is treated as off', async t => {
 		const {reloadAppConfig: reload, getAppConfig} = await import('./index.js');
 		reload();
 		t.false(getAppConfig().autoCommit);
+	} finally {
+		process.chdir(originalCwd);
+		if (originalEnv !== undefined) {
+			process.env.NANOCODER_CONFIG_DIR = originalEnv;
+		} else {
+			delete process.env.NANOCODER_CONFIG_DIR;
+		}
+	}
+});
+
+test.serial('nanocoder.terminalTitle is unset by default and reads booleans only', async t => {
+	const originalCwd = process.cwd();
+	const originalEnv = process.env.NANOCODER_CONFIG_DIR;
+	try {
+		const {reloadAppConfig: reload, getAppConfig} = await import('./index.js');
+		const load = (name: string, nanocoder: object) => {
+			const dir = join(sandboxConfigTestDir, `terminal-title-${name}`);
+			mkdirSync(dir, {recursive: true});
+			writeFileSync(
+				join(dir, 'agents.config.json'),
+				JSON.stringify({nanocoder}),
+				'utf-8',
+			);
+			process.chdir(dir);
+			process.env.NANOCODER_CONFIG_DIR = join(dir, 'no-global');
+			reload();
+			return getAppConfig().terminalTitle;
+		};
+
+		t.is(load('unset', {}), undefined);
+		t.false(load('off', {terminalTitle: false}));
+		t.true(load('on', {terminalTitle: true}));
+		t.is(load('string', {terminalTitle: 'false'}), undefined);
 	} finally {
 		process.chdir(originalCwd);
 		if (originalEnv !== undefined) {

@@ -1,6 +1,7 @@
 import {Box, Text} from 'ink';
 import {useContext, useEffect, useState} from 'react';
 
+import {describeBashOutcome} from '@/components/bash-outcome';
 import ToolMessage, {ToolOutputContext} from '@/components/tool-message';
 import {TOOL_OUTPUT_DISPLAY_LINES, TRUNCATION_OUTPUT_LIMIT} from '@/constants';
 import {useTheme} from '@/hooks/useTheme';
@@ -76,12 +77,19 @@ export default function BashProgress({
 	// point for bash and it always sets isToolExecuting + an abort controller,
 	// so the global handler reliably tears this command down via handleCancel.
 
-	// Determine dot color
-	let dotColor = colors.secondary;
-	if (state.isComplete) {
-		dotColor =
-			state.exitCode === 0 && !state.error ? colors.success : colors.error;
-	}
+	const outcome = describeBashOutcome(state);
+	const statusColor = {
+		succeeded: colors.success,
+		failed: colors.error,
+		cancelled: colors.secondary,
+	}[outcome.status];
+	// A spawn error or timeout is spelled out with the output below.
+	const statusLabel =
+		outcome.status === 'failed'
+			? state.error
+				? 'failed'
+				: `failed, ${outcome.detail}`
+			: outcome.detail;
 
 	// Calculate output stats for completed state (use truncated size to match what LLM receives)
 	const totalOutput = state.fullOutput + state.stderr;
@@ -100,7 +108,7 @@ export default function BashProgress({
 	let hiddenLineCount = 0;
 	if (showOutput && state.isComplete) {
 		const sections = [
-			state.error ? `Error: ${state.error}` : '',
+			outcome.status === 'failed' && state.error ? `Error: ${state.error}` : '',
 			state.stderr ? `Stderr:\n${state.stderr.trimEnd()}` : '',
 			state.fullOutput
 				? `${state.stderr ? 'Stdout:\n' : ''}${state.fullOutput.trimEnd()}`
@@ -127,7 +135,7 @@ export default function BashProgress({
 			{state.isComplete && (
 				<Box>
 					<Text color={colors.secondary}>Status: </Text>
-					<Text color={dotColor}>●</Text>
+					<Text color={statusColor}>● {statusLabel}</Text>
 				</Box>
 			)}
 

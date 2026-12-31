@@ -762,6 +762,7 @@ export function createReviewView(
 				const usage = showUsageFooter
 					? await buildResponseUsageBounded(response.usage, metadata.model, {
 							baseURL: client.getProviderConfig().config.baseURL,
+							providerName: client.getProviderConfig().name,
 							pricingOverride:
 								client.getProviderConfig().pricing?.[metadata.model],
 						})

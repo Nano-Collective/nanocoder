@@ -25,7 +25,7 @@ type ValidationResult = {valid: true} | {valid: false; error: string};
 const SYSTEM_DIRECTORIES =
 	process.platform === 'win32'
 		? ['C:\\Windows', 'C:\\Program Files']
-		: ['/etc', '/sys', '/proc', '/dev', '/boot'];
+		: ['/etc', '/private/etc', '/sys', '/proc', '/dev', '/boot'];
 
 /**
  * True when the resolved path is a system directory or sits inside one. Takes
@@ -33,9 +33,9 @@ const SYSTEM_DIRECTORIES =
  * into a system directory under a root-mounted project is caught too.
  */
 function isInSystemDirectory(absPath: string): boolean {
-	// Windows paths compare case-insensitively; POSIX paths do not.
+	// Windows and macOS disks ignore case; Linux ones do not.
 	const fold = (value: string) =>
-		process.platform === 'win32' ? value.toLowerCase() : value;
+		process.platform === 'linux' ? value : value.toLowerCase();
 	const target = fold(path.resolve(absPath));
 	return SYSTEM_DIRECTORIES.some(directory => {
 		const guarded = fold(path.resolve(directory));

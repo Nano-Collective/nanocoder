@@ -274,7 +274,7 @@ async function executeAgent(
 
 const agentCoreTool = tool({
 	description:
-		'Delegate a task to a specialized subagent. The subagent runs in its own context and returns only its result. Use this to explore the codebase, research, or execute focused tasks without filling your context. Group independent explore tasks in a single response so they can run in parallel. Keep dependent tasks in separate responses.',
+		'Delegate a task to a specialized subagent. The subagent runs in its own context and returns only its result. Use this for broad exploration or research that would fill your context. Read known files directly. Group independent explore tasks in a single response so they can run in parallel. Keep dependent tasks in separate responses.',
 	inputSchema: jsonSchema<AgentToolArgs>({
 		type: 'object',
 		properties: {

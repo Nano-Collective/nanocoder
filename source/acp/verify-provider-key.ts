@@ -1,6 +1,7 @@
-import {Agent, type Dispatcher, request} from 'undici';
+import {type Dispatcher, request} from 'undici';
 import {normalizeModelIdForRequest} from '@/ai-sdk-client/model-id';
 import type {ProviderConfig} from '@/types/config';
+import {createDispatcher} from '@/utils/proxy-dispatcher';
 
 export type VerificationError =
 	| 'credentials'
@@ -84,7 +85,7 @@ export async function verifyProviderKey(
 ): Promise<VerificationError | undefined> {
 	const check = probe(config, credential);
 	if (!check) return 'model';
-	const client = dispatcher ?? new Agent({maxResponseSize: 64 * 1024});
+	const client = dispatcher ?? createDispatcher({maxResponseSize: 64 * 1024});
 	try {
 		const {statusCode, body} = await request(check.url, {
 			dispatcher: client,

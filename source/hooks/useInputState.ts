@@ -144,22 +144,30 @@ export function applyRedo(state: EditorState): EditorState {
 	};
 }
 
-function emptyEditorState(): EditorState {
+export function emptyEditorState(): EditorState {
 	return {current: createEmptyInputState(), undo: [], redo: []};
 }
 
-export function useInputState() {
+/**
+ * `sharedStore` lets the caller keep the editor state where it outlives this
+ * hook, so a composer that unmounts comes back with its draft.
+ */
+export function useInputState(sharedStore?: {current: EditorState}) {
 	// The editor state lives in one ref, the only source of truth. Callbacks
 	// read and write it synchronously, so several events in one stdin batch
 	// (Ink doesn't re-render between them) each see the previous one's
 	// result. `snapshot` is the copy React renders; commit() is the only
 	// writer and updates both together, so they can't drift apart.
-	const storeRef = useRef<EditorState>(emptyEditorState());
+	const localStoreRef = useRef<EditorState>(emptyEditorState());
+	const storeRef = sharedStore ?? localStoreRef;
 	const [snapshot, setSnapshot] = useState(storeRef.current);
-	const commit = useCallback((next: EditorState) => {
-		storeRef.current = next;
-		setSnapshot(next);
-	}, []);
+	const commit = useCallback(
+		(next: EditorState) => {
+			storeRef.current = next;
+			setSnapshot(next);
+		},
+		[storeRef],
+	);
 	const currentState = snapshot.current;
 	// Read-only view of the latest input, ahead of a re-render.
 	const currentStateRef = useMemo<{readonly current: InputState}>(
@@ -168,7 +176,7 @@ export function useInputState() {
 				return storeRef.current.current;
 			},
 		}),
-		[],
+		[storeRef],
 	);
 
 	// The value TextInput builds its next report from: what it was last
@@ -185,6 +193,10 @@ export function useInputState() {
 
 	// Paste detection
 	const pasteDetectorRef = useRef(new PasteDetector());
+	// A draft that was here before this mount is not a paste.
+	useEffect(() => {
+		pasteDetectorRef.current.updateState(storeRef.current.current.displayValue);
+	}, [storeRef]);
 	const debounceTimerRef = useRef<NodeJS.Timeout | null>(null);
 
 	// Track recent paste for chunked paste handling (VS Code terminal issue)
@@ -200,7 +212,7 @@ export function useInputState() {
 		(newState: InputState) => {
 			commit(applyEdit(storeRef.current, newState));
 		},
-		[commit],
+		[commit, storeRef],
 	);
 
 	// Update input with paste detection and atomic deletion
@@ -414,7 +426,7 @@ export function useInputState() {
 				);
 			}, 50);
 		},
-		[pushToUndoStack],
+		[pushToUndoStack, storeRef],
 	);
 
 	// Insert a paste the terminal told us about (bracketed paste, DECSET
@@ -481,7 +493,7 @@ export function useInputState() {
 				pasteResult.displayValue.length - currentState.displayValue.length;
 			return {cursorOffset: cursorOffset + delta};
 		},
-		[pushToUndoStack],
+		[pushToUndoStack, storeRef],
 	);
 
 	// Undo (Ctrl+Z) / redo (Ctrl+Y). Both read the store at call time, so two
@@ -492,14 +504,14 @@ export function useInputState() {
 		if (next === storeRef.current) return;
 		commit(next);
 		pasteDetectorRef.current.updateState(next.current.displayValue);
-	}, [commit]);
+	}, [commit, storeRef]);
 
 	const redo = useCallback(() => {
 		const next = applyRedo(storeRef.current);
 		if (next === storeRef.current) return;
 		commit(next);
 		pasteDetectorRef.current.updateState(next.current.displayValue);
-	}, [commit]);
+	}, [commit, storeRef]);
 
 	// Delete placeholder atomically
 	const deletePlaceholder = useCallback(
@@ -557,7 +569,7 @@ export function useInputState() {
 			lastPasteTimeRef.current = 0;
 			lastPasteIdRef.current = null;
 		},
-		[commit],
+		[commit, storeRef],
 	);
 
 	// Cleanup on unmount
@@ -578,7 +590,7 @@ export function useInputState() {
 			commit({...storeRef.current, current: newState});
 			pasteDetectorRef.current.updateState(newState.displayValue);
 		},
-		[commit],
+		[commit, storeRef],
 	);
 
 	// Legacy setters for compatibility
@@ -588,7 +600,7 @@ export function useInputState() {
 			commit({...store, current: {...store.current, displayValue: newInput}});
 			pasteDetectorRef.current.updateState(newInput);
 		},
-		[commit],
+		[commit, storeRef],
 	);
 
 	// Compute legacy pastedContent for backward compatibility

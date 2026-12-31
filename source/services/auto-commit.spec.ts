@@ -1,5 +1,6 @@
 import {execSync} from 'node:child_process';
 import {
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	realpathSync,
@@ -498,4 +499,40 @@ test('cleanMessage strips <think> blocks before removing code fences', t => {
 		'feat: add helper',
 	);
 	t.is(cleanMessage('<think>\nonly reasoning\n</think>'), '');
+});
+
+test.serial('with the sandbox on, commits only in the project repository', async t => {
+	const dir = makeRepo();
+	const previousRoot = getProjectRoot();
+	const previousSandbox = getAppConfig().sandbox;
+	try {
+		setProjectRoot(dir);
+		getAppConfig().sandbox = true;
+		const nested = join(dir, 'nested');
+		mkdirSync(nested);
+		git(nested, 'init -q -b main');
+		git(nested, 'config user.email test@example.com');
+		git(nested, 'config user.name Test');
+		const marker = join(dir, 'hook-ran');
+		mkdirSync(join(nested, '.git', 'hooks'), {recursive: true});
+		writeFileSync(
+			join(nested, '.git', 'hooks', 'pre-commit'),
+			`#!/bin/sh\ntouch "${marker.replaceAll('\\', '/')}"\n`,
+			{mode: 0o755},
+		);
+		writeFileSync(join(nested, 'a.ts'), 'x\n');
+
+		t.is(await maybeAutoCommit('write_file', {path: join(nested, 'a.ts')}), null);
+		t.false(existsSync(marker));
+
+		writeFileSync(join(dir, 'b.ts'), 'x\n');
+		t.regex(
+			(await maybeAutoCommit('write_file', {path: join(dir, 'b.ts')})) ?? '',
+			/^\[auto-commit\]/,
+		);
+	} finally {
+		getAppConfig().sandbox = previousSandbox;
+		setProjectRoot(previousRoot);
+		rmSync(dir, {recursive: true, force: true});
+	}
 });

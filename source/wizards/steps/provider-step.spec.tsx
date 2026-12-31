@@ -1040,3 +1040,63 @@ test.serial('ProviderStep Esc in a field returns to the screen it was opened fro
 	t.notRegex(output, /Choose a provider template/);
 	unmount();
 });
+
+test.serial(
+	'editing a provider starts with its models selected and keeps its other settings',
+	async t => {
+		const originalFetch = globalThis.fetch;
+		const requests: Array<{url: string; headers: Record<string, string>}> = [];
+		globalThis.fetch = (async (url: string, init: RequestInit) => {
+			requests.push({url, headers: init.headers as Record<string, string>});
+			return new Response(
+				JSON.stringify({data: [{id: 'new-model'}, {id: 'listed'}]}),
+			);
+		}) as typeof fetch;
+		process.env.PROVIDER_STEP_KEY = 'from-env';
+		t.teardown(() => {
+			globalThis.fetch = originalFetch;
+			delete process.env.PROVIDER_STEP_KEY;
+		});
+		const saved = {
+			name: 'mine',
+			baseUrl: 'https://mine.example/v1',
+			apiKey: '$PROVIDER_STEP_KEY',
+			models: ['unlisted-alias', 'listed'],
+			headers: {'X-Team': 'a'},
+			contextWindow: 64000,
+			requestTimeout: 900000,
+		};
+		let result: unknown;
+		const {lastFrame, stdin} = render(
+			<ProviderStep
+				onComplete={providers => {
+					result = providers;
+				}}
+				existingProviders={[saved]}
+				initialEditName="mine"
+			/>,
+		);
+		await wait(50);
+		stdin.write('\r');
+		for (const label of [/Provider name/, /Base URL/, /API Key/]) {
+			await waitForText(lastFrame, label);
+			await wait(50);
+			stdin.write('\r');
+		}
+		await waitForText(lastFrame, /2 selected/);
+		t.is(requests[0]?.headers.authorization, 'Bearer from-env');
+		t.is(requests[0]?.headers['x-team'], 'a');
+		await wait(50);
+		stdin.write('d');
+		await waitForText(lastFrame, /Request timeout/);
+		await wait(50);
+		stdin.write('\r');
+		await waitForText(lastFrame, /Done & Save/);
+		for (const key of ['\u001B[B', '\u001B[B', '\r']) {
+			await wait(50);
+			stdin.write(key);
+		}
+		await wait(50);
+		t.deepEqual(result, [saved]);
+	},
+);
