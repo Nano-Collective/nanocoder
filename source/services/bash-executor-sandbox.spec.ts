@@ -165,7 +165,12 @@ mxcTest('MXC keeps writes in the project, protects config and blocks the network
 	try {
 		await withMxc(async () => {
 			const executor = createExecutor();
-			const run = (command: string) => executor.execute(command).promise;
+			// The marker shows that the command itself ran, so a refusal is MXC's.
+			const run = async (command: string) => {
+				const result = await executor.execute(`echo started& ${command}`).promise;
+				t.true(result.fullOutput.includes('started'), `${command}: ${result.error}`);
+				return result;
+			};
 
 			const inside = await run('echo ok> inside.txt');
 			t.is(inside.exitCode, 0, inside.stderr || inside.error || '');
@@ -177,7 +182,7 @@ mxcTest('MXC keeps writes in the project, protects config and blocks the network
 			t.true(temp.fullOutput.includes('tmpok'));
 
 			// cmd exits 0 after a refused redirect, so check the files instead.
-			t.regex((await run('echo no> ..\\outside.txt')).stderr, /denied/i);
+			await run('echo no> ..\\outside.txt');
 			t.false(existsSync(join(base, 'outside.txt')));
 
 			for (const command of [
@@ -193,7 +198,8 @@ mxcTest('MXC keeps writes in the project, protects config and blocks the network
 
 			// curl ships with Windows. The plain fetch shows the server answers.
 			t.is(await (await fetch(url)).text(), 'ok');
-			t.not((await run(`curl.exe -s -m 5 ${url}`)).exitCode, 0);
+			const {exitCode} = await run(`curl.exe -s -m 5 ${url}`);
+			t.true(exitCode === 7 || exitCode === 28, `could not connect: ${exitCode}`);
 			t.is(requests, 1);
 
 			await run('cd nested');

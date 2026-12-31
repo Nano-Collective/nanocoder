@@ -1,5 +1,5 @@
 import {type ChildProcess, spawn, spawnSync} from 'node:child_process';
-import {lstatSync, realpathSync, statSync} from 'node:fs';
+import {lstatSync, readlinkSync, realpathSync, statSync} from 'node:fs';
 import {win32} from 'node:path';
 import {getLogger} from '@/utils/logging';
 import {isWindowsCmd, shellArgs} from '@/utils/shell-args';
@@ -146,6 +146,21 @@ function isLink(path: string): boolean {
 	}
 }
 
+/** Whether `path` goes through a link in `root`, which commands could replace. */
+function goesThroughLinkIn(path: string, root: string): boolean {
+	for (let entry = path; win32.dirname(entry) !== entry; ) {
+		const parent = win32.dirname(entry);
+		if (isLink(entry)) {
+			const folder = realpathSync.native(parent);
+			const target = win32.resolve(folder, readlinkSync(entry));
+			if (isInside(folder, root) || goesThroughLinkIn(target, root))
+				return true;
+		}
+		entry = parent;
+	}
+	return false;
+}
+
 /**
  * Plan a command in a Microsoft MXC process container. Anything that keeps the
  * policy from being enforced is an error, so the command does not run.
@@ -180,14 +195,16 @@ export function planMxcSpawn(
 		);
 	}
 	let wxcExec = found;
+	let replaceable = false;
 	try {
 		wxcExec = realpathSync.native(found);
+		replaceable = goesThroughLinkIn(found, input.projectRoot);
 	} catch {
 		// Keep the path as found; starting it reports the error.
 	}
-	if (isInside(wxcExec, input.projectRoot)) {
+	if (replaceable || isInside(wxcExec, input.projectRoot)) {
 		return refuse(
-			`${wxcExec} is inside the project, where commands could replace it. Install MXC somewhere else.`,
+			`${found} is inside the project, where commands could replace it. Install MXC somewhere else.`,
 		);
 	}
 	const unsupported = probe(wxcExec);

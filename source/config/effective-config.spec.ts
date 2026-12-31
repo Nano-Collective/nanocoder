@@ -1056,6 +1056,21 @@ test('config diff surfaces the keys that run shell commands or commit', t => {
 	);
 });
 
+test('a sandbox that mxcSandbox turned on is not credited to a file that says false', t => {
+	withFixture(
+		{
+			projectAgents: {nanocoder: {sandbox: false}},
+			globalAgents: {nanocoder: {mxcSandbox: true}},
+		},
+		() => {
+			const sandbox = entry(resolveEffectiveConfig(), 'nanocoder.sandbox');
+			const windows = process.platform === 'win32';
+			t.is(sandbox?.value, windows);
+			t.is(sandbox?.layer, windows ? 'default' : 'project');
+		},
+	);
+});
+
 test('every key the loader reads is shown by config show (schema drift)', t => {
 	// The block list in blockSpecs() is hand-written, so it silently falls
 	// behind AppConfig: `autoCommit`, `formatters`, `hooks`, `sandbox` and

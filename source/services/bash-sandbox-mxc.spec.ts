@@ -1,4 +1,11 @@
-import {mkdirSync, mkdtempSync, rmSync, symlinkSync} from 'node:fs';
+import {
+	mkdirSync,
+	mkdtempSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
@@ -152,6 +159,34 @@ test('planMxcSpawn refuses a wxc-exec.exe that commands could replace', t => {
 		/inside the project/,
 	);
 	t.false('error' in inProject('C:\\proj-tools\\wxc-exec.exe'));
+});
+
+test('planMxcSpawn refuses a wxc-exec.exe behind a link in the project', t => {
+	if (process.platform !== 'win32') {
+		t.pass();
+		return;
+	}
+	const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'nc-mxc-link-')));
+	try {
+		const projectRoot = join(dir, 'proj');
+		mkdirSync(projectRoot);
+		mkdirSync(join(dir, 'mxc'));
+		writeFileSync(join(dir, 'mxc', 'wxc-exec.exe'), '');
+		symlinkSync(join(dir, 'mxc'), join(projectRoot, 'bin'), 'junction');
+		symlinkSync(join(projectRoot, 'bin'), join(dir, 'indirect'), 'junction');
+		symlinkSync(join(dir, 'mxc'), join(dir, 'outside'), 'junction');
+		const via = (folder: string) =>
+			planMxcSpawn(
+				input({projectRoot}),
+				() => join(folder, 'wxc-exec.exe'),
+				() => undefined,
+			);
+		t.regex(refusal(via(join(projectRoot, 'bin'))), /inside the project/);
+		t.regex(refusal(via(join(dir, 'indirect'))), /inside the project/);
+		t.false('error' in via(join(dir, 'outside')));
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
 });
 
 test('planMxcSpawn refuses other shells, network folders and oversized requests', t => {
