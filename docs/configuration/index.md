@@ -431,6 +431,8 @@ On Windows this turns the sandbox on for every project, whatever `nanocoder.sand
 
 If MXC is missing, Windows is too old, or the rules cannot be enforced, the command does not run. It is never run without the sandbox. That includes projects on a network drive, a `.git` or config entry that is a link, a `ComSpec` other than `cmd.exe`, and commands whose environment variables are too large to pass to MXC (more than about 20,000 characters in total).
 
+While this is on, nanocoder itself does not start programs from the current folder by name alone, because a sandboxed command could have left them there. An MCP server or hook in the project folder needs a path, such as `.\server.exe`.
+
 A process that a command leaves running, for example with `start`, ends with that command. Background jobs started through `execute_bash` keep running as usual.
 
 ### Auto-commit

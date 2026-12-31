@@ -110,6 +110,8 @@ export function mxcRequest(input: MxcInput): object {
 	for (const [name, value] of Object.entries(input.env)) {
 		if (value !== undefined) env.set(name.toUpperCase(), `${name}=${value}`);
 	}
+	// Set for nanocoder itself. In the sandbox, `build.bat` runs as usual.
+	env.delete('NODEFAULTCURRENTDIRECTORYINEXEPATH');
 	return {
 		version: '1.0.0',
 		containment: 'processcontainer',

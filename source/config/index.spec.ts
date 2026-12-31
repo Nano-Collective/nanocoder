@@ -1,4 +1,5 @@
-import {existsSync, mkdirSync, readFileSync, rmSync, writeFileSync,statSync,utimesSync, mkdtempSync} from 'fs';
+import {spawnSync} from 'child_process';
+import {copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync,statSync,utimesSync, mkdtempSync} from 'fs';
 import {tmpdir} from 'os';
 import {join} from 'path';
 import test from 'ava';
@@ -1754,6 +1755,8 @@ test.serial('invalid project sandbox does not fall through to global true', asyn
 test.serial('mxcSandbox is read from the user-level config only', async t => {
 	const originalCwd = process.cwd();
 	const originalEnv = process.env.NANOCODER_CONFIG_DIR;
+	const originalLookup = process.env.NoDefaultCurrentDirectoryInExePath;
+	delete process.env.NoDefaultCurrentDirectoryInExePath;
 	const projectDir = join(sandboxConfigTestDir, 'mxc-project');
 	const globalDir = join(sandboxConfigTestDir, 'mxc-global');
 	mkdirSync(projectDir, {recursive: true});
@@ -1779,6 +1782,7 @@ test.serial('mxcSandbox is read from the user-level config only', async t => {
 		write(globalDir, {mxcSandbox: 'true'});
 		reload();
 		t.false(getAppConfig().mxcSandbox);
+		t.is(process.env.NoDefaultCurrentDirectoryInExePath, undefined);
 
 		// On its own it turns the sandbox on, on Windows only.
 		write(projectDir, {sandbox: false});
@@ -1786,8 +1790,23 @@ test.serial('mxcSandbox is read from the user-level config only', async t => {
 		reload();
 		t.true(getAppConfig().mxcSandbox);
 		t.is(getAppConfig().sandbox, process.platform === 'win32');
+
+		// A program that a command left in the project must not run by name.
+		if (process.platform === 'win32') {
+			copyFileSync(process.env.ComSpec ?? '', join(projectDir, 'git.exe'));
+			const planted = () =>
+				String(spawnSync('git', ['/c', 'echo planted']).stdout);
+			t.notRegex(planted(), /planted/);
+			delete process.env.NoDefaultCurrentDirectoryInExePath;
+			t.regex(planted(), /planted/);
+		}
 	} finally {
 		process.chdir(originalCwd);
+		if (originalLookup === undefined) {
+			delete process.env.NoDefaultCurrentDirectoryInExePath;
+		} else {
+			process.env.NoDefaultCurrentDirectoryInExePath = originalLookup;
+		}
 		if (originalEnv !== undefined) {
 			process.env.NANOCODER_CONFIG_DIR = originalEnv;
 		} else {

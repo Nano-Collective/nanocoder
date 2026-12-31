@@ -79,6 +79,13 @@ test('mxcRequest keeps the last value of a variable set in two letter cases', t 
 	t.deepEqual(request.process.env, ['TEMP=C:\\jail']);
 });
 
+test('mxcRequest lets commands run programs in their own folder by name', t => {
+	const request = mxcRequest(
+		input({env: {A: '1', NoDefaultCurrentDirectoryInExePath: '1'}}),
+	) as Request;
+	t.deepEqual(request.process.env, ['A=1']);
+});
+
 test('findWxcExec prefers MXC_BIN_DIR and never looks in a relative folder', t => {
 	const all = () => true;
 	const env = {MXC_BIN_DIR: 'C:\\mxc\\bin', PATH: 'C:\\tools'};

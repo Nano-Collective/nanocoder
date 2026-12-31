@@ -1211,6 +1211,12 @@ function loadAppConfig(cwd: string): AppConfig {
 	const tune = loadTuneConfig(cwd);
 
 	const mxcSandbox = loadMxcSandboxConfig();
+	if (mxcSandbox && process.platform === 'win32') {
+		// Windows looks for programs in the current folder first. A sandboxed
+		// command could leave a git.exe in the project, which nanocoder would
+		// then run outside the sandbox.
+		process.env.NoDefaultCurrentDirectoryInExePath ??= '1';
+	}
 	// Someone who turned on MXC must not end up with unprotected commands.
 	const sandbox =
 		loadSandboxConfig(cwd) || (mxcSandbox && process.platform === 'win32');
