@@ -1,5 +1,6 @@
 import {spawn} from 'node:child_process';
 import {existsSync} from 'node:fs';
+import {constants} from 'node:os';
 import {isAbsolute, resolve} from 'node:path';
 import {TRUNCATION_OUTPUT_LIMIT} from '@/constants';
 import {
@@ -207,7 +208,7 @@ export function runScript(
 			);
 		});
 
-		child.on('close', code => {
+		child.on('close', (code, signal) => {
 			settle(() => {
 				// Release any multi-byte character the decoders were holding
 				// across a chunk boundary before the output is formatted.
@@ -219,7 +220,7 @@ export function runScript(
 					stdoutCollector.omittedBytes + stderrCollector.omittedBytes;
 				resolvePromise(
 					truncateToolResult(
-						formatScriptOutput(code, stdout, stderr),
+						formatScriptOutput(shellExitCode(code, signal), stdout, stderr),
 						TRUNCATION_OUTPUT_LIMIT,
 						{
 							totalLabel: commandOutputTotalLabel(totalBytes, omittedBytes),
@@ -232,17 +233,29 @@ export function runScript(
 }
 
 /**
+ * The exit code to report for a finished shell. Node gives no code when a
+ * signal killed it, which also happens when the shell execs its only command
+ * and that command crashes or is OOM-killed. Use the shell's own convention of
+ * 128 + signal number, so the run is not taken for a success.
+ */
+function shellExitCode(
+	code: number | null,
+	signal: NodeJS.Signals | null,
+): number {
+	return code ?? 128 + (signal ? constants.signals[signal] : 0);
+}
+
+/**
  * Format the captured output for the LLM. Mirrors `formatBashResultForLLM`
  * in `source/tools/execute-bash.tsx`: always include `EXIT_CODE: N` (so the
  * LLM can tell success from failure on every call, consistent with
  * `execute_bash`) and split stderr/stdout sections when stderr is present.
  */
 function formatScriptOutput(
-	code: number | null,
+	exitCode: number,
 	stdout: string,
 	stderr: string,
 ): string {
-	const exitCode = code ?? 0;
 	// The stream collector already keeps each stream's ending and marks what it
 	// dropped (see makeStreamCollector), so this cut's tail lands on the real end
 	// of the output rather than on the front of it.
