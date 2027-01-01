@@ -104,3 +104,14 @@ test('decodeHtmlEntities leaves invalid entities unchanged', t => {
 	const result = decodeHtmlEntities(text);
 	t.is(result, text);
 });
+
+test('decodeHtmlEntities leaves NUL and surrogate references unchanged', t => {
+	const text = 'a&#0;b &#x0; &#xD83D; &#55357; &#xDFFF;';
+	const result = decodeHtmlEntities(text);
+	t.is(result, text);
+	t.true(result.isWellFormed());
+});
+
+test('decodeHtmlEntities still decodes the code points around the surrogate range', t => {
+	t.is(decodeHtmlEntities('&#xD7FF;&#xE000;&#x1F600;'), '\uD7FF\uE000\u{1F600}');
+});
