@@ -339,6 +339,19 @@ test('deepwiki template: builds correct HTTP config', t => {
 	t.deepEqual(config.tags, ['remote', 'wiki', 'documentation', 'http']);
 });
 
+test('deed-page template: builds correct HTTP config', t => {
+	const template = MCP_TEMPLATES.find(t => t.id === 'deed-page');
+	t.truthy(template);
+	const config = template!.buildConfig({
+		serverName: 'deed-page',
+		url: 'https://deed.page/mcp',
+	});
+	t.is(config.name, 'deed-page');
+	t.is(config.transport, 'http');
+	t.is(config.url, 'https://deed.page/mcp');
+	t.regex(config.description ?? '', /public/);
+});
+
 test('context7 template: builds correct HTTP config', t => {
 	const template = MCP_TEMPLATES.find(t => t.id === 'context7');
 	t.truthy(template);
@@ -625,7 +638,7 @@ test('resolveMcpTemplateId: returns undefined for unmatched servers', t => {
 });
 
 test('remote templates: have no required fields', t => {
-	const remoteTemplates = ['deepwiki', 'context7', 'github-remote'];
+	const remoteTemplates = ['deepwiki', 'context7', 'deed-page', 'github-remote'];
 
 	for (const templateId of remoteTemplates) {
 		const template = MCP_TEMPLATES.find(t => t.id === templateId);
