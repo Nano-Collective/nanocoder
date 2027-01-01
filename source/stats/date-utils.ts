@@ -19,23 +19,46 @@ function parseLocalDateKey(key: string): Date {
 	return new Date(y, m - 1, d);
 }
 
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+/**
+ * Days are stepped in UTC, never in local time.
+ *
+ * Stepping a local-midnight Date by `setDate` skips or repeats a day wherever a
+ * DST transition lands at midnight, which is the rule in Chile, Cuba and parts
+ * of Brazil: in `America/Santiago` the local 2026-09-06 starts at 01:00, so the
+ * next step lands on 2026-09-07 01:00 and a range ending at local midnight
+ * silently loses its last day. UTC has no transitions, so the calendar walk is
+ * exact and the keys stay local dates.
+ */
+function parseUtcDateKey(key: string): number {
+	const [ys, ms, ds] = key.split('-');
+	return Date.UTC(Number(ys), Number(ms) - 1, Number(ds));
+}
+
+function formatUtcDateKey(ms: number): string {
+	const d = new Date(ms);
+	const y = d.getUTCFullYear();
+	const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+	const day = String(d.getUTCDate()).padStart(2, '0');
+	return `${y}-${m}-${day}`;
+}
+
 /** Inclusive list of local date keys from start..end (YYYY-MM-DD). */
 export function eachLocalDate(startKey: string, endKey: string): string[] {
 	const out: string[] = [];
-	const cur = parseLocalDateKey(startKey);
-	const end = parseLocalDateKey(endKey);
+	let cur = parseUtcDateKey(startKey);
+	const end = parseUtcDateKey(endKey);
 	while (cur <= end) {
-		out.push(toLocalDateKey(cur));
-		cur.setDate(cur.getDate() + 1);
+		out.push(formatUtcDateKey(cur));
+		cur += MS_PER_DAY;
 	}
 	return out;
 }
 
 /** Subtract days from a local date key. */
 export function addLocalDays(dateKey: string, deltaDays: number): string {
-	const d = parseLocalDateKey(dateKey);
-	d.setDate(d.getDate() + deltaDays);
-	return toLocalDateKey(d);
+	return formatUtcDateKey(parseUtcDateKey(dateKey) + deltaDays * MS_PER_DAY);
 }
 
 /** Month key YYYY-MM from a date key. */
