@@ -10,7 +10,7 @@ import {
 	writeFileSync,
 } from 'node:fs';
 import {tmpdir} from 'node:os';
-import {dirname, join} from 'node:path';
+import {dirname, join, sep} from 'node:path';
 import test, {type ExecutionContext} from 'ava';
 import type {LLMClient, Message} from '@/types/core';
 import {ensureNanocoderGitignore} from '@/utils/fs/ensure-nanocoder-gitignore';
@@ -29,6 +29,9 @@ function createRepo(t: ExecutionContext): string {
 	git(dir, 'init', '-q');
 	git(dir, 'config', 'user.name', 'Test User');
 	git(dir, 'config', 'user.email', 'test@example.com');
+	// Git for Windows ships core.autocrlf=true in its system config, which
+	// turns the LF the assertions expect into CRLF on checkout and apply.
+	git(dir, 'config', 'core.autocrlf', 'false');
 	write(dir, 'src/a/one.ts', 'export const one = 1;\n');
 	write(dir, 'src/b/two.ts', 'export const two = 2;\n');
 	write(dir, '.gitignore', 'agents.config.json\n');
@@ -468,7 +471,7 @@ test('worktrees live outside the repository and are removed afterwards', async t
 	t.is(result.status, 'complete', result.error);
 	t.is(seen.length, 2);
 	for (const worktree of seen) {
-		t.true(worktree.startsWith(`${root}/`));
+		t.true(worktree.startsWith(`${root}${sep}`));
 		t.false(worktree.startsWith(dir));
 	}
 	t.false(existsSync(join(dir, 'escape.txt')));
