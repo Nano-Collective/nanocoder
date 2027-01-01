@@ -21,6 +21,10 @@ interface SessionSelectorProps {
 
 export function formatTimeAgo(dateString: string): string {
 	const date = new Date(dateString);
+	if (Number.isNaN(date.getTime())) {
+		return 'unknown time';
+	}
+
 	const now = new Date();
 	const diffInMs = now.getTime() - date.getTime();
 	const diffInMinutes = diffInMs / (1000 * 60);

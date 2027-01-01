@@ -15,6 +15,11 @@ console.log('\nsession-selector.spec.tsx');
 // formatTimeAgo
 // ============================================================================
 
+test('formatTimeAgo handles missing or malformed timestamp text', t => {
+	t.is(formatTimeAgo(''), 'unknown time');
+	t.is(formatTimeAgo('not-a-date'), 'unknown time');
+});
+
 test('formatTimeAgo returns "just now" for timestamps under 5 minutes ago', t => {
 	const now = new Date();
 	t.is(formatTimeAgo(now.toISOString()), 'just now');
