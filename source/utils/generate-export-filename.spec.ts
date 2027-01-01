@@ -111,3 +111,12 @@ test('truncates a long hyphenated slug at the last whole word', t => {
 	t.true(/^fix(?:-[a-z]+)*$/.test(slug));
 	t.true(slug.length >= 20);
 });
+
+test('never cuts a character in half when the slug is truncated', t => {
+	// U+20BB7 is one letter but two UTF-16 units, and the 40-unit limit falls
+	// between them.
+	const messages = [user(`${'a'.repeat(39)}\u{20BB7}\u{20BB7}`)];
+	const filename = generateExportFilename(messages);
+	t.regex(filename, /^a{39}-\d{4}-\d{2}-\d{2}\.md$/);
+	t.true(filename.isWellFormed());
+});
