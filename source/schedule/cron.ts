@@ -7,7 +7,14 @@ import {Cron} from 'croner';
 export function validateCron(expression: string): string | null {
 	try {
 		// Attempt to parse — throws on invalid syntax
-		new Cron(expression);
+		const job = new Cron(expression);
+		// Parsing is not enough: an impossible combination such as
+		// `0 9 30 2 *` (February 30) parses but never fires. croner reports
+		// no next run for those, and a schedule that can never fire must not
+		// be registered silently.
+		if (job.nextRun() === null) {
+			return 'expression never fires';
+		}
 		return null;
 	} catch (error) {
 		return error instanceof Error ? error.message : 'Invalid cron expression';

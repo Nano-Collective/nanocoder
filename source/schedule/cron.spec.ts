@@ -30,6 +30,16 @@ test('validateCron returns error for too few fields', t => {
 	t.is(typeof result, 'string');
 });
 
+test('validateCron rejects expressions that can never fire', t => {
+	// February 30 and April 31 parse as cron syntax but have no date
+	// they can ever match.
+	t.is(validateCron('0 9 30 2 *'), 'expression never fires');
+	t.is(validateCron('0 9 31 4 *'), 'expression never fires');
+	// A valid February day still works (leap years included).
+	t.is(validateCron('0 9 29 2 *'), null);
+	t.is(validateCron('0 9 * * *'), null);
+});
+
 test('validateCron accepts day-of-week names', t => {
 	t.is(validateCron('0 9 * * MON'), null);
 	t.is(validateCron('0 9 * * MON-FRI'), null);
