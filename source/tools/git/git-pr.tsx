@@ -73,7 +73,8 @@ async function getCreatePreview(
 	base: string,
 ): Promise<{commits: CommitInfo[]; branch: string}> {
 	const branch = await getCurrentBranch();
-	const commits = await getCommits({range: `${base}..HEAD`});
+	// Keep the branch visible even if the preview range is unavailable.
+	const commits = await getCommits({range: `${base}..HEAD`}).catch(() => []);
 	return {commits, branch};
 }
 

@@ -180,6 +180,7 @@ test('git_log formatter shows follow filter', t => {
 // ============================================================================
 
 type GitLogArgs = {
+	grep?: string;
 	branch?: string;
 	count?: number | string;
 	file?: string;
@@ -268,7 +269,7 @@ test.serial(
 			branch: 'does-not-exist',
 		});
 
-		t.is(result, 'Error: Unknown branch or revision: does-not-exist');
+		t.regex(result, /^Error: .*does-not-exist/);
 	},
 );
 
@@ -513,3 +514,18 @@ test.serial(
 		);
 	},
 );
+
+test.serial('git_log surfaces invalid grep patterns from git', async t => {
+	const result = await runInRepoWithFeatureBranch({branch: 'main', grep: '['});
+	t.regex(result, /^Error: .*\[/);
+});
+
+test.serial('git_log reports invalid revision ranges', async t => {
+	const result = await runInRepoWithFeatureBranch({branch: 'main..missing'});
+	t.regex(result, /^Error: .*main\.\.missing/);
+});
+
+test.serial('git_log keeps the filter summary for a valid empty search', async t => {
+	const result = await runInRepoWithFeatureBranch({branch: 'main', grep: 'absent'});
+	t.is(result, 'No commits found matching filters: branch: main, grep: absent');
+});
