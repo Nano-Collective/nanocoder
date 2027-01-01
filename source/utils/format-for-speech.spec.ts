@@ -41,6 +41,33 @@ test('strips markdown headings, bold, italic, links, blockquotes, and lists', t 
 	);
 });
 
+test('keeps the underscores in snake_case names', t => {
+	t.is(
+		formatForSpeech('Renamed get_user_name to fetch_user_name in user_service.py'),
+		'Renamed get_user_name to fetch_user_name in user_service.py',
+	);
+	t.is(formatForSpeech('Set MAX_RETRY_COUNT to 3'), 'Set MAX_RETRY_COUNT to 3');
+	t.is(
+		formatForSpeech('Open /Users/me/my_project/src/my_file_name.ts'),
+		'Open /Users/.../my_file_name.ts',
+	);
+});
+
+test('keeps asterisks that are not emphasis markers', t => {
+	t.is(formatForSpeech('Result is 2 * 3 * 4 = 24'), 'Result is 2 * 3 * 4 = 24');
+});
+
+test('still strips underscore emphasis at word edges', t => {
+	t.is(
+		formatForSpeech('This is __bold__ and _italic_, also _two words_.'),
+		'This is bold and italic, also two words.',
+	);
+	t.is(
+		formatForSpeech('**bold_with_underscore** stays whole'),
+		'bold_with_underscore stays whole',
+	);
+});
+
 test('abbreviates long absolute file paths', t => {
 	const inputPosix =
 		'File is at /users/username/projects/nanocoder/src/index.ts';
