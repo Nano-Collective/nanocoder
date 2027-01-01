@@ -6,6 +6,7 @@ import type {
 	EmbeddedResource,
 	ResourceLink,
 } from '@agentclientprotocol/sdk';
+import {readDenyError} from '@/services/read-deny';
 import type {ImageAttachment} from '@/types/core';
 import {getLogger} from '@/utils/logging';
 
@@ -139,6 +140,13 @@ async function renderResourceLink(
 		// Non-file resource (http, etc.) - surface the reference so the model
 		// can decide what to do with it rather than dropping it.
 		return `[Referenced resource: ${label} (${block.uri})]`;
+	}
+
+	// nanocoder.permissions.denyRead: a linked `.env` is refused like an
+	// `@.env` mention in the TUI, before either reader is asked for it.
+	const denied = readDenyError(path, label);
+	if (denied) {
+		return `[Referenced file ${label} not attached. ${denied}]`;
 	}
 
 	// Prefer the client's reader when available: it returns the live editor
