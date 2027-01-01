@@ -464,6 +464,59 @@ test('you template: builds keyless free-profile config without API key', t => {
 	t.is(config.headers, undefined);
 });
 
+test('parallel-search template: is an opt-in remote HTTP server', t => {
+	const template = MCP_TEMPLATES.find(t => t.id === 'parallel-search');
+	t.truthy(template);
+
+	t.is(template!.transportType, 'http');
+	t.is(template!.category, 'remote');
+	// Nothing about the default template starts a process or needs a key.
+	for (const field of template!.fields) {
+		if (field.name === 'apiKey') {
+			t.false(field.required, 'the API key must stay optional');
+			t.true(field.sensitive, 'the API key must be masked in the wizard');
+		}
+	}
+});
+
+test('parallel-search template: keyless config uses Fast mode with no header', t => {
+	const template = MCP_TEMPLATES.find(t => t.id === 'parallel-search');
+	t.truthy(template);
+
+	const config = template!.buildConfig({});
+
+	t.is(config.name, 'parallel-search');
+	t.is(config.transport, 'http');
+	t.is(config.url, 'https://search.parallel.ai/mcp');
+	t.is(config.headers, undefined);
+	t.is(config.timeout, 30000);
+	t.is(config.templateId, 'parallel-search');
+	t.deepEqual(config.tags, ['parallel', 'search', 'web', 'research', 'http']);
+});
+
+test('parallel-search template: keeps a custom name and sends the API key', t => {
+	const template = MCP_TEMPLATES.find(t => t.id === 'parallel-search');
+	t.truthy(template);
+
+	const config = template!.buildConfig({
+		serverName: 'parallel-paid',
+		apiKey: '  pplx_123  ',
+	});
+
+	t.is(config.name, 'parallel-paid');
+	t.deepEqual(config.headers, {Authorization: 'Bearer pplx_123'});
+});
+
+test('parallel-search template: an empty key is treated as keyless', t => {
+	const template = MCP_TEMPLATES.find(t => t.id === 'parallel-search');
+	t.truthy(template);
+
+	const config = template!.buildConfig({apiKey: '   '});
+
+	t.is(config.headers, undefined);
+	t.is(config.url, 'https://search.parallel.ai/mcp');
+});
+
 test('you template: trims whitespace from API key', t => {
 	const template = MCP_TEMPLATES.find(t => t.id === 'you');
 	t.truthy(template);
