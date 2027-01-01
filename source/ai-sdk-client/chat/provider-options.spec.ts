@@ -519,6 +519,85 @@ test('google maps reasoningEffort to a thinking budget on older Gemini models', 
 	t.deepEqual(result, {google: {thinkingConfig: {thinkingBudget: 24576}}});
 });
 
+const anthropic = () => makeProvider({name: 'Anthropic', sdkProvider: 'anthropic'});
+const gemini = () => makeProvider({name: 'Gemini', sdkProvider: 'google'});
+
+test('anthropic maps thinkingBudget to enabled thinking', t => {
+	const result = buildProviderOptions(anthropic(), 'sys', {thinkingBudget: 4096});
+	t.deepEqual(result, {
+		anthropic: {thinking: {type: 'enabled', budgetTokens: 4096}},
+	});
+});
+
+test('anthropic turns thinking off for a budget of 0', t => {
+	const result = buildProviderOptions(anthropic(), 'sys', {thinkingBudget: 0});
+	t.deepEqual(result, {anthropic: {thinking: {type: 'disabled'}}});
+});
+
+test('anthropic raises a budget below 1024 to the API minimum', t => {
+	const result = buildProviderOptions(anthropic(), 'sys', {thinkingBudget: 200});
+	t.deepEqual(result, {
+		anthropic: {thinking: {type: 'enabled', budgetTokens: 1024}},
+	});
+});
+
+test('anthropic sends effort and thinking together', t => {
+	const result = buildProviderOptions(anthropic(), 'sys', {
+		reasoningEffort: 'low',
+		thinkingBudget: 2048,
+	});
+	t.deepEqual(result, {
+		anthropic: {
+			effort: 'low',
+			thinking: {type: 'enabled', budgetTokens: 2048},
+		},
+	});
+});
+
+test('google maps thinkingBudget and shows thoughts', t => {
+	const result = buildProviderOptions(
+		gemini(),
+		'sys',
+		{thinkingBudget: 2048},
+		'gemini-2.5-flash',
+	);
+	t.deepEqual(result, {
+		google: {thinkingConfig: {thinkingBudget: 2048, includeThoughts: true}},
+	});
+});
+
+test('google turns thinking off for a budget of 0', t => {
+	const result = buildProviderOptions(gemini(), 'sys', {thinkingBudget: 0});
+	t.deepEqual(result, {
+		google: {thinkingConfig: {thinkingBudget: 0, includeThoughts: false}},
+	});
+});
+
+test('google prefers thinkingBudget over reasoningEffort', t => {
+	const result = buildProviderOptions(
+		gemini(),
+		'sys',
+		{reasoningEffort: 'high', thinkingBudget: 512},
+		'gemini-3-pro-preview',
+	);
+	t.deepEqual(result, {
+		google: {thinkingConfig: {thinkingBudget: 512, includeThoughts: true}},
+	});
+});
+
+test('thinking controls are not sent to a non-reasoning model', t => {
+	const params = {reasoningEffort: 'high', thinkingBudget: 4096} as const;
+	t.is(buildProviderOptions(anthropic(), 'sys', params, 'claude-3-5-haiku', false), undefined);
+	t.is(buildProviderOptions(gemini(), 'sys', params, 'gemini-2.0-flash-lite', false), undefined);
+});
+
+test('thinking controls are sent when models.dev does not know the model', t => {
+	const result = buildProviderOptions(anthropic(), 'sys', {thinkingBudget: 4096}, 'my-claude', null);
+	t.deepEqual(result, {
+		anthropic: {thinking: {type: 'enabled', budgetTokens: 4096}},
+	});
+});
+
 test('github-copilot maps reasoningEffort under the openai key', t => {
 	const result = buildProviderOptions(
 		makeProvider({name: 'Copilot', sdkProvider: 'github-copilot'}),

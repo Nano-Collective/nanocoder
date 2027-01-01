@@ -118,6 +118,20 @@ Press **Enter** on a parameter to cycle through values. Select **Reset All to De
 Some providers accept additional reasoning controls that are configured through `agents.config.json` rather than the `/tune` modal:
 
 - **`reasoningEffort`** / **`reasoningSummary`** — reasoning controls for OpenAI Responses API models (GPT-5, o-series) via the `chatgpt-codex` provider. `reasoningEffort` is also forwarded to OpenRouter as `reasoning.effort`.
+- **`thinkingBudget`** — thinking tokens for the native `anthropic` and `google` SDK providers. `0` turns thinking off.
+  - Anthropic: sent as extended thinking (`thinking: {type: "enabled", budgetTokens}`). Budgets below 1024 are raised to 1024, the API minimum. While thinking is on, the SDK drops `temperature`, `topK` and `topP`, and adds the budget to the output-token limit.
+  - Google: sent as `thinkingConfig: {thinkingBudget, includeThoughts: true}`, so the thoughts stream into the reasoning view. It takes precedence over `reasoningEffort`, which otherwise maps to a thinking level (Gemini 3) or a default budget (earlier Gemini).
+
+`reasoningEffort` and `thinkingBudget` are not sent to the `anthropic` and `google` providers for models whose [models.dev](https://models.dev) entry has `reasoning: false`. Models models.dev doesn't list still receive them.
+
+Set them under `modelParameters` in a `tune` block, for example:
+
+```json
+"tune": {
+  "enabled": true,
+  "modelParameters": {"thinkingBudget": 8192}
+}
+```
 
 OpenRouter exposes additional always-on request body fields (provider routing, plugins, service tier, fallback models, etc) on the provider config itself — see [OpenRouter request options](../configuration/providers/openrouter.md#openrouter-request-options). Those settings are not tied to tune and apply on every request.
 
