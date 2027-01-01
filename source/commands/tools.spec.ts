@@ -115,7 +115,10 @@ test.serial(
 		// be used, rather than listing it as though the server were fine.
 		const tm = createMockToolManager({
 			toolNames: ['reachable_tool', 'dead_tool'],
-			mcpTools: {reachable_tool: 'up-server', dead_tool: 'down-server'},
+			mcpTools: {
+				reachable_tool: 'up-server',
+				dead_tool: 'down-server',
+			},
 			unavailableMcpTools: ['dead_tool'],
 		});
 		const r = groupTools(tm);
@@ -131,7 +134,11 @@ test.serial(
 test.serial(
 	'groupTools - bundle tool whose owner skill is missing falls back to project source',
 	t => {
-		setLoadedSkills({skills: [], loadErrors: [], collisions: []});
+		setLoadedSkills({
+			skills: [],
+			loadErrors: [],
+			collisions: [],
+		});
 
 		const tm = createMockToolManager({
 			toolNames: ['orphan_tool'],
@@ -209,3 +216,117 @@ test.serial(
 		]);
 	},
 );
+
+test.serial('groupTools - search matches built-in tool names', t => {
+	const tm = createMockToolManager({
+		toolNames: ['read_file', 'write_file', 'execute_bash'],
+	});
+
+	const result = groupTools(tm, 'read');
+
+	t.deepEqual(result.builtin, ['read_file']);
+	t.deepEqual(result.mcp, []);
+	t.deepEqual(result.custom, []);
+});
+
+test.serial('groupTools - search ignores case and surrounding spaces', t => {
+	const tm = createMockToolManager({
+		toolNames: ['read_file', 'write_file'],
+	});
+
+	t.deepEqual(groupTools(tm, '  READ  ').builtin, ['read_file']);
+	t.deepEqual(groupTools(tm, 'WrItE').builtin, ['write_file']);
+});
+
+test.serial('groupTools - search matches MCP names and servers', t => {
+	const tm = createMockToolManager({
+		toolNames: ['list_issues', 'create_issue', 'query_database'],
+		mcpTools: {
+			list_issues: 'GitHub',
+			create_issue: 'GitHub',
+			query_database: 'Postgres',
+		},
+	});
+
+	const result = groupTools(tm, 'github');
+
+	t.deepEqual(
+		result.mcp.map(tool => tool.name),
+		['create_issue', 'list_issues'],
+	);
+
+	t.deepEqual(
+		groupTools(tm, 'DATABASE').mcp.map(tool => tool.name),
+		['query_database'],
+	);
+});
+
+test.serial('groupTools - search matches custom names and owning skills', t => {
+	const tm = createMockToolManager({
+		toolNames: ['deploy', 'read_file', 'publish_package'],
+		ownerSkills: {deploy: 'release-kit'},
+		customTools: {publish_package: {source: 'personal'}},
+	});
+
+	const result = groupTools(tm, 'RELEASE');
+
+	t.deepEqual(
+		result.custom.map(tool => tool.name),
+		['deploy'],
+	);
+
+	t.deepEqual(result.builtin, []);
+
+	t.deepEqual(groupTools(tm, 'publish').custom, [
+		{name: 'publish_package', source: 'personal'},
+	]);
+});
+
+test.serial('groupTools - search preserves on-demand tool status', t => {
+	const tm = createMockToolManager({
+		toolNames: ['read_file'],
+		catalogUnloaded: [
+			{name: 'lookup', serverName: 'Docs Server'},
+			{name: 'other_tool', serverName: 'Other Server'},
+		],
+		unavailableMcpTools: ['lookup'],
+	});
+
+	const result = groupTools(tm, 'docs server');
+
+	t.deepEqual(result.mcp, [
+		{
+			name: 'lookup',
+			server: 'Docs Server',
+			unavailable: true,
+			onDemand: true,
+		},
+	]);
+
+	t.deepEqual(result.builtin, []);
+});
+
+test.serial('groupTools - unknown search returns empty groups', t => {
+	const tm = createMockToolManager({
+		toolNames: ['read_file', 'write_file', 'list_issues', 'deploy'],
+		mcpTools: {list_issues: 'GitHub'},
+		ownerSkills: {deploy: 'release-kit'},
+	});
+
+	t.deepEqual(groupTools(tm, 'unknown-tool-xyz'), {
+		builtin: [],
+		mcp: [],
+		custom: [],
+	});
+});
+
+test.serial('groupTools - empty search preserves normal listing', t => {
+	const tm = createMockToolManager({
+		toolNames: ['read_file', 'write_file', 'list_issues', 'deploy'],
+		mcpTools: {list_issues: 'GitHub'},
+		ownerSkills: {deploy: 'release-kit'},
+	});
+
+	t.deepEqual(groupTools(tm, ''), groupTools(tm));
+	t.deepEqual(groupTools(tm, '   '), groupTools(tm));
+});

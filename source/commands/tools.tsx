@@ -1,9 +1,8 @@
 /**
  * /tools Command
  *
- * Lists every tool currently registered, grouped by source: built-in, MCP,
- * and custom (file-based). Lets users verify which tools the model has
- * access to in the current session.
+ * Lists registered tools grouped by source and supports searching
+ * by tool name, MCP server name, or owning skill.
  */
 
 import {Box, Text} from 'ink';
@@ -34,7 +33,7 @@ export interface GroupedTools {
 	}>;
 }
 
-export function groupTools(toolManager: ToolManager): GroupedTools {
+export function groupTools(toolManager: ToolManager, query = ''): GroupedTools {
 	const all = toolManager.getToolNames().sort();
 	const builtin: string[] = [];
 	const mcp: GroupedTools['mcp'] = [];
@@ -46,38 +45,44 @@ export function groupTools(toolManager: ToolManager): GroupedTools {
 			custom.push({name, source: info?.source ?? 'project'});
 			continue;
 		}
-		// Bundle-form skill tools: tagged with `ownerSkill` via the registrar.
-		// When their bundle sets `tools_visibility.default: global` they
-		// belong in /tools's Custom group alongside flat-form tools.
+
+		// Bundle-form skill tools belong in the Custom group.
 		const ownerSkill = toolManager.getOwnerSkill(name);
+
 		if (ownerSkill) {
 			const skill = findSkill(ownerSkill);
+
 			custom.push({
 				name,
 				source: skill?.source.priority ?? 'project',
 				ownerSkill,
 			});
+
 			continue;
 		}
+
 		const mcpInfo = toolManager.getMCPToolInfo(name);
+
 		if (mcpInfo.isMCPTool) {
-			// A tool stays registered while its server is unhealthy, so that an
-			// outage does not rewrite the request's tool schemas (#1574) — which
-			// would otherwise list it here as though it were usable.
+			// Keep unavailable tools visible during server outages.
 			mcp.push({
 				name,
 				server: mcpInfo.serverName,
 				unavailable: toolManager.isUnavailableMcpTool(name),
 			});
+
 			continue;
 		}
+
 		builtin.push(name);
 	}
-	// With on-demand discovery most MCP tools sit in the catalog until the
-	// model loads one, so the registry alone would show MCP as empty.
+
+	// Include visible on-demand tools without loading their schemas.
 	const listed = new Set(mcp.map(t => t.name));
+
 	for (const entry of toolManager.getMcpCatalog().getVisibleUnloaded()) {
 		if (listed.has(entry.name)) continue;
+
 		mcp.push({
 			name: entry.name,
 			server: entry.serverName,
@@ -85,11 +90,32 @@ export function groupTools(toolManager: ToolManager): GroupedTools {
 			onDemand: true,
 		});
 	}
+
 	mcp.sort((a, b) => a.name.localeCompare(b.name));
-	return {builtin, mcp, custom};
+
+	const term = query.trim().toLowerCase();
+
+	if (!term) {
+		return {builtin, mcp, custom};
+	}
+
+	const matches = (value?: string) =>
+		value?.toLowerCase().includes(term) ?? false;
+
+	return {
+		builtin: builtin.filter(matches),
+		mcp: mcp.filter(t => matches(t.name) || matches(t.server)),
+		custom: custom.filter(t => matches(t.name) || matches(t.ownerSkill)),
+	};
 }
 
-function ToolsView({toolManager}: {toolManager: ToolManager | null}) {
+function ToolsView({
+	toolManager,
+	query,
+}: {
+	toolManager: ToolManager | null;
+	query: string;
+}) {
 	const boxWidth = useTerminalWidth();
 	const {colors} = useTheme();
 
@@ -109,8 +135,12 @@ function ToolsView({toolManager}: {toolManager: ToolManager | null}) {
 		);
 	}
 
-	const {builtin, mcp, custom} = groupTools(toolManager);
+	const {builtin, mcp, custom} = groupTools(toolManager, query);
 	const total = builtin.length + mcp.length + custom.length;
+
+	if (query && total === 0) {
+		return <Text color={colors.secondary}>No matching tools.</Text>;
+	}
 
 	return (
 		<TitledBoxWithPreferences
@@ -127,6 +157,7 @@ function ToolsView({toolManager}: {toolManager: ToolManager | null}) {
 					Built-in ({builtin.length})
 				</Text>
 			</Box>
+
 			{builtin.length === 0 ? (
 				<Text color={colors.secondary}>(none)</Text>
 			) : (
@@ -138,6 +169,7 @@ function ToolsView({toolManager}: {toolManager: ToolManager | null}) {
 					MCP ({mcp.length})
 				</Text>
 			</Box>
+
 			{mcp.length === 0 ? (
 				<Text color={colors.secondary}>(none)</Text>
 			) : (
@@ -162,6 +194,7 @@ function ToolsView({toolManager}: {toolManager: ToolManager | null}) {
 					Custom ({custom.length})
 				</Text>
 			</Box>
+
 			{custom.length === 0 ? (
 				<Text color={colors.secondary}>(none)</Text>
 			) : (
@@ -179,14 +212,12 @@ function ToolsView({toolManager}: {toolManager: ToolManager | null}) {
 	);
 }
 
-/** The read-only part of /tools: every subcommand that only shows something. */
+/** Read-only operations for the tools command. */
 const toolsView: Command = {
 	name: 'tools',
 	description:
-		'List available tools (built-in, MCP, custom). Subcommand: create <name>',
+		'List available tools (built-in, MCP, custom). Subcommands: search <text>, create <name>',
 	handler: (args, _messages, _metadata) => {
-		// `/tools create` runs in `toolsCommand.run`; a caller that uses this
-		// view directly with `create` gets the usage rather than a list.
 		if (args[0] === 'create') {
 			return Promise.resolve(
 				infoMsg(
@@ -196,28 +227,36 @@ const toolsView: Command = {
 			);
 		}
 
+		const search = args[0] === 'search';
+		const query = search ? args.slice(1).join(' ').trim() : '';
+
+		if (search && !query) {
+			return Promise.resolve(infoMsg('Usage: /tools search <text>', 'tools'));
+		}
+
 		const toolManager = getToolManager();
+
 		return Promise.resolve(
 			React.createElement(ToolsView, {
 				key: generateKey('tools'),
 				toolManager,
+				query,
 			}),
 		);
 	},
 };
 
-/**
- * /tools. `create` write files and may start a design
- * conversation, so they run with app state; everything else is `toolsView`.
- */
+/** File creation requires app state. Listing and searching are read-only. */
 export const toolsCommand: StatefulCommand = {
 	name: toolsView.name,
 	description: toolsView.description,
 	run: async context => {
 		const [sub, name] = context.rawArgs;
+
 		if (sub === 'create') {
 			return createToolFile(name, context);
 		}
+
 		return {
 			show: await toolsView.handler(
 				context.rawArgs,
