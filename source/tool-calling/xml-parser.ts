@@ -68,20 +68,27 @@ interface ParsedToolCall {
  * Expected format: <tool_name><param1>value1</param1><param2>value2</param2></tool_name>
  */
 export class XMLToolCallParser {
-	private static readonly TOOL_CALL_REGEX = /<(\w+)>(.*?)<\/\1>/gs;
-	private static readonly PARAMETER_REGEX = /<(\w+)>(.*?)<\/\1>/gs;
+	private static readonly TOOL_CALL_REGEX = /<([\w.-]+)>(.*?)<\/\1>/gs;
+	private static readonly PARAMETER_REGEX = /<([\w.-]+)>(.*?)<\/\1>/gs;
 	// Fenced code (an unclosed fence runs to the end) and inline code spans.
 	private static readonly CODE_REGEX = /```[\s\S]*?(?:```|$)|`[^`\n]*`/g;
 
 	/**
 	 * Extracts tool calls from text content containing XML-formatted tool calls
 	 * Type-preserving: Accepts unknown type, converts to string for processing
+	 *
+	 * `toolNames` is the list of tools offered to the model. A call named with
+	 * a hyphen or dot (`mcp-github-search`) is only accepted when offered,
+	 * because the same shapes are common prose (custom elements, framework
+	 * tags); without the list they are never accepted.
 	 */
 	static parseToolCalls(
 		content: unknown,
 		toolSchemas?: ToolSchemas,
+		toolNames?: readonly string[],
 	): ParsedToolCall[] {
 		const toolCalls: ParsedToolCall[] = [];
+		const offered = toolNames ? new Set(toolNames) : undefined;
 		let match;
 
 		// A fence inside a parameter value (e.g. markdown in write_file content)
@@ -93,7 +100,11 @@ export class XMLToolCallParser {
 		);
 		if (
 			codeBlockMatch?.[1] &&
-			!this.isInsideParameterValue(processedContent, codeBlockMatch.index ?? 0)
+			!this.isInsideParameterValue(
+				processedContent,
+				codeBlockMatch.index ?? 0,
+				toolNames,
+			)
 		) {
 			const blockStart = codeBlockMatch.index ?? 0;
 			const afterBlock = blockStart + codeBlockMatch[0].length;
@@ -101,7 +112,9 @@ export class XMLToolCallParser {
 			// Ignore prose and incomplete tags before the fence. Besides not
 			// participating in tool-call parsing, many unclosed tags can make the
 			// XML matcher repeatedly scan a large prefix.
-			const parseablePrefix = /<\/\w+>/.test(beforeBlock) ? beforeBlock : '';
+			const parseablePrefix = /<\/[\w.-]+>/.test(beforeBlock)
+				? beforeBlock
+				: '';
 			processedContent =
 				`${parseablePrefix}\n${codeBlockMatch[1]}\n${processedContent.slice(afterBlock)}`.trim();
 		}
@@ -121,7 +134,7 @@ export class XMLToolCallParser {
 			}
 
 			// Validate that this is a properly formed tool call
-			if (!this.isValidToolCall(fullMatch, toolName)) {
+			if (!this.isValidToolCall(fullMatch, toolName, offered)) {
 				// A generic XML wrapper may enclose a real tool call. Continue
 				// scanning inside rejected matches, as findToolCallRanges does.
 				this.TOOL_CALL_REGEX.lastIndex = (match.index ?? 0) + 1;
@@ -168,7 +181,7 @@ export class XMLToolCallParser {
 		// Most replies have no offered tool tag followed by another tag, so
 		// they skip the scans below. The second tag is a lookahead, so in
 		// `<a><read_file><path>` the `<read_file>` is still tried.
-		const tagThenTag = content.matchAll(/<(\w+)>(?=\s*<\w+>)/g);
+		const tagThenTag = content.matchAll(/<([\w.-]+)>(?=\s*<[\w.-]+>)/g);
 		if (!Array.from(tagThenTag).some(match => offered.has(match[1]))) {
 			return undefined;
 		}
@@ -177,13 +190,13 @@ export class XMLToolCallParser {
 		// line-start check below.
 		const blank = (text: string) => text.replace(/[^\n]/g, ' ');
 		let rest = content;
-		for (const [start, end] of this.findToolCallRanges(content)) {
+		for (const [start, end] of this.findToolCallRanges(content, toolNames)) {
 			rest =
 				rest.slice(0, start) + blank(rest.slice(start, end)) + rest.slice(end);
 		}
 		rest = rest.replace(new RegExp(this.CODE_REGEX), blank);
 
-		const opening = /^[ \t]*<(\w+)>(?=\s*<\w+>)/gm;
+		const opening = /^[ \t]*<([\w.-]+)>(?=\s*<[\w.-]+>)/gm;
 		const lastClose = new Map<string, number>();
 		for (const match of rest.matchAll(opening)) {
 			const name = match[1];
@@ -206,29 +219,35 @@ export class XMLToolCallParser {
 	 * end). Prose there means the tag was written about, not called.
 	 */
 	private static isCallTail(content: string, from: number): boolean {
-		const piece = /\s+|<(\w+)>[\s\S]*?<\/\1>|<\/\w+>/y;
+		const piece = /\s+|<([\w.-]+)>[\s\S]*?<\/\1>|<\/[\w.-]+>/y;
 		let at = from;
 		piece.lastIndex = at;
 		while (at < content.length && piece.exec(content)) {
 			at = piece.lastIndex;
 		}
-		const openParameter = /<\w+>/y;
+		const openParameter = /<[\w.-]+>/y;
 		openParameter.lastIndex = at;
 		return at === content.length || openParameter.test(content);
 	}
 
 	/**
 	 * Returns `[start, end)` offsets of valid XML tool calls in the raw content.
+	 * As in parseToolCalls, hyphenated or dotted names only count as calls
+	 * when they are in `toolNames`.
 	 */
-	static findToolCallRanges(content: string): Array<[number, number]> {
+	static findToolCallRanges(
+		content: string,
+		toolNames?: readonly string[],
+	): Array<[number, number]> {
 		const ranges: Array<[number, number]> = [];
+		const offered = toolNames ? new Set(toolNames) : undefined;
 		const unwrapped = this.blankToolCallWrappers(content);
 		const callEnd = this.callEnds(unwrapped);
 		const pattern = new RegExp(this.TOOL_CALL_REGEX);
 		let match: RegExpExecArray | null;
 		while ((match = pattern.exec(unwrapped)) !== null) {
 			const [fullMatch, toolName] = match;
-			if (this.isValidToolCall(fullMatch, toolName)) {
+			if (this.isValidToolCall(fullMatch, toolName, offered)) {
 				pattern.lastIndex = callEnd(match);
 				ranges.push([match.index, pattern.lastIndex]);
 			} else {
@@ -280,7 +299,7 @@ export class XMLToolCallParser {
 	private static pairTags(content: string, name: string): Map<number, number> {
 		const ends = new Map<number, number>();
 		const open: number[] = [];
-		for (const tag of content.matchAll(/<(\/?)(\w+)>/g)) {
+		for (const tag of content.matchAll(/<(\/?)([\w.-]+)>/g)) {
 			if (tag[2] !== name) continue;
 			if (!tag[1]) {
 				open.push(tag.index);
@@ -300,19 +319,20 @@ export class XMLToolCallParser {
 	private static isInsideParameterValue(
 		content: string,
 		index: number,
+		toolNames?: readonly string[],
 	): boolean {
 		// A call around the index opens a tag before it and closes that tag
 		// after it; checking this first spares most fences the full scan.
 		const closedAfter = new Set(
-			Array.from(content.slice(index).matchAll(/<\/(\w+)>/g), m => m[1]),
+			Array.from(content.slice(index).matchAll(/<\/([\w.-]+)>/g), m => m[1]),
 		);
 		const openedBefore = Array.from(
-			content.slice(0, index).matchAll(/<(\w+)>/g),
+			content.slice(0, index).matchAll(/<([\w.-]+)>/g),
 			m => m[1],
 		);
 		if (!openedBefore.some(name => closedAfter.has(name))) return false;
 		const unwrapped = this.blankToolCallWrappers(content);
-		for (const [start, end] of this.findToolCallRanges(unwrapped)) {
+		for (const [start, end] of this.findToolCallRanges(unwrapped, toolNames)) {
 			if (index < start || index >= end) continue;
 			const openTagLength = unwrapped.indexOf('>', start) - start + 1;
 			const innerStart = start + openTagLength;
@@ -333,7 +353,11 @@ export class XMLToolCallParser {
 	 * Validates that a matched string is a proper tool call
 	 * Rejects partial matches, malformed syntax, and invalid structures
 	 */
-	private static isValidToolCall(fullMatch: string, toolName: string): boolean {
+	private static isValidToolCall(
+		fullMatch: string,
+		toolName: string,
+		offered?: ReadonlySet<string>,
+	): boolean {
 		// Reject common HTML tags that might be in model output
 		const htmlTags = [
 			'div',
@@ -401,6 +425,16 @@ export class XMLToolCallParser {
 		);
 		if (parameterSyntax.includes('=')) {
 			return false;
+		}
+
+		// Hyphenated or dotted names are how MCP and namespaced tools register,
+		// but the same shapes appear in prose as custom elements and framework
+		// tags (`<my-component>`, `<app-root>`), which are far more common in
+		// answers than underscore tool names. Accept one only when it was
+		// actually offered to the model; plain `\w+` names follow the generic
+		// rules below.
+		if (/[-.]/.test(toolName)) {
+			return offered?.has(toolName) ?? false;
 		}
 
 		// Valid tool calls should contain parameter tags (other XML tags inside)
@@ -499,7 +533,7 @@ export class XMLToolCallParser {
 	 */
 	private static findBrokenTag(innerXml: string): string | undefined {
 		const leftover = innerXml.replace(new RegExp(this.PARAMETER_REGEX), ' ');
-		return /<\/?\w+>/.exec(leftover)?.[0];
+		return /<\/?[\w.-]+>/.exec(leftover)?.[0];
 	}
 
 	/**
@@ -559,10 +593,10 @@ export class XMLToolCallParser {
 		content: string,
 		toolNames: ReadonlySet<string>,
 	): Generator<[number, number]> {
-		const pattern = /<(\w+)>(.*?)<\/\1>/sy;
+		const pattern = /<([\w.-]+)>(.*?)<\/\1>/sy;
 		const callEnd = this.callEnds(content);
 		let end = 0;
-		for (const opening of content.matchAll(/<(\w+)>/g)) {
+		for (const opening of content.matchAll(/<([\w.-]+)>/g)) {
 			if (opening.index < end || !toolNames.has(opening[1])) continue;
 			pattern.lastIndex = opening.index;
 			const match = pattern.exec(content);
@@ -576,9 +610,12 @@ export class XMLToolCallParser {
 	 * Checks if content contains XML-formatted tool calls
 	 * Type-preserving: Accepts unknown type, converts to string for processing
 	 */
-	static hasToolCalls(content: unknown): boolean {
+	static hasToolCalls(
+		content: unknown,
+		toolNames?: readonly string[],
+	): boolean {
 		// Use parseToolCalls with validation to ensure we only detect valid tool calls
-		const toolCalls = this.parseToolCalls(content);
+		const toolCalls = this.parseToolCalls(content, undefined, toolNames);
 		return toolCalls.length > 0;
 	}
 
@@ -597,7 +634,7 @@ export class XMLToolCallParser {
 		const patterns = [
 			{
 				// [tool_use: name] or [Tool: name] syntax (common with some models like GLM)
-				regex: /\[(?:tool_use|Tool):\s*(\w+)\]/i,
+				regex: /\[(?:tool_use|Tool):\s*([\w.-]+)\]/i,
 				error:
 					'Invalid syntax: [tool_use: name] or [Tool: name] format is not supported',
 			},
@@ -606,12 +643,12 @@ export class XMLToolCallParser {
 				// started building a function-call wrapper but didn't include
 				// JSON args. <function=name>{json}</function> is parsed as a
 				// real Llama 3.x tool call before this branch runs.
-				regex: /<parameter=(\w+)>/,
+				regex: /<parameter=([\w.-]+)>/,
 				error: 'Invalid syntax: <parameter=name> is not supported',
 			},
 			{
 				// Generic closing </parameter> without proper name
-				regex: /<parameter=\w+>[\s\S]*?<\/parameter>/,
+				regex: /<parameter=[\w.-]+>[\s\S]*?<\/parameter>/,
 				error:
 					'Invalid parameter syntax: parameters must use named tags, not generic <parameter> wrapper',
 			},
