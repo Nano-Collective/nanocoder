@@ -100,6 +100,15 @@ test.serial('MCPToolCatalog shows no catalog section when every tool is denied',
 	}
 });
 
+test('sanitizeCatalogText never cuts a character in half', (t) => {
+	// The emoji is two UTF-16 units and the cut at 117 falls between them.
+	const text = `${'a'.repeat(116)}\u{1F600}${'b'.repeat(10)}`;
+	const sanitized = sanitizeCatalogText(text);
+
+	t.is(sanitized, `${'a'.repeat(116)}...`);
+	t.true(sanitized.isWellFormed());
+});
+
 test('MCPToolCatalog truncates descriptions longer than 120 chars', (t) => {
 	const catalog = new MCPToolCatalog();
 	const longDescription = 'A'.repeat(150);

@@ -1,5 +1,6 @@
 import {filterToolNamesByAccess} from '@/tools/tool-access';
 import type {MCPTool, MCPToolCatalogEntry} from '@/types/mcp';
+import {truncateText} from '@/utils/truncate-text';
 
 /**
  * Sanitizes catalog tool names and descriptions to mitigate prompt injection
@@ -10,14 +11,14 @@ import type {MCPTool, MCPToolCatalogEntry} from '@/types/mcp';
  */
 export function sanitizeCatalogText(text: string): string {
 	if (!text) return '';
-	let sanitized = text
+	const sanitized = text
 		.replace(/[<>`*_#~]/g, '')
 		.replace(/\s+/g, ' ')
 		.trim();
-	if (sanitized.length > 120) {
-		sanitized = `${sanitized.slice(0, 117)}...`;
-	}
-	return sanitized;
+	// The catalog is written into the system prompt. truncateText keeps an
+	// emoji whole, where a bare slice could leave half of it: a lone surrogate
+	// that is not valid Unicode and that some providers reject.
+	return truncateText(sanitized, 120, {ellipsis: '...', unit: 'code-units'});
 }
 
 /**
