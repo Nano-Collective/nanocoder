@@ -1,5 +1,6 @@
 import test from 'ava';
 import React from 'react';
+import stripAnsi from 'strip-ansi';
 import type {BashExecutionState} from '@/services/bash-executor';
 import {renderWithTheme} from '../test-utils/render-with-theme.js';
 import BashProgress from './bash-progress';
@@ -641,8 +642,9 @@ test('BashProgress says how a command ended', t => {
 				showOutput
 			/>,
 		);
-		t.regex(lastFrame()!, expected);
-		t.notRegex(lastFrame()!, /Error:/);
+		const output = stripAnsi(lastFrame()!);
+		t.regex(output, expected);
+		t.notRegex(output, /Error:/);
 		unmount();
 	}
 });

@@ -14,6 +14,29 @@ import type {NotificationsConfig} from '@/types/config';
 
 console.log('\nnotifications.spec.ts');
 
+const SSH_ENV_KEYS = ['SSH_CONNECTION', 'SSH_TTY'] as const;
+const savedSshEnv: Record<(typeof SSH_ENV_KEYS)[number], string | undefined> = {
+	SSH_CONNECTION: undefined,
+	SSH_TTY: undefined,
+};
+
+test.beforeEach(() => {
+	for (const key of SSH_ENV_KEYS) {
+		savedSshEnv[key] = process.env[key];
+		delete process.env[key];
+	}
+});
+
+test.afterEach.always(() => {
+	for (const key of SSH_ENV_KEYS) {
+		if (savedSshEnv[key] === undefined) {
+			delete process.env[key];
+		} else {
+			process.env[key] = savedSshEnv[key];
+		}
+	}
+});
+
 // ============================================================================
 // setNotificationsConfig / getNotificationsConfig Tests
 // ============================================================================

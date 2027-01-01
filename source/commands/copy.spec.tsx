@@ -10,12 +10,22 @@ import {copyCommand} from './copy';
 // stub the write method directly on the default export object — this is
 // the same monkey-patching approach export.spec.tsx uses for fs.writeFile.
 const originalWrite = clipboard.write;
+const SSH_ENV_KEYS = ['SSH_TTY', 'SSH_CONNECTION', 'SSH_CLIENT'] as const;
+const savedSshEnv: Record<(typeof SSH_ENV_KEYS)[number], string | undefined> = {
+	SSH_TTY: undefined,
+	SSH_CONNECTION: undefined,
+	SSH_CLIENT: undefined,
+};
 let lastWritten: string | null = null;
 let writeImpl: (text: string) => Promise<void> = async text => {
 	lastWritten = text;
 };
 
 test.beforeEach(() => {
+	for (const key of SSH_ENV_KEYS) {
+		savedSshEnv[key] = process.env[key];
+		delete process.env[key];
+	}
 	lastWritten = null;
 	writeImpl = async text => {
 		lastWritten = text;
@@ -24,8 +34,15 @@ test.beforeEach(() => {
 		writeImpl(text);
 });
 
-test.afterEach(() => {
+test.afterEach.always(() => {
 	(clipboard as {write: (text: string) => Promise<void>}).write = originalWrite;
+	for (const key of SSH_ENV_KEYS) {
+		if (savedSshEnv[key] === undefined) {
+			delete process.env[key];
+		} else {
+			process.env[key] = savedSshEnv[key];
+		}
+	}
 });
 
 const testMetadata = {
