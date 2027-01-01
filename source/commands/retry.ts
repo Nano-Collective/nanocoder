@@ -11,7 +11,7 @@ import {isAutoDiagnosticsMessage} from '@/hooks/chat-handler/conversation/auto-d
 import {isTurnRecoveryNotice} from '@/hooks/chat-handler/utils/headless-retry-guards';
 import {isEvidenceRejectionMessage} from '@/services/completion-ledger';
 import type {Message, StatefulCommand} from '@/types/index';
-import {stripTurnContext} from '@/utils/turn-context';
+import {stripHookContext, stripTurnContext} from '@/utils/turn-context';
 
 interface RetryArgs {
 	model?: string;
@@ -133,7 +133,12 @@ export const retryCommand: StatefulCommand = {
 			}
 		}
 
-		await context.submitChatMessage(target.text, target.text, {
+		// findRetryTarget already stripped last turn's <turn-context> block
+		// (#1574). A leading <hook-context> block is the previous turn's hook
+		// output: the gate adds a fresh one, and the hook must only see the
+		// user's own text, so strip it before re-submitting.
+		const retryText = stripHookContext(target.text);
+		await context.submitChatMessage(retryText, retryText, {
 			images: target.images,
 			replaceFrom: target.index,
 		});
