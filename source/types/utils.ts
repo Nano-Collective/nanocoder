@@ -12,4 +12,8 @@ export interface UpdateInfo {
 	latestVersion?: string;
 	updateCommand?: string;
 	updateMessage?: string;
+	/** Set when the registry check itself failed: the versions were not
+	 * compared at all, so "hasUpdate: false" must not be read as "you are
+	 * already on the latest version". */
+	checkError?: string;
 }
