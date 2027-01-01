@@ -169,3 +169,63 @@ test('tiny terminals show a resize hint instead of clipped controls', async t =>
 		view.unmount();
 	}
 });
+
+test('s toggles largest-first sort; ties keep order, findings stay last and details open the sorted row', async t => {
+	const items = [
+		{name: 'small-1', path: '/data/sessions/1', sizeBytes: 100, status: 'ok' as const},
+		{name: 'big', path: '/data/sessions/2', sizeBytes: 300, status: 'ok' as const},
+		{name: 'small-2', path: '/data/sessions/3', sizeBytes: 100, status: 'ok' as const},
+	];
+	const sortReport: StorageReport = {
+		...report,
+		sections: {
+			...report.sections,
+			sessions: {
+				...report.sections.sessions,
+				items,
+				count: items.length,
+				findings: [{code: 'stale', message: 'Old session', path: '/data/sessions/1', severity: 'warning'}],
+			},
+		},
+	};
+	const view = render(<StorageApp report={sortReport} />);
+	try {
+		view.stdin.write('\r');
+		await settle();
+		t.regex(view.lastFrame()!, /❯ ITEM small-1/);
+		view.stdin.write('s');
+		await settle();
+		t.regex(view.lastFrame()!, /Entries · largest first/);
+		t.regex(view.lastFrame()!, /❯ ITEM big/);
+		const frame = view.lastFrame()!;
+		t.true(frame.indexOf('ITEM small-1') < frame.indexOf('ITEM small-2'));
+		t.true(frame.indexOf('ITEM small-2') < frame.indexOf('FINDING'));
+		view.stdin.write('\r');
+		await settle();
+		t.regex(view.lastFrame()!, /Item · big/);
+		t.regex(view.lastFrame()!, /\/data\/sessions\/2/);
+		view.stdin.write('\x1b');
+		await settle();
+		view.stdin.write('s');
+		await settle();
+		t.regex(view.lastFrame()!, /❯ ITEM small-1/);
+		t.notRegex(view.lastFrame()!, /largest first/);
+	} finally {
+		view.unmount();
+	}
+});
+
+test('s in an empty section does nothing', async t => {
+	const view = render(<StorageApp report={report} />);
+	try {
+		view.stdin.write('\x1b[B');
+		await settle();
+		t.regex(view.lastFrame()!, /artifacts · 0 B/);
+		view.stdin.write('s');
+		await settle();
+		t.regex(view.lastFrame()!, /No artifacts found/);
+		t.notRegex(view.lastFrame()!, /largest first/);
+	} finally {
+		view.unmount();
+	}
+});
