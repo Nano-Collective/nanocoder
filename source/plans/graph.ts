@@ -41,14 +41,23 @@ function isValidPlanNodeId(id: unknown): id is string {
  * names, so anything outside `[a-z0-9._-]` is folded into a single dash.
  */
 export function slugifyPlanId(value: string): string {
-	const slug = value
-		.normalize('NFKD')
-		.toLowerCase()
-		.replace(/[^a-z0-9._-]+/g, '-')
-		.replace(/^[^a-z0-9]+/, '')
-		.replace(/[^a-z0-9]+$/, '')
-		.slice(0, 48);
+	const slug = trimSlugEnd(
+		value
+			.normalize('NFKD')
+			// NFKD splits "é" into "e" and a combining accent. Drop the accent, or
+			// the fold below turns it into a dash in the middle of the word.
+			.replace(/\p{M}+/gu, '')
+			.toLowerCase()
+			.replace(/[^a-z0-9._-]+/g, '-')
+			.replace(/^[^a-z0-9]+/, '')
+			.slice(0, 48),
+	);
 	return slug.length > 0 ? slug : 'plan';
+}
+
+/** Trim after cutting to length, because the cut can land just after a dash. */
+function trimSlugEnd(slug: string): string {
+	return slug.replace(/[^a-z0-9]+$/, '');
 }
 
 /** A node id derived from the title, unique within `existingIds`. */
@@ -57,7 +66,7 @@ export function uniqueNodeId(
 	existingIds: Iterable<string>,
 ): string {
 	const taken = new Set(existingIds);
-	const base = slugifyPlanId(title).slice(0, 40) || 'node';
+	const base = trimSlugEnd(slugifyPlanId(title).slice(0, 40)) || 'node';
 	if (!taken.has(base)) return base;
 
 	for (let suffix = 2; suffix < 10_000; suffix++) {

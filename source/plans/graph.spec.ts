@@ -73,6 +73,24 @@ test('slugifyPlanId keeps ids path-safe and non-empty', t => {
 	t.is(uniqueNodeId('Same', ['same']), 'same-2');
 });
 
+test('slugifyPlanId drops accents instead of turning them into dashes', t => {
+	t.is(slugifyPlanId('Résumé upload für Café'), 'resume-upload-fur-cafe');
+	t.is(uniqueNodeId('Añadir índice', []), 'anadir-indice');
+});
+
+test('slugifyPlanId does not end on a separator after the length cut', t => {
+	// The 48th character is the dash that replaced the space.
+	t.is(slugifyPlanId(`${'a'.repeat(47)} bcd`), 'a'.repeat(47));
+	t.is(slugifyPlanId(`${'a'.repeat(46)}.. bcd`), 'a'.repeat(46));
+});
+
+test('uniqueNodeId does not end on a separator after the length cut', t => {
+	const title = `${'a'.repeat(39)} bcd`;
+	const base = 'a'.repeat(39);
+	t.is(uniqueNodeId(title, []), base);
+	t.is(uniqueNodeId(title, [base]), `${base}-2`);
+});
+
 test('validatePlanGraph accepts a well-formed DAG', t => {
 	const result = validatePlanGraph(
 		graph([
