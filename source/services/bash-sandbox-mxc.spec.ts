@@ -35,6 +35,8 @@ function input(overrides: Partial<Input> = {}): Input {
 		projectRoot: 'C:\\proj',
 		tmpDir: 'C:\\temp\\nc-sbx-1',
 		protectedPaths: ['C:\\proj\\.git', 'C:\\proj\\.mcp.json'],
+		homeDir: 'C:\\Users\\me',
+		configDir: 'C:\\Users\\me\\AppData\\Roaming\\nanocoder',
 		env: {PATH: 'C:\\Windows'},
 		...overrides,
 	};
@@ -193,6 +195,54 @@ test('planMxcSpawn refuses other shells, network folders and oversized requests'
 	t.regex(refusal(plan({shell: 'C:\\Git\\bin\\bash.exe'})), /cmd\.exe/);
 	t.regex(refusal(plan({projectRoot: '\\\\server\\share'})), /local drive/);
 	t.regex(refusal(plan({env: {BIG: 'x'.repeat(32_000)}})), /too large/);
+});
+
+test('planMxcSpawn refuses a project that overlaps the user-level config', t => {
+	const configDir = 'D:\\settings\\nanocoder';
+	for (const overrides of [
+		{projectRoot: 'C:\\Users\\me'},
+		{projectRoot: 'c:\\USERS'},
+		{projectRoot: 'C:\\'},
+		{projectRoot: 'C:\\Users\\me\\AppData'},
+		{projectRoot: 'C:\\Users\\me\\AppData\\Roaming\\nanocoder\\tools'},
+		{projectRoot: 'D:\\settings', configDir},
+		{projectRoot: 'C:\\Users\\me', configDir},
+	]) {
+		t.regex(
+			refusal(plan(overrides)),
+			/did not run.*user-level config/,
+			overrides.projectRoot,
+		);
+	}
+	for (const projectRoot of [
+		'C:\\Users\\me\\code\\app',
+		'C:\\Users\\me\\AppData\\Roaming\\nanocoder-app',
+	]) {
+		t.false('error' in plan({projectRoot}), projectRoot);
+	}
+});
+
+test('planMxcSpawn follows links to the user-level config', t => {
+	if (process.platform !== 'win32') {
+		t.pass();
+		return;
+	}
+	const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'nc-mxc-link-')));
+	try {
+		const projectRoot = join(dir, 'proj');
+		mkdirSync(projectRoot);
+		mkdirSync(join(dir, 'settings'));
+		symlinkSync(projectRoot, join(dir, 'into'), 'junction');
+		symlinkSync(join(dir, 'settings'), join(projectRoot, 'out'), 'junction');
+		symlinkSync(join(dir, 'settings'), join(dir, 'outside'), 'junction');
+		const at = (folder: string) =>
+			plan({projectRoot, configDir: join(folder, 'nanocoder')});
+		t.regex(refusal(at(join(dir, 'into'))), /user-level config/);
+		t.regex(refusal(at(join(projectRoot, 'out'))), /user-level config/);
+		t.false('error' in at(join(dir, 'outside')));
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
 });
 
 test('planMxcSpawn refuses a protected entry that is a link', t => {

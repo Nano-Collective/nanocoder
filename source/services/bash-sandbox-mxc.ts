@@ -21,6 +21,9 @@ type MxcInput = {
 	tmpDir: string;
 	/** Paths in the project root that stay read-only. */
 	protectedPaths: string[];
+	homeDir: string;
+	/** nanocoder's user-level config folder. */
+	configDir: string;
 	env: NodeJS.ProcessEnv;
 };
 
@@ -161,6 +164,39 @@ function goesThroughLinkIn(path: string, root: string): boolean {
 	return false;
 }
 
+/** `path` with the links in the part that exists resolved. */
+function realPath(path: string): string {
+	let entry = path;
+	while (win32.dirname(entry) !== entry) {
+		try {
+			return win32.join(
+				realpathSync.native(entry),
+				win32.relative(entry, path),
+			);
+		} catch {
+			entry = win32.dirname(entry);
+		}
+	}
+	return path;
+}
+
+/**
+ * Whether commands could change the user-level config, which nanocoder loads
+ * hooks, tools and MCP servers from. It can be several folders below the
+ * project root, where a read-only rule would not hold.
+ */
+function canWriteUserConfig(input: MxcInput): boolean {
+	const {projectRoot} = input;
+	const config = win32.resolve(input.configDir);
+	const realConfig = realPath(config);
+	return (
+		isInside(realPath(input.homeDir), projectRoot) ||
+		isInside(realConfig, projectRoot) ||
+		isInside(projectRoot, realConfig) ||
+		goesThroughLinkIn(config, projectRoot)
+	);
+}
+
 /**
  * Plan a command in a Microsoft MXC process container. Anything that keeps the
  * policy from being enforced is an error, so the command does not run.
@@ -180,6 +216,11 @@ export function planMxcSpawn(
 	}
 	if (!/^[a-z]:\\/i.test(input.projectRoot)) {
 		return refuse(`the project is not on a local drive: ${input.projectRoot}`);
+	}
+	if (canWriteUserConfig(input)) {
+		return refuse(
+			`the project folder ${input.projectRoot} overlaps your home folder or nanocoder's user-level config, which commands could then change. Start nanocoder in a project folder.`,
+		);
 	}
 	const link = input.protectedPaths.find(isLink);
 	if (link) {

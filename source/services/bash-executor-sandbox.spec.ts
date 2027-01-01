@@ -143,6 +143,30 @@ test.serial('MXC on windows without wxc-exec.exe does not fall through', async t
 	}
 });
 
+test.serial('MXC on windows does not run where commands could change the user config', async t => {
+	if (platform !== 'win32') {
+		t.pass();
+		return;
+	}
+	const previous = process.env.NANOCODER_CONFIG_DIR;
+	const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'nc-jail-')));
+	setProjectRoot(base);
+	setSessionCwd(base);
+	process.env.NANOCODER_CONFIG_DIR = join(base, 'settings', 'nanocoder');
+	try {
+		await withMxc(async () => {
+			const result = await createExecutor().execute('echo hi> ran.txt').promise;
+			t.regex(result.error ?? '', /user-level config/);
+			t.is(result.exitCode, null);
+			t.false(existsSync(join(base, 'ran.txt')));
+		});
+	} finally {
+		if (previous === undefined) delete process.env.NANOCODER_CONFIG_DIR;
+		else process.env.NANOCODER_CONFIG_DIR = previous;
+		rmSync(base, {recursive: true, force: true});
+	}
+});
+
 // MXC sends telemetry, so these run only when MXC_BIN_DIR is set on purpose.
 const mxcTest = platform === 'win32' && process.env.MXC_BIN_DIR ? test.serial : test.serial.skip;
 

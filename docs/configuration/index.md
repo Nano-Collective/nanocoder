@@ -427,9 +427,9 @@ On Windows the jail is [MXC](https://github.com/microsoft/mxc), Microsoft's open
 }
 ```
 
-On Windows this turns the sandbox on for every project, whatever `nanocoder.sandbox` says. It has no effect on macOS and Linux. The rules are the same as above: no network, writes only in the project and a per-command temp dir (`TEMP` / `TMP`), `.git` and nanocoder's config files read-only, and reads not restricted.
+On Windows this turns the sandbox on for every project, whatever `nanocoder.sandbox` says. It has no effect on macOS and Linux. The rules are the same as above: no network, writes only in the project and a per-command temp dir (`TEMP` / `TMP`), `.git` and the project's nanocoder config files read-only, and reads not restricted.
 
-If MXC is missing, Windows is too old, or the rules cannot be enforced, the command does not run. It is never run without the sandbox. That includes projects on a network drive, a `.git` or config entry that is a link, a `ComSpec` other than `cmd.exe`, and commands whose environment variables are too large to pass to MXC (more than about 20,000 characters in total).
+If MXC is missing, Windows is too old, or the rules cannot be enforced, the command does not run. It is never run without the sandbox. That includes a project folder that overlaps your home folder or nanocoder's user-level config (starting nanocoder in a folder inside your home folder is fine), projects on a network drive, a `.git` or config entry that is a link, a `ComSpec` other than `cmd.exe`, and commands whose environment variables are too large to pass to MXC (more than about 20,000 characters in total).
 
 While this is on, nanocoder itself does not start programs from the current folder by name alone, because a sandboxed command could have left them there. An MCP server or hook in the project folder needs a path, such as `.\server.exe`.
 

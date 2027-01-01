@@ -7,7 +7,9 @@ import {
 	statSync,
 	unlinkSync,
 } from 'node:fs';
+import {homedir} from 'node:os';
 import {delimiter, join} from 'node:path';
+import {getConfigPath} from '@/config/platform-dirs';
 import {type MxcSpawnPlan, planMxcSpawn, spawnMxc} from './bash-sandbox-mxc.js';
 
 export type BashSpawnPlan =
@@ -367,6 +369,8 @@ export function planBashSpawn(input: PlanInput): BashSpawnPlan {
 			protectedPaths: PROTECTED_PROJECT_ENTRIES.map(({name}) =>
 				join(projectRoot, name),
 			),
+			homeDir: homedir(),
+			configDir: getConfigPath(),
 		});
 	}
 
