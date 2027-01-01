@@ -98,3 +98,13 @@ Any client that supports local MCP servers over stdio can launch the same
 command. Set its working directory to the repository and use `nanocoder` as
 the command with `mcp serve` as its arguments. The server reads provider and
 project configuration from its launch environment and directory.
+
+## Connect Nanocoder to remote MCP servers
+
+Nanocoder also works the other way around, as an MCP client. Remote servers
+are declared in `.mcp.json` with `"transport": "http"`; the repo's
+`.mcp.example.json` includes a `floo` entry for
+[Floo](https://getfloo.com/docs/guides/mcp), a remote Streamable HTTP server
+(`https://api.getfloo.com/mcp`, Bearer auth from `$FLOO_KEY`) whose tools
+build and run production web apps: hosting, Postgres, auth, scheduled jobs,
+storage and sandboxes. See MCP Configuration for the full setup.

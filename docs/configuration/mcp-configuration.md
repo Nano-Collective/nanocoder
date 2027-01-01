@@ -77,6 +77,35 @@ Before enabling a memory server, review its documentation and configuration:
 - A third-party example in this section is optional and is not an official
   Nanocoder integration or endorsement.
 
+## Optional: Build and Run Apps with Floo
+
+[Floo](https://getfloo.com/docs/guides/mcp) is a remote MCP server for building
+and running production web apps with your agent: hosting, Postgres, auth,
+scheduled jobs and storage, managed through MCP. It connects over Streamable
+HTTP and authenticates with a Floo API key sent as a Bearer token, so no local
+process is started:
+
+```json
+{
+  "mcpServers": {
+    "floo": {
+      "transport": "http",
+      "url": "https://api.getfloo.com/mcp",
+      "headers": {
+        "Authorization": "Bearer $FLOO_KEY"
+      },
+      "description": "Floo: build and run production web apps (hosting, Postgres, auth, scheduled jobs, storage and sandboxes)"
+    }
+  }
+}
+```
+
+Set `FLOO_KEY` in your environment (never commit the key itself), add the
+entry to your project or global `.mcp.json` (the same entry ships in the
+repo's `.mcp.example.json`), then use `/mcp` to check that the server
+connected. Floo's tools create and deploy apps, run sandboxes and manage
+databases, so only add the ones you trust to `alwaysAllow`.
+
 > **Tool visibility note:** Connected MCP servers may be hidden from the model by the current `/tune` tool profile. MCP tools are available to the model only when the resolved profile is `full`; the default `auto` profile switches small local models to `minimal` or `nano`, which intentionally filters MCP tools to keep the prompt small. If `/mcp` shows a server but the model cannot call its tools, run `/tune` and set **Tool Profile** to **full** (or switch to a larger/cloud model so `auto` resolves to `full`).
 
 ## Config File Locations
