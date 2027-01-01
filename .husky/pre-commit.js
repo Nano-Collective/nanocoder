@@ -180,11 +180,18 @@ function runLintStaged() {
 
 		console.log(`Using pnpm: ${pnpmPath}`);
 
+		const isWindows = os.platform() === 'win32';
+		// cmd.exe splits an unquoted path at its first space, so the default
+		// "C:\Program Files\nodejs\pnpm.cmd" would run "C:\Program". Quote it and
+		// pass one command string, since Node joins shell args without escaping.
+		const command = isWindows ? `"${pnpmPath}" lint-staged` : pnpmPath;
+		const args = isWindows ? [] : ['lint-staged'];
+
 		// no-semgrep: javascript.lang.security.audit.spawn-shell-true.spawn-shell-true
 		// shell is required for .cmd files on Windows; pnpmPath is controlled by findPnpm()
-		const child = spawn(pnpmPath, ['lint-staged'], {
+		const child = spawn(command, args, {
 			stdio: 'inherit',
-			shell: os.platform() === 'win32', // Use shell on Windows for .cmd files
+			shell: isWindows, // Use shell on Windows for .cmd files
 			env: process.env,
 		});
 
