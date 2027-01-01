@@ -9,7 +9,9 @@ import {
 import {getProjectRoot} from '@/services/session-cwd';
 import {getContainingWorkingRoot} from '@/services/working-directories';
 import {formatError} from '@/utils/error-formatter';
+import {isDerivedContentPath} from '@/utils/fs/derived-content';
 import {walkDirectory} from '@/utils/fs/directory-walker';
+import {getCachedFileContent} from '@/utils/fs/file-cache';
 import {realResolvedPrefix} from '@/utils/fs/path-validation';
 import {estimateTokens} from '@/utils/token-calculator';
 
@@ -63,9 +65,9 @@ export async function loadFileContent(
 			};
 		}
 
-		// Binary extension check
+		const derived = isDerivedContentPath(absPath);
 		const ext = extname(absPath).toLowerCase();
-		if (BINARY_FILE_EXTENSIONS.has(ext)) {
+		const binaryNotice = (): FileContentResult => {
 			const fileType = ext.slice(1).toUpperCase();
 			const metadataContent = [
 				`[Binary file: ${filePath}]`,
@@ -88,14 +90,17 @@ export async function loadFileContent(
 					tokens: estimateTokens(metadataContent),
 				},
 			};
+		};
+
+		if (!derived && BINARY_FILE_EXTENSIONS.has(ext)) {
+			return binaryNotice();
 		}
 
-		// Size check
-		if (fileStats.size > MAX_FILE_TAG_SIZE_BYTES && !lineRange) {
-			const estimatedLines = Math.round(fileStats.size / 40);
+		const largeNotice = (size: number): FileContentResult => {
+			const estimatedLines = Math.round(size / 40);
 			const metadataContent = [
 				`[Large file: ${filePath}]`,
-				`Size: ${fileStats.size} bytes (${formatBytes(fileStats.size)})`,
+				`Size: ${size} bytes (${formatBytes(size)})`,
 				`Lines: ~${estimatedLines}`,
 				`Last Modified: ${fileStats.mtime.toISOString()}`,
 				'',
@@ -108,19 +113,29 @@ export async function loadFileContent(
 				metadata: {
 					path: filePath,
 					absolutePath: absPath,
-					size: fileStats.size,
+					size,
 					lineCount: 0,
 					lineRange,
 					tokens: estimateTokens(metadataContent),
 				},
 			};
+		};
+
+		if (!lineRange && fileStats.size > MAX_FILE_TAG_SIZE_BYTES) {
+			return largeNotice(fileStats.size);
 		}
 
 		// Read file content
 		let content: string;
 		try {
-			content = await readFile(absPath, 'utf-8');
+			content = derived
+				? (await getCachedFileContent(absPath)).content
+				: await readFile(absPath, 'utf-8');
 		} catch {
+			if (derived) {
+				return binaryNotice();
+			}
+
 			// File might be binary or unreadable
 			return {
 				success: false,
@@ -134,6 +149,14 @@ export async function loadFileContent(
 					tokens: 0,
 				},
 			};
+		}
+
+		// A compressed document can expand beyond the inline limit.
+		if (derived && !lineRange) {
+			const bytes = Buffer.byteLength(content);
+			if (bytes > MAX_FILE_TAG_SIZE_BYTES) {
+				return largeNotice(bytes);
+			}
 		}
 
 		// Split into lines
