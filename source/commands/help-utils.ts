@@ -199,11 +199,12 @@ const COMMAND_HELP_OVERRIDES: Record<string, CommandHelpOverrides> = {
 		examples: ['/expand', '/expand 2'],
 	},
 	export: {
-		usage: '/export [--json] [filename]',
-		options: ['--json'],
+		usage: '/export [--json|--chat] [filename]',
+		options: ['--json', '--chat (prompts and replies only, as Markdown)'],
 		examples: [
 			'/export',
 			'/export session.md',
+			'/export --chat',
 			'/export --json',
 			'/export run.json',
 		],

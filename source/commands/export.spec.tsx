@@ -648,3 +648,124 @@ test('exportCommand keeps an unmatched leading quote in the file name', async t 
 	t.is(mockWriteFileCalls.length, 1);
 	t.is(path.basename(mockWriteFileCalls[0].path), '"odd.md');
 });
+
+const fencedReply =
+	'Run it again:\n\n```bash\nnpm test\n```\n\n[tool_use: quoted in a reply]';
+
+const chatMessages: Message[] = [
+	{role: 'system', content: 'System message'},
+	{
+		role: 'user',
+		content: appendTurnContext('Why does the test fail?', [
+			'## Project Context\n\n- Uses npm.',
+		]),
+	},
+	{
+		role: 'assistant',
+		content: 'I will run the tests.',
+		tool_calls: [
+			{id: 'call-1', function: {name: 'execute_bash', arguments: {}}},
+		],
+	},
+	{
+		role: 'tool',
+		name: 'execute_bash',
+		content: 'FAIL lockfile.test.ts',
+		tool_call_id: 'call-1',
+	},
+	{
+		role: 'assistant',
+		content: '',
+		tool_calls: [{id: 'call-2', function: {name: 'read_file', arguments: {}}}],
+	},
+	{
+		role: 'tool',
+		name: 'read_file',
+		content: 'lockfile contents',
+		tool_call_id: 'call-2',
+	},
+	{role: 'user', content: 'Please continue.', synthetic: true},
+	{role: 'user', content: 'Earlier work.', compactionSummary: true},
+	{role: 'assistant', content: 'Cancelled by user.', displayOnly: true},
+	{role: 'assistant', content: fencedReply},
+	{role: 'user', content: 'Thanks'},
+];
+
+/** The exported Markdown after its front matter and title. */
+function transcriptOf(content: string | undefined): string | undefined {
+	return content?.split('# Nanocoder Chat Export\n\n')[1];
+}
+
+test('exportCommand --chat keeps only prompts and replies, in order', async t => {
+	await exportCommand.handler(
+		['--chat', 'chat.md'],
+		chatMessages,
+		testMetadata,
+	);
+
+	t.is(mockWriteFileCalls.length, 1);
+	t.is(
+		transcriptOf(mockWriteFileCalls[0]?.content),
+		`## User\nWhy does the test fail?\n\n## Assistant\nI will run the tests.\n\n## Assistant\n${fencedReply}\n\n## User\nThanks\n\n`,
+	);
+});
+
+test('exportCommand --chat accepts a quoted path with spaces', async t => {
+	await exportCommand.handler(
+		['--chat', '"debug', 'notes.md"'],
+		chatMessages,
+		testMetadata,
+	);
+
+	t.is(mockWriteFileCalls.length, 1);
+	t.is(path.basename(mockWriteFileCalls[0]!.path), 'debug notes.md');
+});
+
+test('exportCommand without --chat still writes tool calls and output', async t => {
+	await exportCommand.handler(['full.md'], chatMessages, testMetadata);
+
+	const transcript = transcriptOf(mockWriteFileCalls[0]?.content) ?? '';
+	t.true(transcript.includes('[tool_use: execute_bash]'));
+	t.true(transcript.includes('[tool_use: read_file]'));
+	t.true(transcript.includes('## Tool Output: execute_bash'));
+	t.true(transcript.includes('FAIL lockfile.test.ts'));
+	t.true(transcript.includes('Please continue.'));
+});
+
+for (const args of [
+	['--chat', '--json'],
+	['--json', '--chat'],
+	['--json', '--chat', 'chat-conflict.md'],
+	['--chat', 'chat-conflict.json'],
+	['--chat', '"chat', 'conflict.JSON"'],
+]) {
+	test(`exportCommand rejects ${args.join(' ')} before writing`, async t => {
+		fs.writeFile = originalWriteFile;
+		const dir = path.join(process.cwd(), `tmp-chat-conflict-${process.pid}`);
+		await fs.mkdir(dir);
+		t.teardown(() => fs.rm(dir, {recursive: true, force: true}));
+		setSessionCwd(dir);
+
+		const result = (await exportCommand.handler(
+			args,
+			chatMessages,
+			testMetadata,
+		)) as React.ReactElement;
+
+		t.deepEqual(await fs.readdir(dir), []);
+		const {lastFrame} = render(<MockThemeProvider>{result}</MockThemeProvider>);
+		t.regex(lastFrame()!, /--chat writes Markdown/);
+	});
+}
+
+test('exportCommand --chat rejects a path outside the project', async t => {
+	const result = (await exportCommand.handler(
+		['--chat', '../../outside.md'],
+		chatMessages,
+		testMetadata,
+	)) as React.ReactElement;
+
+	t.is(mockWriteFileCalls.length, 0);
+	const {lastFrame} = render(<MockThemeProvider>{result}</MockThemeProvider>);
+	t.regex(lastFrame()!, /Invalid export path/);
+});

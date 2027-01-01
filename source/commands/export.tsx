@@ -5,6 +5,7 @@ import {
 	explainInvalidExportPath,
 	toProjectDisplayPath,
 } from '@/commands/export-path';
+import {isUserPrompt} from '@/commands/user-prompt';
 import {ErrorMessage, SuccessMessage} from '@/components/message-box';
 import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
 import {
@@ -59,6 +60,23 @@ const formatMessageContent = (message: Message) => {
 	return content + '\n\n';
 };
 
+/** What `--chat` keeps: the user's own prompts and the assistant's text. */
+function selectChatMessages(messages: Message[]): Message[] {
+	return messages.flatMap(message => {
+		if (isUserPrompt(message)) {
+			return [message];
+		}
+		if (
+			message.role === 'assistant' &&
+			!message.displayOnly &&
+			message.content?.trim()
+		) {
+			return [{...message, tool_calls: undefined}];
+		}
+		return [];
+	});
+}
+
 function generateJsonExportFilename(messages: Message[]): string {
 	return generateExportFilename(messages).replace(/\.md$/i, '.json');
 }
@@ -109,16 +127,29 @@ export const exportCommand: Command = {
 		messages: Message[],
 		{provider, model, tokens},
 	) => {
-		const jsonFlag = args[0] === '--json';
-		// Everything after the flag is the file name. The dispatcher splits the
+		const flags = new Set<string>();
+		let nameStart = 0;
+		for (const arg of args) {
+			if ((arg !== '--json' && arg !== '--chat') || flags.has(arg)) break;
+			flags.add(arg);
+			nameStart++;
+		}
+		const jsonFlag = flags.has('--json');
+		const chatFlag = flags.has('--chat');
+		// Everything after the flags is the file name. The dispatcher splits the
 		// message on whitespace, so a name with spaces arrives as several
 		// arguments: join them back into one path and drop one pair of quotes
 		// the user may have typed around it.
-		const requestedPath = unquote(
-			(jsonFlag ? args.slice(1) : args).join(' ').trim(),
-		);
+		const requestedPath = unquote(args.slice(nameStart).join(' ').trim());
 		const userProvided = Boolean(requestedPath);
 		const jsonRequested = jsonFlag || isJsonExport(requestedPath);
+		if (chatFlag && jsonRequested) {
+			return React.createElement(ExportError, {
+				key: generateKey('export'),
+				message:
+					'--chat writes Markdown, so it cannot be combined with --json or a .json file name. Usage: /export --chat [filename]',
+			});
+		}
 		const requestedFilename = userProvided
 			? requestedPath
 			: jsonFlag
@@ -171,7 +202,9 @@ total_tokens: ${tokens}
 
 # Nanocoder Chat Export
 
-${messages.map(formatMessageContent).join('')}`;
+${(chatFlag ? selectChatMessages(messages) : messages)
+	.map(formatMessageContent)
+	.join('')}`;
 
 		// A name the user typed keeps overwrite semantics (least surprise). Only
 		// generated names get auto-suffixed so repeated exports never clobber.
