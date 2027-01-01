@@ -569,6 +569,36 @@ test('gmi-cloud template: requires a masked API key and has no model default', t
 	t.is(modelField?.default, '');
 });
 
+test('mittwald template: builds an OpenAI-compatible provider config', t => {
+	const template = PROVIDER_TEMPLATES.find(t => t.id === 'mittwald');
+	t.is(template?.name, 'mittwald AI Hosting');
+
+	t.deepEqual(
+		template!.buildConfig({
+			providerName: '',
+			apiKey: 'test-key',
+			model: 'DeepSeek-V4.1-Flash-1214, Qwen3.8-27B-NVFP4',
+		}),
+		{
+			name: 'mittwald AI Hosting',
+			baseUrl: 'https://llm.aihosting.mittwald.de/v1',
+			apiKey: 'test-key',
+			models: ['DeepSeek-V4.1-Flash-1214', 'Qwen3.8-27B-NVFP4'],
+		},
+	);
+});
+
+test('mittwald template: masked API key, model default is only a fallback', t => {
+	const template = PROVIDER_TEMPLATES.find(t => t.id === 'mittwald');
+	const keyField = template?.fields.find(field => field.name === 'apiKey');
+	const modelField = template?.fields.find(field => field.name === 'model');
+
+	t.true(keyField?.required);
+	t.true(keyField?.sensitive);
+	t.true(modelField?.required);
+	t.is(modelField?.default, 'DeepSeek-V4.1-Flash-1214');
+});
+
 test('popnow template: sets baseUrl and parses models', t => {
 	const template = PROVIDER_TEMPLATES.find(t => t.id === 'popnow');
 	t.truthy(template);

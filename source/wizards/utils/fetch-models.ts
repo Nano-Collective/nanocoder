@@ -274,7 +274,23 @@ function parseModelsResponse(
 		data?: Array<{id?: string; name?: string; display_name?: string}>;
 	};
 	if (!Array.isArray(d.data)) return [];
-	return parseIdNameList(d.data);
+	return parseIdNameList(d.data.filter(isChatCatalogEntry));
+}
+
+// OCR-only models are not usable for chat or tool calling.
+const OCR_MODEL_ID = /(?:^|[-_.])ocr(?:$|[-_.])/i;
+
+/**
+ * Some OpenAI-compatible catalogues (for example mittwald AI Hosting) tag each
+ * entry with a `mode`. Drop entries whose mode is not `chat` (embedding,
+ * rerank, audio, ...) and OCR-only models. Entries without a `mode` pass.
+ */
+function isChatCatalogEntry(entry: unknown): boolean {
+	if (!entry || typeof entry !== 'object') return true;
+	const {id, mode} = entry as {id?: unknown; mode?: unknown};
+	if (typeof mode !== 'string') return true;
+	if (mode !== 'chat') return false;
+	return !(typeof id === 'string' && OCR_MODEL_ID.test(id));
 }
 
 function parseIdNameList(
