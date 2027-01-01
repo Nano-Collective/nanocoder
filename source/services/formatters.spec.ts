@@ -109,6 +109,25 @@ test.serial('ignores tools that do not write file contents', async t => {
 	t.is(content, 'ok');
 });
 
+test.serial('formats edit_notebook files and tells the model', async t => {
+	withConfig({
+		formatters: [{name: 'upper', match: ['**/*.ipynb'], command: UPPERCASE}],
+	});
+	const path = writeSource('nb.ipynb', 'cell\n');
+
+	const content = await formatWrittenFile(
+		'edit_notebook',
+		{path: 'nb.ipynb'},
+		'ok',
+	);
+
+	t.is(readFileSync(path, 'utf-8'), 'CELL\n');
+	t.is(
+		content,
+		'ok\n\nNote: nb.ipynb was reformatted by upper. Re-read it before editing it again.',
+	);
+});
+
 test.serial('adds no note when the formatter changed nothing', async t => {
 	withConfig({formatters: [{match: ['**/*.ts'], command: UPPERCASE}]});
 	writeSource('d.ts', 'ALREADY CLEAN\n');
