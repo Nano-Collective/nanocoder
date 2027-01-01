@@ -1,5 +1,5 @@
 import {existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
-import {join} from 'node:path';
+import {dirname, join} from 'node:path';
 import {errorMsg, successMsg} from '@/components/message-factory';
 import {getSubagentLoader} from '@/subagents/subagent-loader';
 import type {SubagentConfigWithSource} from '@/subagents/types';
@@ -19,12 +19,38 @@ interface FileCreateSpec {
 	existsNoun: string;
 	/** Noun for the "Created … " success message (e.g. 'agent file'). */
 	createdNoun: string;
+	/** Whether names may contain folders (e.g. 'refactor/dry'). Defaults to false. */
+	allowFolders?: boolean;
 	/** Derive the in-file name from the base filename. Defaults to identity. */
 	deriveName?: (baseName: string) => string;
 	/** Build the file's initial contents from the safe filename + derived name. */
 	template: (safeName: string, derivedName: string) => string;
 	/** The chained prompt asking the AI to fill the scaffold in. */
 	aiPrompt: (safeName: string, derivedName: string) => string;
+}
+
+/**
+ * Explains why a base name (no `.md`) can't be scaffolded, or returns null when
+ * it can. Every `/`-separated part must be a real name, so the file can't land
+ * outside the entity's directory.
+ */
+function findNameProblem(
+	baseName: string,
+	spec: FileCreateSpec,
+): string | null {
+	const parts = baseName.split('/');
+	if (parts.length > 1 && !spec.allowFolders) {
+		return `/${spec.entityName} create does not support folders in names.`;
+	}
+	if (
+		baseName.includes('\\') ||
+		parts.some(part => part === '' || part === '.' || part === '..')
+	) {
+		return spec.allowFolders
+			? 'Use a plain name, optionally in folders separated by "/", without "..", empty parts or backslashes.'
+			: 'Use a plain name without "..", folders or backslashes.';
+	}
+	return null;
 }
 
 /**
@@ -50,8 +76,20 @@ async function createScaffoldFile(
 	}
 
 	const safeName = fileName.endsWith('.md') ? fileName : `${fileName}.md`;
-	const targetDir = join(process.cwd(), '.nanocoder', entityName);
-	const filePath = join(targetDir, safeName);
+	const baseName = safeName.replace(/\.md$/, '');
+
+	const nameProblem = findNameProblem(baseName, spec);
+	if (nameProblem) {
+		onAddToChatQueue(
+			errorMsg(
+				`Invalid name "${fileName}". ${nameProblem}\nExample: /${entityName} create ${spec.usageExample}`,
+				`${entityName}-create-invalid-name`,
+			),
+		);
+		return 'done';
+	}
+
+	const filePath = join(process.cwd(), '.nanocoder', entityName, safeName);
 
 	if (existsSync(filePath)) {
 		onAddToChatQueue(
@@ -63,9 +101,8 @@ async function createScaffoldFile(
 		return 'done';
 	}
 
-	mkdirSync(targetDir, {recursive: true});
+	mkdirSync(dirname(filePath), {recursive: true});
 
-	const baseName = safeName.replace(/\.md$/, '');
 	const derivedName = spec.deriveName ? spec.deriveName(baseName) : baseName;
 
 	writeFileSync(filePath, spec.template(safeName, derivedName), 'utf-8');
@@ -614,6 +651,16 @@ After writing all files, call the \`check_skill\` tool with \`name: ${name}\`. I
 Now: ask me what the skill should do, then design it.`;
 }
 
+/**
+ * The slash name CustomCommandLoader gives a command file: folders become a
+ * `:`-separated namespace, except that `<dir>/<dir>.md` is `<dir>` itself.
+ */
+function commandNameFromPath(baseName: string): string {
+	const parts = baseName.split('/');
+	if (parts.length > 1 && parts.at(-1) === parts.at(-2)) parts.pop();
+	return parts.join(':');
+}
+
 export async function createCommandFile(
 	name: string | undefined,
 	context: CommandContext,
@@ -625,6 +672,8 @@ export async function createCommandFile(
 			usageExample: 'review-code',
 			existsNoun: 'Command file',
 			createdNoun: 'commands file',
+			allowFolders: true,
+			deriveName: commandNameFromPath,
 			template: (safeName, _commandBaseName) => `---
 description: ${safeName.replace(/\.md$/, '')} custom command
 ---

@@ -1,11 +1,13 @@
-import {existsSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import test from 'ava';
 import React from 'react';
 import type {CommandContext} from '@/types/index';
 import {agentsCommand} from './agents.js';
+import {commandsCommand} from './custom-commands.js';
 import {toolsCommand} from './tools.js';
+import {CustomCommandLoader} from '@/custom-commands/loader';
 import {SubagentLoader, getSubagentLoader} from '@/subagents/subagent-loader.js';
 
 console.log('\ncreate-scaffold.spec.ts');
@@ -254,3 +256,94 @@ test.serial('tools - other subcommands show the read-only view', async t => {
 	t.is(components.length, 0);
 	t.is(chatMessages.length, 0);
 });
+
+// ============================================================================
+// create - names with folders
+// ============================================================================
+
+/** Runs `/<command> create <name>` in a nested temp project directory. */
+async function runCreate(
+	command: {run: typeof commandsCommand.run},
+	name: string,
+	inspect: (result: {
+		projectDir: string;
+		completion: unknown;
+		components: unknown[];
+		chatMessages: string[];
+	}) => void,
+) {
+	const tempDir = createTempDir();
+	// Nested so that a name escaping with `../` still lands inside tempDir.
+	const projectDir = join(tempDir, 'workspace', 'project');
+	mkdirSync(projectDir, {recursive: true});
+	const originalCwd = process.cwd();
+
+	try {
+		process.chdir(projectDir);
+		const {options, components, chatMessages} = createMockOptions();
+		const completion = await command.run(contextFor(['create', name], options));
+		inspect({projectDir, completion, components, chatMessages});
+	} finally {
+		process.chdir(originalCwd);
+		rmSync(tempDir, {recursive: true, force: true});
+	}
+}
+
+for (const [name, file, slashName] of [
+	['review-code', 'review-code.md', 'review-code'],
+	['refactor/dry', 'refactor/dry.md', 'refactor:dry'],
+	['refactor/dry.md', 'refactor/dry.md', 'refactor:dry'],
+	['a/b/c', 'a/b/c.md', 'a:b:c'],
+	// <dir>/<dir>.md is a directory-as-command, not a namespaced command.
+	['deploy/deploy', 'deploy/deploy.md', 'deploy'],
+] as const) {
+	test.serial(`commands create - ${name} creates /${slashName}`, async t => {
+		await runCreate(
+			commandsCommand,
+			name,
+			({projectDir, completion, components, chatMessages}) => {
+				t.is(completion, 'handed-off');
+				t.true(existsSync(join(projectDir, '.nanocoder', 'commands', file)));
+				t.is(components.length, 1);
+				t.is(chatMessages.length, 1);
+				t.true(chatMessages[0]!.includes(`.nanocoder/commands/${file}`));
+				t.true(chatMessages[0]!.includes(`what \`/${slashName}\` should do`));
+
+				// The name given to the model is the one the loader registers.
+				const loader = new CustomCommandLoader(projectDir);
+				loader.loadCommands();
+				t.truthy(loader.getCommand(slashName));
+			},
+		);
+	});
+}
+
+for (const [label, command, name] of [
+	['commands', commandsCommand, '../../notes'],
+	['commands', commandsCommand, 'refactor/../../../notes'],
+	['commands', commandsCommand, '/notes'],
+	['commands', commandsCommand, 'refactor/'],
+	['commands', commandsCommand, './dry'],
+	['commands', commandsCommand, 'refactor\\dry'],
+	['tools', toolsCommand, 'k8s/pods'],
+	['tools', toolsCommand, '../../notes'],
+	['agents', agentsCommand, 'team/reviewer'],
+	['agents', agentsCommand, '../../notes'],
+] as const) {
+	test.serial(`${label} create - rejects ${name}`, async t => {
+		await runCreate(
+			command,
+			name,
+			({projectDir, completion, components, chatMessages}) => {
+				t.is(completion, 'done');
+				t.is(components.length, 1);
+				const el = components[0] as React.ReactElement;
+				t.is(el.type.name || (el.type as any).displayName, 'ErrorMessage');
+				t.is(chatMessages.length, 0);
+				// Nothing is written, inside the project or above it.
+				t.deepEqual(readdirSync(projectDir), []);
+				t.deepEqual(readdirSync(join(projectDir, '..')), ['project']);
+			},
+		);
+	});
+}
