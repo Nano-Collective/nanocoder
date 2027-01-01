@@ -113,10 +113,10 @@ function chalkLevelAfterStartup(
 		}
 		const script = `
 			const {bootstrapProjectDotenv} = await import(${JSON.stringify(
-				fileURLToPath(new URL('./config/project-dotenv.ts', import.meta.url)),
+				new URL('./config/project-dotenv.ts', import.meta.url).href,
 			)});
 			const {applyNoColor} = await import(${JSON.stringify(
-				fileURLToPath(new URL('./color-env.ts', import.meta.url)),
+				new URL('./color-env.ts', import.meta.url).href,
 			)});
 			bootstrapProjectDotenv();
 			applyNoColor([], process.env);
