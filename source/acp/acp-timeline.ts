@@ -1,3 +1,5 @@
+import {resolve} from 'node:path';
+import {getSafeSessionCwd} from '@/services/session-cwd';
 import type {TimelineManager} from '@/services/timeline-manager';
 import {
 	fileMutationPaths,
@@ -165,7 +167,12 @@ export async function beginTimelineCapture(
 			};
 		}
 
-		const files = await session.timeline.snapshotPaths(targets);
+		// Direct tool arguments follow the session cwd. Git scan paths above
+		// are already relative to the workspace root.
+		const cwd = getSafeSessionCwd();
+		const files = await session.timeline.snapshotPaths(
+			targets.map(target => resolve(cwd, target)),
+		);
 		const entry = await session.timeline.capture({...meta, files});
 		return {mode: 'direct', entry};
 	} catch (error) {
