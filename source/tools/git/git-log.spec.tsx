@@ -529,3 +529,22 @@ test.serial('git_log keeps the filter summary for a valid empty search', async t
 	const result = await runInRepoWithFeatureBranch({branch: 'main', grep: 'absent'});
 	t.is(result, 'No commits found matching filters: branch: main, grep: absent');
 });
+
+test.serial('git_log treats brackets in a file name literally', async t => {
+	const dir = mkdtempSync(join(tmpdir(), 'nanocoder-git-log-test-'));
+	const originalCwd = process.cwd();
+	try {
+		git(dir, 'init', '-q', '-b', 'main');
+		commit(dir, '[id].ts', 'add dynamic route');
+		commit(dir, 'i.ts', 'add first sibling');
+		commit(dir, 'd.ts', 'add second sibling');
+
+		process.chdir(dir);
+		const result = await executeGitLog({file: '[id].ts'});
+		t.regex(result, /add dynamic route/);
+		t.notRegex(result, /sibling/);
+	} finally {
+		process.chdir(originalCwd);
+		rmSync(dir, {recursive: true, force: true});
+	}
+});

@@ -50,7 +50,7 @@ function buildGitDiffArgs(
 	// file or folder (a `docs` branch next to `docs/`) is otherwise ambiguous.
 	gitArgs.push('--');
 	if (args.file) {
-		gitArgs.push(args.file);
+		gitArgs.push(`:(literal)${args.file}`);
 	}
 
 	return gitArgs;

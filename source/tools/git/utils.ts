@@ -967,7 +967,7 @@ export async function getCommits(
 		// with a file or folder (a `docs` branch next to `docs/`) is otherwise
 		// rejected as ambiguous.
 		args.push('--');
-		if (options.file) args.push(options.file);
+		if (options.file) args.push(`:(literal)${options.file}`);
 
 		const output = await execGitReadOnly(args);
 		if (!output.trim()) return [];
