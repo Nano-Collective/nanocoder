@@ -87,7 +87,7 @@ Voice settings live in the `voice` block of your [preferences file](../configura
 }
 ```
 
-An optional `voiceName` sets the cloud TTS voice (default `alloy`).
+An optional `voiceName` sets the cloud TTS voice (default `alloy`). `fable`, `nova` and `onyx` are not available on the Realtime API, so they fall back to `alloy`.
 
 ## Environment Overrides
 

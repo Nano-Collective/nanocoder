@@ -10,6 +10,8 @@ const CLOUD_TTS_INSTRUCTIONS =
 	'You are a text-to-speech engine. Read the user message aloud exactly as written, word for word. Do not answer it, add to it or comment on it.';
 // The Realtime API only outputs 16-bit mono PCM at 24 kHz.
 const CLOUD_TTS_SAMPLE_RATE = 24_000;
+const CLOUD_TTS_DEFAULT_VOICE = 'alloy';
+const VOICES_MISSING_FROM_REALTIME = new Set(['fable', 'nova', 'onyx']);
 
 export class CloudAudioError extends Error {
 	constructor(
@@ -52,9 +54,10 @@ export function supportsCloudAudio(providerConfig?: AIProviderConfig | null): {
 		}
 	})();
 
-	// Explicit allowlist: Only genuine OpenAI is confirmed to support /v1/audio/* endpoints.
+	// Explicit allowlist: Only genuine OpenAI is confirmed to support
+	// /v1/audio/transcriptions (speech to text) and the Realtime API (text to speech).
 	// Fail closed for generic 'openai-compatible' providers (Ollama, LM Studio, llama.cpp, OpenRouter)
-	// that do not implement audio transcription / speech endpoints.
+	// that do not implement them.
 	const isRealOpenAI =
 		(name === 'openai' || sdk === 'openai') && isVerifiedOpenAIBaseUrl;
 
@@ -171,7 +174,7 @@ export async function synthesizeCloudSpeech(
 		providerConfig,
 		timeoutMs = 60_000,
 		signal,
-		voice = 'alloy',
+		voice = CLOUD_TTS_DEFAULT_VOICE,
 		createWebSocket = (url, wsOptions) => new WebSocket(url, wsOptions),
 	} = options;
 
@@ -239,7 +242,9 @@ export async function synthesizeCloudSpeech(
 						instructions: CLOUD_TTS_INSTRUCTIONS,
 						audio: {
 							output: {
-								voice,
+								voice: VOICES_MISSING_FROM_REALTIME.has(voice)
+									? CLOUD_TTS_DEFAULT_VOICE
+									: voice,
 								format: {type: 'audio/pcm', rate: CLOUD_TTS_SAMPLE_RATE},
 							},
 						},
@@ -288,7 +293,11 @@ export async function synthesizeCloudSpeech(
 				);
 			} else if (event.type === 'response.done') {
 				const status = event.response?.status;
-				if (status === 'completed' && chunks.length > 0) {
+				const pcmBytes = chunks.reduce(
+					(total, chunk) => total + chunk.length,
+					0,
+				);
+				if (status === 'completed' && pcmBytes > 0 && pcmBytes % 2 === 0) {
 					finish();
 				} else {
 					finish(

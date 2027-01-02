@@ -229,7 +229,7 @@ async function withRealtimeServer(
 		createWebSocket: (url: string, options: object) => WebSocket,
 	) => Promise<void>,
 ) {
-	const server = new WebSocketServer({ port: 0 });
+	const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
 	await new Promise(resolve => server.once('listening', resolve));
 	const seen = {
 		url: '',
@@ -303,6 +303,65 @@ test('synthesizeCloudSpeech streams Realtime audio into a playable WAV file', as
 		if (existsSync(tmpOut)) unlinkSync(tmpOut);
 	}
 });
+
+for (const voice of ['fable', 'nova', 'onyx']) {
+	test(`synthesizeCloudSpeech falls back to alloy for the ${voice} voice`, async t => {
+		const tmpOut = join(tmpdir(), `test-tts-${voice}-${Date.now()}.wav`);
+		try {
+			const seen = await withRealtimeServer(
+				event =>
+					event.type === 'response.create'
+						? [
+								{ type: 'response.output_audio.delta', delta: Buffer.from([1, 2]).toString('base64') },
+								{ type: 'response.done', response: { status: 'completed' } },
+							]
+						: [],
+				createWebSocket =>
+					synthesizeCloudSpeech('hello world', tmpOut, {
+						providerConfig: ttsConfig,
+						voice,
+						createWebSocket,
+					}),
+			);
+			t.is(seen.clientEvents[0]!.session.audio.output.voice, 'alloy');
+		} finally {
+			if (existsSync(tmpOut)) unlinkSync(tmpOut);
+		}
+	});
+}
+
+for (const [label, delta] of [
+	['empty', '===='],
+	['incomplete', Buffer.from([1, 2, 3]).toString('base64')],
+] as const) {
+	test(`synthesizeCloudSpeech rejects ${label} PCM audio`, async t => {
+		const tmpOut = join(tmpdir(), `test-tts-${label}-${Date.now()}.wav`);
+		try {
+			await withRealtimeServer(
+				event =>
+					event.type === 'response.create'
+						? [
+								{ type: 'response.output_audio.delta', delta },
+								{ type: 'response.done', response: { status: 'completed' } },
+							]
+						: [],
+				async createWebSocket => {
+					const err = await t.throwsAsync(
+						synthesizeCloudSpeech('hello world', tmpOut, {
+							providerConfig: ttsConfig,
+							createWebSocket,
+						}),
+						{ instanceOf: CloudAudioError },
+					);
+					t.is((err as CloudAudioError | undefined)?.code, 'HTTP_ERROR');
+				},
+			);
+			t.false(existsSync(tmpOut));
+		} finally {
+			if (existsSync(tmpOut)) unlinkSync(tmpOut);
+		}
+	});
+}
 
 test('synthesizeCloudSpeech reports Realtime error events', async t => {
 	const tmpOut = join(tmpdir(), `test-tts-err-${Date.now()}.wav`);
