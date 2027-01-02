@@ -163,8 +163,12 @@ export const jobsCommand: StatefulCommand = {
 		}
 
 		if (first.toLowerCase() === 'kill') {
-			const target = context.args[1];
-			if (!target) return {show: infoMsg(USAGE, 'jobs-usage')};
+			const [, target, ...unexpected] = context.args;
+			// Stopping cannot be undone, so an argument that means nothing here
+			// (such as --dry-run) stops the command, not the jobs.
+			if (!target || unexpected.length > 0) {
+				return {show: infoMsg(USAGE, 'jobs-usage')};
+			}
 
 			if (target.toLowerCase() === 'all') {
 				const running = bashExecutor.listJobs().filter(job => !job.isComplete);

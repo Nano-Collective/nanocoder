@@ -198,6 +198,26 @@ test('/jobs kill all is a no-op when nothing is running', async t => {
 	t.true(output.includes('No running background jobs to stop'));
 });
 
+for (const [target, extra] of [
+	['all', '--dry-run'],
+	['<id>', '--dry-run'],
+	['<id>', 'all'],
+]) {
+	test(`/jobs kill ${target} ${extra} shows usage and stops nothing`, async t => {
+		const id = await startJob();
+		const other = await startJob();
+		const output = await runJobs([
+			'kill',
+			target === '<id>' ? id : 'all',
+			extra as string,
+		]);
+		t.true(output.includes('Usage: /jobs [id|kill'));
+		t.false(output.includes('Stopped'));
+		t.false(bashExecutor.getState(id)!.isComplete);
+		t.false(bashExecutor.getState(other)!.isComplete);
+	});
+}
+
 test('/jobs kill without a target shows usage', async t => {
 	const output = await runJobs(['kill']);
 	t.true(output.includes('Usage: /jobs [id|kill'));
