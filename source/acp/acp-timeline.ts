@@ -1,5 +1,5 @@
 import {resolve} from 'node:path';
-import {getSafeSessionCwd} from '@/services/session-cwd';
+import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
 import type {TimelineManager} from '@/services/timeline-manager';
 import {
 	fileMutationPaths,
@@ -167,11 +167,13 @@ export async function beginTimelineCapture(
 			};
 		}
 
-		// Direct tool arguments follow the session cwd. Git scan paths above
-		// are already relative to the workspace root.
+		// Keep paths relative to the timeline's own workspace unless the
+		// session changed directories. Git scan paths above are always root-relative.
 		const cwd = getSafeSessionCwd();
 		const files = await session.timeline.snapshotPaths(
-			targets.map(target => resolve(cwd, target)),
+			cwd === getProjectRoot()
+				? targets
+				: targets.map(target => resolve(cwd, target)),
 		);
 		const entry = await session.timeline.capture({...meta, files});
 		return {mode: 'direct', entry};
