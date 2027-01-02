@@ -1,3 +1,6 @@
+import * as fs from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import test from 'ava';
 import {
 	assistantToolCallIndex,
@@ -7,6 +10,9 @@ import {
 	isTimelineMutatingTool,
 	resolveTruncationPoint,
 } from '@/acp/acp-timeline';
+import {createSessionContext, runInSessionContext} from '@/services/session-context';
+import {setSessionCwd} from '@/services/session-cwd';
+import {TimelineManager} from '@/services/timeline-manager';
 import type {Message, ToolCall} from '@/types/core';
 import type {TimelineEntryMeta} from '@/types/timeline';
 
@@ -497,4 +503,32 @@ test('opaque capture - a changed non-UTF-8 dirty file keeps its exact bytes', as
 
 	t.is(capturedBytes.length, 1);
 	t.is(capturedBytes[0].get('legacy.txt')?.toString('hex'), before.toString('hex'));
+});
+
+test('direct capture rewinds a relative move after changing the session directory', async t => {
+	const root = await fs.mkdtemp(join(tmpdir(), 'nanocoder-rewind-'));
+	t.teardown(() => fs.rm(root, {recursive: true, force: true}));
+	const src = join(root, 'src');
+	await fs.mkdir(src);
+	await fs.writeFile(join(src, 'from'), 'original');
+	const session = {timeline: new TimelineManager(root, 'relative-move')};
+
+	await runInSessionContext(createSessionContext(root), async () => {
+		setSessionCwd(src);
+		const capture = await beginTimelineCapture(
+			session,
+			mockToolManager(),
+			toolCall('file_op', {operation: 'move', path: 'from', destination: 'to'}),
+			0,
+			'file_op',
+		);
+		await fs.rename(join(src, 'from'), join(src, 'to'));
+		const entry = await finishTimelineCapture(session, capture);
+		t.deepEqual(entry?.filesChanged, ['src/from', 'src/to']);
+
+		const result = await session.timeline.revertKeepingChanges(entry!.id);
+		t.deepEqual(result.filesFailed, []);
+		t.is(await fs.readFile(join(src, 'from'), 'utf8'), 'original');
+		await t.throwsAsync(fs.stat(join(src, 'to')), {code: 'ENOENT'});
+	});
 });
