@@ -29,6 +29,35 @@ interface GitAddInput {
 	update?: boolean;
 }
 
+type GitAddMode =
+	| {kind: 'all'}
+	| {kind: 'update'}
+	| {kind: 'files'; files: string[]}
+	| {kind: 'conflict'; options: string[]};
+
+// ============================================================================
+// Mode
+// ============================================================================
+
+/**
+ * The one place that decides what a call stages, so the preview and the
+ * execution cannot disagree. Options that select different scopes conflict.
+ */
+const resolveMode = (args: GitAddInput): GitAddMode => {
+	const files = args.files ?? [];
+	const options = [
+		...(files.length > 0 ? ['files'] : []),
+		...(args.all ? ['all'] : []),
+		...(args.update ? ['update'] : []),
+	];
+
+	if (options.length > 1) return {kind: 'conflict', options};
+	if (files.length > 0) return {kind: 'files', files};
+	if (args.update) return {kind: 'update'};
+	// Default to staging all changes
+	return {kind: 'all'};
+};
+
 // ============================================================================
 // Execution
 // ============================================================================
@@ -37,15 +66,16 @@ const executeGitAdd = async (args: GitAddInput): Promise<string> => {
 	try {
 		const gitArgs: string[] = ['add'];
 
-		if (args.all) {
-			gitArgs.push('-A');
-		} else if (args.update) {
-			gitArgs.push('-u');
-		} else if (args.files && args.files.length > 0) {
-			gitArgs.push(...args.files);
+		const mode = resolveMode(args);
+
+		if (mode.kind === 'conflict') {
+			return `Error: ${mode.options.join(' and ')} cannot be used together. Nothing was staged. Use only one of files, all or update.`;
+		}
+
+		if (mode.kind === 'files') {
+			gitArgs.push(...mode.files);
 		} else {
-			// Default to staging all changes
-			gitArgs.push('-A');
+			gitArgs.push(mode.kind === 'update' ? '-u' : '-A');
 		}
 
 		await execGit(gitArgs);
@@ -102,7 +132,7 @@ const executeGitAdd = async (args: GitAddInput): Promise<string> => {
 
 const gitAddCoreTool = tool({
 	description:
-		'Stage files for commit. Use files array for specific files, all=true for all changes including untracked, or update=true for only tracked files.',
+		'Stage files for commit. Use files array for specific files, all=true for all changes including untracked, or update=true for only tracked files. Use only one of them per call.',
 	inputSchema: jsonSchema<GitAddInput>({
 		type: 'object',
 		properties: {
@@ -158,10 +188,13 @@ function GitAddFormatter({
 	}
 
 	// Determine mode
+	const resolved = resolveMode(args);
 	let mode = 'all';
-	if (args.files && args.files.length > 0) {
-		mode = `${args.files.length} specific file(s)`;
-	} else if (args.update) {
+	if (resolved.kind === 'conflict') {
+		mode = `conflicting options (${resolved.options.join(', ')}), nothing will be staged`;
+	} else if (resolved.kind === 'files') {
+		mode = `${resolved.files.length} specific file(s)`;
+	} else if (resolved.kind === 'update') {
 		mode = 'tracked files only';
 	}
 
