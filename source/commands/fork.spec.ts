@@ -1,7 +1,17 @@
+import {mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import React from 'react';
 import test from 'ava';
 import {sessionManager} from '@/session/session-manager';
 import type {Session} from '@/session/session-manager';
+import {
+	getSessionTimeline,
+	listRewindPoints,
+	recordPromptStart,
+} from '@/services/rewind';
+import {getProjectRoot, setProjectRoot} from '@/services/session-cwd';
+import {TimelineManager} from '@/services/timeline-manager';
 import type {Message} from '@/types/core';
 import type {CommandContext} from '@/types/commands';
 import {forkCommand} from './fork.js';
@@ -326,4 +336,116 @@ test.serial('fork - explains when sessions are unavailable', async t => {
 			message.includes('Session management is not available'),
 		),
 	);
+});
+
+test.serial('fork - carries the parent rewind timeline into the fork', async t => {
+	const root = await mkdtemp(join(tmpdir(), 'nanocoder-fork-rewind-'));
+	const previousRoot = getProjectRoot();
+	const parentId = '33333333-3333-4333-8333-333333333333';
+	const forkedId = '44444444-4444-4444-8444-444444444444';
+	const messages: Message[] = [{role: 'user', content: 'hello', id: 'm-fork'}];
+	const restore = stubSessionManager({
+		initialize: async () => {},
+		readSession: async id =>
+			id === parentId ? {...parent, id: parentId, messages} : null,
+		saveSession: async () => {},
+		forkSession: async () => ({...child, id: forkedId, messages}),
+	});
+	try {
+		setProjectRoot(root);
+		const parentTimeline = new TimelineManager(root, parentId);
+		await recordPromptStart({
+			timeline: parentTimeline,
+			promptText: 'hello',
+			messageIndex: 0,
+			turnId: 'turn-1',
+			messageId: 'm-fork',
+		});
+
+		const {context} = makeContext({
+			messages,
+			sessionId: parentId,
+			resumeSession: () => {},
+		});
+		t.is(await forkCommand.run(context), 'done');
+
+		const forkedTimeline = getSessionTimeline(forkedId, root);
+		t.truthy(forkedTimeline);
+		const points = await listRewindPoints(forkedTimeline!, messages);
+		t.is(points.length, 1);
+		t.is(points[0]?.promptText, 'hello');
+		t.is(points[0]?.messageIndex, 0);
+	} finally {
+		restore();
+		setProjectRoot(previousRoot);
+		await rm(root, {recursive: true, force: true});
+	}
+});
+test.serial('fork - still switches and warns when the timeline copy fails', async t => {
+	const root = await mkdtemp(join(tmpdir(), 'nanocoder-fork-rewind-fail-'));
+	const previousRoot = getProjectRoot();
+	const parentId = '55555555-5555-4555-8555-555555555555';
+	const forkedId = '66666666-6666-4666-8666-666666666666';
+	const messages: Message[] = [{role: 'user', content: 'hello', id: 'm-fail'}];
+	const restore = stubSessionManager({
+		initialize: async () => {},
+		readSession: async id =>
+			id === parentId ? {...parent, id: parentId, messages} : null,
+		saveSession: async () => {},
+		forkSession: async () => ({...child, id: forkedId, messages}),
+	});
+	try {
+		setProjectRoot(root);
+		const parentTimeline = new TimelineManager(root, parentId);
+		await recordPromptStart({
+			timeline: parentTimeline,
+			promptText: 'hello',
+			messageIndex: 0,
+			turnId: 'turn-1',
+			messageId: 'm-fail',
+		});
+		const entry = await parentTimeline.capture({
+			toolCallId: 'call-1',
+			toolName: 'write_file',
+			title: 'write_file: a.ts',
+			truncateToMessageIndex: 1,
+			turnId: 'turn-1',
+			files: new Map([['a.ts', Buffer.from('a0')]]),
+		});
+		await writeFile(join(root, 'a.ts'), 'a1');
+		await parentTimeline.recordAfter(entry!.id);
+		// Lose the saved before-images but keep the index.
+		await rm(
+			join(
+				root,
+				'.nanocoder',
+				'timeline',
+				parentId,
+				'entries',
+				entry!.id,
+				'files',
+			),
+			{recursive: true, force: true},
+		);
+
+		let resumed: Session | null = null;
+		const {context, queue} = makeContext({
+			messages,
+			sessionId: parentId,
+			resumeSession: session => {
+				resumed = session;
+			},
+		});
+		t.is(await forkCommand.run(context), 'done');
+		t.is(resumed?.id, forkedId);
+		t.true(
+			messagesInQueue(queue).some(message =>
+				message.includes('rewind timeline could not be copied'),
+			),
+		);
+	} finally {
+		restore();
+		setProjectRoot(previousRoot);
+		await rm(root, {recursive: true, force: true});
+	}
 });

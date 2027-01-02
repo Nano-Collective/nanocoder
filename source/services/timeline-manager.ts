@@ -397,6 +397,87 @@ export class TimelineManager {
 	}
 
 	/**
+	 * Seed this (newly forked) timeline from another session's checkpoints.
+	 *
+	 * Entry ids and message ids are kept as they are: a fork keeps its message
+	 * ids, so rewind points resolve against the copied history without any
+	 * index remapping. The before-images are copied rather than shared because
+	 * a revert consumes and deletes the entries it applies — a rewind in one
+	 * branch must not drop checkpoints the other branch still needs.
+	 *
+	 * Only an empty timeline is seeded; a session that has already recorded
+	 * entries must not have them replaced by an older history.
+	 */
+	async copyFrom(source: TimelineManager): Promise<number> {
+		const [sourceIndex, targetIndex] = await Promise.all([
+			source.loadIndex(),
+			this.loadIndex(),
+		]);
+		if (sourceIndex.entries.length === 0 || targetIndex.entries.length > 0) {
+			return 0;
+		}
+
+		// Entry ids become directory names on restore. Do not copy an id this
+		// manager could not have generated into a path below.
+		const entries = sourceIndex.entries
+			.filter(entry => ENTRY_ID_PATTERN.test(entry.id))
+			.map(entry => ({...entry}));
+		if (entries.length === 0) return 0;
+
+		// Every path a revert would restore needs its before-image. Check them
+		// all before copying or publishing anything, so a damaged source cannot
+		// leave the fork with index entries whose files are gone.
+		for (const entry of entries) {
+			const created = new Set(entry.createdFiles);
+			for (const relativePath of entry.filesChanged) {
+				if (created.has(relativePath)) continue;
+				if (this.toRelativePath(relativePath) !== relativePath) continue;
+				const saved = path.join(source.entryFilesDir(entry.id), relativePath); // nosemgrep
+				if (!existsSync(saved)) {
+					throw new Error(
+						`Before-image for '${relativePath}' is missing from checkpoint ${entry.id}`,
+					);
+				}
+			}
+		}
+
+		await ensureNanocoderGitignore(this.workspaceRoot);
+		await fs.mkdir(this.timelineDir, {recursive: true});
+		try {
+			for (const entry of entries) {
+				const sourceDir = source.entryFilesDir(entry.id);
+				if (existsSync(sourceDir)) {
+					await fs.cp(sourceDir, this.entryFilesDir(entry.id), {
+						recursive: true,
+					});
+				}
+			}
+		} catch (error) {
+			// Do not leave half-copied before-images behind an unpublished index.
+			await Promise.all(
+				entries.map(entry =>
+					fs.rm(this.entryFilesDir(entry.id), {recursive: true, force: true}),
+				),
+			);
+			throw error;
+		}
+
+		const index: TimelineIndex = {
+			nextSeq: entries.reduce(
+				(max, entry) => Math.max(max, entry.seq + 1),
+				sourceIndex.nextSeq,
+			),
+			entries,
+		};
+		// Write directly: `saveIndex` would prune stale sessions here, which
+		// could reap the parent directory we have just copied from.
+		await atomicWriteFile(this.indexPath(), JSON.stringify(index, null, 2));
+		this.index = index;
+		await this.touchSessionDir();
+		return entries.length;
+	}
+
+	/**
 	 * Read-only: the contents `filePath` had just before the checkpoint's tool
 	 * call. Only paths the checkpoint recorded are read, so this cannot be used
 	 * to read arbitrary files; a path outside the workspace throws.
