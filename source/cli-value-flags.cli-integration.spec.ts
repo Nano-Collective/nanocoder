@@ -1,4 +1,5 @@
 import {mkdtempSync, realpathSync, rmSync} from 'node:fs';
+import nodeModule from 'node:module';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {spawnSync} from 'node:child_process';
@@ -41,11 +42,17 @@ export function resolve(specifier, context, nextResolve) {
 	}
 	return nextResolve(specifier, context);
 }`;
-const loaderUrl = `data:text/javascript,${encodeURIComponent(
-	`import {register} from 'node:module'; register(${JSON.stringify(
-		`data:text/javascript,${encodeURIComponent(loader)}`,
-	)});`,
-)}`;
+// Match tsx's synchronous resolution on newer Node versions so it cannot
+// resolve aliases before the runtime stubs see them. Keep the async loader
+// for older Node 22 releases without registerHooks.
+const preload = typeof nodeModule.registerHooks === 'function'
+	? `import {registerHooks} from 'node:module';
+${loader}
+registerHooks({resolve});`
+	: `import {register} from 'node:module'; register(${JSON.stringify(
+			`data:text/javascript,${encodeURIComponent(loader)}`,
+		)});`;
+const loaderUrl = `data:text/javascript,${encodeURIComponent(preload)}`;
 const cliPath = fileURLToPath(new URL('./cli.tsx', import.meta.url));
 
 
@@ -393,6 +400,7 @@ test('run keeps a VS Code port mention in the prompt', t => {
 	for (const words of [
 		['explain', 'the', '--vscode-port', 'option'],
 		['fix it', '--vscode-port', 'abc'],
+		['explain', '--vscode-port', 'विकल्प'],
 	]) {
 		const result = runCli(['run', ...words]);
 		t.is(result.status, 0, result.stderr);
