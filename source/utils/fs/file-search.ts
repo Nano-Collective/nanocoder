@@ -910,6 +910,35 @@ function formatMatchContent(content: string, maxLength: number): string {
 	return `${content.slice(0, maxLength)}…`;
 }
 
+function formatContextContent(lines: string[], matchIndex: number): string {
+	const content = lines.join('\n');
+	if (content.length <= MAX_CONTEXT_CONTENT_LENGTH) {
+		return content;
+	}
+
+	const match = formatMatchContent(
+		lines[matchIndex],
+		MAX_CONTEXT_CONTENT_LENGTH,
+	);
+	let remaining = MAX_CONTEXT_CONTENT_LENGTH - match.length;
+	let contextCount = lines.length - 1;
+	return lines
+		.flatMap((line, index) => {
+			if (index === matchIndex) {
+				return [match];
+			}
+			const limit = Math.floor(remaining / contextCount--) - 1;
+			if (limit <= line.indexOf(':') + 2) {
+				return [];
+			}
+			const formatted =
+				line.length <= limit ? line : formatMatchContent(line, limit - 1);
+			remaining -= formatted.length + 1;
+			return [formatted];
+		})
+		.join('\n');
+}
+
 /** rg sends text that is not valid UTF-8 as base64 `bytes`. */
 interface RgText {
 	text?: string;
@@ -1051,6 +1080,7 @@ function buildMatchesWithContext(
 			}
 
 			const blockLines: string[] = [];
+			let matchIndex = 0;
 			for (
 				let line = lineNumber - contextLines;
 				line <= lineNumber + contextLines;
@@ -1058,6 +1088,7 @@ function buildMatchesWithContext(
 			) {
 				const lineText = byLine?.get(line);
 				if (lineText !== undefined) {
+					if (line === lineNumber) matchIndex = blockLines.length;
 					blockLines.push(`${line}: ${lineText}`);
 				}
 			}
@@ -1065,10 +1096,7 @@ function buildMatchesWithContext(
 			matches.push({
 				file: relativeFile,
 				line: lineNumber,
-				content: formatMatchContent(
-					blockLines.join('\n'),
-					MAX_CONTEXT_CONTENT_LENGTH,
-				),
+				content: formatContextContent(blockLines, matchIndex),
 			});
 
 			if (matches.length >= maxResults) {
