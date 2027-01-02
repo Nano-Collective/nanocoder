@@ -25,6 +25,7 @@ For complex, multi-step work, the task system helps you and the AI stay aligned 
 /tasks complete 1               # Alias for done
 /tasks remove 1                 # Remove task by number
 /tasks rm 1                     # Alias for remove
+/tasks rename 1 New title       # Change the title of task 1
 /tasks clear                    # Clear all tasks
 ```
 

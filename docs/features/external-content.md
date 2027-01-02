@@ -82,6 +82,10 @@ and keep the mode's waivers, opt out in `agents.config.json`:
 }
 ```
 
+A project's `agents.config.json` can set this too, so it counts as a permission
+setting in [directory trust](../getting-started/index.md#directory-trust): a
+folder that adds or changes it is asked about again.
+
 What changes while it is on:
 
 - In **auto-accept** and **architect**, file writes, shell commands, the egress
@@ -91,10 +95,13 @@ What changes while it is on:
   checkpoint before it runs, so one keypress still undoes the whole turn.
 - A subagent starts with the same state as its parent: the task string it was
   given was written by a model that had read the page.
-- `yolo` is unchanged: it means "never ask", so it never asks.
+- `yolo` is unchanged: reading external content never makes it ask.
 - **normal** mode is unchanged: it already asked.
-- **headless** and daemon-triggered runs are unchanged. They have nobody to
-  confirm, and escalating there would stop the run instead of asking anyone.
+- `nanocoder run` (with or without `--plain`), swarm workers, **headless** and
+  daemon-triggered runs are unchanged. They have nobody to confirm, and
+  escalating there would stop the run instead of asking anyone, so the mode you
+  started the run in decides. Use `--mode normal` or `--mode plan` for a run
+  that reads pages you don't trust.
 
 Reading stays free: `read_file`, `search_file_contents`, `find_files` and the
 language-server tools never escalate, because reading your own files is what the
@@ -102,9 +109,9 @@ model was asked to do.
 
 Limits worth knowing. The mark is scoped to the current run and cannot be
 cleared by auto-compaction or by the message cap once it is set — that would
-hand a later write the mode's waiver back mid-turn. It ends when the framed text
-leaves the conversation: `/compact` without it, `/clear`, or a session resumed
-after the page was summarised away. A run also inherits the mark from the parent
+hand a later write the mode's waiver back mid-turn. After that it stays with the
+session, through `/compact` too, until `/clear`. A session resumed in a new
+process is marked again only if the framed text is still in its history. A run also inherits the mark from the parent
 that delegated to it, and a subagent that read a page marks its own answer, so
 delegation closes both directions. A failed delegated run still returns a
 diagnostic rather than framed content.

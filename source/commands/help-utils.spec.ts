@@ -38,7 +38,7 @@ test('getCommandHelpDetails exposes usage, options, aliases, and examples', t =>
 	t.is(details.category, 'Session & Workflow');
 	t.is(
 		details.usage,
-		'/tasks [list|add <title>|start <number>|done|complete <number>|remove|rm <number>|clear]',
+		'/tasks [list|add <title>|start <number>|done|complete <number>|remove|rm <number>|rename <number> <title>|clear]',
 	);
 	t.deepEqual(details.options, [
 		'list',
@@ -46,6 +46,7 @@ test('getCommandHelpDetails exposes usage, options, aliases, and examples', t =>
 		'start <number>',
 		'done|complete <number>',
 		'remove|rm <number>',
+		'rename <number> <title>',
 		'clear',
 	]);
 	t.deepEqual(details.examples, [
@@ -54,6 +55,7 @@ test('getCommandHelpDetails exposes usage, options, aliases, and examples', t =>
 		'/tasks start 1',
 		'/tasks done 1',
 		'/tasks remove 2',
+		'/tasks rename 1 review release notes',
 	]);
 });
 

@@ -3,7 +3,7 @@ import {AcpAgent} from '@/acp/acp-agent';
 import type {AcpInitContext} from '@/acp/acp-types';
 import {bootstrapProjectDotenv} from '@/config/project-dotenv';
 import {directoryTrustRefusal} from '@/config/trust/directory-trust';
-import {initializePlain} from '@/plain/initialize';
+import {initializePlain, MissingProviderError} from '@/plain/initialize';
 import {SESSION_END_HOOK_HANDLER} from '@/services/lifecycle-hooks';
 import type {DevelopmentMode} from '@/types/index';
 import {getLogger} from '@/utils/logging';
@@ -54,7 +54,7 @@ export async function runAcpServer(
 	}
 
 	const launchDirectory = process.cwd();
-	const start = async (): Promise<AcpInitContext> => {
+	const initialise = async (): Promise<AcpInitContext> => {
 		// With --wait-for-trust the CLI leaves the project `.env` alone until here.
 		if (options.waitForTrust) bootstrapProjectDotenv();
 		const context = {
@@ -72,6 +72,19 @@ export async function runAcpServer(
 		return context;
 	};
 
+	const start = async () => {
+		try {
+			return await initialise();
+		} catch (error) {
+			if (
+				error instanceof MissingProviderError &&
+				!options.cliProvider &&
+				!options.cliModel
+			)
+				return undefined;
+			throw error;
+		}
+	};
 	let initContext: AcpInitContext | undefined;
 	if (refusal) {
 		logger.warn(`ACP waiting for trust: ${refusal}`);
@@ -118,7 +131,12 @@ export async function runAcpServer(
 	let agent: AcpAgent | undefined;
 	const conn = new AgentSideConnection((connection: AgentSideConnection) => {
 		agent = new AcpAgent(
-			initContext ?? {launchDirectory, start},
+			initContext ?? {
+				launchDirectory,
+				start,
+				needsProvider: !refusal,
+				trustDirectory: options.trustDirectory,
+			},
 			connection,
 			options.appVersion,
 		);

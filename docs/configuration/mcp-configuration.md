@@ -349,8 +349,8 @@ existing tool keeps its behaviour and its approval rules, and the server's
 other tools work as usual. When a server goes unhealthy or disconnects, only
 the tools it registered are removed.
 
-If two servers offer a tool with the same name, only one of them handles it,
-and a startup warning names the servers and the one its calls go to. When that
+If two servers offer a tool with the same name, only the one configured first
+handles it (project servers come before global ones), and a startup warning names the servers and the one its calls go to. When that
 name also belongs to a built-in or custom tool, it is skipped for every server
 that offers it.
 

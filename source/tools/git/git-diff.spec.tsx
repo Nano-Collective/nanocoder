@@ -3,7 +3,7 @@
  */
 
 import {execSync} from 'node:child_process';
-import {existsSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import React from 'react';
@@ -232,6 +232,11 @@ test.serial(
 
 			t.regex(result, /diff --git a\/f\.txt b\/f\.txt/);
 			t.regex(result, /^\+modified$/m);
+
+			// A branch that shares its name with a folder is still a revision.
+			execSync('git branch docs', {cwd: dir});
+			mkdirSync(join(dir, 'docs'));
+			t.regex(await execute({base: 'docs'}), /^\+modified$/m);
 		} finally {
 			process.chdir(originalCwd);
 			rmSync(dir, {recursive: true, force: true});

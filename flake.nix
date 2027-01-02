@@ -21,7 +21,7 @@
       let
         pkgs = nixpkgs.legacyPackages.${system};
         pname = "nanocoder";
-        version = "1.32.0";
+        version = "1.33.0";
 
         nodejs = pkgs.nodejs_24;
 
@@ -45,7 +45,7 @@
             owner = "nano-collective";
             repo = pname;
             rev = "v${version}";
-            sha256 = "sha256-cq+GC+obqPcvKewMY4ZeMQT1Ir51Wlmk281yxLUd/fE=";
+            sha256 = "sha256-dn2Mfm6sIPYL1EXpYPckI0dP3iwL94V/rcVJQakrqlU=";
           };
 
           nativeBuildInputs = [
@@ -84,7 +84,7 @@
           # pnpmDeps hash.
           pnpmDeps = (fetchPnpmDeps {
             inherit (finalAttrs) pname version src;
-            hash = "sha256-UlAJroif6obiUvHh5yaO2eR9jX2lqLHlV1LzKAETXmE=";
+            hash = "sha256-Cutvlnnn2o7pJuBQQ/EWvhPYejohqlfa/TOYV1QxwMM=";
             fetcherVersion = 3;
           }).overrideAttrs (_: {
             pnpm_config_side_effects_cache = "false";

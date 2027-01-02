@@ -3,6 +3,7 @@
  */
 
 export {
+	parseNativeTurnToolCalls,
 	parseToolCalls,
 	stripEmbeddedToolCallText,
 	stripThinkTags,

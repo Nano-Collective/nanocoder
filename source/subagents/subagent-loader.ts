@@ -13,7 +13,11 @@ import {fileURLToPath} from 'node:url';
 import {getConfigPath} from '@/config/paths';
 import {getActiveSessionContext} from '@/services/session-context';
 import {formatError} from '@/utils/error-formatter';
-import {notifyError, notifyWarning} from '@/utils/message-queue-core';
+import {
+	isMessageQueueAttached,
+	notifyError,
+	notifyWarning,
+} from '@/utils/message-queue-core';
 import type {SubagentConfigWithSource, SubagentLoadPriority} from './types.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -40,6 +44,8 @@ function getBuiltInAgentsDir(): string {
 export interface SubagentLoadError {
 	filePath: string;
 	message: string;
+	/** Shown to the user when it happened, so a caller need not repeat it. */
+	reported: boolean;
 }
 
 export class SubagentLoader {
@@ -305,7 +311,11 @@ export class SubagentLoader {
 				});
 			} catch (error) {
 				const message = formatError(error);
-				this.loadErrors.push({filePath, message});
+				this.loadErrors.push({
+					filePath,
+					message,
+					reported: isMessageQueueAttached(),
+				});
 				notifyError(`Failed to load agent from ${filePath}: ${message}`);
 			}
 		}

@@ -56,6 +56,11 @@ function parseLineWithPlaceholders(line: string) {
 	return segments;
 }
 
+// What compaction sends in place of the messages it summarised. It is stored as
+// a user message, so a resumed session replays it; the user never wrote it.
+const COMPACTION_SUMMARY =
+	/^<(?:conversation-summary|external_content source="compaction")>\n/;
+
 const COLLAPSE_WORD_LIMIT = 40;
 const COLLAPSE_CHAR_LIMIT = 300;
 
@@ -63,6 +68,7 @@ export default memo(function UserMessage({
 	message,
 	tokenContent,
 	imageCount = 0,
+	label = 'You',
 }: UserMessageProps) {
 	const {colors} = useTheme();
 	const boxWidth = useTerminalWidth();
@@ -75,8 +81,19 @@ export default memo(function UserMessage({
 		return null;
 	}
 
-	// Inner text width: the body is indented by 2.
-	const textWidth = boxWidth - 2;
+	if (COMPACTION_SUMMARY.test(message)) {
+		return (
+			<Box marginBottom={1}>
+				<Text color={colors.secondary} wrap="truncate-end">
+					✻ Earlier conversation compacted into a summary (~
+					{tokens.toLocaleString('en-US')} tokens)
+				</Text>
+			</Box>
+		);
+	}
+
+	// Inner text width: outer width minus left border (1) and padding (1 each side)
+	const textWidth = boxWidth - 3;
 	const strippedMessage = stripVSCodeContext(message);
 	const wordCount = [...strippedMessage.matchAll(/\S+/g)].length;
 	const isLongMessage =
@@ -93,10 +110,24 @@ export default memo(function UserMessage({
 
 	return (
 		<Box flexDirection="column" marginBottom={1}>
-			<Text color={colors.primary} bold>
-				You:
-			</Text>
-			<Box flexDirection="column" marginLeft={2}>
+			<Box marginBottom={1}>
+				<Text color={colors.primary} bold>
+					{label}:
+				</Text>
+			</Box>
+			{/* Same shape as a reply (see AssistantMessageBox), in the user's colour. */}
+			<Box
+				flexDirection="column"
+				marginBottom={1}
+				width={boxWidth}
+				paddingX={1}
+				borderStyle="bold"
+				borderLeft={true}
+				borderRight={false}
+				borderTop={false}
+				borderBottom={false}
+				borderLeftColor={colors.primary}
+			>
 				{lines.map((line, lineIndex) => {
 					// Skip empty lines — they create paragraph spacing via marginBottom.
 					if (line.trim() === '') {
@@ -123,16 +154,18 @@ export default memo(function UserMessage({
 						</Box>
 					);
 				})}
-				{isLongMessage && (
-					<Text color={colors.secondary}>Full prompt: ↑ history</Text>
-				)}
-				{imageCount > 0 && (
-					<Text color={colors.info}>
-						■ {imageCount} image{imageCount === 1 ? '' : 's'} attached
-					</Text>
-				)}
-				<Text color={colors.secondary}>~{tokens.toLocaleString()} tokens</Text>
 			</Box>
+			{isLongMessage && (
+				<Text color={colors.secondary}>Full prompt: ↑ history</Text>
+			)}
+			{imageCount > 0 && (
+				<Text color={colors.info}>
+					■ {imageCount} image{imageCount === 1 ? '' : 's'} attached
+				</Text>
+			)}
+			<Text color={colors.secondary}>
+				~{tokens.toLocaleString('en-US')} tokens
+			</Text>
 		</Box>
 	);
 });

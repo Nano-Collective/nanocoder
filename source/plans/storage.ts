@@ -130,34 +130,33 @@ export class PlanStore {
 	}
 
 	async getActivePlanId(): Promise<string | null> {
-		await this.ensureDirs();
+		try {
+			await fs.access(this.getPlansDir());
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+			throw error;
+		}
 		return this.withLock(async () => {
-			const index = await this.readIndexUnlocked();
-			if (index.activePlanId) return index.activePlanId;
-
-			// A valid index with an explicit null means the user disabled active
-			// plan injection. Only recover when the index itself is missing or
-			// corrupt; don't silently reactivate a plan the user switched off.
-			const indexExists = await pathExists(this.getIndexPath());
-			if (indexExists) {
-				try {
-					const parsed = JSON.parse(
-						await fs.readFile(this.getIndexPath(), 'utf8'),
-					) as Partial<PlanIndex>;
-					if (
-						parsed?.version === INDEX_VERSION &&
-						(parsed.activePlanId === null ||
-							typeof parsed.activePlanId === 'string') &&
-						Array.isArray(parsed.plans)
-					) {
-						return parsed.activePlanId;
-					}
-				} catch {
-					// Fall through to rebuilding from durable plan files.
+			// An explicit null disables plan injection. Only recover a missing or corrupt index.
+			try {
+				const parsed = JSON.parse(
+					await fs.readFile(this.getIndexPath(), 'utf8'),
+				) as Partial<PlanIndex>;
+				if (
+					parsed?.version === INDEX_VERSION &&
+					(parsed.activePlanId === null ||
+						typeof parsed.activePlanId === 'string') &&
+					Array.isArray(parsed.plans)
+				) {
+					return parsed.activePlanId;
 				}
+			} catch {
+				// Fall through to rebuilding from durable plan files.
 			}
 
 			const plans = await this.scanSummariesUnlocked();
+			if (!plans.length) return null;
+			await this.ensureDirs();
 			const recovered: PlanIndex = {
 				version: INDEX_VERSION,
 				activePlanId: plans[0]?.id ?? null,

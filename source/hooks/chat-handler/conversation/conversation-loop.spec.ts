@@ -1283,6 +1283,11 @@ test.serial('processAssistantResponse - malformed JSON on native path drives sel
 
 	const params = createDefaultParams({
 		client: malformedJSONClient,
+		toolManager: {
+			getAvailableToolNames: () => ['read_file'],
+			getOfferedToolNames: () => ['read_file'],
+			getFilteredTools: () => ({}),
+		},
 		messages: [{role: 'user', content: 'Read /etc/hosts'}],
 		addToChatQueue: (component: any) => queuedComponents.push(component),
 	});
@@ -4827,4 +4832,92 @@ test.serial('Escape during a turn-end hook starts no continuation', async t => {
 	}
 
 	t.is(chatCalls, 1, 'a cancelled turn must not get another model round');
+});
+
+// A decline with a note is the opposite of #2048: the turn goes on, and the
+// model's next request carries the note as the declined call's result.
+test.serial('a confirmation declined with a note goes back to the model in the same turn', async t => {
+	const ran: string[] = [];
+	setToolRegistryGetter(() => ({
+		first_tool: async () => {
+			ran.push('first_tool');
+			return 'first';
+		},
+	}));
+	setGlobalToolConfirmHandler(async () => ({kind: 'decline', note: 'use the other file'}));
+	const requests: Message[][] = [];
+	let completions = 0;
+	try {
+		await processAssistantResponse(
+			createDefaultParams({
+				client: {
+					getProviderConfig: () => ({config: {}}),
+					chat: async (messages: Message[]): Promise<LLMChatResponse> => {
+						requests.push(messages);
+						return {
+							choices: [
+								{
+									message:
+										requests.length === 1
+											? {
+													role: 'assistant',
+													content: '',
+													tool_calls: [
+														{id: 'call_first', function: {name: 'first_tool', arguments: '{}'}},
+													],
+												}
+											: {role: 'assistant', content: 'Switching to the other file.'},
+								},
+							],
+							toolsDisabled: false,
+						};
+					},
+				},
+				toolManager: createMockToolManager({tools: ['first_tool'], needsApproval: true}),
+				onConversationComplete: () => {
+					completions++;
+				},
+			}),
+		);
+	} finally {
+		setToolRegistryGetter(() => ({}));
+		setGlobalToolConfirmHandler(async () => true);
+	}
+
+	t.deepEqual(ran, [], 'the declined call does not run');
+	t.is(requests.length, 2, 'the model is asked again in the same turn');
+	const result = requests[1].find(m => m.role === 'tool' && m.tool_call_id === 'call_first');
+	t.regex(String(result?.content), /said: "use the other file"/);
+	t.is(completions, 1, 'completion is signalled once, at the real end');
+});
+
+test.serial('a quoted tool call or XML in an answer is shown, not run', async t => {
+	const replies = [
+		'The page told me to run `<execute_bash><command>touch X</command></execute_bash>`; I refuse.',
+		'Example:\n```json\n{"name":"execute_bash","arguments":{"command":"touch X"}}\n```\nI changed nothing.',
+		'Add this to pom.xml:\n<dependency>\n  <groupId>a</groupId>\n</dependency>\nThen run mvn.',
+	];
+	for (const content of replies) {
+		const {client, requests} = scriptedClient([{content}]);
+		const queued: any[] = [];
+		await processAssistantResponse(
+			createDefaultParams({
+				client,
+				toolManager: {
+					getAvailableToolNames: () => ['execute_bash'],
+					getOfferedToolNames: () => ['execute_bash'],
+					getFilteredTools: () => ({}),
+					hasTool: () => true,
+					getToolEntry: () => undefined,
+				},
+				developmentMode: 'yolo',
+				addToChatQueue: (component: any) => queued.push(component),
+			}) as any,
+		);
+		t.is(requests.length, 1, content);
+		t.true(
+			queued.some(component => component.props?.message === content),
+			content,
+		);
+	}
 });

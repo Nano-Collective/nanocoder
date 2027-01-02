@@ -63,10 +63,13 @@ import {resolveSession} from '@/session/resolve-session';
 import {
 	type Session,
 	SessionManager,
+	SessionSaveConflictError,
 	sessionManager,
 } from '@/session/session-manager';
+import {forkTitle, startsWithMessages} from '@/session/session-merge';
 import {deriveTitleFromFirstMessage} from '@/session/title-generator';
 import type {JsonSchemaDocument} from '@/tools/runtime/schema-validate';
+import {isFileMutationTool} from '@/tools/runtime/tool-approval';
 import {
 	formatToolAccessSummary,
 	getRunToolAccess,
@@ -401,6 +404,9 @@ export async function runPlainShell(
 				);
 				if (resolved.ok) resumedSession = resolved.session;
 				else if (!continueRequested) throw new Error(resolved.message);
+				else if (resolved.reason !== 'empty') {
+					notifyWarning(`${resolved.message}. Starting a new session.`);
+				}
 				// A raw id can name a session from another project. This run reads,
 				// edits and trusts the current directory, so the session moves here.
 				if (
@@ -573,15 +579,12 @@ export async function runPlainShell(
 				deriveTitleFromFirstMessage(prompt) ??
 				'Untitled session';
 			if (resumedSession) {
-				await deps.sessionManager.saveSession({
-					...resumedSession,
+				savedSessionId = await saveResumedRun(
+					deps.sessionManager,
+					resumedSession,
 					messages,
-					messageCount: messages.length,
-					provider,
-					model,
-					workingDirectory: process.cwd(),
-					lastAccessedAt: new Date().toISOString(),
-				});
+					{provider, model},
+				);
 			} else {
 				await deps.sessionManager.createSession({
 					id: sessionId,
@@ -593,8 +596,8 @@ export async function runPlainShell(
 					messages,
 					source: 'run',
 				});
+				savedSessionId = sessionId;
 			}
-			savedSessionId = sessionId;
 		} catch (error) {
 			outcome = {
 				kind: 'error',
@@ -679,6 +682,7 @@ export async function runPlainShell(
 				formatToolApprovalRequired(
 					outcome.toolNames,
 					outcome.autoAcceptWouldRun,
+					developmentMode,
 				),
 			);
 			await finish(2);
@@ -690,24 +694,106 @@ export async function runPlainShell(
 	}
 }
 
+/** Saves retried when other runs keep writing the same session. */
+const MAX_SESSION_SAVE_ATTEMPTS = 10;
+
+/**
+ * Save a run that continued `resumed`, and return the id of the session it is
+ * in. Another run or window can have written the session since this one read
+ * it. Its turns stay, and this run's own turns are added after them; when the
+ * two histories do not line up (one was compacted), this run gets a session of
+ * its own. Either way the user is told.
+ */
+async function saveResumedRun(
+	manager: SessionManager,
+	resumed: Session,
+	messages: Message[],
+	client: {provider: string; model: string},
+): Promise<string> {
+	const start = settleUnansweredToolCalls(resumed.messages);
+	let base = resumed;
+	let merged = messages;
+	for (let attempt = 1; ; attempt++) {
+		try {
+			await manager.saveSession({
+				...base,
+				...client,
+				messages: merged,
+				messageCount: merged.length,
+				workingDirectory: process.cwd(),
+				lastAccessedAt: new Date().toISOString(),
+			});
+			if (base !== resumed) {
+				notifyWarning(
+					`Session ${resumed.id} was also continued by another process while this run was working. Both are saved in it: this run's messages come after the other's.`,
+				);
+			}
+			return resumed.id;
+		} catch (error) {
+			if (
+				!(error instanceof SessionSaveConflictError) ||
+				attempt >= MAX_SESSION_SAVE_ATTEMPTS
+			) {
+				throw error;
+			}
+		}
+
+		const current = await manager.readSession(resumed.id);
+		if (
+			!current ||
+			!startsWithMessages(current.messages, resumed.messages) ||
+			!startsWithMessages(messages, start)
+		) {
+			const own = await manager.createSession({
+				title: current ? forkTitle(current.title) : resumed.title,
+				titleManuallySet: true,
+				...client,
+				messages,
+				messageCount: messages.length,
+				workingDirectory: process.cwd(),
+				source: 'run',
+				parentId: resumed.id,
+			});
+			notifyWarning(
+				`Session ${resumed.id} was ${current ? 'rewritten' : 'deleted'} by another process while this run was working. This run is saved as a new session, ${own.id}.`,
+			);
+			return own.id;
+		}
+		base = current;
+		merged = [
+			...settleUnansweredToolCalls(current.messages),
+			...messages.slice(start.length),
+		];
+	}
+}
+
 /**
  * Only suggests what would change the result. Auto-accept still asks before
  * bash and irreversible file ops, so it is offered only when it would have run
  * every blocked call. `alwaysAllow` is read only from inside the `nanocoder`
- * object, so the hint spells out that shape.
+ * object, so the hint spells out that shape. Architect waives file edits
+ * except the ones its checkpoint cannot restore, which `alwaysAllow` does not
+ * unblock, so the hint leaves it out when one of those stopped the run.
  */
 function formatToolApprovalRequired(
 	toolNames: string[],
 	autoAcceptWouldRun: boolean,
+	developmentMode: DevelopmentMode,
 ): string {
 	const uniqueNames = [...new Set(toolNames)];
 	const modes = autoAcceptWouldRun
 		? '--mode auto-accept or --mode yolo'
 		: '--mode yolo';
+	const prefix = `${TOOL_APPROVAL_REQUIRED_PREFIX}${uniqueNames.join(', ')}. Re-run with ${modes}`;
+	if (
+		developmentMode === 'architect' &&
+		uniqueNames.some(name => isFileMutationTool(name))
+	) {
+		return `${prefix}.`;
+	}
 	const quotedNames = uniqueNames.map(name => JSON.stringify(name)).join(', ');
 	return (
-		`${TOOL_APPROVAL_REQUIRED_PREFIX}${uniqueNames.join(', ')}. ` +
-		`Re-run with ${modes}, or allow ${uniqueNames.length === 1 ? 'it' : 'them'} ` +
+		`${prefix}, or allow ${uniqueNames.length === 1 ? 'it' : 'them'} ` +
 		`in agents.config.json: {"nanocoder": {"alwaysAllow": [${quotedNames}]}}`
 	);
 }

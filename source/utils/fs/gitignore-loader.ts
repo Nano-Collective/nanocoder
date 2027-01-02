@@ -212,6 +212,37 @@ export async function addNestedGitignore(
 	return true;
 }
 
+/** Ignore rules for a walk that picks up nested .gitignore files on the way. */
+export interface WalkIgnore {
+	/** Add the .gitignore of a directory below the root; see {@link addNestedGitignore}. */
+	enter(absoluteDir: string, dirPrefix: string): Promise<void>;
+	/** Whether a root-relative path (forward slashes) is ignored. */
+	ignores(relativePath: string, isDirectory: boolean): boolean;
+}
+
+/**
+ * {@link loadGitignore} for walkers. .nanocoderignore stays the last layer
+ * however many nested .gitignore files are added, so one of those cannot
+ * reveal what the user hid.
+ */
+export function loadWalkIgnore(workspaceRoot: string): WalkIgnore {
+	const git = loadGitignore(workspaceRoot, {nanocoderIgnore: false});
+	const nanocoder = loadNanocoderIgnore(workspaceRoot);
+	const layer = () => ignore().add(git).add(nanocoder);
+	let layered = layer();
+	return {
+		async enter(absoluteDir, dirPrefix) {
+			if (await addNestedGitignore(git, absoluteDir, dirPrefix)) {
+				layered = layer();
+			}
+		},
+		// Directory-only patterns (`dist/`) match only the trailing-slash form.
+		ignores: (relativePath, isDirectory) =>
+			layered.ignores(relativePath) ||
+			(isDirectory && layered.ignores(`${relativePath}/`)),
+	};
+}
+
 /**
  * Export default ignore directories for use in other contexts
  * (e.g., building command-line arguments for grep/find)

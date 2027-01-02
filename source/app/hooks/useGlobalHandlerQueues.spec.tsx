@@ -6,7 +6,9 @@ import {
 	signalQuestion,
 } from '@/tools/runtime/question-queue';
 import {
+	canAskForToolApproval,
 	type PendingToolApproval,
+	setGlobalToolApprovalHandler,
 	signalToolApproval,
 } from '@/tools/runtime/tool-approval-queue';
 import {signalToolConfirm} from '@/tools/runtime/tool-confirm-queue';
@@ -29,7 +31,7 @@ function spy<T extends unknown[] = unknown[]>(): CallSpy<T> {
 
 let captured: ReturnType<typeof useGlobalHandlerQueues> | null = null;
 
-function setup() {
+function setup(nonInteractiveMode = false) {
 	const setPendingQuestion = spy<[PendingQuestion | null]>();
 	const setIsQuestionMode = spy<[boolean]>();
 
@@ -37,6 +39,7 @@ function setup() {
 		captured = useGlobalHandlerQueues({
 			setPendingQuestion,
 			setIsQuestionMode,
+			nonInteractiveMode,
 		});
 		return null;
 	}
@@ -62,6 +65,14 @@ test('returns the expected handler surface', t => {
 	t.is(typeof hook.handleQuestionAnswer, 'function');
 	t.is(typeof hook.handleSubagentToolApproval, 'function');
 	t.is(hook.pendingSubagentApproval, null);
+});
+
+test('a non-interactive run denies a subagent approval instead of waiting', async t => {
+	setGlobalToolApprovalHandler(null as never);
+	setup(true);
+
+	t.false(canAskForToolApproval());
+	t.false(await signalToolApproval(approvalFrom('agent-A')));
 });
 
 test('signalQuestion drives setPendingQuestion + setIsQuestionMode', async t => {
@@ -374,4 +385,27 @@ test('a signal already aborted never reaches the screen', async t => {
 
 	t.false(await approval);
 	t.deepEqual(setPendingQuestion.calls, [], 'nothing was presented');
+});
+
+test('a decision answer reaches the waiting caller unchanged on both approval queues', async t => {
+	setup();
+
+	const decline = {kind: 'decline', note: 'use pnpm'} as const;
+	const session = {
+		kind: 'approve-session',
+		rule: {kind: 'bash-command', command: 'pnpm test'},
+	} as const;
+
+	const confirm = signalToolConfirm({
+		toolCall: {id: 'm1', function: {name: 'execute_bash', arguments: {}}},
+	} as unknown as Parameters<typeof signalToolConfirm>[0]);
+	captured!.handleToolConfirmation(decline);
+	t.is(await confirm, decline);
+
+	const approval = signalToolApproval({
+		toolName: 'execute_bash',
+		args: {},
+	} as unknown as PendingToolApproval);
+	captured!.handleSubagentToolApproval(session);
+	t.is(await approval, session);
 });

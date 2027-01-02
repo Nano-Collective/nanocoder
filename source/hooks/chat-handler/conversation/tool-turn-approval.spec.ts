@@ -62,6 +62,8 @@ function harness(
 		manager: ToolManager;
 		signal?: AbortSignal;
 		onGenerating?: (generating: boolean) => void;
+		mayBeQuotedCalls?: boolean;
+		mode?: ToolTurnContext['developmentMode'];
 	},
 ): Harness {
 	const prompts: string[] = [];
@@ -102,7 +104,8 @@ function harness(
 		conversationStateManager: {
 			current: {updateAfterToolExecution: () => {}},
 		} as ToolTurnContext['conversationStateManager'],
-		developmentMode: 'normal',
+		developmentMode: options.mode ?? 'normal',
+		mayBeQuotedCalls: options.mayBeQuotedCalls,
 		nonInteractiveMode: false,
 		currentProvider: 'test',
 		currentModel: 'test',
@@ -383,4 +386,34 @@ test('abort during a slow validator cancels this call and the rest without promp
 	t.deepEqual(run.handlerCalls, []);
 	t.is(validatorCalls, 1, 'the late resolution must not check the rest');
 	t.deepEqual(outcome.results, resultsSnapshot);
+});
+
+test.serial('a call that may only be quoted is confirmed even in yolo', async t => {
+	const manager = {
+		getToolEntry: (name: string) => ({name, tool: SCHEMA_TOOL, readOnly: true}),
+		getToolValidator: () => undefined,
+		isReadOnly: () => true,
+		getToolFormatter: () => undefined,
+	} as unknown as ToolManager;
+	const calls = [call('a', 'look', {path: 'x'})];
+
+	const quoted = harness(t, {
+		manager,
+		mode: 'yolo',
+		mayBeQuotedCalls: true,
+		handlers: {look: async () => 'seen'},
+	});
+	const declined = await quoted.run(calls);
+	t.deepEqual(quoted.prompts, ['look']);
+	t.deepEqual(quoted.handlerCalls, []);
+	t.is(declined.kind, 'stop');
+
+	const plain = harness(t, {
+		manager,
+		mode: 'yolo',
+		handlers: {look: async () => 'seen'},
+	});
+	await plain.run(calls);
+	t.deepEqual(plain.prompts, []);
+	t.deepEqual(plain.handlerCalls, ['look']);
 });

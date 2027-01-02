@@ -116,6 +116,9 @@ test('first-run discovery keeps chat models and filters known embedding and rera
 		'BAAI/bge-reranker-v2-m3',
 		'embeddinggemma:latest',
 		'snowflake-arctic-embed2:568m',
+		// Relayed to ollama.com, so not local.
+		'glm-5.4:cloud',
+		'devstral-2:123b-cloud',
 		'paraphrase-multilingual:latest',
 		'qwen3:8b',
 		'embed-labs/custom-chat:latest',

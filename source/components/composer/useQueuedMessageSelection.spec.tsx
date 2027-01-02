@@ -17,6 +17,7 @@ const settle = () => new Promise(resolve => setTimeout(resolve, 20));
 function setup(initial: {messages: QueuedUserMessage[]; input?: string}) {
 	const loaded: string[] = [];
 	const removed: string[] = [];
+	const moved: string[] = [];
 	let queue!: Queue;
 	let props = {messages: initial.messages, input: initial.input ?? ''};
 	const onLoadForEditing = (m: QueuedUserMessage) => {
@@ -24,6 +25,9 @@ function setup(initial: {messages: QueuedUserMessage[]; input?: string}) {
 	};
 	const onRemoveQueuedMessage = (id: string) => {
 		removed.push(id);
+	};
+	const onMoveQueuedMessage = (id: string, direction: string) => {
+		moved.push(`${id} ${direction}`);
 	};
 	function Probe({
 		messages,
@@ -36,6 +40,7 @@ function setup(initial: {messages: QueuedUserMessage[]; input?: string}) {
 			queuedMessages: messages,
 			input,
 			onRemoveQueuedMessage,
+			onMoveQueuedMessage,
 			onLoadForEditing,
 		});
 		return null;
@@ -44,6 +49,7 @@ function setup(initial: {messages: QueuedUserMessage[]; input?: string}) {
 	return {
 		loaded,
 		removed,
+		moved,
 		get queue() {
 			return queue;
 		},
@@ -111,16 +117,32 @@ test('Delete removes the selected message and keeps a neighbour selected', async
 	t.is(s.queue.selectedIndex, 1, 'removing the last item selects the one above');
 });
 
-test('the selection is clamped when the queue shrinks, and cleared when it empties', async t => {
+test('the selection follows its message, and clears once that message leaves', async t => {
 	const s = setup({messages: [msg('a'), msg('b'), msg('c')]});
 	t.teardown(s.unmount);
 	for (let i = 0; i < 3; i++) await s.act(q => q.navigate('down'));
 	t.is(s.queue.selectedIndex, 2);
 
-	await s.update({messages: [msg('a')]});
-	t.is(s.queue.selectedIndex, 0);
-	await s.update({messages: []});
-	t.is(s.queue.selectedIndex, -1);
+	await s.update({messages: [msg('c'), msg('b')]});
+	t.is(s.queue.selectedIndex, 0, 'follows a move and a drain');
+	await s.update({messages: [msg('b')]});
+	t.is(s.queue.selectedIndex, -1, 'does not jump to another message');
+	await s.update({messages: [msg('c'), msg('b')]});
+	t.is(s.queue.selectedIndex, -1, 'stays cleared if it is re-queued');
+});
+
+test('moveSelected moves only a selected message from an empty prompt', async t => {
+	const s = setup({messages: [msg('a'), msg('b')]});
+	t.teardown(s.unmount);
+
+	t.false(await s.act(q => q.moveSelected('later')), 'nothing selected');
+	await s.act(q => q.navigate('down'));
+	t.true(await s.act(q => q.moveSelected('later')));
+	t.true(await s.act(q => q.moveSelected('earlier')), 'consumed at the end');
+	t.deepEqual(s.moved, ['a later', 'a earlier']);
+
+	await s.update({input: 'typing'});
+	t.false(await s.act(q => q.moveSelected('later')));
 });
 
 test('resetSelection returns to the prompt', async t => {

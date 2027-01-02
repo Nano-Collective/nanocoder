@@ -30,9 +30,9 @@ The modes differ along two axes: whether each tool call is gated, and whether an
 | **Auto-accept** | Bash, `browser`, `git_commit`, `git_pr` create/comment/review, `file_op` deletes and overwrites, MCP tools (unless the server marks them read-only or lists them in `alwaysAllow`), and custom tools with `approval: always` | Yes | Before risky calls |
 | **Yolo** | None | Yes | None |
 | **Plan** | N/A - cannot mutate | No | The plan, before any work |
-| **Architect** | Bash, `browser`, MCP tools and custom tools with `approval: always` (`file_op` is covered by the checkpoint; `git_commit` and `git_pr` are removed) | Yes | The whole turn, after it runs |
+| **Architect** | Bash, `browser`, MCP tools and custom tools with `approval: always` and file edits under `.git/` (`file_op` is covered by the checkpoint; `git_commit` and `git_pr` are removed) | Yes | The whole turn, after it runs |
 
-In every mode, tools listed in the top-level [`nanocoder.alwaysAllow`](../configuration/index.md#tool-auto-approval) skip the prompt.
+In every mode, tools listed in the top-level [`nanocoder.alwaysAllow`](../configuration/index.md#tool-auto-approval) skip the prompt. So do the calls you approve with "don't ask again this session" (see [Answering an approval prompt](#answering-an-approval-prompt)), which are narrower: they last only for the conversation, and never cover deletes, overwrites, edits inside `.git/` or changes outside the project.
 
 Plan and architect are the two reviewing modes, and they review different things. Plan reviews a *proposal* before any work happens. Architect lets the work happen and reviews the *result*, with a one-keypress undo.
 
@@ -49,6 +49,27 @@ Read-only tools (`read_file`, `find_files`, `search_file_contents`, `list_direct
 
 **When to use:** Starting a new project, working with code you don't fully understand, or when the AI is making changes you want to review carefully.
 
+### Answering an approval prompt
+
+Every approval prompt, in any mode and for subagents too, offers:
+
+| Option | What happens |
+|--------|--------------|
+| **Yes, execute this tool** | The call runs. |
+| **No, cancel execution** | The call and the rest of the batch are cancelled and the turn ends. |
+| **No, and tell the agent what to do instead** | Type a short note (Enter sends it, Escape goes back to the options). The call does not run, its result is your note, and the turn carries on so the model can act on it. An empty note works like "No". |
+| **Yes, and don't ask again this session** | The call runs, and later calls it covers run without a prompt (see the scope of a grant below). |
+
+What a grant covers depends on the tool:
+
+| Tool | A grant covers |
+|------|----------------|
+| `execute_bash` | The exact same command, and nothing else. A command that spans several lines is not offered the option. |
+| File tools: `write_file`, `string_replace`, `diff_edit`, `file_op`, `edit_notebook`, `lsp_format_document`, and custom tools declared `approval: destructive` | Calls to that tool on files in the folder of the approved file, or below it. A call that names no file is not offered the option. |
+| Any other tool, for example `git_commit`, `git_pr`, `agent`, MCP tools and custom tools declared `approval: always` | **Every** later call to that tool, whatever its arguments. Within the limits below, that is as wide as adding the tool to `alwaysAllow` for the rest of the conversation, so choose it only for a tool you would let run with any arguments. |
+
+"Don't ask again" is kept in memory only, never written to config, and dropped by `/clear`, `/resume` and `/fork`. `/status` lists what is approved, and `/approvals` lists it numbered: `/approvals revoke <number>` asks again for one, `/approvals revoke all` for everything. It is not offered, and never applies, for a prompt raised because the model read [external content](external-content.md), for a delete or an overwrite (a `file_op` approval still asks before deleting), for edits inside `.git/`, for a change outside the primary project, or in plan mode. The bash safety check still runs on every command.
+
 ## Auto-Accept Mode
 
 Automatically accepts and executes most tool calls without confirmation. Some high-risk tools like bash commands still require approval.
@@ -56,7 +77,7 @@ Automatically accepts and executes most tool calls without confirmation. Some hi
 - Significantly faster for iterative workflows
 - All tool execution results are still displayed — you can see what happened
 - The AI can chain multiple actions without waiting for approval
-- Still prompts: `execute_bash`, `browser`, `git_commit`, `git_pr` when it creates, comments on or reviews a pull request, `file_op` when it deletes a file or when a move or copy would overwrite an existing file, MCP tools, and custom tools declared `approval: always`. File edits, `git_add`, and custom tools with `approval: destructive` run without a prompt
+- Still prompts: `execute_bash`, `browser`, `git_commit`, `git_pr` when it creates, comments on or reviews a pull request, `file_op` when it deletes a file or when a move or copy would overwrite an existing file, any file edit under `.git/` (git runs commands named there), MCP tools, and custom tools declared `approval: always`. File edits, `git_add`, and custom tools with `approval: destructive` run without a prompt
 - An MCP tool runs without a prompt only when its server annotates it read-only (`readOnlyHint`) or lists it in the server's [`alwaysAllow`](../configuration/mcp-configuration.md#auto-approve-tools). A server can expose a tool as capable as a shell, so the rest ask first, the same as `execute_bash`
 - A delete or an overwrite shows no diff and cannot be undone, so `file_op` asks first, the same as `rm` through `execute_bash`. Creating directories, and moving or copying to a path that does not exist yet, still run without a prompt
 - `edit_notebook` asks before deleting a cell or changing its type. Source replacements and insertions run without a prompt
@@ -72,6 +93,8 @@ Automatically accepts and executes **every** tool call without a confirmation pr
 - `execute_bash` still refuses a small set of catastrophic commands in every mode (for example `rm -rf /`, `mkfs`, `dd` onto a raw disk, and fork bombs); those are blocked outright rather than prompted. This catches accidents, not a determined attempt: it matches the command text, ignores quoted arguments (so `grep "dd if=" build.log` runs), and is easy to get around, so it is not a security boundary. Quoted text is not ignored on a line with a backslash, a heredoc or a `#` outside quotes. For `rm`, it is ignored only when every command on the line passes it on as text (`echo`, `printf`, `grep`, `rg`, `cd`, `git add`, `git commit`), so `git commit -m "drop the rm -rf / example" && git push` is still refused
 - The status bar turns red to make it clear you're in yolo mode
 - One safeguard remains: if the model repeats the identical tool call too many times in a row, Nanocoder pauses and asks whether to continue, so a stuck loop cannot drain tokens unattended. See [Retry Limits](../configuration/index.md#retry-limits)
+
+One case still asks: a model with native tool calling that writes a call into its reply text next to other prose. It may only be quoting the call, so Nanocoder shows it to you first.
 
 **When to use:** When you fully trust the AI and want zero interruptions. Use with caution — yolo skips the confirm prompt. File tools still stay inside the project; `execute_bash` does not unless you turn on `nanocoder.sandbox` (writes and network only — see [Configuration](../configuration/index.md#os-sandbox)).
 

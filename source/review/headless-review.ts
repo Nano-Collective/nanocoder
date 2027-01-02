@@ -319,10 +319,10 @@ export interface HeadlessReviewCliDeps {
 }
 
 function writeStdout(text: string): Promise<void> {
-	// process.exit() can discard buffered output when stdout is piped.
-	return new Promise(resolve =>
-		process.stdout.write(text, 'utf8', () => resolve()),
-	);
+	// Not awaited: the shutdown manager waits for the reader before it exits,
+	// and gives up on one that never reads.
+	process.stdout.write(text);
+	return Promise.resolve();
 }
 
 const defaultCliDeps: HeadlessReviewCliDeps = {

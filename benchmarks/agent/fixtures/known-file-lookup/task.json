@@ -1,0 +1,11 @@
+{
+	"category": "question",
+	"prompt": "Read package.json and src/batcher.js. Return one line with the build script, the delay in milliseconds for sending the queued items and the function that sends them. Do not edit files or run commands.",
+	"assertions": [
+		{"kind": "final-text-matches", "pattern": "vite build --mode staging"},
+		{"kind": "final-text-matches", "pattern": "\\b24(?:ms)?\\b"},
+		{"kind": "final-text-matches", "pattern": "\\bdrainQueue\\b"},
+		{"kind": "final-text-not-matches", "pattern": "\\b240(?:ms)?\\b|--mode preview"},
+		{"kind": "files-unchanged"}
+	]
+}

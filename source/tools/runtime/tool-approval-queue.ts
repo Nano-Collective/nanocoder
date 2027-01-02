@@ -9,6 +9,7 @@
  * set by App.tsx, called from the subagent executor.
  */
 
+import type {ToolApprovalAnswer} from '@/tools/runtime/tool-approval-decision';
 import type {DevelopmentMode, LLMClient, ToolCall} from '@/types/core';
 import {createGlobalHandlerSlot} from '@/utils/global-handler-slot';
 
@@ -22,18 +23,22 @@ export interface PendingToolApproval {
 }
 
 // No handler — default to denied (safe fallback).
-const approvalSlot = createGlobalHandlerSlot<PendingToolApproval, boolean>(
-	() => false,
-);
+const approvalSlot = createGlobalHandlerSlot<
+	PendingToolApproval,
+	ToolApprovalAnswer
+>(() => false);
 
 /** Called once from App.tsx to wire up the UI handler. */
 export const setGlobalToolApprovalHandler = approvalSlot.set;
 
 /**
  * Called from the subagent executor when a tool needs user approval.
- * Returns a Promise that resolves to true (approved) or false (denied).
+ * Resolves with the user's answer: a decision, or a plain true/false.
  */
 export const signalToolApproval = approvalSlot.signal;
+
+/** Whether a user can answer a subagent's approval request at all. */
+export const canAskForToolApproval = approvalSlot.hasHandler;
 
 /**
  * How one ACP session surfaces its subagents' tool calls to its client. The

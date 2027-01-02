@@ -1019,3 +1019,16 @@ test.serial('find_files handles negative and fractional maxResults safely', asyn
 		rmSync(testDir, {recursive: true, force: true});
 	}
 });
+
+test('find_files rejects patterns that cannot match, and accepts a trailing slash', async t => {
+	const run = (pattern: string) =>
+		findFilesTool.tool.execute!(
+			{pattern, maxResults: 5},
+			{toolCallId: 'test', messages: []},
+		);
+	await t.throwsAsync(() => run(' '), {message: /pattern is required/});
+	await t.throwsAsync(() => run(join(process.cwd(), 'source/*.tsx')), {
+		message: /is absolute/,
+	});
+	t.regex((await run('source/tools/git/')) as string, /source\/tools\/git$/);
+});

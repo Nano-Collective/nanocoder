@@ -967,3 +967,84 @@ test('processToolUse - preserves a handler failure after cancellation', async t 
 	t.regex(String(result.content), /write failed after side effect/);
 	t.notRegex(String(result.content), /cancelled by the user/i);
 });
+
+// ============================================================================
+// Rewind checkpoints
+// ============================================================================
+
+async function rewindFixture(handlers: Record<string, ToolHandler>) {
+	const fs = await import('node:fs');
+	const path = await import('node:path');
+	const {getSessionTimeline} = await import('@/services/rewind');
+	fs.mkdirSync(path.join(process.cwd(), '.test-temp'), {recursive: true});
+	const dir = fs.mkdtempSync(
+		path.join(process.cwd(), '.test-temp', 'handler-rewind-'),
+	);
+	const sessionId = path.basename(dir);
+	const toolManager = {
+		getToolRegistry: () => handlers,
+		getToolEntry: () => undefined,
+		isReadOnly: () => false,
+	} as unknown as ToolManager;
+	return {
+		dir,
+		timeline: getSessionTimeline(sessionId, dir)!,
+		run: (call: ToolCall) =>
+			processToolUse(call, {
+				toolManager,
+				sessionId,
+				turnId: 'turn-1',
+				workingDirectory: dir,
+			}),
+		write: (file: string, text: string) =>
+			fs.writeFileSync(path.join(dir, file), text),
+		cleanup: () => fs.rmSync(dir, {recursive: true, force: true}),
+	};
+}
+
+test('processToolUse - a failed edit leaves no rewind checkpoint', async t => {
+	const fixture = await rewindFixture({
+		string_replace: async () => {
+			throw new Error('old_str not found');
+		},
+		write_file: async () => ({llmContent: 'refused', isError: true}),
+	});
+	try {
+		fixture.write('user.txt', 'v1');
+		const edit = await fixture.run(
+			createMockToolCall('string_replace', {path: 'user.txt'}),
+		);
+		const create = await fixture.run(
+			createMockToolCall('write_file', {path: 'nope.txt'}),
+		);
+		t.true(edit.isError);
+		t.true(create.isError);
+		t.deepEqual(await fixture.timeline.list(), []);
+	} finally {
+		fixture.cleanup();
+	}
+});
+
+test('processToolUse - a partly applied edit that fails can still be rewound', async t => {
+	const fixture = await rewindFixture({
+		string_replace: async () => {
+			fixture.write('user.txt', 'half');
+			throw new Error('disk full');
+		},
+	});
+	try {
+		fixture.write('user.txt', 'v1');
+		await fixture.run(
+			createMockToolCall('string_replace', {path: 'user.txt'}),
+		);
+		const [entry] = await fixture.timeline.list();
+		t.deepEqual(entry?.filesChanged, ['user.txt']);
+		t.deepEqual(await fixture.timeline.describeRevert(entry!.id), {
+			restore: ['user.txt'],
+			remove: [],
+			keep: [],
+		});
+	} finally {
+		fixture.cleanup();
+	}
+});

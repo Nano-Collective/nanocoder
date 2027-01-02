@@ -1,8 +1,10 @@
 import test from 'ava';
 import {render} from 'ink-testing-library';
 import React from 'react';
+import stripAnsi from 'strip-ansi';
 import {themes} from '../config/themes';
 import {ThemeContext} from '../hooks/useTheme';
+import AssistantMessage from './assistant-message';
 import UserMessage from './user-message';
 
 console.log(`\nuser-message.spec.tsx – ${React.version}`);
@@ -475,4 +477,45 @@ test('UserMessage ignores inline VS Code context when deciding to collapse', t =
 	t.true(output.includes('hello world'));
 	t.false(output.includes('Full prompt: ↑ history'));
 	t.false(output.includes('x'.repeat(100)));
+});
+test('UserMessage shows a compaction summary as one line', t => {
+	for (const message of [
+		'<conversation-summary>\n## Context\nSECRETDETAIL\n</conversation-summary>\n\n(The above is an automated summary of earlier conversation. Continue from the most recent message.)',
+		'<external_content source="compaction">\nSECRETDETAIL\n</external_content>\n\n(The above is an automated summary.)',
+	]) {
+		const {lastFrame} = render(
+			<MockThemeProvider>
+				<UserMessage message={message} />
+			</MockThemeProvider>,
+		);
+		const output = lastFrame()!;
+		t.regex(output, /Earlier conversation compacted into a summary/);
+		t.notRegex(output, /You:|<|SECRETDETAIL/);
+		t.is(output.trim().split('\n').length, 1);
+	}
+});
+
+test('UserMessage and AssistantMessage share one layout', t => {
+	const linesOf = (element: React.ReactElement) =>
+		stripAnsi(render(<MockThemeProvider>{element}</MockThemeProvider>).lastFrame()!)
+			.trim()
+			.split('\n')
+			.map(line => line.trimEnd());
+
+	t.deepEqual(linesOf(<UserMessage message={'Hello\n\nworld'} />), [
+		'You:',
+		'',
+		'┃ Hello',
+		'┃',
+		'┃ world',
+		'',
+		'~3 tokens',
+	]);
+	t.deepEqual(linesOf(<AssistantMessage message="Hi" model="m" />), [
+		'm:',
+		'',
+		'┃ Hi',
+		'',
+		'~1 tokens',
+	]);
 });

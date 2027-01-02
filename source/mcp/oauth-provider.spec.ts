@@ -269,3 +269,35 @@ test.serial('forced login ignores saved tokens without deleting them', async t =
  t.is(saved.tokens()?.access_token, 'working');
  t.is(loadMCPOAuthCredential('https://saved.example/mcp')?.tokens?.access_token, 'working');
 });
+
+test.serial('a rejected refresh never deletes the login another process refreshed', async t => {
+	const options = {serverName: 'r', serverUrl: 'https://rotate.example/mcp'};
+	const token = (n: number) => ({
+		access_token: `at${n}`,
+		refresh_token: `rt${n}`,
+		token_type: 'Bearer',
+	});
+	const a = new MCPOAuthProvider(options);
+	const b = new MCPOAuthProvider(options);
+	await a.saveClientInformation({client_id: 'cid'});
+	await a.saveTokens(token(1));
+	t.is(b.tokens()?.refresh_token, 'rt1');
+
+	// A rotates: B sees the new tokens on its next request.
+	await a.saveTokens(token(2));
+	t.is(b.tokens()?.refresh_token, 'rt2');
+
+	// B was already refreshing with rt1, which the server now rejects.
+	await b.invalidateCredentials('tokens');
+	t.is(b.tokens()?.access_token, 'at2');
+
+	// rt2 itself is rejected: nothing newer to keep.
+	await b.invalidateCredentials('tokens');
+	t.is(b.tokens(), undefined);
+
+	// Same for a client registration replaced by another process.
+	t.is(b.clientInformation()?.client_id, 'cid');
+	await a.saveClientInformation({client_id: 'new'});
+	await b.invalidateCredentials('all');
+	t.is(b.clientInformation()?.client_id, 'new');
+});

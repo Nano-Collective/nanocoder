@@ -1,7 +1,7 @@
 import test from 'ava';
 import {BackpressureDispatcher} from './backpressure';
 import type {SubscriptionDispatcher} from './event-router';
-import type {Event, Subscription} from './types';
+import type {Event, FileAiCommentEvent, Subscription} from './types';
 
 console.log(`\nbackpressure.spec.ts`);
 
@@ -136,4 +136,99 @@ test.serial('dispose rejects new cron and file events', async t => {
 	await bp.dispatch(fileSub('file'), fileEvent('a.md'));
 	await new Promise(resolve => setTimeout(resolve, DEBOUNCE + 20));
 	t.is(inner.calls.length, 0);
+});
+
+function aiCommentSub(id: string): Subscription {
+	return {
+		id,
+		kind: 'file.ai-comment',
+		target: {kind: 'agent', name: 'fixer'},
+		source: 'frontmatter',
+		ownerSkill: 'fixer',
+	};
+}
+
+function aiCommentEvent(comment: string): FileAiCommentEvent {
+	return {
+		kind: 'file.ai-comment',
+		payload: {file: 'a.ts', comment, marker: 'AI!', line: 1, context: ''},
+		at: Date.now(),
+	};
+}
+
+test.serial('AI comments wait for the run in flight and then run in order', async t => {
+	const order: string[] = [];
+	const dropped: Event[] = [];
+	const bp = new BackpressureDispatcher(
+		{
+			async dispatch(_sub, event) {
+				const {comment} = (event as FileAiCommentEvent).payload;
+				order.push(`start ${comment}`);
+				await new Promise(r => setTimeout(r, 10));
+				order.push(`end ${comment}`);
+				if (comment === 'two') throw new Error('run failed');
+			},
+		},
+		{onDrop: (_sub, event) => dropped.push(event)},
+	);
+	const sub = aiCommentSub('s1');
+	for (const comment of ['one', 'two', 'three']) {
+		void bp.dispatch(sub, aiCommentEvent(comment));
+	}
+	await new Promise(r => setTimeout(r, 100));
+
+	t.deepEqual(order, [
+		'start one',
+		'end one',
+		'start two',
+		'end two',
+		'start three',
+		'end three',
+	]);
+	t.is(dropped.length, 0);
+
+	// The subscription is free again afterwards.
+	await bp.dispatch(sub, aiCommentEvent('four'));
+	t.is(order.at(-1), 'end four');
+	bp.dispose();
+});
+
+test.serial('a waiting AI comment is refreshed first, and skipped once its marker is gone', async t => {
+	const inner = recording(10);
+	const bp = new BackpressureDispatcher(inner, {
+		refreshAiComment: async event =>
+			event.payload.comment === 'gone'
+				? null
+				: {...event, payload: {...event.payload, line: 5}},
+	});
+	const sub = aiCommentSub('s1');
+	for (const comment of ['first', 'gone', 'moved']) {
+		void bp.dispatch(sub, aiCommentEvent(comment));
+	}
+	await new Promise(r => setTimeout(r, 80));
+
+	t.deepEqual(
+		inner.calls.map(({event}) => {
+			const {comment, line} = (event as FileAiCommentEvent).payload;
+			return [comment, line];
+		}),
+		[
+			['first', 1],
+			['moved', 5],
+		],
+	);
+	bp.dispose();
+});
+
+test.serial('dispose discards waiting AI comments, and the queue is bounded', async t => {
+	const inner = recording(20);
+	let dropped = 0;
+	const bp = new BackpressureDispatcher(inner, {onDrop: () => dropped++});
+	for (let i = 0; i < 60; i++) {
+		void bp.dispatch(aiCommentSub('s1'), aiCommentEvent(`c${i}`));
+	}
+	t.is(dropped, 9, 'one running, 50 waiting');
+	bp.dispose();
+	await new Promise(r => setTimeout(r, 60));
+	t.is(inner.calls.length, 1);
 });

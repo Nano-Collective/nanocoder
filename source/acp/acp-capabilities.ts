@@ -57,6 +57,7 @@ export const ACP_EXT_METHODS = [
 	'trust/revoke',
 	'models/list',
 	'providers/add',
+	'providers/setup',
 ] as const;
 
 /**

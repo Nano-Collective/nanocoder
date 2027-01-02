@@ -1,6 +1,6 @@
 import {lstat, readdir, realpath} from 'node:fs/promises';
 import {join, relative} from 'node:path';
-import {addNestedGitignore, loadGitignore} from '@/utils/fs/gitignore-loader';
+import {loadWalkIgnore, type WalkIgnore} from '@/utils/fs/gitignore-loader';
 import {isPathInside, realResolvedPrefix} from '@/utils/fs/path-validation';
 
 export interface DirectoryEntry {
@@ -25,6 +25,8 @@ export interface WalkDirectoryResult {
 	entries: DirectoryEntry[];
 	hitCap: boolean;
 	isIgnored: boolean;
+	/** Entries of `dirPath` itself that were left out, by reason. */
+	omitted: {hidden: number; ignored: number};
 }
 
 interface DirectoryQueueItem {
@@ -34,7 +36,7 @@ interface DirectoryQueueItem {
 	root: string;
 	ignoreBase: string;
 	isInsideRoot: boolean;
-	ig: ReturnType<typeof loadGitignore>;
+	ig: WalkIgnore;
 }
 
 /**
@@ -63,7 +65,7 @@ export async function walkDirectory(
 
 	const isInsideInitialRoot = isPathInside(realDirPath, initialRoot);
 	const initialIgnoreBase = isInsideInitialRoot ? initialRoot : realDirPath;
-	const initialIg = loadGitignore(initialIgnoreBase);
+	const initialIg = loadWalkIgnore(initialIgnoreBase);
 
 	const listingHiddenDir = /(^|[/\\])\.[^./\\]/.test(
 		relative(initialIgnoreBase, realDirPath),
@@ -75,11 +77,7 @@ export async function walkDirectory(
 			.filter(Boolean);
 		for (let depth = 1; depth < listedSegments.length; depth++) {
 			const ancestor = listedSegments.slice(0, depth);
-			await addNestedGitignore(
-				initialIg,
-				join(initialRoot, ...ancestor),
-				ancestor.join('/'),
-			);
+			await initialIg.enter(join(initialRoot, ...ancestor), ancestor.join('/'));
 		}
 	}
 
@@ -90,9 +88,10 @@ export async function walkDirectory(
 	const isIgnored =
 		Boolean(relTarget) &&
 		isInsideInitialRoot &&
-		(initialIg.ignores(relTarget) || initialIg.ignores(`${relTarget}/`));
+		initialIg.ignores(relTarget, true);
 
 	const entries: DirectoryEntry[] = [];
+	const omitted = {hidden: 0, ignored: 0};
 	let hitCap = false;
 
 	const queue: DirectoryQueueItem[] = [
@@ -129,14 +128,13 @@ export async function walkDirectory(
 				currentIgnoreBase = currentIsInsideRoot
 					? currentRoot
 					: current.currentPath;
-				currentIg = loadGitignore(currentIgnoreBase);
+				currentIg = loadWalkIgnore(currentIgnoreBase);
 			}
 		}
 
 		try {
 			if (currentIsInsideRoot) {
-				await addNestedGitignore(
-					currentIg,
+				await currentIg.enter(
 					current.currentPath,
 					relative(currentRoot, current.currentPath).replace(/\\/g, '/'),
 				);
@@ -157,6 +155,7 @@ export async function walkDirectory(
 					item.name.startsWith('.') &&
 					!listingHiddenDir
 				) {
+					if (current.depth === 0) omitted.hidden++;
 					continue;
 				}
 
@@ -167,10 +166,8 @@ export async function walkDirectory(
 					'/',
 				);
 
-				if (
-					currentIg.ignores(ignorePath) ||
-					(isDir && currentIg.ignores(`${ignorePath}/`))
-				) {
+				if (currentIg.ignores(ignorePath, isDir)) {
+					if (current.depth === 0) omitted.ignored++;
 					continue;
 				}
 
@@ -235,5 +232,5 @@ export async function walkDirectory(
 		}
 	}
 
-	return {entries, hitCap, isIgnored};
+	return {entries, hitCap, isIgnored, omitted};
 }

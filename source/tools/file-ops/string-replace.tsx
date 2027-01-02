@@ -1,5 +1,5 @@
 import {constants} from 'node:fs';
-import {access, lstat, realpath} from 'node:fs/promises';
+import {access, realpath, stat} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import React from 'react';
 import {getColors} from '@/config/index';
@@ -192,7 +192,7 @@ const executeStringReplace = async (
 	// the file's mtime/size and may have moved the lines below it, so carry the
 	// rest of what the agent had read forward instead of forgetting it.
 	try {
-		const stats = await lstat(absPath);
+		const stats = await stat(absPath);
 		if (hadMatchingSnapshot) rememberFileSnapshot(absPath, newContent);
 		const editStart = fileContent
 			.slice(0, fileContent.indexOf(old_str))
@@ -398,7 +398,8 @@ const stringReplaceValidator = async (
 		const targetLines = getLineNumbersForText(fileContent, old_str);
 		if (targetLines.length > 0) {
 			try {
-				const stats = await lstat(absPath);
+				// stat, not lstat: read_file records a symlink target's stats.
+				const stats = await stat(absPath);
 				const visibilityCheck = hasVisibleLines(absPath, stats, targetLines);
 				if (!visibilityCheck.visible) {
 					return {

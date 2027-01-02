@@ -145,3 +145,9 @@ test('verdict confidence validates the entire number', t => {
 		);
 	}
 });
+
+test('the no-findings sentinel inside a block is not a malformed finding', t => {
+	const parsed = parseFindings('FINDING\nNO FINDINGS\nEND');
+	t.deepEqual(parsed.malformed, []);
+	t.true(parsed.declaredNone);
+});

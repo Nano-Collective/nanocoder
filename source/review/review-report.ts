@@ -32,6 +32,13 @@ function headline(result: GroundedReviewResult): string {
 	}
 }
 
+function indent(text: string): string {
+	return text
+		.split('\n')
+		.map(line => `      ${line}`)
+		.join('\n');
+}
+
 function title(result: GroundedReviewResult, tier: string): string {
 	const status =
 		result.status === 'clarification'
@@ -102,7 +109,11 @@ export function renderGroundedReviewReport(
 					const label = DROPPED_LABELS[entry.reason];
 					return entry.finding
 						? `- \`${entry.finding.file}:${entry.finding.line}\` ${entry.finding.issue} (${label}: ${entry.detail})`
-						: `- Finder output (${label}: ${entry.detail})`;
+						: [
+								`- Finder output (${label}: ${entry.detail})`,
+								// Indented, so the model's text stays literal.
+								...(entry.raw?.trim() ? ['', indent(entry.raw), ''] : []),
+							].join('\n');
 				}),
 			].join('\n'),
 		);

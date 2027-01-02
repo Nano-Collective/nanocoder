@@ -1,6 +1,7 @@
 import {relative, resolve} from 'node:path';
 import ignore from 'ignore';
 import {getAppConfig} from '@/config/index';
+import {defineSessionValue} from '@/services/session-context';
 import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
 import type {
 	FirewallConfig,
@@ -8,11 +9,13 @@ import type {
 	FirewallViolation,
 } from '@/types/firewall';
 import {FIREWALL_DEFAULTS, resolveFirewallConfig} from '@/types/firewall';
+import {realResolvedPrefix} from '@/utils/fs/path-validation';
 import {notifyWarning} from '@/utils/message-queue-core';
 import {
 	detectAnyTypeInjections,
 	detectDeletedTestBlocks,
 	detectExportSignatureModifications,
+	isTestFile,
 } from './ast-checker';
 
 function resolveInitialConfig(): FirewallConfig {
@@ -24,16 +27,18 @@ function resolveInitialConfig(): FirewallConfig {
 	return {...FIREWALL_DEFAULTS};
 }
 
-let sessionConfig: FirewallConfig | null = null;
+const sessionConfig = defineSessionValue<FirewallConfig>();
 
 /**
  * Gets the current active firewall configuration.
  */
 export function getFirewallConfig(): FirewallConfig {
-	if (sessionConfig === null) {
-		sessionConfig = resolveInitialConfig();
+	let config = sessionConfig.get();
+	if (config === null) {
+		config = resolveInitialConfig();
+		sessionConfig.set(config);
 	}
-	return {...sessionConfig};
+	return {...config};
 }
 
 /**
@@ -51,7 +56,7 @@ export function setFirewallConfig(
 				? config.mode !== 'disabled'
 				: current.enabled;
 
-	sessionConfig = {
+	sessionConfig.set({
 		...current,
 		...config,
 		enabled: nextEnabled,
@@ -59,7 +64,7 @@ export function setFirewallConfig(
 		protectedPatterns: config.protectedPatterns
 			? [...config.protectedPatterns]
 			: current.protectedPatterns,
-	};
+	});
 	return getFirewallConfig();
 }
 
@@ -67,7 +72,7 @@ export function setFirewallConfig(
  * Resets the firewall configuration to defaults or agents.config.json.
  */
 export function resetFirewallConfig(): FirewallConfig {
-	sessionConfig = resolveInitialConfig();
+	sessionConfig.set(resolveInitialConfig());
 	return getFirewallConfig();
 }
 
@@ -119,6 +124,21 @@ export function isProtectedPath(
 	}
 }
 
+/** `isProtectedPath` for the path as written and for the file it really is. */
+function touchesProtectedPath(filePath: string, patterns: string[]): boolean {
+	if (isProtectedPath(filePath, patterns)) return true;
+	try {
+		return isProtectedPath(
+			realResolvedPrefix(resolve(getSafeSessionCwd(), filePath)),
+			patterns,
+			undefined,
+			realResolvedPrefix(getProjectRoot()),
+		);
+	} catch {
+		return false; // A symlink loop: the file tools refuse the path.
+	}
+}
+
 /**
  * Evaluates a proposed file mutation against negative-space firewall constraints.
  */
@@ -147,7 +167,7 @@ export function evaluateMutationEnvelope(
 		config.protectedPatterns.length > 0 &&
 		originalContent !== proposedContent
 	) {
-		if (isProtectedPath(filePath, config.protectedPatterns)) {
+		if (touchesProtectedPath(filePath, config.protectedPatterns)) {
 			violations.push({
 				rule: 'protect_config_files',
 				filePath,
@@ -192,8 +212,9 @@ export function evaluateMutationEnvelope(
 
 /**
  * Evaluates a `file_op` delete, move or copy. These carry no new content, so
- * only the protected-path rule applies: deleting or moving away a protected
- * file, or moving or copying over one, is a mutation of that path.
+ * only the path rules apply: deleting or moving away a protected file, or
+ * moving or copying over one, is a mutation of that path, and deleting a test
+ * file deletes its tests.
  */
 export function evaluatePathMutation(
 	operation: 'delete' | 'move' | 'copy',
@@ -217,7 +238,7 @@ export function evaluatePathMutation(
 
 	const violations: FirewallViolation[] = [];
 	for (const path of touched) {
-		if (isProtectedPath(path, config.protectedPatterns)) {
+		if (touchesProtectedPath(path, config.protectedPatterns)) {
 			violations.push({
 				rule: 'protect_config_files',
 				filePath: path,
@@ -225,6 +246,19 @@ export function evaluatePathMutation(
 				details: `Path '${path}' matches firewall protected patterns (${config.protectedPatterns.join(', ')}). Manual modification or explicit firewall configuration is required.`,
 			});
 		}
+	}
+
+	if (
+		config.protectTestCases &&
+		operation === 'delete' &&
+		isTestFile(paths.source)
+	) {
+		violations.push({
+			rule: 'protect_test_cases',
+			filePath: paths.source,
+			message: 'Deletion of a test file blocked.',
+			details: `'${paths.source}' is a test file. Removing unit tests is blocked by firewall.`,
+		});
 	}
 
 	return buildResult(config, touched.join(', '), violations);

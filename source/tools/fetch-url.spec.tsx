@@ -1,3 +1,5 @@
+import {createServer} from 'node:http';
+import type {AddressInfo} from 'node:net';
 import test from 'ava';
 import {render} from 'ink-testing-library';
 import React from 'react';
@@ -1389,4 +1391,51 @@ test.serial('fetch_url refuses binary data', async t => {
 		fetchBody(new Uint8Array([0x89, 0x50, 0, 0, 1]), 'image/png'),
 		{message: /binary data \(image\/png\), not text/},
 	);
+});
+
+test.serial('fetch_url refuses a name that turns internal between the check and the connection', async t => {
+	const {hostResolver} = await import('./fetch-url-guard.js');
+	const originalResolve = hostResolver.resolve;
+	const requests: string[] = [];
+	const server = createServer((request, response) => {
+		requests.push(request.url ?? '');
+		response.end('SECRET');
+	});
+	await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+	const {port} = server.address() as AddressInfo;
+	let lookups = 0;
+	hostResolver.resolve = async () =>
+		++lookups === 1 ? ['93.184.216.34'] : ['127.0.0.1'];
+
+	try {
+		await t.throwsAsync(
+			callFetchUrl({url: `http://rebind.example.test:${port}/secret`}),
+			{message: /rebind\.example\.test resolves to 127\.0\.0\.1/},
+		);
+		t.true(lookups > 1);
+		t.deepEqual(requests, []);
+	} finally {
+		hostResolver.resolve = originalResolve;
+		server.close();
+	}
+});
+
+test.serial('fetch_url follows and checks a redirect that only the GET answers with', async t => {
+	const originalFetch = globalThis.fetch;
+	let target = '/new';
+	globalThis.fetch = async (input, init) => {
+		if (init?.method === 'HEAD') return new Response(null, {status: 200});
+		return String(input).endsWith('/old')
+			? new Response(null, {status: 302, headers: {location: target}})
+			: new Response('moved here', {headers: {'content-type': 'text/plain'}});
+	};
+	try {
+		t.is(await callFetchUrl({url: 'https://get.example.test/old'}), 'moved here');
+		target = 'http://127.0.0.1/';
+		await t.throwsAsync(callFetchUrl({url: 'https://get.example.test/old'}), {
+			message: /internal\/private network/,
+		});
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
 });

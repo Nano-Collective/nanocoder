@@ -46,14 +46,14 @@ test('useTerminalWidth returns calculated box width', t => {
 	);
 
 	t.truthy(capturedWidth);
-	// Box width should be columns - 4, max 120, min 40
+	// Box width should be columns - 4, capped
 	// 100 - 4 = 96
 	t.is(capturedWidth!, 96);
 
 	process.stdout.columns = originalColumns;
 });
 
-test('useTerminalWidth respects minimum width of 40', t => {
+test('useTerminalWidth stays inside a very narrow terminal', t => {
 	const originalColumns = process.stdout.columns;
 	process.stdout.columns = 30; // Very narrow terminal
 
@@ -68,7 +68,7 @@ test('useTerminalWidth respects minimum width of 40', t => {
 	);
 
 	t.truthy(capturedWidth);
-	t.is(capturedWidth!, 40); // Should be clamped to minimum
+	t.is(capturedWidth!, 26); // columns - 4, never wider than the terminal
 
 	process.stdout.columns = originalColumns;
 });

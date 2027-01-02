@@ -333,9 +333,20 @@ export function runConfigCli(
 			setCliProfile(value);
 			i++;
 		} else if (arg.startsWith('--profile=')) {
-			setCliProfile(arg.slice('--profile='.length));
+			const value = arg.slice('--profile='.length);
+			if (!value) {
+				return {exitCode: 1, output: '--profile requires a profile name.'};
+			}
+			setCliProfile(value);
 		} else if (!arg.startsWith('-')) {
 			positional.push(arg);
+		} else if (arg === '--help' || arg === '-h') {
+			return {exitCode: 0, output: CONFIG_CLI_USAGE};
+		} else if (arg !== '--json' && arg !== '--no-color') {
+			return {
+				exitCode: 1,
+				output: `Unknown option "${arg}".\n\n${CONFIG_CLI_USAGE}`,
+			};
 		}
 	}
 

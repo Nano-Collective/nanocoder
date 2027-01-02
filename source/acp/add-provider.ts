@@ -1,4 +1,5 @@
 import {lstatSync, readFileSync} from 'node:fs';
+import type {ProviderConfig} from '@/types/config';
 import {atomicWritePrivateJson} from '@/utils/fs/atomic-write';
 
 const presets = new Map<
@@ -42,6 +43,19 @@ export function appendProvider(file: string, input: Record<string, unknown>) {
 		throw new Error('Invalid provider or model');
 	if (template.key && !process.env[template.key])
 		throw new Error('Missing provider credentials');
+	appendConfiguredProvider(file, {
+		name: preset,
+		baseUrl: template.baseUrl,
+		models: [model],
+		sdkProvider: template.sdkProvider ?? 'openai-compatible',
+		...(template.key ? {apiKey: '$' + template.key} : {}),
+	});
+}
+
+export function appendConfiguredProvider(
+	file: string,
+	provider: ProviderConfig,
+) {
 	const existing = lstatSync(file, {throwIfNoEntry: false});
 	if (existing && !existing.isFile())
 		throw new Error('Expected a regular settings file');
@@ -62,16 +76,10 @@ export function appendProvider(file: string, input: Record<string, unknown>) {
 	if (
 		providers.some(
 			(p: {name: string}) =>
-				p.name.toLowerCase() === String(preset).toLowerCase(),
+				p.name.toLowerCase() === provider.name.toLowerCase(),
 		)
 	)
 		throw new Error('Provider already configured');
-	providers.push({
-		name: preset,
-		baseUrl: template.baseUrl,
-		models: [model],
-		sdkProvider: template.sdkProvider ?? 'openai-compatible',
-		...(template.key ? {apiKey: '$' + template.key} : {}),
-	});
+	providers.push(provider);
 	atomicWritePrivateJson(file, data);
 }

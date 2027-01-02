@@ -17,6 +17,7 @@ import {
 } from './review-context';
 import {
 	type DroppedFinding,
+	malformedFindingsReason,
 	parseFindings,
 	type ReviewFinding,
 	type VerifiedFinding,
@@ -260,6 +261,11 @@ export async function runGroundedReview(
 			detail: 'missing FILE, LINE, SEVERITY, ISSUE, or EVIDENCE',
 			raw,
 		});
+	}
+	if (parsed.malformed.length > 0) {
+		result.incompleteReasons.push(
+			malformedFindingsReason('finder', parsed.malformed.length),
+		);
 	}
 	if (
 		parsed.findings.length === 0 &&

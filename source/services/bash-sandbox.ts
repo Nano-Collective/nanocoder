@@ -170,8 +170,8 @@ export function macSandboxProfile(
 	).join('\n');
 	// The later deny wins over the project-root allowance above it. Seatbelt
 	// checks the path, so a missing entry cannot be created either.
-	// LaunchServices and Apple Events would have `open` and `osascript` start
-	// programs outside the jail.
+	// LaunchServices, Apple Events and launchd would have `open`, `osascript`
+	// and `launchctl` start programs outside the jail.
 	return `(version 1)
 (allow default)
 (deny network*)
@@ -184,6 +184,8 @@ ${extras}
 ${readOnly}
 )
 (deny appleevent-send)
+(deny job-creation)
+(deny process-exec (literal "/bin/launchctl"))
 (deny mach-lookup
   (global-name "com.apple.coreservices.launchservicesd")
   (global-name "com.apple.coreservices.quarantine-resolver")

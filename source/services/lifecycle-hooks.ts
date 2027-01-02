@@ -8,9 +8,11 @@ import {matchGlob, toPosixPath} from '@/events/event-router';
 import {runPluginHooks} from '@/plugins/host';
 import {getActiveSessionContext} from '@/services/session-context';
 import {getProjectRoot, getSafeSessionCwd} from '@/services/session-cwd';
+import {serialExploreStep} from '@/subagents/explore-batch';
 import {truncateToolResult} from '@/tools/runtime/truncate-tool-result';
 import type {HookDefinition, HookEvent} from '@/types/config';
 import type {ToolCall} from '@/types/core';
+import {realResolvedPrefix} from '@/utils/fs/path-validation';
 import {getKeyGeneratorSessionId} from '@/utils/key-generator';
 import {notifyError} from '@/utils/message-queue-core';
 import {signalProcessTree} from '@/utils/process-tree';
@@ -350,23 +352,32 @@ function appliesTo(
  * cwd) and matched as the project-relative path, plus the absolute one for
  * patterns written that way. Matching the raw string let a path-scoped
  * pre-tool-use veto on `src/**` silently miss `./src/a.ts` and, after `cd src`,
- * `a.ts`: the same file.
+ * `a.ts`: the same file. The real path is matched too, so a symlink into `src/`
+ * or, on a case-insensitive disk, `SRC/a.ts` does not slip past either.
  */
 function matchesAnyPath(patterns: string[], filePath: string): boolean {
 	const absPath = resolve(getSafeSessionCwd(), filePath);
-	const candidates = [toPosixPath(absPath)];
+	const spellings = [absPath];
+	try {
+		spellings.push(realResolvedPrefix(absPath));
+	} catch {
+		// A symlink loop: there is no real path, and the file tools refuse it.
+	}
+	const candidates = spellings.map(spelling => toPosixPath(spelling));
 	for (const root of projectRootSpellings()) {
-		const relativePath = relative(root, absPath);
-		// Skip a path that escapes the root: `../` segments cannot usefully be
-		// matched against project-relative globs. On Windows another drive gives
-		// back an absolute path.
-		if (
-			relativePath &&
-			relativePath !== '..' &&
-			!relativePath.startsWith(`..${sep}`) &&
-			!isAbsolute(relativePath)
-		) {
-			candidates.push(toPosixPath(relativePath));
+		for (const spelling of spellings) {
+			const relativePath = relative(root, spelling);
+			// Skip a path that escapes the root: `../` segments cannot usefully be
+			// matched against project-relative globs. On Windows another drive
+			// gives back an absolute path.
+			if (
+				relativePath &&
+				relativePath !== '..' &&
+				!relativePath.startsWith(`..${sep}`) &&
+				!isAbsolute(relativePath)
+			) {
+				candidates.push(toPosixPath(relativePath));
+			}
 		}
 	}
 
@@ -383,7 +394,7 @@ function matchesAnyPath(patterns: string[], filePath: string): boolean {
 function projectRootSpellings(): string[] {
 	const root = getProjectRoot();
 	try {
-		const real = realpathSync(root);
+		const real = realpathSync.native(root);
 		return real === root ? [root] : [root, real];
 	} catch {
 		return [root];
@@ -932,15 +943,17 @@ export async function runLifecycleHooks(
 	context: HookContext = {},
 	signal?: AbortSignal,
 ): Promise<HookOutcome> {
-	const shell = await runShellHooks(event, context, signal);
-	if (shell.blocked) return shell;
+	return serialExploreStep(async () => {
+		const shell = await runShellHooks(event, context, signal);
+		if (shell.blocked) return shell;
 
-	// A cancelled turn must not go on to run plugin hooks either.
-	const plugin = signal?.aborted
-		? {blocked: false, output: '', failures: []}
-		: await runPluginHooks(event, context);
-	const output = [shell.output, plugin.output].filter(Boolean).join('\n');
-	return {...plugin, output, failures: shell.failures};
+		// A cancelled turn must not go on to run plugin hooks either.
+		const plugin = signal?.aborted
+			? {blocked: false, output: '', failures: []}
+			: await runPluginHooks(event, context);
+		const output = [shell.output, plugin.output].filter(Boolean).join('\n');
+		return {...plugin, output, failures: shell.failures};
+	}, event === 'post-tool-use');
 }
 
 async function runShellHooks(

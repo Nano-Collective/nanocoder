@@ -59,7 +59,7 @@ Nanocoder is a React-based CLI coding agent built with Ink.js that provides loca
 - `source/tool-calling/` - XML/text tool-call parsers for the fallback path (non-native-tool models)
 - `source/services/` - Checkpoint manager, bash executor, file snapshots, lifecycle hooks (user shell commands run at fixed points in the agent loop), update checker, desktop notifications
 - `source/input/` - Ink-free prompt-input model behind `components/composer/`: paste and attachment placeholders, paste detection, atomic placeholder deletion, `@file` / MCP resource mentions, file autocomplete, clipboard images, and `assemblePrompt` (`prompt-processor.ts`)
-- `source/terminal/` - Terminal protocol and text rendering helpers: keypress, mouse and bracketed-paste parsing, OSC 8 file links, newline-key detection, syntax highlighting, text wrapping, ANSI-aware truncation
+- `source/terminal/` - Terminal protocol and text rendering helpers: keypress, mouse and bracketed-paste parsing, OSC 8 file links, OSC 2 window/tab title, newline-key detection, syntax highlighting, text wrapping, ANSI-aware truncation
 - `source/usage/` - Token/cost usage: breakdown calculator, per-response usage + cost builder (provider-reported tokens priced via models.dev), compact formatters for the per-response indicator, context-window percentage from provider-reported usage. Lifetime usage history lives in `source/stats/`
 - `source/session/` - Chat session persistence (autosave / resume)
 - `source/schedule/` - Cron expression helpers (validate, next run, human-readable labels) used by `/skills schedule` and skill cron subscriptions
@@ -105,7 +105,7 @@ File editing uses a content-based approach:
 - `diff_edit`: Applies search/replace edits to a file
 - `write_file`: Whole file overwrites
 
-Two execution paths exist: native tool calling (preferred, via AI SDK) and an XML fallback for models that don't support tools. `LLMChatResponse.toolsDisabled` signals which path produced the response. The conversation loop runs `parseToolCalls()` (in `source/tool-calling/`) whenever the response has no native tool calls — always on the fallback path, and on the native path too, since models marketed as native-tool-capable sometimes regress to emitting tool-call text. Malformed text there feeds the self-correction retry loop capped by `nanocoder.retries.maxMalformedRetries`.
+Two execution paths exist: native tool calling (preferred, via AI SDK) and an XML fallback for models that don't support tools. `LLMChatResponse.toolsDisabled` signals which path produced the response. On the fallback path every frontend runs `parseToolCalls()` (in `source/tool-calling/`) on the reply. On the native path only the TUI and `/review` read calls out of text (models marketed as native-tool-capable sometimes regress to emitting them), through `parseNativeTurnToolCalls()`: such a reply is usually an ordinary answer that may quote a call, so calls in code stay text, only offered tools count, and a call with prose around it always asks the user. `--plain`, ACP and subagents have nobody to ask and never run text calls from a native-tool model. Malformed text there feeds the self-correction retry loop capped by `nanocoder.retries.maxMalformedRetries`.
 
 ### Command System
 

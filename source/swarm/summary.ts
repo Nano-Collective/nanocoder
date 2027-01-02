@@ -44,6 +44,11 @@ export function formatSwarmSummary(
 		}
 	}
 
+	if (snapshot.newBranches?.length) {
+		lines.push(
+			`New branches appeared during the run, probably made by a worker: ${snapshot.newBranches.join(', ')}. Delete the ones you do not want with git branch -D.`,
+		);
+	}
 	if (snapshot.runDir) lines.push(`Logs: ${snapshot.runDir}`);
 	return lines.join('\n');
 }

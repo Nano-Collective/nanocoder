@@ -1,5 +1,6 @@
 import test from 'ava';
 import React from 'react';
+import type {ToolApprovalAnswer} from '../../tools/runtime/tool-approval-decision';
 import {renderWithTheme} from '../../test-utils/render-with-theme';
 import {ChatInput} from './chat-input';
 import type {ChatInputProps} from './chat-input';
@@ -16,7 +17,6 @@ function createDefaultProps(
 		pendingQuestion: null,
 		onQuestionAnswer: () => {},
 		mcpInitialized: true,
-		client: {},
 		pendingSubagentApproval: null,
 		onSubagentToolApproval: () => {},
 		pendingToolConfirmation: null,
@@ -45,7 +45,6 @@ test('ChatInput renders without error', t => {
 test('ChatInput shows UserInput when ready for input', t => {
 	const props = createDefaultProps({
 		mcpInitialized: true,
-		client: {},
 		isToolExecuting: false,
 	});
 
@@ -55,10 +54,17 @@ test('ChatInput shows UserInput when ready for input', t => {
 	unmount();
 });
 
+test('ChatInput keeps the prompt when no provider is active, so /model is reachable', t => {
+	const {lastFrame, unmount} = renderWithTheme(
+		<ChatInput {...createDefaultProps({currentModel: ''})} />,
+	);
+	t.regex(lastFrame()!, /Ask anything/);
+	unmount();
+});
+
 test('ChatInput shows loading spinner when not initialized', t => {
 	const props = createDefaultProps({
 		mcpInitialized: false,
-		client: null,
 	});
 
 	const {lastFrame, unmount} = renderWithTheme(<ChatInput {...props} />);
@@ -294,5 +300,106 @@ test('ChatInput renders the task list and no collapsed badge when showTaskList i
 	t.truthy(output);
 	t.regex(output!, /First task/);
 	t.notRegex(output!, /Tasks \(~1\/2/);
+	unmount();
+});
+
+const approvalRequest = {
+	toolCall: {
+		id: 'call-1',
+		function: {name: 'some_tool', arguments: {}},
+	},
+};
+
+// Swaps the approval in and out under one mounted tree, as the app does.
+function mountSwitchable(props: React.ComponentProps<typeof ChatInput>) {
+	let setApproval: (answer: ChatInputProps['onToolConfirmation'] | null) => void;
+	function Harness() {
+		const [answer, setAnswer] = React.useState<
+			ChatInputProps['onToolConfirmation'] | null
+		>(null);
+		setApproval = next => setAnswer(() => next);
+		return (
+			<ChatInput
+				{...props}
+				pendingToolConfirmation={answer ? approvalRequest : null}
+				onToolConfirmation={answer ?? (() => {})}
+			/>
+		);
+	}
+	const app = renderWithTheme(<Harness />);
+	return {
+		...app,
+		setApproval: (answer: ChatInputProps['onToolConfirmation'] | null) =>
+			setApproval(answer),
+	};
+}
+
+const settle = (ms = 60) => new Promise(resolve => setTimeout(resolve, ms));
+
+/** The prompt is drawn a moment before it listens for keys. */
+const untilListening = async (lastFrame: () => string | undefined) => {
+	await until(() => /╰/.test(lastFrame() ?? '') || /normal mode/.test(lastFrame() ?? ''));
+	await settle(500);
+};
+
+/** Waits for a condition; a loaded machine can be far slower than usual. */
+const until = async (condition: () => boolean, timeoutMs = 9000) => {
+	const deadline = Date.now() + timeoutMs;
+	while (!condition()) {
+		if (Date.now() > deadline) throw new Error('Timed out waiting');
+		await new Promise(resolve => setTimeout(resolve, 20));
+	}
+};
+
+test('ChatInput keeps an unsent draft, and its undo history, across an approval', async t => {
+	const props = createDefaultProps({mcpInitialized: true, client: {}});
+	const {stdin, lastFrame, setApproval, unmount} = mountSwitchable(props);
+	await untilListening(lastFrame);
+	for (const char of 'my draft') stdin.write(char);
+	await until(() => /my draft/.test(lastFrame()!));
+
+	const answers: ToolApprovalAnswer[] = [];
+	setApproval(confirmed => answers.push(confirmed));
+	await until(() => /Do you want to execute/.test(lastFrame()!));
+
+	// The rest of the sentence lands on the prompt: it must not answer it.
+	stdin.write('1');
+	stdin.write('\r');
+	await settle();
+	t.deepEqual(answers, []);
+
+	setApproval(null);
+	await until(() => /my draft/.test(lastFrame()!));
+	// The prompt can be drawn a moment before it listens for keys.
+	await settle(200);
+	stdin.write('!');
+	await until(() => /my draft!/.test(lastFrame()!));
+	stdin.write('\u001A');
+	stdin.write('\u001A');
+	await until(() => /my draf\b/.test(lastFrame()!));
+	t.pass();
+	unmount();
+});
+
+test('ChatInput drops an Enter that arrives as the approval replaces the prompt', async t => {
+	const props = createDefaultProps({mcpInitialized: true, client: {}});
+	const {stdin, lastFrame, setApproval, unmount} = mountSwitchable(props);
+	await untilListening(lastFrame);
+	stdin.write('x');
+	stdin.write('\u007F');
+	await settle();
+
+	const answers: ToolApprovalAnswer[] = [];
+	setApproval(confirmed => answers.push(confirmed));
+	await settle(150);
+	t.regex(lastFrame()!, /Do you want to execute/);
+	stdin.write('\r');
+	await settle();
+	t.deepEqual(answers, []);
+
+	await settle(600);
+	stdin.write('\r');
+	await settle();
+	t.deepEqual(answers, [{kind: 'approve'}]);
 	unmount();
 });

@@ -357,3 +357,27 @@ test('parseMarkdownTable wraps overflowing words within the terminal width', t =
 	}
 	t.true(result.includes('┌'));
 });
+
+test('parseMarkdownTable keeps short columns whole beside a long one', t => {
+	const table = `| File | Status | Description |
+|---|---|---|
+| source/agent-loop/turn.ts | in progress | ${'Holds the retry loop and the guard rails. '.repeat(6)} |
+| README.md | new | short |`;
+	for (const width of [110, 100, 60]) {
+		const result = stripVTControlCharacters(parseMarkdownTable(table, mockColors, width));
+		t.true(result.split('\n').every(line => line.length <= width));
+		t.false(result.includes('…'), result);
+		t.regex(result, /│ File +│ Status +│ Description +│/);
+		t.true(result.includes('│ in progress │'), result);
+	}
+});
+
+test('parseMarkdownTable breaks long words instead of truncating them', t => {
+	const word = 'https://example.com/a/very/long/path/that/never/ends/index.html';
+	const result = stripVTControlCharacters(
+		parseMarkdownTable(`| a | url |\n|---|---|\n| alpha | ${word} |`, mockColors, 40),
+	);
+	t.false(result.includes('…'), result);
+	t.true(result.includes('│ alpha │'), result);
+	t.true(result.replace(/[│\s]/g, '').includes(word), result);
+});

@@ -260,8 +260,10 @@ export function useCommandCompletions({
 				Math.min(Math.max(selectedCompletionIndex, 0), menuItems.length - 1)
 			];
 		// Already typed in full, so there is nothing to complete: fall through
-		// and submit instead of needing a second Enter.
-		if (`/${selected.name}` === latestInput) return false;
+		// and submit instead of needing a second Enter. Names run in any case.
+		if (`/${selected.name}`.toLowerCase() === latestInput.toLowerCase()) {
+			return false;
+		}
 		completeTo(selected.name);
 		return true;
 	};

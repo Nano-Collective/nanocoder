@@ -34,10 +34,13 @@ import {
 	emitSubagentRunEvent,
 } from '@/services/subagent-events';
 import {runInSessionContext} from '@/services/session-context';
-import {SubagentExecutor} from '@/subagents/subagent-executor';
+import {
+	MAX_CONCURRENT_AGENTS,
+	SubagentExecutor,
+} from '@/subagents/subagent-executor';
 import {getSubagentLoader} from '@/subagents/subagent-loader';
 import {agentTool, setAgentToolExecutor} from '@/tools/agent-tool';
-import type {ToolManager} from '@/tools/tool-manager';
+import {ToolManager} from '@/tools/tool-manager';
 import {getSubagentToolBridge} from '@/tools/runtime/tool-approval-queue';
 import {
 	setToolRegistryGetter,
@@ -471,6 +474,43 @@ test('runAcpConversation - strips <think> blocks from ACP chat chunks and sessio
 		.reverse()
 		.find((message: any) => message.role === 'assistant');
 	t.is(assistant?.content, 'The answer.');
+});
+
+test('runAcpConversation - a mention of the <think> tag does not cut the reply', async t => {
+	const reply =
+		'Wrap it in a <think> tag, or `<think>` in code.\n\nThat is all.';
+	const {conn, updates} = createMockConn();
+	const session = createMockSession(conn);
+	const client = {
+		chat: async (_msgs: any, _tools: any, callbacks: any) => {
+			for (const token of `<think>plan</think>${reply}`) {
+				callbacks.onToken(token);
+			}
+			return {
+				choices: [{message: {content: `<think>plan</think>${reply}`}}],
+			};
+		},
+	} as unknown as LLMClient;
+
+	await runAcpConversation({
+		session,
+		client,
+		toolManager: createMockToolManager() as any,
+		conn,
+		nonInteractiveAlwaysAllow: [],
+	});
+
+	const shown = updates
+		.filter((u: any) => u.update.sessionUpdate === 'agent_message_chunk')
+		.map((u: any) => u.update.content.text)
+		.join('');
+	t.is(shown, reply);
+	t.is(
+		[...session.messages]
+			.reverse()
+			.find((message: any) => message.role === 'assistant')?.content,
+		reply,
+	);
 });
 
 test('runAcpConversation - a reserve plan does not keep a <think> block', async t => {
@@ -2714,7 +2754,10 @@ test('runAcpConversation - captures a timeline checkpoint for write_file', async
 	};
 
 	setToolRegistryGetter(() => ({
-		write_file: async () => 'Wrote a.ts',
+		write_file: async () => {
+			writeFileSync(join(cwd, 'a.ts'), 'after');
+			return 'Wrote a.ts';
+		},
 	}));
 
 	let callCount = 0;
@@ -4562,10 +4605,13 @@ const subagentToolManager = () =>
 		getStreamingFormatter: () => undefined,
 	}) as unknown as ToolManager;
 
-const startRealSubagents = async (subagentClient: LLMClient) => {
+const startRealSubagents = async (
+	subagentClient: LLMClient,
+	manager = subagentToolManager(),
+) => {
 	await getSubagentLoader().initialize();
 	setAgentToolExecutor(
-		new SubagentExecutor(subagentToolManager(), subagentClient),
+		new SubagentExecutor(manager, subagentClient),
 	);
 	setToolRegistryGetter(() => ({
 		agent: (args: any, options: any) => agentTool.tool.execute!(args, options),
@@ -4620,6 +4666,403 @@ const agentCallTurn = (
 		nonInteractiveAlwaysAllow: [],
 	});
 };
+
+const exploreCalls = (count: number) =>
+	Array.from({length: count}, (_, index) =>
+		createMockToolCall(
+			'agent',
+			{subagent_type: 'explore', description: `review part ${index}`},
+			`review-${index}`,
+		),
+	);
+
+const exploreManager = () => ({
+	...createMockToolManager(),
+	hasTool: () => true,
+	getToolEntry: (name: string) => ({
+		name,
+		readOnly: name !== 'agent',
+		approval: false,
+	}),
+});
+
+test.serial(
+	'runAcpConversation - an explore batch runs concurrently up to the limit and settles in call order',
+	async t => {
+		const {conn, updates} = createMockConn();
+		const cwd = createCwdProject(t, 'EXPLORE');
+		useProjectConfig(t, cwd, {});
+		const session = createMockSession(conn, {cwd});
+		const calls = exploreCalls(MAX_CONCURRENT_AGENTS + 1);
+		const {client} = createMockClient([
+			{choices: [{message: {content: '', tool_calls: calls}}]},
+			{choices: [{message: {content: 'done'}}]},
+		]);
+		const active = new Set<string>();
+		let peak = 0;
+		setToolRegistryGetter(() => ({
+			agent: async (_args, options) => {
+				const id = options!.toolCallId!;
+				active.add(id);
+				peak = Math.max(peak, active.size);
+				await new Promise(resolve => setImmediate(resolve));
+				active.delete(id);
+				return id;
+			},
+		}));
+		await runAcpConversation({
+			session,
+			conn,
+			client,
+			toolManager: exploreManager() as unknown as ToolManager,
+			nonInteractiveAlwaysAllow: [],
+		});
+		t.is(peak, MAX_CONCURRENT_AGENTS);
+		const ids = calls.map(call => call.id);
+		t.deepEqual(
+			session.messages.filter(m => m.role === 'tool').map(m => m.content),
+			ids,
+		);
+		t.deepEqual(
+			updates
+				.filter(u => u.update.status === 'completed')
+				.map(u => u.update.toolCallId),
+			ids,
+		);
+	},
+);
+
+test.serial(
+	'runAcpConversation - an explore batch respects ordered hooks and vetoes',
+	async t => {
+		const {conn} = createMockConn();
+		const cwd = createCwdProject(t, 'EXPLORE');
+		writeFileSync(
+			join(cwd, 'policy.cjs'),
+			`
+		const task = JSON.parse(process.env.NANOCODER_TOOL_ARGS).description;
+		const phase = process.argv[2];
+		require('node:fs').appendFileSync('calls', phase + ' ' + task + '\\n');
+		if (task === 'review part 1') process.exit(1);
+	`,
+		);
+		useProjectConfig(t, cwd, {
+			hooks: {
+				'pre-tool-use': [{command: 'node policy.cjs before'}],
+				'post-tool-use': [{command: 'node policy.cjs after'}],
+			},
+		});
+		const session = createMockSession(conn, {cwd});
+		const {client} = createMockClient([
+			{choices: [{message: {content: '', tool_calls: exploreCalls(3)}}]},
+			{choices: [{message: {content: 'done'}}]},
+		]);
+		const started: string[] = [];
+		let finishFirst!: () => void;
+		const gate = new Promise<void>(resolve => {
+			finishFirst = resolve;
+		});
+		setToolRegistryGetter(() => ({
+			agent: async (_args, options) => {
+				const id = options!.toolCallId!;
+				started.push(id);
+				if (id === 'review-0') await gate;
+				return id;
+			},
+		}));
+		const turn = runAcpConversation({
+			session,
+			conn,
+			client,
+			toolManager: new ToolManager(),
+			nonInteractiveAlwaysAllow: [],
+		});
+		try {
+			await waitFor(() => started.includes('review-2') || undefined);
+		} finally {
+			finishFirst();
+			await turn;
+		}
+		t.deepEqual(started, ['review-0', 'review-2']);
+		t.deepEqual(readFileSync(join(cwd, 'calls'), 'utf8').trim().split('\n'), [
+			'before review part 0',
+			'before review part 1',
+			'before review part 2',
+			'after review part 0',
+			'after review part 2',
+		]);
+	},
+);
+
+test.serial(
+	'runAcpConversation - cancelling a whole explore batch settles queued calls without starting them',
+	async t => {
+		const {conn, updates} = createMockConn();
+		const cwd = createCwdProject(t, 'EXPLORE');
+		useProjectConfig(t, cwd, {});
+		const session = createMockSession(conn, {cwd});
+		const calls = exploreCalls(MAX_CONCURRENT_AGENTS + 2);
+		const {client} = createMockClient([
+			{choices: [{message: {content: '', tool_calls: calls}}]},
+		]);
+		const started: string[] = [];
+		setToolRegistryGetter(() => ({
+			agent: async (_args, options) => {
+				started.push(options!.toolCallId!);
+				if (started.length === MAX_CONCURRENT_AGENTS) session.cancel();
+				return 'Error: cancelled by user';
+			},
+		}));
+		const result = await runAcpConversation({
+			session,
+			conn,
+			client,
+			toolManager: new ToolManager(),
+			nonInteractiveAlwaysAllow: [],
+		});
+		t.is(result.stopReason, 'cancelled');
+		const ids = calls.map(call => call.id);
+		t.deepEqual(started, ids.slice(0, MAX_CONCURRENT_AGENTS));
+		t.deepEqual(
+			session.messages.filter(m => m.role === 'tool').map(m => m.tool_call_id),
+			ids,
+		);
+		t.deepEqual(
+			updates
+				.filter(u => u.update.status === 'failed')
+				.map(u => u.update.toolCallId),
+			ids,
+		);
+	},
+);
+
+for (const condition of [
+	'project override',
+	'mixed call',
+	'duplicate task',
+	'mutating tool',
+	'approval required',
+]) {
+	test.serial(
+		`runAcpConversation - keeps an explore batch serial (${condition})`,
+		async t => {
+			const {conn} = createMockConn();
+			const cwd = createCwdProject(t, 'EXPLORE');
+			useProjectConfig(t, cwd, {});
+			const session = createMockSession(conn, {cwd});
+			const calls = exploreCalls(2);
+			const manager = exploreManager();
+			if (condition === 'mixed call') calls[1].function.name = 'read_file';
+			if (condition === 'duplicate task')
+				calls[1].function.arguments.description =
+					calls[0].function.arguments.description;
+			if (condition === 'mutating tool')
+				manager.getToolEntry = name => ({
+					name,
+					readOnly: false,
+					approval: false,
+				});
+			if (condition === 'approval required')
+				manager.getToolEntry = name => ({
+					name,
+					readOnly: true,
+					approval: name === 'agent',
+				});
+			if (condition === 'project override') {
+				const agents = join(cwd, '.nanocoder', 'agents');
+				mkdirSync(agents, {recursive: true});
+				writeFileSync(
+					join(agents, 'explore.md'),
+					'---\nname: explore\ndescription: Custom\ntools: [read_file]\n---\nCustom prompt',
+				);
+			}
+			let active = 0;
+			let peak = 0;
+			const handler = async () => {
+				peak = Math.max(peak, ++active);
+				await new Promise(resolve => setImmediate(resolve));
+				active--;
+				return 'ok';
+			};
+			setToolRegistryGetter(() => ({agent: handler, read_file: handler}));
+			const {client} = createMockClient([
+				{choices: [{message: {content: '', tool_calls: calls}}]},
+				{choices: [{message: {content: 'done'}}]},
+			]);
+			await runAcpConversation({
+				session,
+				conn,
+				client,
+				toolManager: manager as unknown as ToolManager,
+				nonInteractiveAlwaysAllow: [],
+			});
+			t.is(peak, 1);
+			t.is(
+				session.messages.filter(m => m.role === 'tool' && m.content === 'ok')
+					.length,
+				2,
+			);
+		},
+	);
+}
+
+test.serial(
+	'runAcpConversation - duplicate local tool ids in an explore batch keep separate progress and reads',
+	async t => {
+		const {conn, notifications} = createNotifyingConn();
+		const updates: any[] = [];
+		conn.sessionUpdate = async ({update}) => {
+			updates.push(update);
+		};
+		const cwd = createCwdProject(t, 'EXPLORE');
+		useProjectConfig(t, cwd, {});
+		const session = createMockSession(conn, {cwd});
+		const calls = exploreCalls(2);
+		let first = true;
+		const reads: string[] = [];
+		const client = {
+			getCurrentModel: () => 'm',
+			getProviderConfig: () => ({name: 'p'}),
+			chat: async (messages: Message[]) => {
+				if (first) {
+					first = false;
+					return {choices: [{message: {content: '', tool_calls: calls}}]};
+				}
+				if (messages.some(m => m.role === 'tool' && m.name === 'agent')) {
+					return {choices: [{message: {content: 'parent finished'}}]};
+				}
+				const read = messages.find(
+					m => m.role === 'tool' && m.name === 'read_file',
+				);
+				if (read) {
+					reads.push(String(read.content));
+					return {choices: [{message: {content: 'read completed'}}]};
+				}
+				return {
+					choices: [
+						{
+							message: {
+								content: '',
+								tool_calls: [
+									createMockToolCall(
+										'read_file',
+										{path: 'marker.txt'},
+										'same-id',
+									),
+								],
+							},
+						},
+					],
+				};
+			},
+		} as unknown as LLMClient;
+		const manager = new ToolManager();
+		await startRealSubagents(client, manager);
+		const result = await runAcpConversation({
+			session,
+			conn,
+			client,
+			toolManager: manager,
+			nonInteractiveAlwaysAllow: [],
+		});
+		t.is(result.stopReason, 'end_turn');
+		t.is(reads.length, 2);
+		t.true(reads.every(read => read.includes('EXPLORE marker')));
+		const runs = notifications
+			.filter(n => n.params.status === 'started')
+			.map(n => n.params);
+		t.is(runs.length, 2);
+		for (const run of runs) {
+			const id = `subagent:${run.childRunId}:same-id`;
+			t.deepEqual(
+				updates.filter(u => u.toolCallId === id).map(u => u.status),
+				['pending', 'completed'],
+			);
+			t.true(
+				updates.some(
+					u =>
+						u.toolCallId === run.toolCallId && u.title?.includes('read_file'),
+				),
+			);
+		}
+	},
+);
+
+test.serial(
+	'runAcpConversation - cancelling one child of an explore batch leaves the other running',
+	async t => {
+		const {conn, notifications} = createNotifyingConn();
+		const cwd = createCwdProject(t, 'EXPLORE');
+		useProjectConfig(t, cwd, {});
+		const session = createMockSession(conn, {cwd});
+		const calls = exploreCalls(2);
+		const waiting = new Map<string, () => void>();
+		let first = true;
+		const client = {
+			getCurrentModel: () => 'm',
+			getProviderConfig: () => ({name: 'p'}),
+			chat: async (
+				messages: Message[],
+				_tools: unknown,
+				_callbacks: unknown,
+				signal: AbortSignal,
+			) => {
+				if (first) {
+					first = false;
+					return {choices: [{message: {content: '', tool_calls: calls}}]};
+				}
+				const call = calls.find(c =>
+					messages.some(
+						m =>
+							m.role === 'user' &&
+							String(m.content).includes(
+								String(c.function.arguments.description),
+							),
+					),
+				);
+				if (!call) return {choices: [{message: {content: 'parent finished'}}]};
+				await new Promise<void>((resolve, reject) => {
+					waiting.set(call.id, resolve);
+					signal.addEventListener('abort', () => reject(new Error('Aborted')), {
+						once: true,
+					});
+				});
+				return {choices: [{message: {content: 'finished ' + call.id}}]};
+			},
+		} as unknown as LLMClient;
+		const manager = new ToolManager();
+		await startRealSubagents(client, manager);
+		const turn = runAcpConversation({
+			session,
+			conn,
+			client,
+			toolManager: manager,
+			nonInteractiveAlwaysAllow: [],
+		});
+		try {
+			await waitFor(() => waiting.size === 2 || undefined);
+			const runs = notifications
+				.filter(n => n.params.status === 'started')
+				.map(n => n.params);
+			t.is(new Set(runs.map(run => run.childRunId)).size, 2);
+			const second = runs.find(run => run.toolCallId === calls[1].id);
+			t.true(cancelSubagentRun(session.sessionId, second.childRunId));
+			await waitFor(() =>
+				notifications.find(n => n.params.status === 'cancelled'),
+			);
+			t.false(session.abortController.signal.aborted);
+			waiting.get(calls[0].id)!();
+			t.is((await turn).stopReason, 'end_turn');
+			const results = session.messages.filter(m => m.role === 'tool');
+			t.is(results[0].content, 'finished review-0');
+			t.regex(String(results[1].content), /Subagent was cancelled/);
+			t.is(session.messages.at(-1)?.content, 'parent finished');
+		} finally {
+			session.abortController.abort();
+			await turn;
+		}
+	},
+);
 
 test.serial('runAcpConversation - a real sub-agent run reaches the client from start to completed', async t => {
 	const subagentClient = {
@@ -4871,4 +5314,75 @@ test('runAcpConversation - nested AGENTS.md reaches the model as turn context', 
 		resetAgentsMdIgnoreCache();
 		rmSync(root, {recursive: true, force: true});
 	}
+});
+
+// ============================================================================
+// Session approvals (allow_always)
+// ============================================================================
+
+const runBashTurn = async (session: AcpSession, conn: AgentSideConnection, commands: string[]) => {
+	const ran: string[] = [];
+	setToolRegistryGetter(() => ({
+		execute_bash: async (args: {command: string}) => {
+			ran.push(args.command);
+			return `ran ${args.command}`;
+		},
+	}));
+	const toolManager = {
+		...createMockToolManager(),
+		hasTool: (name: string) => name === 'execute_bash',
+		getToolEntry: (name: string) =>
+			name === 'execute_bash' ? {name, approval: () => true} : undefined,
+		isReadOnly: () => false,
+	};
+	let calls = 0;
+	const client = {
+		chat: async () => {
+			calls++;
+			return calls === 1
+				? {
+						choices: [
+							{
+								message: {
+									content: '',
+									tool_calls: commands.map((command, index) =>
+										createMockToolCall('execute_bash', {command}, `call-${index}`),
+									),
+								},
+							},
+						],
+					}
+				: {choices: [{message: {content: 'done'}}]};
+		},
+	} as unknown as LLMClient;
+	// acp-agent runs every turn inside its session's context; so does this.
+	await runInSessionContext(session.context, () =>
+		runAcpConversation({
+			session,
+			client,
+			toolManager: toolManager as any,
+			conn,
+			nonInteractiveAlwaysAllow: [],
+		}),
+	);
+	return ran;
+};
+
+test.serial('runAcpConversation - allow_always skips the prompt for the same command in that session only', async t => {
+	t.teardown(() => setToolRegistryGetter(() => ({})));
+	const permissionRequests: any[] = [];
+	const {conn} = createMockConn();
+	(conn as any).requestPermission = async (request: any) => {
+		permissionRequests.push(request);
+		return {outcome: {outcome: 'selected', optionId: 'allow-session'}};
+	};
+
+	const first = createMockSession(conn);
+	const ran = await runBashTurn(first, conn, ['pnpm test', 'pnpm test']);
+	t.deepEqual(ran, ['pnpm test', 'pnpm test']);
+	t.is(permissionRequests.length, 1, 'the second identical call is not asked about');
+
+	const second = createMockSession(conn);
+	await runBashTurn(second, conn, ['pnpm test']);
+	t.is(permissionRequests.length, 2, 'another session still asks');
 });

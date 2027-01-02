@@ -208,8 +208,10 @@ test.serial('Enter completes a fragment but lets a fully typed command submit', 
 	t.true(await s.act(c => c.completeOnEnter()));
 	t.deepEqual(s.replaced, [state('/zzalpha')]);
 
-	await s.update({input: '/zzalpha'});
-	t.false(await s.act(c => c.completeOnEnter()));
+	for (const input of ['/zzalpha', '/ZZAlpha']) {
+		await s.update({input});
+		t.false(await s.act(c => c.completeOnEnter()), input);
+	}
 	t.is(s.replaced.length, 1);
 });
 
