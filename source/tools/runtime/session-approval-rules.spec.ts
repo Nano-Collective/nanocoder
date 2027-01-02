@@ -145,6 +145,20 @@ test('a folder rule covers that tool in the folder and below only', t => {
 	t.false(sessionRulesCover(rules, 'test_session_file_tool', {}));
 });
 
+test('folder approvals are neither offered nor applied to Git internals', t => {
+	const toolName = 'test_session_file_tool';
+	const rules = [{kind: 'tool-in-dir', toolName, dir: SRC} as const];
+	for (const args of [
+		{path: 'src/.git/config'},
+		{path: 'src/a.ts', destination: 'src/.git/HEAD'},
+		JSON.stringify({path: 'src/.GIT/config'}),
+	]) {
+		t.is(suggestSessionApprovalRule(toolName, args, OFFERABLE), undefined);
+		t.false(sessionRulesCover(rules, toolName, args));
+	}
+	t.true(sessionRulesCover(rules, toolName, {path: 'src/.gitignore'}));
+});
+
 test('a bare tool rule never covers a file tool', t => {
 	const rules = [{kind: 'tool', toolName: 'test_session_file_tool'} as const];
 	t.false(sessionRulesCover(rules, 'test_session_file_tool', {path: 'src/a.ts'}));

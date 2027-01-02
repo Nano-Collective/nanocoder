@@ -37,7 +37,7 @@ function isGitInternalPath(value: unknown): boolean {
 	}
 }
 
-function targetsGitInternalPath(args: unknown): boolean {
+export function targetsGitInternalPath(args: unknown): boolean {
 	if (!args || typeof args !== 'object') return false;
 	const {path, file_path, destination} = args as Record<string, unknown>;
 	return [path, file_path, destination].some(isGitInternalPath);

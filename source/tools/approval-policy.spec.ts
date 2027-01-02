@@ -132,6 +132,20 @@ test('a session rule never covers an irreversible call', async t => {
 	);
 });
 
+test('a project-wide file grant keeps Git metadata protected', async t => {
+	await runInSessionContext(createSessionContext(primary), async () => {
+		mkdirSync(join(primary, '.git'));
+		symlinkSync(join(primary, '.git'), join(primary, 'metadata'), 'junction');
+		for (const mode of ['normal', 'auto-accept', 'architect'] as const) {
+			const ctx = {mode, sessionRules: writeRuleIn(primary)};
+			for (const path of ['.git/config', 'metadata/config']) {
+				t.true(await resolveToolApproval('write_file', target, {path}, ctx));
+			}
+			t.false(await resolveToolApproval('write_file', target, {path: 'a.ts'}, ctx));
+		}
+	});
+});
+
 test('a session rule never covers a change outside the primary project', async t => {
 	await runInSessionContext(createSessionContext(primary), async () => {
 		addWorkingDirectory({path: extra}, true);

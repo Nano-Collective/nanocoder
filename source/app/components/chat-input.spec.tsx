@@ -1,5 +1,6 @@
 import test from 'ava';
 import React from 'react';
+import type {ToolApprovalAnswer} from '../../tools/runtime/tool-approval-decision';
 import {renderWithTheme} from '../../test-utils/render-with-theme';
 import {ChatInput} from './chat-input';
 import type {ChatInputProps} from './chat-input';
@@ -311,10 +312,10 @@ const approvalRequest = {
 
 // Swaps the approval in and out under one mounted tree, as the app does.
 function mountSwitchable(props: React.ComponentProps<typeof ChatInput>) {
-	let setApproval: (answer: ((confirmed: boolean) => void) | null) => void;
+	let setApproval: (answer: ChatInputProps['onToolConfirmation'] | null) => void;
 	function Harness() {
 		const [answer, setAnswer] = React.useState<
-			((confirmed: boolean) => void) | null
+			ChatInputProps['onToolConfirmation'] | null
 		>(null);
 		setApproval = next => setAnswer(() => next);
 		return (
@@ -328,7 +329,7 @@ function mountSwitchable(props: React.ComponentProps<typeof ChatInput>) {
 	const app = renderWithTheme(<Harness />);
 	return {
 		...app,
-		setApproval: (answer: ((confirmed: boolean) => void) | null) =>
+		setApproval: (answer: ChatInputProps['onToolConfirmation'] | null) =>
 			setApproval(answer),
 	};
 }
@@ -357,7 +358,7 @@ test('ChatInput keeps an unsent draft, and its undo history, across an approval'
 	for (const char of 'my draft') stdin.write(char);
 	await until(() => /my draft/.test(lastFrame()!));
 
-	const answers: boolean[] = [];
+	const answers: ToolApprovalAnswer[] = [];
 	setApproval(confirmed => answers.push(confirmed));
 	await until(() => /Do you want to execute/.test(lastFrame()!));
 
@@ -388,7 +389,7 @@ test('ChatInput drops an Enter that arrives as the approval replaces the prompt'
 	stdin.write('\u007F');
 	await settle();
 
-	const answers: boolean[] = [];
+	const answers: ToolApprovalAnswer[] = [];
 	setApproval(confirmed => answers.push(confirmed));
 	await settle(150);
 	t.regex(lastFrame()!, /Do you want to execute/);
@@ -399,6 +400,6 @@ test('ChatInput drops an Enter that arrives as the approval replaces the prompt'
 	await settle(600);
 	stdin.write('\r');
 	await settle();
-	t.deepEqual(answers, [true]);
+	t.deepEqual(answers, [{kind: 'approve'}]);
 	unmount();
 });

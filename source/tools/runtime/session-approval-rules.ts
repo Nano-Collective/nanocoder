@@ -22,6 +22,7 @@ import {getProjectRoot, getSessionCwd} from '@/services/session-cwd';
 import {
 	isFileMutationTool,
 	isIrreversibleToolCall,
+	targetsGitInternalPath,
 } from '@/tools/runtime/tool-approval';
 import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
 import {isPathInside, realResolvedPrefix} from '@/utils/fs/path-validation';
@@ -180,8 +181,8 @@ function bashCommand(rawArguments: unknown): string | undefined {
 }
 
 /**
- * Every path a file call names (`path`, then `destination`), absolute and with
- * symlinks resolved, or undefined when it names none or they cannot be read.
+ * Resolve paths eligible for a folder approval. Git internals always need
+ * their own approval, even when the grant covers the repository root.
  */
 function filePaths(rawArguments: unknown): string[] | undefined {
 	try {
@@ -189,6 +190,7 @@ function filePaths(rawArguments: unknown): string[] | undefined {
 			rawArguments,
 			{strict: true},
 		);
+		if (targetsGitInternalPath(args)) return undefined;
 		const named = [args.path, args.destination].filter(
 			(value): value is string => typeof value === 'string' && value !== '',
 		);
