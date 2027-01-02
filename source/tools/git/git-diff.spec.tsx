@@ -342,3 +342,24 @@ test('git_diff formatter shows file stats', t => {
 	t.regex(output!, /\+10/);
 	t.regex(output!, /-5/);
 });
+
+test.serial('git_diff treats brackets in a file name literally', async t => {
+	const dir = mkdtempSync(join(tmpdir(), 'nanocoder-git-diff-test-'));
+	const originalCwd = process.cwd();
+	try {
+		execSync('git init -q', {cwd: dir});
+		const files = ['[id].ts', 'i.ts', 'd.ts'];
+		for (const file of files) writeFileSync(join(dir, file), 'original\n');
+		execSync('git add .', {cwd: dir});
+		for (const file of files) writeFileSync(join(dir, file), 'modified\n');
+
+		process.chdir(dir);
+		// biome-ignore lint/suspicious/noExplicitAny: Test accesses the AI SDK execute function.
+		const execute = (gitDiffTool.tool as any).execute;
+		const result = await execute({file: '[id].ts'});
+		t.deepEqual(result.match(/^diff --git .*$/gm), ['diff --git a/[id].ts b/[id].ts']);
+	} finally {
+		process.chdir(originalCwd);
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
