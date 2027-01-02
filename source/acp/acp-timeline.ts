@@ -165,7 +165,20 @@ export async function beginTimelineCapture(
 			};
 		}
 
-		const files = await session.timeline.snapshotPaths(targets);
+		const files =
+			toolName === 'file_op' &&
+			args.operation === 'move' &&
+			targets.length === 2
+				? await session.timeline.snapshotMove(targets[0], targets[1])
+				: await session.timeline.snapshotPaths(targets);
+		if (!files) {
+			notifyWarning(
+				`/rewind cannot undo this move: ${targets[0]} or ${targets[1]} is a symbolic link or could not be saved`,
+				true,
+				{context: {toolName, targets}},
+			);
+			return null;
+		}
 		const entry = await session.timeline.capture({...meta, files});
 		return {mode: 'direct', entry};
 	} catch (error) {

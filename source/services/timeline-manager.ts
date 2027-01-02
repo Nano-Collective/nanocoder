@@ -50,8 +50,9 @@ const ENTRY_ID_PATTERN =
 	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * Binary files are left out of the timeline. A NUL byte is the same heuristic
- * git uses to call a blob binary.
+ * Binary files are left out of the timeline, except for the two ends of a move
+ * (see `snapshotMove`). A NUL byte is the same heuristic git uses to call a
+ * blob binary.
  */
 function isProbablyBinary(content: Buffer): boolean {
 	return content.includes(0);
@@ -277,16 +278,7 @@ export class TimelineManager {
 		}
 
 		if (existing.length > 0) {
-			const {snapshots: captured, executable} =
-				await this.fileSnapshotService.captureFiles(existing);
-			for (const relative of captured.keys()) {
-				this.executablePaths.delete(relative);
-			}
-			for (const relative of executable) {
-				this.executablePaths.add(relative);
-			}
-
-			for (const [relative, snapshot] of captured) {
+			for (const [relative, snapshot] of await this.captureExisting(existing)) {
 				if (isProbablyBinary(snapshot)) {
 					notifyWarning('Skipping binary file in action timeline', true, {
 						context: {relativePath: relative},
@@ -299,6 +291,56 @@ export class TimelineManager {
 		}
 
 		return result;
+	}
+
+	/**
+	 * Snapshot both ends of a move, or return null when either one could not be
+	 * put back. Undoing a move deletes the destination, which holds the only copy
+	 * of the source's contents, so recording one end without the other would lose
+	 * the file (#2912).
+	 *
+	 * Unlike `snapshotPaths`, this keeps binary files, and it does not look behind
+	 * a symlink: a move renames the link itself, and a link cannot be restored.
+	 */
+	async snapshotMove(
+		source: string,
+		destination: string,
+	): Promise<Map<string, Buffer | null> | null> {
+		const result = new Map<string, Buffer | null>();
+
+		for (const filePath of [source, destination]) {
+			const relative = this.toRelativePath(filePath);
+			if (
+				!relative ||
+				this.fileSnapshotService.followSymlink(relative) !== relative
+			) {
+				return null;
+			}
+			if (!this.fileExists(relative)) {
+				result.set(relative, null);
+				continue;
+			}
+			const content = (await this.captureExisting([relative])).get(relative);
+			if (!content) return null;
+			result.set(relative, content);
+		}
+
+		return result;
+	}
+
+	/** The bytes of files that exist, noting which of them are executable. */
+	private async captureExisting(
+		relativePaths: string[],
+	): Promise<Map<string, Buffer>> {
+		const {snapshots, executable} =
+			await this.fileSnapshotService.captureFiles(relativePaths);
+		for (const relative of snapshots.keys()) {
+			this.executablePaths.delete(relative);
+		}
+		for (const relative of executable) {
+			this.executablePaths.add(relative);
+		}
+		return snapshots;
 	}
 
 	/**
@@ -401,8 +443,8 @@ export class TimelineManager {
 	 * call. Only paths the checkpoint recorded are read, so this cannot be used
 	 * to read arbitrary files; a path outside the workspace throws.
 	 *
-	 * Binary files are never recorded (see `snapshotPaths`), so they come back
-	 * as `unavailable` along with any other path the checkpoint does not hold.
+	 * A binary file comes back as `unavailable`, whether the checkpoint holds it
+	 * (see `snapshotMove`) or not, like any other path it does not hold.
 	 * So does a before-image that is not valid UTF-8: the result is text, and
 	 * a client that wrote back a lossy decode would corrupt the file.
 	 */
@@ -460,7 +502,7 @@ export class TimelineManager {
 			};
 		}
 
-		const content = decodeUtf8(saved);
+		const content = isProbablyBinary(saved) ? null : decodeUtf8(saved);
 		if (content === null) {
 			return {
 				kind: 'unavailable',

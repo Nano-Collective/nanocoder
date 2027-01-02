@@ -2,6 +2,11 @@ import {execFileSync} from 'child_process';
 import * as path from 'path';
 import test from 'ava';
 import * as fs from 'fs/promises';
+import {
+	beginTimelineCapture,
+	finishTimelineCapture,
+} from '@/acp/acp-timeline';
+import type {ToolManager} from '@/tools/tool-manager';
 import type {Message} from '@/types/core';
 import {
 	buildRewindPoints,
@@ -654,6 +659,136 @@ test.serial('an edit through a symlink is recorded on the file behind it', async
 		t.deepEqual(result.filesRestored, ['src/a.ts']);
 		t.is(await fs.readFile(path.join(repo, 'src/a.ts'), 'utf-8'), 'a0');
 		t.true((await fs.lstat(path.join(repo, 'src/link.ts'))).isSymbolicLink());
+	} finally {
+		await cleanupTempDir(repo);
+	}
+});
+
+/** Move `from` to `to` under capture, the way the chat runs `file_op`. */
+async function moveUnderCapture(
+	repo: string,
+	manager: TimelineManager,
+	from: string,
+	to: string,
+) {
+	const session = {timeline: manager};
+	const context = await beginTimelineCapture(
+		session,
+		{isReadOnly: () => false} as unknown as ToolManager,
+		{
+			id: `move-${from}-${to}`,
+			function: {
+				name: 'file_op',
+				arguments: {operation: 'move', path: from, destination: to},
+			},
+		},
+		0,
+		`file_op: ${from}`,
+		'turn-move',
+	);
+	await fs.rename(path.join(repo, from), path.join(repo, to));
+	return finishTimelineCapture(session, context);
+}
+
+const BINARY = Buffer.from([0x41, 0x00, 0x42, 0xff]);
+
+async function exists(filePath: string): Promise<boolean> {
+	return fs.lstat(filePath).then(
+		() => true,
+		() => false,
+	);
+}
+
+test.serial('undoing the move of a binary file puts it back where it was', async t => {
+	const repo = await createRepo();
+	try {
+		const from = path.join(repo, 'from.bin');
+		const to = path.join(repo, 'to.bin');
+		await fs.writeFile(from, BINARY);
+		const manager = new TimelineManager(repo, 'move-binary');
+
+		const entry = await moveUnderCapture(repo, manager, 'from.bin', 'to.bin');
+		t.deepEqual(entry?.filesChanged, ['from.bin', 'to.bin']);
+		// The bytes are kept for the undo, but they are not text to show.
+		t.is(
+			(await manager.readBefore(entry!.id, 'from.bin')).kind,
+			'unavailable',
+		);
+
+		const result = await manager.revertKeepingChanges(entry!.id);
+		t.deepEqual(result.filesFailed, []);
+		t.true((await fs.readFile(from)).equals(BINARY));
+		t.false(await exists(to));
+	} finally {
+		await cleanupTempDir(repo);
+	}
+});
+
+test.serial('undoing a move over a binary file restores both files', async t => {
+	const repo = await createRepo();
+	try {
+		const to = path.join(repo, 'to.bin');
+		await fs.writeFile(to, BINARY);
+		const manager = new TimelineManager(repo, 'move-over-binary');
+
+		const entry = await moveUnderCapture(repo, manager, 'notes.txt', 'to.bin');
+		await manager.revertKeepingChanges(entry!.id);
+
+		t.is(await fs.readFile(path.join(repo, 'notes.txt'), 'utf-8'), 'n0');
+		t.true((await fs.readFile(to)).equals(BINARY));
+	} finally {
+		await cleanupTempDir(repo);
+	}
+});
+
+test.serial('undoing two moves of a binary file leads back to the first path', async t => {
+	const repo = await createRepo();
+	try {
+		await fs.writeFile(path.join(repo, 'one.bin'), BINARY);
+		const manager = new TimelineManager(repo, 'move-binary-twice');
+
+		const first = await moveUnderCapture(repo, manager, 'one.bin', 'two.bin');
+		await moveUnderCapture(repo, manager, 'two.bin', 'three.bin');
+		await manager.revertKeepingChanges(first!.id);
+
+		t.true((await fs.readFile(path.join(repo, 'one.bin'))).equals(BINARY));
+		t.false(await exists(path.join(repo, 'two.bin')));
+		t.false(await exists(path.join(repo, 'three.bin')));
+	} finally {
+		await cleanupTempDir(repo);
+	}
+});
+
+test.serial('the move of a symlink, or over one, records no checkpoint', async t => {
+	const repo = await createRepo();
+	try {
+		try {
+			await fs.symlink('notes.txt', path.join(repo, 'link'));
+			await fs.symlink('nowhere', path.join(repo, 'dangling'));
+		} catch {
+			t.pass('symlinks unavailable on this platform');
+			return;
+		}
+		const manager = new TimelineManager(repo, 'move-symlink');
+
+		t.is(await moveUnderCapture(repo, manager, 'link', 'renamed'), null);
+		t.is(await moveUnderCapture(repo, manager, 'src/a.ts', 'dangling'), null);
+		t.deepEqual(await manager.list(), []);
+		t.is(await fs.readlink(path.join(repo, 'renamed')), 'notes.txt');
+	} finally {
+		await cleanupTempDir(repo);
+	}
+});
+
+test.serial('a file that cannot be saved is not recorded as moved', async t => {
+	const repo = await createRepo();
+	try {
+		// A directory stands in for any source whose bytes cannot be read.
+		await fs.mkdir(path.join(repo, 'folder'));
+		const manager = new TimelineManager(repo, 'move-unreadable');
+
+		t.is(await moveUnderCapture(repo, manager, 'folder', 'renamed'), null);
+		t.deepEqual(await manager.list(), []);
 	} finally {
 		await cleanupTempDir(repo);
 	}
