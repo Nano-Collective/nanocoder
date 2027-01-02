@@ -59,6 +59,7 @@ const INIT_FLAGS_WITHOUT_VALUES = [
 interface FlagSet {
 	readonly withValues: readonly string[];
 	readonly withoutValues: readonly string[];
+	readonly helpCommand?: string;
 }
 
 /** Flags whose value may legitimately start with `-` (a negative number). */
@@ -86,6 +87,7 @@ const REVIEW_FLAGS: FlagSet = {
 
 /** `init` only honours its own options; global flags are not valid here. */
 const INIT_FLAGS: FlagSet = {
+	helpCommand: 'nanocoder init --help',
 	withValues: INIT_FLAGS_WITH_VALUES,
 	withoutValues: INIT_FLAGS_WITHOUT_VALUES,
 };
@@ -227,12 +229,13 @@ function findSuggestion(
 function unknownOptionError(
 	option: string,
 	candidates: readonly string[],
+	helpCommand = 'nanocoder --help',
 ): string {
 	const optionName = option.split('=', 1)[0];
 	const match = findSuggestion(optionName, candidates);
 	return match
 		? `Unknown option "${option}". Did you mean "${match}"?`
-		: `Unknown option "${option}". Run "nanocoder --help" to see available options.`;
+		: `Unknown option "${option}". Run "${helpCommand}" to see available options.`;
 }
 
 function unknownCommandError(command: string): string {
@@ -321,10 +324,11 @@ function scanArgs(
 		if (arg.startsWith('-')) {
 			return {
 				positionals,
-				error: unknownOptionError(arg, [
-					...flags.withValues,
-					...flags.withoutValues,
-				]),
+				error: unknownOptionError(
+					arg,
+					[...flags.withValues, ...flags.withoutValues],
+					flags.helpCommand,
+				),
 			};
 		}
 		positionals.push(i);

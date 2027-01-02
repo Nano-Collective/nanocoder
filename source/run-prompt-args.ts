@@ -54,6 +54,22 @@ const BARE_FLAGS = [
 	'--save-session',
 ] as const;
 
+// After run, a bare --vscode-port followed by prose can be part of a
+// question. Fused options and numeric-looking values still get validated.
+export function isPortMention(args: readonly string[], index: number): boolean {
+	const value = args[index + 1];
+	return (
+		args[index] === '--vscode-port' &&
+		Boolean(value) &&
+		/^\p{L}/u.test(value) &&
+		argsBeforeRun(args).length < index &&
+		// Once a port is set, later occurrences remain duplicate options.
+		!args
+			.slice(0, index)
+			.some(arg => arg === '--vscode-port' || arg.startsWith('--vscode-port='))
+	);
+}
+
 /**
  * The prompt built from the words after `run`, with every known flag removed.
  * Returns undefined when there is no `run` command, or nothing after it.
@@ -68,6 +84,10 @@ export function parseRunPrompt(args: string[]): string | undefined {
 	const promptArgs: string[] = [];
 	for (let i = 0; i < afterRunArgs.length; i++) {
 		const arg = afterRunArgs[i];
+		if (isPortMention(args, runCommandIndex + 1 + i)) {
+			promptArgs.push(arg);
+			continue;
+		}
 		if (VALUED_FLAGS.some(flag => arg === flag)) {
 			i++; // skip the value too
 			continue;
