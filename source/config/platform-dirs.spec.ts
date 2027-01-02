@@ -1,10 +1,10 @@
 import {homedir} from 'node:os';
 import * as path from 'node:path';
 import test from 'ava';
-import {getCachePath, getLogPath} from './platform-dirs';
+import {getAppDataPath, getCachePath, getConfigPath, getLogPath} from './platform-dirs';
 
-// getAppDataPath and getConfigPath are pinned in paths.spec.ts, which
-// imports them through config/paths.
+// The basic getAppDataPath/getConfigPath behaviour is pinned in paths.spec.ts;
+// this file also pins the empty/relative environment handling for all four.
 
 console.log('\nplatform-dirs.spec.ts');
 
@@ -21,7 +21,7 @@ function withEnvironment(
 		configurable: true,
 	});
 	for (const key of [
-		'NANOCODER_LOG_DIR',
+		'APPDATA', 'NANOCODER_CONFIG_DIR', 'NANOCODER_DATA_DIR', 'NANOCODER_LOG_DIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
 		'XDG_STATE_HOME',
 		'XDG_CACHE_HOME',
 		'LOCALAPPDATA',
@@ -105,4 +105,61 @@ test.serial('getCachePath uses each platform cache directory by default', t => {
 			path.join(home, 'AppData', 'Local', 'nanocoder', 'cache'),
 		);
 	});
+});
+
+
+test.serial('empty APPDATA falls back to the roaming profile directory', t => {
+	withEnvironment('win32', {APPDATA: ''}, () => {
+		const expected = path.join(home, 'AppData', 'Roaming', 'nanocoder');
+		t.is(getConfigPath(), expected);
+		t.is(getAppDataPath(), expected);
+	});
+});
+
+test.serial('empty XDG directories fall back to their defaults', t => {
+	withEnvironment(
+		'linux',
+		{XDG_CONFIG_HOME: '', XDG_DATA_HOME: '', XDG_CACHE_HOME: ''},
+		() => {
+			t.is(getConfigPath(), path.join(home, '.config', 'nanocoder'));
+			t.is(
+				getAppDataPath(),
+				path.join(home, '.local', 'share', 'nanocoder'),
+			);
+			t.is(getCachePath(), path.join(home, '.cache', 'nanocoder'));
+		},
+	);
+});
+
+test.serial('relative NANOCODER overrides are resolved to absolute paths', t => {
+	withEnvironment(
+		'linux',
+		{
+			NANOCODER_CONFIG_DIR: 'relative-config',
+			NANOCODER_DATA_DIR: 'relative-data',
+			NANOCODER_LOG_DIR: 'relative-logs',
+		},
+		() => {
+			t.is(getConfigPath(), path.resolve('relative-config'));
+			t.is(getAppDataPath(), path.resolve('relative-data'));
+			t.is(getLogPath(), path.resolve('relative-logs'));
+		},
+	);
+});
+
+test.serial('relative XDG directories are resolved to absolute paths', t => {
+	withEnvironment(
+		'linux',
+		{XDG_DATA_HOME: 'relative-data', XDG_CACHE_HOME: 'relative-cache'},
+		() => {
+			t.is(
+				getAppDataPath(),
+				path.join(path.resolve('relative-data'), 'nanocoder'),
+			);
+			t.is(
+				getCachePath(),
+				path.join(path.resolve('relative-cache'), 'nanocoder'),
+			);
+		},
+	);
 });

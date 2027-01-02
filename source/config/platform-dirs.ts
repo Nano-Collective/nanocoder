@@ -1,5 +1,5 @@
 import {homedir} from 'node:os';
-import {join} from 'node:path';
+import {join, resolve} from 'node:path';
 
 /**
  * Where Nanocoder keeps its files on each platform. Pure path resolution
@@ -13,12 +13,12 @@ import {join} from 'node:path';
 export function getAppDataPath(): string {
 	// Allow explicit override via environment variable
 	if (process.env.NANOCODER_DATA_DIR) {
-		return process.env.NANOCODER_DATA_DIR;
+		return resolve(process.env.NANOCODER_DATA_DIR);
 	}
 
 	// Check XDG_DATA_HOME first (works cross-platform for testing)
 	if (process.env.XDG_DATA_HOME) {
-		return join(process.env.XDG_DATA_HOME, 'nanocoder');
+		return join(resolve(process.env.XDG_DATA_HOME), 'nanocoder');
 	}
 
 	// Platform-specific app data directories
@@ -26,7 +26,7 @@ export function getAppDataPath(): string {
 	switch (process.platform) {
 		case 'win32': {
 			baseAppDataPath =
-				process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming');
+				process.env.APPDATA || join(homedir(), 'AppData', 'Roaming');
 			break;
 		}
 		case 'darwin': {
@@ -44,7 +44,7 @@ export function getAppDataPath(): string {
 export function getConfigPath(): string {
 	// Allow explicit override via environment variable
 	if (process.env.NANOCODER_CONFIG_DIR) {
-		return process.env.NANOCODER_CONFIG_DIR;
+		return resolve(process.env.NANOCODER_CONFIG_DIR);
 	}
 
 	// Platform-specific defaults
@@ -52,14 +52,14 @@ export function getConfigPath(): string {
 	switch (process.platform) {
 		case 'win32':
 			baseConfigPath =
-				process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming');
+				process.env.APPDATA || join(homedir(), 'AppData', 'Roaming');
 			break;
 		case 'darwin':
 			baseConfigPath = join(homedir(), 'Library', 'Preferences');
 			break;
 		default:
 			baseConfigPath =
-				process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config');
+				process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
 	}
 	return join(baseConfigPath, 'nanocoder');
 }
@@ -72,7 +72,7 @@ export function getConfigPath(): string {
  */
 export function getLogPath(): string {
 	if (process.env.NANOCODER_LOG_DIR) {
-		return process.env.NANOCODER_LOG_DIR;
+		return resolve(process.env.NANOCODER_LOG_DIR);
 	}
 
 	switch (process.platform) {
@@ -102,7 +102,7 @@ export function getLogPath(): string {
  */
 export function getCachePath(): string {
 	if (process.env.XDG_CACHE_HOME) {
-		return join(process.env.XDG_CACHE_HOME, 'nanocoder');
+		return join(resolve(process.env.XDG_CACHE_HOME), 'nanocoder');
 	}
 
 	switch (process.platform) {
