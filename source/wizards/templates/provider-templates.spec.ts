@@ -183,6 +183,30 @@ test('rapid-mlx template: parses comma-separated models', t => {
 	t.is(config.apiKey, undefined);
 });
 
+test('trace-engine template: uses the local address and requires a masked API key', t => {
+	const template = PROVIDER_TEMPLATES.find(t => t.id === 'trace-engine');
+	t.truthy(template);
+
+	const apiKeyField = template!.fields.find(f => f.name === 'apiKey');
+	t.true(apiKeyField?.required);
+	t.true(apiKeyField?.sensitive);
+	t.is(template!.fields.find(f => f.name === 'model')?.default, 'default');
+
+	t.deepEqual(
+		template!.buildConfig({
+			providerName: '',
+			apiKey: 'test-key',
+			model: 'default, gemma4:e4b',
+		}),
+		{
+			name: 'Trace Engine',
+			baseUrl: 'http://127.0.0.1:47631/v1',
+			apiKey: 'test-key',
+			models: ['default', 'gemma4:e4b'],
+		},
+	);
+});
+
 test('custom template: says the API key is optional only for local servers', t => {
 	const template = PROVIDER_TEMPLATES.find(t => t.id === 'custom');
 	const apiKey = template?.fields.find(field => field.name === 'apiKey');

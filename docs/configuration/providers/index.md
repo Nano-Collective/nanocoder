@@ -33,6 +33,7 @@ Run on your machine, typically no API key required.
 - [LocalAI](localai.md) - OpenAI-compatible local API
 - [llama-swap](llama-swap.md) - Model multiplexer for llama.cpp
 - [Rapid-MLX](rapid-mlx.md) - High-performance Apple Silicon MLX inference server
+- [Trace Engine](trace-engine.md) - Runs models on the computers you own; needs a key
 
 ## Cloud Providers (OpenAI-Compatible)
 
