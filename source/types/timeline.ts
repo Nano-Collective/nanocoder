@@ -112,6 +112,8 @@ export interface TimelineIndexEntry extends TimelineEntryMeta {
 	after?: Record<string, string | null>;
 	/** Restored files that had their executable bit set. */
 	executableFiles?: string[];
+	/** Original POSIX permissions, absent for legacy and Git-only snapshots. */
+	fileModes?: Record<string, number>;
 }
 
 /** What a checkpoint holds for one path, as a client reads it back. */

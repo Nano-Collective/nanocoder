@@ -502,6 +502,11 @@ export class TimelineManager {
 			return null;
 		}
 
+		const fileModes = new Map<string, number>();
+		for (const [file, snapshot] of existing) {
+			const mode = this.fileSnapshotService.getCapturedMode(snapshot);
+			if (mode !== undefined) fileModes.set(file, mode);
+		}
 		const executableFiles = [...existing.keys()].filter(file =>
 			this.executablePaths.has(file),
 		);
@@ -519,6 +524,7 @@ export class TimelineManager {
 			...(input.turnId ? {turnId: input.turnId} : {}),
 			...(input.promptText ? {promptText: input.promptText} : {}),
 			...(input.messageId ? {messageId: input.messageId} : {}),
+			...(fileModes.size ? {fileModes: Object.fromEntries(fileModes)} : {}),
 			...(executableFiles.length > 0 ? {executableFiles} : {}),
 			...(input.finished
 				? {after: await this.statesAfter([...existing.keys(), ...createdFiles])}
@@ -834,6 +840,7 @@ export class TimelineManager {
 			const result = await this.fileSnapshotService.restoreFilesDetailed(
 				snapshots,
 				entry.executableFiles,
+				entry.fileModes,
 			);
 			restored.push(...result.restored);
 			failed.push(...result.failed);
