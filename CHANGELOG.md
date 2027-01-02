@@ -1,5 +1,18 @@
 # @nanocollective/nanocoder
 
+# 1.34.0
+
+- Set the terminal window or tab title while the interactive TUI runs (`nanocoder: my-app (approval)`) and restore the previous title on exit, so a session waiting for approval is visible from the tab bar. Disable it with `--no-title`, `NANOCODER_TERMINAL_TITLE=0`, or `nanocoder.terminalTitle: false`. Thanks to @Vishesh-Verma-07. Closes #2634.
+- The tool approval prompt has two new answers. "No, and tell the agent what to do instead" sends a short note back to the model as the declined call's result, and the turn carries on so it can change course instead of stopping. "Yes, and don't ask again this session" approves an exact `execute_bash` command, a file tool inside one folder, or another tool, for the rest of the conversation. Session approvals are never offered or applied for prompts raised by external content, deletes and overwrites, changes outside the project, or plan mode; `/status` lists them, `/approvals` lists them numbered and revokes one or all, and `/clear`, `/resume` and `/fork` forget them. ACP clients get the same session approval as an `allow_always` option. Closes #2714.
+- Added a `today` range to `/stats` (`/stats today` or ←/→ in the card) showing session, prompt, token, cost, and provider/model totals since local midnight across sessions. Seven days remains the default, a quiet day shows the empty state, and the single-day view omits the cumulative trend chart. Closes #2854.
+- Add `/tasks rename <number> <title>` to change a task's title. The task keeps its ID, position and status. Thanks to @VanshajPoonia. Closes #2850.
+
+- Custom commands can now use `{{date}}` (local date as YYYY-MM-DD), `{{branch}}` (the session folder's git branch, empty outside a repository or on a detached HEAD) and `{{project}}` (the project folder's name). A parameter a command declares with the same name still takes priority. Closes #2574.
+- `git_log` now reports Git errors for invalid search patterns and revisions. Only successful searches with no matches return “No commits found”.
+- Notifications have a new `method` option: `terminal` sends OSC 9, 777 or 99 escape sequences that reach your own desktop over SSH, `command` runs a shell command of your choice, and the default `auto` switches to `terminal` inside SSH sessions. Closes #2627.
+
+If there are any problems, feedback or thoughts please drop an issue or message us through Discord! Thank you for using Nanocoder.
+
 # 1.33.0
 
 - ACP sessions now fire the `session-start`, `user-prompt-submit` and `session-end` lifecycle hooks, as the TUI and `run` / `--plain` already do. Each editor chat is a session. `session-start` output reaches that chat's first prompt in a `<hook-context>` block. A `user-prompt-submit` hook that exits non-zero blocks the prompt before any model call and shows its reason. `session-end` runs when the chat is closed or deleted, and at shutdown for any chats still open.
