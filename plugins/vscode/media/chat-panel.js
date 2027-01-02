@@ -3305,7 +3305,7 @@
 
 		// ── Behavior controls ──
 		const modeSelect = document.getElementById('setting-defaultMode');
-		if (modeSelect) modeSelect.value = settings.defaultMode || 'normal';
+		if (modeSelect) modeSelect.value = settings.defaultMode ?? '';
 
 		const acEnabled = document.getElementById('setting-autoCompact-enabled');
 		if (acEnabled) acEnabled.checked = settings.autoCompact.enabled;

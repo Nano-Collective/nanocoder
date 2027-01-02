@@ -580,6 +580,80 @@ test('redactValue removes separate and equals-form secret CLI arguments', t => {
 	});
 });
 
+test('header and assignment arguments hide their credential, and references stay readable', t => {
+	t.deepEqual(
+		redactValue(
+			[
+				'--header',
+				'Authorization: Bearer ghp_literal',
+				'--header=X-Api-Key: literal',
+				'-e',
+				'GITHUB_TOKEN=literal',
+				'--name=plain',
+				'https://example.test/mcp',
+			],
+			'args',
+		),
+		{
+			value: [
+				'--header',
+				'Authorization: <redacted>',
+				'--header=X-Api-Key: <redacted>',
+				'-e',
+				'GITHUB_TOKEN=<redacted>',
+				'--name=plain',
+				'https://example.test/mcp',
+			],
+			redacted: true,
+		},
+	);
+	const secret = 'SYNTHETIC_DIAGNOSTIC_SECRET';
+	withFixture(
+		{
+			env: {NANOCODER_REDACTION_TEST: secret},
+			projectAgents: {
+				nanocoder: {
+					providers: [
+						{
+							name: 'demo',
+							models: ['model'],
+							baseUrl: 'https://example.test/$NANOCODER_REDACTION_TEST/v1',
+							headers: {'X-Gateway-Id': '$NANOCODER_REDACTION_TEST', 'X-Team': 'a'},
+							extraBody: {nested: [{id: '$NANOCODER_REDACTION_TEST'}]},
+						},
+					],
+				},
+			},
+			projectMcp: {
+				mcpServers: {
+					bridge: {
+						command: 'npx',
+						args: ['mcp-remote', '--header', 'Authorization: Bearer $NANOCODER_REDACTION_TEST', 'id-$NANOCODER_REDACTION_TEST'],
+					},
+				},
+			},
+		},
+		() => {
+			const config = resolveEffectiveConfig();
+			t.false(JSON.stringify(config).includes(secret));
+			const provider = entry(config, 'nanocoder.providers.demo')?.value as {
+				baseUrl: string;
+				headers: Record<string, string>;
+			};
+			t.is(provider.baseUrl, 'https://example.test/$NANOCODER_REDACTION_TEST/v1');
+			t.deepEqual(provider.headers, {'X-Gateway-Id': '<redacted>', 'X-Team': 'a'});
+			const server = entry(config, 'mcpServers.bridge')?.value as {args: string[]};
+			t.is(server.args[3], 'id-$NANOCODER_REDACTION_TEST');
+		},
+	);
+});
+
+test('config refuses unknown options and an empty --profile=', t => {
+	t.regex(runConfigCli('list', ['--bogus']).output, /Unknown option "--bogus"/);
+	t.is(runConfigCli('show', ['--jsn']).exitCode, 1);
+	t.is(runConfigCli('list', ['--profile=']).exitCode, 1);
+});
+
 test('config diagnostics redact resolved MCP references and embedded secrets in every output mode', t => {
 	const secret = 'SYNTHETIC_DIAGNOSTIC_SECRET';
 	withFixture({

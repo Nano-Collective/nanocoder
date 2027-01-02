@@ -376,7 +376,10 @@ export function loadAllProviderConfigs(
 	try {
 		const activeProfile = getActiveProfile(cwd);
 		if (activeProfile?.providers && Array.isArray(activeProfile.providers)) {
-			const processed = substituteEnvVars(activeProfile.providers);
+			const processed = filterValidProviders(
+				substituteEnvVars(activeProfile.providers),
+				'the active profile',
+			);
 			for (const provider of processed) {
 				providerMap.set(provider.name, provider);
 			}

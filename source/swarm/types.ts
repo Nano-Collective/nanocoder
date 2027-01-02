@@ -51,5 +51,10 @@ export interface SwarmSnapshot {
 	applied: boolean;
 	/** Directory holding this run's patches and logs, relative to the repo. */
 	runDir?: string;
+	/**
+	 * Branches that appeared in the repository during the run. Worktrees share
+	 * their branches with it, so a worker's `git checkout -b` ends up there.
+	 */
+	newBranches?: string[];
 	error?: string;
 }

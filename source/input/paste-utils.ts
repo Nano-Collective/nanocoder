@@ -49,17 +49,32 @@ function getSingleLinePasteThreshold(): number {
 }
 
 export function handlePaste(
-	pastedText: string,
+	rawText: string,
 	currentDisplayValue: string,
 	currentPlaceholderContent: Record<string, PlaceholderContent>,
 	detectionMethod?: 'rate' | 'size' | 'multiline' | 'bracketed',
 	cursorOffset?: number,
 ): InputState | null {
-	if (pastedText.length === 0) {
+	if (rawText.length === 0) {
 		return null;
 	}
 
+	// Terminals send line breaks in a paste as CR.
+	let pastedText = rawText.replace(/\r\n?/g, '\n');
+
 	const threshold = getSingleLinePasteThreshold();
+
+	// One copied line often carries its line break along; without it the text
+	// can go in as typed instead of collapsing into a placeholder.
+	const singleLine = pastedText.replace(/\n$/, '');
+	if (
+		cursorOffset !== undefined &&
+		singleLine !== '' &&
+		singleLine.length <= threshold &&
+		!singleLine.includes('\n')
+	) {
+		pastedText = singleLine;
+	}
 
 	// If single line and <= threshold chars, paste directly
 	const lineCount = pastedText.split(LINE_BREAK).length;
@@ -108,8 +123,8 @@ export function handlePaste(
 		const offset = clampCursorOffset(cursorOffset, currentDisplayValue);
 		newDisplayValue = spliceSeparated(currentDisplayValue, offset, placeholder);
 	} else {
-		newDisplayValue = currentDisplayValue.includes(pastedText)
-			? currentDisplayValue.replaceAll(pastedText, placeholder)
+		newDisplayValue = currentDisplayValue.includes(rawText)
+			? currentDisplayValue.replaceAll(rawText, placeholder)
 			: spliceSeparated(
 					currentDisplayValue,
 					currentDisplayValue.length,

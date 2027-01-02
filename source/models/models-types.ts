@@ -4,6 +4,8 @@
 
 export type ModelsDevModel = {
 	id: string;
+	/** `<maker>/<model>`, naming the provider that makes the model. */
+	canonical_model_id?: string;
 	name: string;
 	release_date: string;
 	attachment: boolean;

@@ -234,6 +234,11 @@ export const COMPLETION_FLAGS: readonly CompletionFlag[] = [
 		description: 'Disable mouse reporting in fullscreen mode',
 	},
 	{
+		name: 'no-title',
+		takesValue: false,
+		description: 'Leave the terminal window/tab title untouched',
+	},
+	{
 		name: 'no-color',
 		takesValue: false,
 		description: 'Disable colour in the TUI (NO_COLOR=1 does the same)',

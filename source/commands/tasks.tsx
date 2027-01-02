@@ -44,10 +44,10 @@ function taskNumberError(subcommand: string) {
 	});
 }
 
-function invalidTaskNumberError(subcommand: string) {
+function invalidTaskNumberError(subcommand: string, example = '1') {
 	return React.createElement(TaskMessage, {
 		key: generateKey('tasks-error'),
-		message: `Please provide a valid task number (e.g., /tasks ${subcommand} 1)`,
+		message: `Please provide a valid task number (e.g., /tasks ${subcommand} ${example})`,
 		isError: true,
 	});
 }
@@ -172,6 +172,38 @@ export const tasksCommand: Command = {
 			});
 		}
 
+		// Rename task
+		if (subcommand === 'rename') {
+			const [, number = '', ...words] = args;
+			const title = words.join(' ').trim();
+			if (!title) {
+				return React.createElement(TaskMessage, {
+					key: generateKey('tasks-error'),
+					message: 'Usage: /tasks rename <number> <title>',
+					isError: true,
+				});
+			}
+
+			const taskNumber = parseTaskNumber(number);
+			if (taskNumber === null) {
+				return invalidTaskNumberError('rename', '1 new title');
+			}
+
+			const tasks = await loadTasks();
+			const task = tasks[taskNumber - 1];
+			if (!task) return taskNotFoundError(taskNumber, tasks.length);
+
+			task.title = title;
+			task.updatedAt = new Date().toISOString();
+			await saveTasks(tasks);
+
+			return React.createElement(TasksDisplay, {
+				key: generateKey('tasks-renamed'),
+				tasks,
+				message: `Renamed: ${task.title}`,
+			});
+		}
+
 		// Clear all
 		if (subcommand === 'clear') {
 			await clearAllTasks();
@@ -195,7 +227,7 @@ export const tasksCommand: Command = {
 		return React.createElement(TaskMessage, {
 			key: generateKey('tasks-error'),
 			message:
-				'Unknown subcommand. Usage: /tasks [list|add <title>|remove <number>|done <number>|start <number>|clear]',
+				'Unknown subcommand. Usage: /tasks [list|add <title>|remove <number>|done <number>|start <number>|rename <number> <title>|clear]',
 			isError: true,
 		});
 	},

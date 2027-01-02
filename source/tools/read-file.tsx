@@ -63,6 +63,13 @@ interface ReadFileArgs extends NotebookRange {
  * `start_line`. Arguments that do not apply to the file are dropped.
  */
 function dropUnusedRangeArgs(args: ReadFileArgs): void {
+	// A fractional line number would index between two lines and read blanks.
+	if (typeof args.start_line === 'number') {
+		args.start_line = Math.floor(args.start_line);
+	}
+	if (typeof args.end_line === 'number') {
+		args.end_line = Math.floor(args.end_line);
+	}
 	if (!isNotebookPath(args.path)) {
 		delete args.start_cell;
 		delete args.end_cell;
@@ -186,14 +193,15 @@ const executeReadFile = async (
 		// Images are sent as image parts so a vision-capable model can see them.
 		// This runs before the text path below: decoding image bytes as UTF-8
 		// yields garbage, and the read-tracker/stub logic only applies to text.
-		const imageMediaType = mediaTypeForPath(absPath);
-		if (imageMediaType && stats.isFile()) {
+		if (mediaTypeForPath(absPath) && stats.isFile()) {
 			const image = readImageFile(absPath);
 			if (!image) {
-				throw new Error(`Could not read image "${args.path}"`);
+				throw new Error(
+					`"${args.path}" could not be read as an image. Its contents are not PNG, JPEG, GIF or WebP data; it may be a Git LFS pointer, an incomplete download or a different kind of file.`,
+				);
 			}
 			return {
-				llmContent: `[image: ${args.path} — ${imageMediaType}, ${stats.size} bytes]`,
+				llmContent: `[image: ${args.path} — ${image.mediaType}, ${stats.size} bytes]`,
 				images: [image],
 			};
 		}
@@ -450,7 +458,7 @@ const ReadFileFormatter = React.memo(
 						<Box>
 							<Text color={colors.secondary}>Total lines: </Text>
 							<Text color={colors.text}>
-								{fileInfo.totalLines.toLocaleString()}
+								{fileInfo.totalLines.toLocaleString('en-US')}
 							</Text>
 						</Box>
 					</>
@@ -469,7 +477,9 @@ const ReadFileFormatter = React.memo(
 				{!fileInfo.isMetadataOnly && !fileInfo.isImage && (
 					<Box>
 						<Text color={colors.secondary}>Tokens: </Text>
-						<Text color={colors.text}>~{fileInfo.tokens.toLocaleString()}</Text>
+						<Text color={colors.text}>
+							~{fileInfo.tokens.toLocaleString('en-US')}
+						</Text>
 					</Box>
 				)}
 			</Box>
@@ -622,6 +632,13 @@ const readFileValidator = async (
 			return {
 				valid: false,
 				error: 'start_line must be >= 1',
+			};
+		}
+
+		if (args.end_line !== undefined && args.end_line < 0) {
+			return {
+				valid: false,
+				error: 'end_line must be >= 1',
 			};
 		}
 

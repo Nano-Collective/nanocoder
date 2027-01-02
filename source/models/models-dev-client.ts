@@ -147,16 +147,16 @@ function getOllamaFallbackContextLimit(modelName: string): number | null {
 	return OLLAMA_MODEL_CONTEXT_LIMITS[baseModel] || null;
 }
 
-/**
- * Fetch models data from models.dev API
- * Falls back to cache if API is unavailable
- */
+/** Fetch the models data from the models.dev API; null when it can't. */
 async function fetchModelsData(): Promise<ModelsDevDatabase | null> {
 	try {
 		const response = await request(MODELS_DEV_API_URL, {
 			method: 'GET',
 			headersTimeout: TIMEOUT_HTTP_HEADERS_MS,
 			bodyTimeout: TIMEOUT_HTTP_BODY_MS,
+			// The two timeouts above start once connected; a proxy or network
+			// that swallows the connection would otherwise wait for ever.
+			signal: AbortSignal.timeout(TIMEOUT_HTTP_BODY_MS),
 		});
 
 		if (response.statusCode !== 200) {
@@ -173,22 +173,10 @@ async function fetchModelsData(): Promise<ModelsDevDatabase | null> {
 
 		return data;
 	} catch (error) {
-		const logger = getLogger();
-		logger.warn({error: formatError(error)}, 'Failed to fetch from models.dev');
-
-		// Try to use cached data as fallback, even if it has expired
-		const cached = await readCache({allowExpired: true});
-		if (cached) {
-			logger.info(
-				{
-					stale: Date.now() > cached.expiresAt,
-					fetchedAt: cached.fetchedAt,
-				},
-				'Using cached models data',
-			);
-			return cached.data;
-		}
-
+		getLogger().warn(
+			{error: formatError(error)},
+			'Failed to fetch from models.dev',
+		);
 		return null;
 	}
 }
@@ -201,25 +189,52 @@ async function fetchModelsData(): Promise<ModelsDevDatabase | null> {
  * negative results (no cache, fetch failed) are memoized too: an offline
  * session pays the fetch timeout once per process, not once per response.
  */
-let modelsDataMemo: Promise<ModelsDevDatabase | null> | null = null;
+let modelsDataMemo: Promise<LoadedModelsData> | undefined;
+
+interface LoadedModelsData {
+	/** What is known without waiting for the network. */
+	ready: ModelsDevDatabase | null;
+	/** The download, when there was no cached copy to use. */
+	download?: Promise<ModelsDevDatabase | null>;
+}
+
+function loadModelsData(): Promise<LoadedModelsData> {
+	modelsDataMemo ??= (async () => {
+		// An expired copy is used at once and refreshed in the background.
+		const cached = await readCache({allowExpired: true});
+		const data: LoadedModelsData = {ready: cached?.data ?? null};
+		if (!cached || Date.now() > cached.expiresAt) {
+			const download = fetchModelsData().then(fetched => {
+				if (fetched) {
+					data.ready = fetched;
+					pricingMemo.clear();
+				}
+				return data.ready;
+			});
+			if (!cached) data.download = download;
+		}
+		return data;
+	})();
+	return modelsDataMemo;
+}
 
 /**
- * Get models data, preferring cache if valid
+ * How a lookup treats a catalogue that is still downloading. A model turn
+ * passes `wait: false` and goes without the answer: a first launch offline, or
+ * behind a proxy that swallows the request, must not hold it up.
  */
-function getModelsData(): Promise<ModelsDevDatabase | null> {
-	if (!modelsDataMemo) {
-		modelsDataMemo = (async () => {
-			// Try cache first
-			const cached = await readCache();
-			if (cached) {
-				return cached.data;
-			}
+interface CatalogueWait {
+	wait?: boolean;
+}
 
-			// Fetch fresh data if cache is invalid
-			return fetchModelsData();
-		})();
-	}
-	return modelsDataMemo;
+/**
+ * Get models data, preferring the cache
+ */
+async function getModelsData({
+	wait = true,
+}: CatalogueWait = {}): Promise<ModelsDevDatabase | null> {
+	const data = await loadModelsData();
+	return data.ready ?? (wait ? ((await data.download) ?? null) : null);
 }
 
 /**
@@ -236,19 +251,23 @@ function createModelInfo(
 		contextLimit: model.limit?.context ?? null,
 		outputLimit: model.limit?.output ?? null,
 		supportsToolCalls: model.tool_call ?? false,
-		cost: {
-			input: model.cost?.input ?? 0,
-			output: model.cost?.output ?? 0,
-			// Left undefined rather than zeroed when models.dev omits them:
-			// pricing falls back to the input rate, and a 0 would price cache
-			// hits as free.
-			...(model.cost?.cache_read != null
-				? {cache_read: model.cost.cache_read}
-				: {}),
-			...(model.cost?.cache_write != null
-				? {cache_write: model.cost.cache_write}
-				: {}),
-		},
+		cost: createModelCost(model),
+	};
+}
+
+function createModelCost(model: ModelsDevModel): ModelInfo['cost'] {
+	return {
+		input: model.cost?.input ?? 0,
+		output: model.cost?.output ?? 0,
+		// Left undefined rather than zeroed when models.dev omits them:
+		// pricing falls back to the input rate, and a 0 would price cache
+		// hits as free.
+		...(model.cost?.cache_read != null
+			? {cache_read: model.cost.cache_read}
+			: {}),
+		...(model.cost?.cache_write != null
+			? {cache_write: model.cost.cache_write}
+			: {}),
 	};
 }
 
@@ -258,14 +277,13 @@ function createModelInfo(
  */
 async function findModelById(
 	modelId: string,
-	{ignoreCase = false}: {ignoreCase?: boolean} = {},
+	options: CatalogueWait = {},
 ): Promise<ModelInfo | null> {
-	const data = await getModelsData();
+	const data = await getModelsData(options);
 	if (!data) {
 		return null;
 	}
 
-	const lowerId = modelId.toLowerCase();
 	let bestMatch: ModelInfo | null = null;
 
 	// Search through all providers, picking the match with highest context limit
@@ -274,11 +292,7 @@ async function findModelById(
 		if (!provider || typeof provider !== 'object' || !provider.models) {
 			continue;
 		}
-		const model = ignoreCase
-			? Object.entries(provider.models).find(
-					([id]) => id.toLowerCase() === lowerId,
-				)?.[1]
-			: provider.models[modelId];
+		const model = provider.models[modelId];
 		if (model) {
 			const contextLimit = model.limit?.context ?? null;
 			if (
@@ -299,13 +313,16 @@ async function findModelById(
  * Find a model by partial name match
  * Useful for local models where exact ID might not match
  */
-async function findModelByName(modelName: string): Promise<ModelInfo | null> {
+async function findModelByName(
+	modelName: string,
+	options: CatalogueWait = {},
+): Promise<ModelInfo | null> {
 	// Empty string matches everything with .includes(), so return null early
 	if (!modelName) {
 		return null;
 	}
 
-	const data = await getModelsData();
+	const data = await getModelsData(options);
 	if (!data) {
 		return null;
 	}
@@ -474,7 +491,7 @@ export type ContextLimitSource =
 	| 'model-lookup'
 	| 'unknown';
 
-export interface ModelContextLimitOptions {
+export interface ModelContextLimitOptions extends CatalogueWait {
 	providerConfig?: AIProviderConfig | ProviderConfig;
 }
 
@@ -573,11 +590,11 @@ export async function resolveModelContextLimit(
 				: modelId;
 
 		// Try models.dev exact ID match first (primary source)
-		let modelInfo = await findModelById(normalizedModelId);
+		let modelInfo = await findModelById(normalizedModelId, options);
 
 		// Try models.dev partial name match if exact match fails
 		if (!modelInfo) {
-			modelInfo = await findModelByName(normalizedModelId);
+			modelInfo = await findModelByName(normalizedModelId, options);
 		}
 
 		// If found in models.dev, return that
@@ -622,10 +639,11 @@ export async function getModelContextLimit(
  */
 export async function getModelAcceptsImages(
 	modelId: string,
+	options: CatalogueWait = {},
 ): Promise<boolean | null> {
 	let listed = false;
 	try {
-		const data = await getModelsData();
+		const data = await getModelsData(options);
 		for (const provider of Object.values(data ?? {})) {
 			const input = provider?.models?.[modelId]?.modalities?.input;
 			if (input?.includes('image')) {
@@ -682,14 +700,122 @@ export function isValidModelPricingOverride(
 	);
 }
 
+/** The provider a price is wanted for, as configured. */
+export interface PricedProvider {
+	name?: string;
+	baseURL?: string;
+}
+
 /**
- * Get pricing for a model in USD per 1M tokens.
- * Returns { input, output } from the cached models.dev database,
- * or null when the model isn't found (local model, no pricing data).
+ * API hosts of providers models.dev lists without an `api` URL (they have an
+ * SDK package of their own). Everything else is matched by its listed URL.
+ */
+const PROVIDER_IDS_BY_HOST: Record<string, string> = {
+	'api.anthropic.com': 'anthropic',
+	'api.openai.com': 'openai',
+	'chatgpt.com': 'openai',
+	'generativelanguage.googleapis.com': 'google',
+	'api.groq.com': 'groq',
+	'api.mistral.ai': 'mistral',
+	'api.x.ai': 'xai',
+	'api.together.ai': 'togetherai',
+	'api.together.xyz': 'togetherai',
+	'api.cerebras.ai': 'cerebras',
+	'api.deepinfra.com': 'deepinfra',
+	'api.perplexity.ai': 'perplexity',
+	'ai-gateway.vercel.sh': 'vercel',
+};
+
+function parseHost(url: string | undefined): string | undefined {
+	return url ? URL.parse(url)?.host : undefined;
+}
+
+/**
+ * The models.dev providers a configured one could be, best match first: the
+ * same URL, the same host, then the same name.
+ */
+function matchCatalogueProviders(
+	data: ModelsDevDatabase,
+	{name, baseURL}: PricedProvider,
+): ModelsDevProvider[] {
+	const url = baseURL?.replace(/\/+$/, '');
+	const host = parseHost(url);
+	const lowerName = name?.toLowerCase();
+	const entries = Object.entries(data).filter(
+		([, provider]) => provider && typeof provider === 'object',
+	);
+	const tests: Array<(id: string, provider: ModelsDevProvider) => boolean> = [
+		(_id, provider) =>
+			url !== undefined && provider.api?.replace(/\/+$/, '') === url,
+		(id, provider) =>
+			host !== undefined &&
+			(PROVIDER_IDS_BY_HOST[host] === id || parseHost(provider.api) === host),
+		(id, provider) =>
+			lowerName !== undefined &&
+			(id === lowerName || provider.name?.toLowerCase() === lowerName),
+	];
+	return tests.flatMap(test =>
+		entries
+			.filter(([id, provider]) => test(id, provider))
+			.map(([, provider]) => provider),
+	);
+}
+
+function modelInProvider(
+	provider: ModelsDevProvider,
+	modelId: string,
+): ModelsDevModel | undefined {
+	const lowerId = modelId.toLowerCase();
+	return (
+		provider.models?.[modelId] ??
+		Object.entries(provider.models ?? {}).find(
+			([id]) => id.toLowerCase() === lowerId,
+		)?.[1]
+	);
+}
+
+/**
+ * The listing whose price applies: the configured provider's own, else that of
+ * the company that makes the model, else the one with the largest context.
+ * Resellers and flat-rate plans list the same id at anything from $0 to a
+ * mark-up, so any other listing is a guess.
+ */
+function findPricedModel(
+	data: ModelsDevDatabase,
+	modelId: string,
+	provider: PricedProvider,
+): ModelsDevModel | undefined {
+	for (const candidate of matchCatalogueProviders(data, provider)) {
+		const model = modelInProvider(candidate, modelId);
+		if (model) return model;
+	}
+	const listings = Object.values(data)
+		.filter(entry => entry && typeof entry === 'object')
+		.flatMap(entry => modelInProvider(entry, modelId) ?? []);
+	for (const listing of listings) {
+		const maker = listing.canonical_model_id?.split('/')[0];
+		const own = maker && data[maker] && modelInProvider(data[maker], modelId);
+		if (own) return own;
+	}
+	return listings.reduce<ModelsDevModel | undefined>(
+		(best, listing) =>
+			!best || (listing.limit?.context ?? 0) > (best.limit?.context ?? 0)
+				? listing
+				: best,
+		undefined,
+	);
+}
+
+/**
+ * Get pricing for a model in USD per 1M tokens, at the configured provider's
+ * rate when models.dev lists it. Returns null when the model isn't found
+ * (local model, no pricing data), or with `wait: false` when the catalogue is
+ * still downloading.
  */
 export async function getModelPricing(
 	modelId: string,
 	configuredPricing?: ModelPricingConfig,
+	{provider = {}, wait}: CatalogueWait & {provider?: PricedProvider} = {},
 ): Promise<ModelInfo['cost'] | null> {
 	if (isValidModelPricingOverride(configuredPricing)) {
 		return {
@@ -703,20 +829,21 @@ export async function getModelPricing(
 				: {}),
 		};
 	}
-	const memoized = pricingMemo.get(modelId);
+	const memoKey = JSON.stringify([modelId, provider.name, provider.baseURL]);
+	const memoized = pricingMemo.get(memoKey);
 	if (memoized !== undefined) {
 		return memoized;
 	}
 	try {
+		const data = await getModelsData({wait});
+		if (!data) return null;
 		// Exact id (in any case) only: unlike context limits, a price borrowed
 		// from a similarly named model is wrong (e.g. a free local `llama3`
 		// billed as Groq's `llama3-70b-8192`). Local providers are skipped
 		// before this lookup, by base URL, in buildResponseUsage and /usage.
-		const modelInfo =
-			(await findModelById(modelId)) ??
-			(await findModelById(modelId, {ignoreCase: true}));
-		const pricing = modelInfo ? modelInfo.cost : null;
-		pricingMemo.set(modelId, pricing);
+		const model = findPricedModel(data, modelId, provider);
+		const pricing = model ? createModelCost(model) : null;
+		pricingMemo.set(memoKey, pricing);
 		return pricing;
 	} catch {
 		return null;

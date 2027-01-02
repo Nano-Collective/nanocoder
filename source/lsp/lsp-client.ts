@@ -91,7 +91,8 @@ const logger = createChildLogger({module: 'lsp-client'});
 
 export class LSPClient extends EventEmitter {
 	private process: ChildProcess | null = null;
-	private buffer: string = '';
+	/** Raw bytes: Content-Length counts bytes, not characters. */
+	private buffer: Buffer = Buffer.alloc(0);
 	private requestId: number = 0;
 	private pendingRequests: Map<number | string, PendingRequest> = new Map();
 	private initialized: boolean = false;
@@ -113,6 +114,7 @@ export class LSPClient extends EventEmitter {
 			try {
 				this.stopping = false;
 				this.stderrTail = '';
+				this.buffer = Buffer.alloc(0);
 				const child = spawn(this.config.command, this.config.args || [], {
 					stdio: ['pipe', 'pipe', 'pipe'],
 					env: {...process.env, ...this.config.env},
@@ -120,7 +122,7 @@ export class LSPClient extends EventEmitter {
 				this.process = child;
 
 				child.stdout?.on('data', (data: Buffer) => {
-					this.handleData(data.toString());
+					this.handleData(data);
 				});
 
 				// Kept rather than discarded: when a server dies, its last stderr
@@ -582,19 +584,19 @@ export class LSPClient extends EventEmitter {
 		this.process?.stdin?.write(header + content);
 	}
 
-	private handleData(data: string): void {
-		this.buffer += data;
+	private handleData(data: Buffer | string): void {
+		this.buffer = Buffer.concat([this.buffer, Buffer.from(data)]);
 
 		while (true) {
 			// Look for Content-Length header
 			const headerEnd = this.buffer.indexOf('\r\n\r\n');
 			if (headerEnd === -1) break;
 
-			const header = this.buffer.substring(0, headerEnd);
+			const header = this.buffer.toString('latin1', 0, headerEnd);
 			const match = header.match(/Content-Length:\s*(\d+)/i);
 			if (!match) {
 				// Invalid header, skip to next potential header
-				this.buffer = this.buffer.substring(headerEnd + 4);
+				this.buffer = this.buffer.subarray(headerEnd + 4);
 				continue;
 			}
 
@@ -607,8 +609,8 @@ export class LSPClient extends EventEmitter {
 				break;
 			}
 
-			const content = this.buffer.substring(contentStart, contentEnd);
-			this.buffer = this.buffer.substring(contentEnd);
+			const content = this.buffer.toString('utf-8', contentStart, contentEnd);
+			this.buffer = this.buffer.subarray(contentEnd);
 
 			try {
 				const message = JSON.parse(content) as

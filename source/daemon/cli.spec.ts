@@ -818,6 +818,28 @@ function successfulLaunchDaemon(projectRoot: string) {
 	};
 }
 
+test.serial('start that lost the race reports the daemon that is running, not its own', async t => {
+	const root = await tempProject();
+	const winner = successfulLaunchDaemon(root);
+	try {
+		const result = await runDaemonCli('start', {
+			projectRoot: root,
+			trustDirectory: true,
+			args: ['--trust', 'auto-fix'],
+			launchDaemon: (projectRoot, trustLevel) => {
+				winner.launch(projectRoot, trustLevel);
+				// The process this start spawned is not the one holding the lock.
+				return {pid: process.pid + 1} as ChildProcess;
+			},
+		});
+		t.is(result.exitCode, 0);
+		t.regex(result.output, new RegExp(`already running \\(pid ${process.pid}\\)`));
+		t.regex(result.output, /--trust auto-fix was not applied/);
+	} finally {
+		await rm(root, {recursive: true, force: true});
+	}
+});
+
 test.serial('unknown flag is rejected with exit 1 and no daemon spawned', async t => {
 	const root = await tempProject();
 	const launcher = successfulLaunchDaemon(root);

@@ -1440,6 +1440,7 @@ const screenshotHistory = (): Message[] => [
 async function chatWithLocalServer(
 	modelId: string,
 	respond: (body: string, call: number) => Response,
+	messages: () => Message[] = screenshotHistory,
 ) {
 	const {createOpenAICompatible} = await import('@ai-sdk/openai-compatible');
 	const bodies: string[] = [];
@@ -1462,7 +1463,7 @@ async function chatWithLocalServer(
 				models: [modelId],
 				config: {baseURL: 'http://localhost:8080/v1'},
 			},
-			messages: screenshotHistory(),
+			messages: messages(),
 			tools: {},
 			callbacks: {},
 			maxRetries: 0,
@@ -1509,6 +1510,73 @@ test.serial('a text-only local model that refuses a screenshot is retried withou
 	await run();
 	t.is(bodies.length, 3);
 	t.false(bodies[2]?.includes('SCREENSHOT_B64'));
+});
+
+const badImage = (message: string) =>
+	new Response(JSON.stringify({error: {message}}), {
+		status: 400,
+		headers: {'content-type': 'application/json'},
+	});
+
+test.serial('a damaged image is left out of later requests, other images still go', async t => {
+	const history = (): Message[] => [
+		{
+			role: 'user',
+			content: 'compare',
+			images: [{data: 'GOOD_B64', mediaType: 'image/png'}],
+		},
+		...screenshotHistory().slice(1),
+	];
+	const {bodies, run} = await chatWithLocalServer(
+		'vision-model-bad-image',
+		body =>
+			body.includes('SCREENSHOT_B64')
+				? badImage('Could not process image')
+				: sseReply('ok'),
+		history,
+	);
+
+	t.is((await run()).choices[0]?.message.content, 'ok');
+	t.is(bodies.length, 2);
+	t.true(bodies[1]?.includes('the provider could not process it'));
+	t.true(bodies[1]?.includes('GOOD_B64'));
+
+	await run();
+	t.is(bodies.length, 3);
+	t.false(bodies[2]?.includes('SCREENSHOT_B64'));
+	t.true(bodies[2]?.includes('GOOD_B64'));
+});
+
+test.serial('a damaged image the user attached does not wedge the session', async t => {
+	const {bodies, run} = await chatWithLocalServer(
+		'vision-model-bad-attachment',
+		body =>
+			body.includes('USER_B64')
+				? badImage(
+						'You uploaded an unsupported image. Please make sure your image is valid.',
+					)
+				: sseReply('ok'),
+		() => [
+			{
+				role: 'user',
+				content: 'look',
+				images: [{data: 'USER_B64', mediaType: 'image/png'}],
+			},
+			...screenshotHistory(),
+		],
+	);
+
+	t.is((await run()).choices[0]?.message.content, 'ok');
+	// Newest first, then the older one.
+	t.is(bodies.length, 3);
+});
+
+test.serial('a request that keeps failing over images stops once none are left', async t => {
+	const {bodies, run} = await chatWithLocalServer('always-bad-image', () =>
+		badImage('Could not process image'),
+	);
+	await t.throwsAsync(run());
+	t.is(bodies.length, 2);
 });
 
 test.serial('an unrelated server error is not retried without images', async t => {

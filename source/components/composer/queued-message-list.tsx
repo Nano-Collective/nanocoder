@@ -55,7 +55,7 @@ export function QueuedMessageList({
 	return (
 		<Box flexDirection="column" marginTop={1}>
 			<Text color={colors.secondary}>
-				Queued messages (↑/↓ select, Enter edit, Del remove):
+				Queued messages (↑/↓ select, ←/→ move, Enter edit, Del remove):
 			</Text>
 			{messages.map((message, index) => {
 				const isSelected = index === selectedIndex;

@@ -4,6 +4,7 @@ import {
 	readFileSync,
 	realpathSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -346,6 +347,34 @@ test.serial('matchPaths matches a ./-prefixed path', async t => {
 	});
 
 	t.true(outcome.blocked, 'the same file as src/a.ts must hit the same veto');
+});
+
+test.serial('matchPaths sees through a symlink and a different case', async t => {
+	mkdirSync(join(testDir, 'src'), {recursive: true});
+	const link = join(testDir, 'src-link');
+	symlinkSync(join(testDir, 'src'), link, 'junction');
+	setProjectRoot(testDir);
+	setSessionCwd(testDir);
+	try {
+		withHooks({
+			'pre-tool-use': [
+				{matchPaths: ['src/**'], command: node('process.exit(2)')},
+			],
+		});
+		const blocked = async (path: string) =>
+			(
+				await runLifecycleHooks('pre-tool-use', {
+					toolName: 'write_file',
+					toolArgs: {path},
+				})
+			).blocked;
+
+		t.true(await blocked('src-link/a.ts'));
+		// Only the same folder where the disk ignores case.
+		t.is(await blocked('SRC/a.ts'), existsSync(join(testDir, 'SRC')));
+	} finally {
+		rmSync(link, {recursive: true, force: true});
+	}
 });
 
 test.serial(

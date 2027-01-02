@@ -57,6 +57,18 @@ test('collectWhoami strips credentials embedded in the base URL', t => {
 	t.is(info.baseURL, 'https://proxy.example/v1');
 });
 
+test('collectWhoami strips a password with unescaped URL characters', t => {
+	for (const [raw, expected] of [
+		['https://user:p@ss@host/v1', 'https://host/v1'],
+		['https://u:pa/ss@host/v1', 'https://host/v1'],
+		['https://u:pa?ss@host/v1', 'https://host/v1'],
+		['https://host/@scope/v1', 'https://host/@scope/v1'],
+	] as const) {
+		const info = collectWhoami('Proxy', 'm', [provider('Proxy', {baseURL: raw})]);
+		t.is(info.baseURL, expected);
+	}
+});
+
 test('collectWhoami drops the query string and fragment from the base URL', t => {
 	const cases: Array<[string, string]> = [
 		['https://proxy.example/v1?api-key=SECRET', 'https://proxy.example/v1'],

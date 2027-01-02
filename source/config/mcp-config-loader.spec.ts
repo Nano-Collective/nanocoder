@@ -1016,6 +1016,48 @@ test('loadAllProviderConfigs - skips a null provider entry and keeps valid ones 
 	}
 });
 
+test('loadAllProviderConfigs - reports invalid entries of the active profile too', t => {
+	const testDir = t.context.testDir as string;
+	const messages: string[] = [];
+	const originalProviders = process.env.NANOCODER_PROVIDERS;
+	delete process.env.NANOCODER_PROVIDERS;
+	try {
+		setMessageQueueSink((_type, message) => {
+			messages.push(message);
+		});
+		writeFileSync(
+			join(testDir, 'agents.config.json'),
+			JSON.stringify({
+				nanocoder: {
+					defaultProfile: 'p',
+					profiles: {
+						p: {
+							providers: [
+								{baseUrl: 'http://x'},
+								null,
+								{name: 'from-profile', models: ['m']},
+							],
+						},
+					},
+				},
+			}),
+		);
+		t.deepEqual(
+			loadAllProviderConfigs().map(provider => provider.name),
+			['from-profile'],
+		);
+		t.true(messages.some(m => /providers\[0\].*has no "name"/.test(m)));
+		t.true(messages.some(m => /providers\[1\].*is not an object/.test(m)));
+	} finally {
+		setMessageQueueSink(null);
+		if (originalProviders === undefined) {
+			delete process.env.NANOCODER_PROVIDERS;
+		} else {
+			process.env.NANOCODER_PROVIDERS = originalProviders;
+		}
+	}
+});
+
 test('loadAllProviderConfigs - skips a number entry and an entry without a name (#2249)', t => {
 	const testDir = t.context.testDir as string;
 	const messages: string[] = [];

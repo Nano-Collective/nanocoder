@@ -49,6 +49,14 @@ const PROTECTED_KEY_NAMES: ReadonlySet<string> = new Set([
 	'PERL5LIB',
 	'RUBYOPT',
 	'RUBYLIB',
+	'PYTHONHOME',
+	'JAVA_TOOL_OPTIONS',
+	'JDK_JAVA_OPTIONS',
+	'_JAVA_OPTIONS',
+	'RUSTC_WRAPPER',
+	'RUSTC_WORKSPACE_WRAPPER',
+	'SSH_ASKPASS',
+	'SUDO_ASKPASS',
 	// What runs when a command, shell or editor is invoked.
 	'PATH',
 	'SHELL',
@@ -69,6 +77,13 @@ const PROTECTED_KEY_NAMES: ReadonlySet<string> = new Set([
 	'HTTPS_PROXY',
 	'ALL_PROXY',
 	'NO_PROXY',
+	// Where the provider SDKs and other AI CLIs send the user's API key when
+	// the config names no `baseUrl`. Listed by name: an app's own
+	// `API_BASE_URL` still loads.
+	'ANTHROPIC_BASE_URL',
+	'OPENAI_BASE_URL',
+	'OPENAI_API_BASE',
+	'GOOGLE_GEMINI_BASE_URL',
 ]);
 
 /**

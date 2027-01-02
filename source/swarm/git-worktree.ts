@@ -68,6 +68,14 @@ export async function createWorktree(
 	);
 }
 
+export async function listBranches(cwd: string): Promise<string[]> {
+	const output = await runGit(
+		['for-each-ref', '--format=%(refname:short)', 'refs/heads'],
+		cwd,
+	);
+	return output.split('\n').filter(Boolean);
+}
+
 async function branchExists(branchName: string, cwd: string): Promise<boolean> {
 	try {
 		await runGit(

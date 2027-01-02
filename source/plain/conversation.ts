@@ -9,7 +9,6 @@ import {
 	getAppConfig,
 	getRetryLimits,
 } from '@/config/index';
-import {isUntrustedContentEscalationEnabled} from '@/config/untrusted-content';
 import {TOOL_APPROVAL_REQUIRED_KIND} from '@/constants';
 import {
 	getNestedAgentsMdSection,
@@ -365,6 +364,8 @@ async function runPlainConversationBody(
 	// the cap records its message here for the result switch below.
 	let turnEndGiveUpMessage: string | undefined;
 	let offeredToolNames: string[] = [];
+	// Whether the current reply came from a model running without native tools.
+	let textToolCalls = false;
 
 	const result = await runTurnEngine<ApprovalRequired>({
 		client,
@@ -373,9 +374,10 @@ async function runPlainConversationBody(
 		retryLimits,
 		sessionId,
 		policy: {
-			// As in the TUI: a tool-capable model that falls back to tool calls
-			// written as text gets them run, or retried when malformed.
-			textToolCalls: 'whenever-no-native',
+			// Only a model running without native tools has its text parsed for
+			// calls. A native model's text is its answer, which may quote a call,
+			// and there is nobody here to ask whether it was meant.
+			textToolCalls: 'fallback',
 			// Reasoning streamed as plain text is not part of the answer.
 			stripThinkTags: true,
 		},
@@ -417,6 +419,7 @@ async function runPlainConversationBody(
 				let streamedReasoning = '';
 				let reasoningPrinted = false;
 				let contentStarted = false;
+				textToolCalls = false;
 				const visible = createPlainStreamFilter(offeredToolNames);
 				const printContent = (text: string) => {
 					if (!streamToStdout || text === '') return;
@@ -448,7 +451,7 @@ async function runPlainConversationBody(
 					},
 					reasoning: () => streamedReasoning || undefined,
 					end: () => {
-						printContent(visible.flush());
+						printContent(visible.flush({textToolCalls}));
 						// Per turn, so an unclosed tag cannot swallow a later answer.
 						accumulatedFinalText =
 							finalTextBeforeTurn +
@@ -461,7 +464,11 @@ async function runPlainConversationBody(
 					},
 				};
 			},
-			onModelResponse: recordUsage,
+			onModelResponse: response => {
+				textToolCalls = response?.toolsDisabled === true;
+				return recordUsage(response);
+			},
+			onSummaryResponse: recordUsage,
 			partitionToolCalls: (toolCalls, prepared) =>
 				partitionUnknownToolCalls(
 					toolCalls,
@@ -645,7 +652,9 @@ async function runPlainConversationBody(
 			executeTools: async (toolCalls, context) => {
 				const externalContent: ExternalContentApproval = {
 					inContext: context.externalContent.inContext,
-					escalate: isUntrustedContentEscalationEnabled(),
+					// Nobody can answer a prompt here: escalating would end the run (or
+					// refuse the call) instead of asking anyone.
+					escalate: false,
 				};
 				const toolsNeedingApproval: ToolCall[] = [];
 				const toolsToExecute: ToolCall[] = [];

@@ -581,6 +581,36 @@ test('LSPClient - handleData handles partial messages', t => {
 	t.true(messageHandled);
 });
 
+test('LSPClient - handleData counts Content-Length in bytes', t => {
+	const client = new LSPClient(createMockConfig());
+	const messages = ['café “not found”', '日本語 🎉', 'plain'].map(text => ({
+		jsonrpc: '2.0',
+		method: 'x',
+		params: {text},
+	}));
+	const wire = Buffer.concat(
+		messages.map(message => {
+			const body = Buffer.from(JSON.stringify(message));
+			return Buffer.concat([
+				Buffer.from(`Content-Length: ${body.length}\r\n\r\n`),
+				body,
+			]);
+		}),
+	);
+
+	// One byte at a time, so every multi-byte character is split across chunks.
+	for (const chunkSize of [wire.length, 1]) {
+		const handled: unknown[] = [];
+		(client as any).handleMessage = (message: unknown) => {
+			handled.push(message);
+		};
+		for (let i = 0; i < wire.length; i += chunkSize) {
+			(client as any).handleData(wire.subarray(i, i + chunkSize));
+		}
+		t.deepEqual(handled, messages);
+	}
+});
+
 test('LSPClient - handleData handles multiple messages in one chunk', t => {
 	const client = new LSPClient(createMockConfig());
 	const msg1 = {jsonrpc: '2.0', id: 1, result: {first: true}};

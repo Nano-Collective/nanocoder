@@ -32,6 +32,17 @@ export class ConfigurationError extends Error {
 	}
 }
 
+export interface CreatedLLMClient {
+	client: LLMClient;
+	actualProvider: string;
+	/**
+	 * Set when nobody had chosen a provider and the first configured one could
+	 * not be used: the reason it was skipped. Callers show it, and must not save
+	 * `actualProvider` as the user's choice.
+	 */
+	skippedReason?: string;
+}
+
 export async function createLLMClient(
 	provider?: string,
 	model?: string,
@@ -39,7 +50,7 @@ export async function createLLMClient(
 		Pick<AIProviderConfig, 'contextWindow' | 'contextWindows'>
 	>,
 	options: {strictProvider?: boolean} = {},
-): Promise<{client: LLMClient; actualProvider: string}> {
+): Promise<CreatedLLMClient> {
 	// Check if agents.config.json exists
 	const agentsJsonPath = getClosestConfigFile('agents.config.json');
 	const hasConfigFile = existsSync(agentsJsonPath);
@@ -62,7 +73,7 @@ async function createAISDKClient(
 		Pick<AIProviderConfig, 'contextWindow' | 'contextWindows'>
 	>,
 	strictProvider = false,
-): Promise<{client: LLMClient; actualProvider: string}> {
+): Promise<CreatedLLMClient> {
 	// Load provider configs
 	const providers = loadProviderConfigs();
 
@@ -128,6 +139,7 @@ async function createAISDKClient(
 
 	// Determine which provider to try first
 	let targetProvider: string;
+	let isChosen = strictProvider;
 	if (requestedProvider) {
 		const resolvedRequestedProvider = resolveProviderName(requestedProvider);
 		if (!resolvedRequestedProvider) {
@@ -140,11 +152,12 @@ async function createAISDKClient(
 			);
 		}
 		targetProvider = resolvedRequestedProvider;
+		isChosen = true;
 	} else {
 		// Use preferences or default to first available provider
-		const preferences = loadPreferences();
-		targetProvider =
-			resolveProviderName(preferences.lastProvider) || providers[0].name;
+		const savedProvider = resolveProviderName(loadPreferences().lastProvider);
+		targetProvider = savedProvider ?? providers[0].name;
+		isChosen ||= savedProvider !== undefined;
 	}
 
 	// Validate model exists in the target provider's model list if specified
@@ -167,11 +180,11 @@ async function createAISDKClient(
 		}
 	}
 
-	// An explicitly selected provider must not silently send prompts to a
-	// different provider if initialization fails. Callers using preferences
-	// or defaults keep the existing fallback behavior.
+	// A provider the user requested or saved must not silently send prompts to a
+	// different one when it can't be used. Only the unset default, where nothing
+	// was chosen, tries the other configured providers.
 	const availableProviders = providers.map(p => p.name);
-	const providerOrder = strictProvider
+	const providerOrder = isChosen
 		? [targetProvider]
 		: [targetProvider, ...availableProviders.filter(p => p !== targetProvider)];
 
@@ -210,7 +223,11 @@ async function createAISDKClient(
 				client.setModel(requestedModel);
 			}
 
-			return {client, actualProvider: providerType};
+			return {
+				client,
+				actualProvider: providerType,
+				...(errors.length > 0 ? {skippedReason: errors.join('; ')} : {}),
+			};
 		} catch (error: unknown) {
 			const errorMessage = formatError(error);
 			errors.push(`${providerType}: ${errorMessage}`);
@@ -226,7 +243,9 @@ async function createAISDKClient(
 	} else {
 		const failureSummary = strictProvider
 			? `Explicitly requested provider '${targetProvider}' failed:`
-			: 'All configured providers failed:';
+			: isChosen && providers.length > 1
+				? `Provider '${targetProvider}' can't be used. Nothing was sent to another provider:`
+				: 'All configured providers failed:';
 		const combinedError = `${failureSummary}\n${errors
 			.map(e => `• ${e}`)
 			.join(

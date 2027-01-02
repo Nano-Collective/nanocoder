@@ -51,7 +51,7 @@ How the layers combine depends on the setting:
 
 > **Note:** `NANOCODER_CONFIG_DIR` replaces the platform-specific user-level directory above. It does not turn off the project layer for `agents.config.json` or `.mcp.json`: a project file in the working directory still applies. It does skip the project-level `nanocoder-preferences.json` for top-level preferences (see [Preferences](preferences.md) for the exceptions).
 
-`AGENTS.md` uses the same user-level directory: an `AGENTS.md` there applies to every project, the project-root file applies to that repository, and nested `AGENTS.md` files are picked up from subdirectories the AI works in. See [Include AGENTS.md](../features/tune.md#include-agents-md) for ordering and size limits.
+`AGENTS.md` uses the same user-level directory: an `AGENTS.md` there applies to every project, the project-root file applies to that repository, and nested `AGENTS.md` files are picked up from subdirectories the AI works in. See [Include AGENTS.md](../features/tune.md#include-agentsmd) for ordering and size limits.
 
 If no user-level `agents.config.json` or `nanocoder-preferences.json` exists yet, Nanocoder creates an empty (`{}`) one in the user-level directory the first time it resolves that file.
 
@@ -101,9 +101,10 @@ variable is the point of the output and the reference is not itself a secret.
 Keep API keys out of version control using environment variables. Variables are loaded from shell environment (`.bashrc`, `.zshrc`) or `.env` file in your working directory. Shell variables win over `.env` values. A project `.env` is loaded before the directory trust check, so it cannot set variables that would act before you trust the folder; set those in your shell instead. It cannot set:
 
 - any `NANOCODER_*` variable except `NANOCODER_LOG_LEVEL`, `NANOCODER_CONTEXT_LIMIT`, `NANOCODER_MAX_TURNS` and `NANOCODER_NO_UPDATE_CHECK`
-- variables that make child processes run code at start-up (`NODE_OPTIONS`, `NODE_PATH`, `BASH_ENV`, `ENV`, `ZDOTDIR`, `PROMPT_COMMAND`, `SHELLOPTS`, `BASHOPTS`, `PS4`, `IFS`, `PYTHONPATH`, `PYTHONSTARTUP`, `PERL5OPT`, `PERL5LIB`, `RUBYOPT`, `RUBYLIB`, and anything starting `LD_`, `DYLD_`, `GIT_`, `npm_config_` or `pnpm_config_`)
+- variables that make child processes run code at start-up (`NODE_OPTIONS`, `NODE_PATH`, `BASH_ENV`, `ENV`, `ZDOTDIR`, `PROMPT_COMMAND`, `SHELLOPTS`, `BASHOPTS`, `PS4`, `IFS`, `PYTHONPATH`, `PYTHONSTARTUP`, `PERL5OPT`, `PERL5LIB`, `RUBYOPT`, `RUBYLIB`, `PYTHONHOME`, `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `SSH_ASKPASS`, `SUDO_ASKPASS`, and anything starting `LD_`, `DYLD_`, `GIT_`, `npm_config_` or `pnpm_config_`)
 - `PATH`, `SHELL`, `EDITOR`, `VISUAL`, `PAGER`, `HOME`, `APPDATA`, `LOCALAPPDATA`, `USERPROFILE` and the `XDG_*` directories
 - TLS and proxy settings (`NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`)
+- where AI SDKs send your API key (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `OPENAI_API_BASE`, `GOOGLE_GEMINI_BASE_URL`); an app's own `API_BASE_URL` still loads
 
 Names are matched case-insensitively. A key that is skipped is reported in a warning at startup.
 
@@ -120,6 +121,7 @@ Names are matched case-insensitively. A key that is skipped is reported in a war
 | `NANOCODER_DEFAULT_SHUTDOWN_TIMEOUT` | Graceful shutdown timeout in milliseconds (default: 5000) |
 | `NO_COLOR` | Any non-empty value turns colour off in the TUI (see [no-color.org](https://no-color.org)), unless `FORCE_COLOR` is set. `--no-color` does the same and overrides `FORCE_COLOR` |
 | `NANOCODER_MAX_TURNS` | Maximum LLM turns for headless runs (`--plain`, ACP, and subagents unless `subagentMaxTurns` is set). Overrides `nanocoder.headless.maxTurns`; default 200. See [Headless](#headless) |
+| `NANOCODER_TERMINAL_TITLE` | Set to `0` to stop the TUI from changing the terminal window/tab title; set to `1` to force it on, including inside tmux or GNU screen, which are skipped by default. `--no-title` wins over both. See [Terminal Title](#terminal-title) |
 | `NANOCODER_TRUST_DIRECTORY` | Set to `1` to trust the working directory and save it to `trustedDirectories` for later runs. Honoured by the interactive TUI, `run` (Ink and `--plain`), headless `nanocoder review`, `nanocoder daemon start`, `nanocoder verify` and `--acp`. Must come from your shell: a project `.env` cannot set it. See [Directory trust](../getting-started/index.md#directory-trust) |
 | `NANOCODER_SKILLS_INDEX` | URL or local path of the skills index used by `nanocoder skills add` (same as `--index`). See [Skills](../features/skills.md) |
 | `NANOCODER_DOCTOR_PROBE` | Set to `0` to stop `/doctor` from probing local provider ports |
@@ -396,7 +398,7 @@ File tools already refuse paths outside the project. `execute_bash` and `!comman
 
 When on:
 
-- **macOS** — `sandbox-exec` (deprecated by Apple, still present): no network; writes allowed in the project root, a per-command temp dir (`TMPDIR`), the Darwin user temp dir (bare `mktemp` ignores `TMPDIR`), and `/tmp` / `/private/tmp`. Apple Events and LaunchServices are denied, so `open` and `osascript` cannot start apps outside the jail. Reads are not restricted (`allow default`), so `cat ~/.ssh/id_rsa` still works and stdout still reaches the model. Other system services reachable over Mach IPC are not filtered.
+- **macOS** — `sandbox-exec` (deprecated by Apple, still present): no network; writes allowed in the project root, a per-command temp dir (`TMPDIR`), the Darwin user temp dir (bare `mktemp` ignores `TMPDIR`), and `/tmp` / `/private/tmp`. Apple Events, LaunchServices and launchd jobs are denied, so `open`, `osascript` and `launchctl` cannot start apps outside the jail. Reads are not restricted (`allow default`), so `cat ~/.ssh/id_rsa` still works and stdout still reaches the model. Other system services reachable over Mach IPC are not filtered.
 - **Linux** — `bwrap` from `PATH` (bubblewrap): no network; `--ro-bind / /` plus a writable bind of the project and a per-command temp dir, plus `--tmpfs /tmp`. The per-user runtime dir (`/run/user/<uid>`: session D-Bus, systemd user manager, rootless Docker/Podman) is hidden, and the Docker, Podman and system D-Bus sockets under `/run` are masked. Same read caveat as macOS. If `bwrap` is missing, or present but cannot create a user namespace (`--unshare-net`), the tool returns an error and does **not** fall through to unsandboxed bash.
 - **Windows** — not supported in this version. The tool returns an error if the flag is on.
 
@@ -422,7 +424,7 @@ Set `nanocoder.autoCommit` to `true` (boolean; any other value is treated as off
 
 - **Only the edited file is committed.** Changes in other files (staged or unstaged) are left untouched. Note that prior uncommitted changes in the *same edited file* are included in that file's commit. New files created by the agent are also included.
 - **Commit messages** are Conventional Commits (`feat: ...`, `fix: ...`) written by the current model from that file's diff, using the same prompt as `/commit`. If the model call fails or returns nothing, the message falls back to `chore: update <path>`.
-- **Skipped, not failed:** outside a git repository, for gitignored files, for edits that leave the file unchanged, on a detached HEAD (check out a branch so agent commits stay reachable; you are warned once per repository), and while a merge, rebase, cherry-pick or revert is in progress. A failing commit (a rejecting pre-commit hook, missing git identity) is logged as a warning, the exact prior staging state of the file is restored (un-staging it if it was not previously staged, or restoring its prior staged version), and the edit stays in the working tree.
+- **Skipped, not failed:** outside a git repository, in a nested repository when `sandbox` is on, for gitignored files, for edits that leave the file unchanged, on a detached HEAD (check out a branch so agent commits stay reachable; you are warned once per repository), and while a merge, rebase, cherry-pick or revert is in progress. A failing commit (a rejecting pre-commit hook, missing git identity) is logged as a warning, the exact prior staging state of the file is restored (un-staging it if it was not previously staged, or restoring its prior staged version), and the edit stays in the working tree.
 - Auto-commit works the same in the TUI, `--plain` runs, ACP sessions, and daemon-triggered runs, using that session's model for the message.
 - Your git hooks and commit signing run as normal. The model is told the commit hash in the tool result.
 
@@ -443,6 +445,24 @@ Set `nanocoder.gitContext` to `false` to turn it off (default `true`):
   }
 }
 ```
+
+### Terminal Title
+
+While the interactive TUI runs, nanocoder sets the terminal window or tab title to `nanocoder: <project> (<state>)`, where the state is `working`, `approval` or `question` (no marker when idle). The whole title is capped at 30 characters and the state stays at the end, so the project name is shortened (with `…`) rather than the state that a truncated tab bar would otherwise cut off. The previous title is saved on start (`CSI 22;2t`) and restored on exit (`CSI 23;2t`), including Ctrl+C and a fatal error. A process killed with `SIGKILL` cannot run that cleanup, so the title may stick until the terminal or shell resets it.
+
+It is on by default and only writes when stdout is a TTY. It is skipped for `TERM=dumb`, for `--plain` and `--acp`, and inside tmux or GNU screen, which only forward titles when configured to do so (`set-titles`, `allow-rename`, …) and cannot be queried. Set `NANOCODER_TERMINAL_TITLE=1` to force it on inside a multiplexer.
+
+Turn it off per project or globally in `agents.config.json`:
+
+```json
+{
+  "nanocoder": {
+    "terminalTitle": false
+  }
+}
+```
+
+For a single run, pass `--no-title`; the `NANOCODER_TERMINAL_TITLE` environment variable (`0`/`false`/`off`) does the same for a shell profile. Precedence is `--no-title`, then the environment variable, then `nanocoder.terminalTitle`, then on.
 
 ### Prompt Lanes
 
@@ -533,7 +553,7 @@ Caps on how many times the conversation loop auto-retries a failing pattern with
 | `maxRepeatedToolCalls` | number | `3` | Pause threshold for consecutive identical tool calls (minimum 2). The check fires when the same call (or set of calls) is emitted for the Nth consecutive turn, before that call runs - so the default of 3 executes the repeated call twice and pauses on the third emission. In an interactive session you are asked whether to continue - useful when the repetition is legitimate, such as polling a long-running job - or stop. `--plain` and other non-interactive runs stop with a clear error. Calls to unknown tools, and calls whose arguments aren't valid JSON (for example cut off at the output-token limit), count toward the streak too, so a model stuck on a bad call hits the same cap. Such calls aren't run. |
 | `maxEmptyTurns` | number | `2` | Consecutive empty assistant turns that are auto-nudged before giving up (minimum 0). The interactive loop additionally compacts the context and retries once before stopping; `--plain`, ACP and subagent runs stop directly after the nudges. |
 | `maxMalformedRetries` | number | `2` | Malformed self-correction retries allowed for text-parsed tool calls before the loop gives up (minimum 0). Applies to the XML fallback path in every loop. The interactive loop also parses tool-call text from native-tool models that emit it instead of native calls, so the cap covers that case there; `--plain`, ACP and subagent runs only parse text on the XML fallback path. Also caps how many times a failing [`turn-end`](../features/hooks.md#lifecycle-points) hook may hand its output back to the model in one prompt. |
-| `maxTruncatedTurns` | number | `2` | Consecutive turns cut off at the provider's output-token limit that are asked to continue before the loop accepts what it has (minimum 0). `--plain`, ACP and subagent runs. A truncated turn carries no tool calls, so without this the loop reads the fragment as a finished answer - see the note below. |
+| `maxTruncatedTurns` | number | `2` | Turns in one run cut off at the provider's output-token limit that are asked to continue before the loop accepts what it has (minimum 0). Counted over the whole run, not in a row. `--plain`, ACP and subagent runs. A truncated turn carries no tool calls, so without this the loop reads the fragment as a finished answer - see the note below. |
 | `maxCycleTurns` | number | `6` | Turns in the cycle window (minimum 0, `0` disables it; `1` to `3` are read as `0`, since two rounds cannot fit). `maxRepeatedToolCalls` only sees an identical call repeated back to back; a model that alternates two edits, or rotates three reads, never repeats a signature twice in a row and drains tokens until `maxTurns`. When the last `maxCycleTurns` turns are a 2- or 3-call pattern coming round again with the same results, the loop nudges once, then pauses with the same prompt as a repeated call, and `--plain`/ACP runs stop. Six is three rounds of A,B or two of A,B,C; any window of 4 or more works, the period does not have to divide it. A rotation whose results change every round (polling a job) is left alone. |
 | `maxFailuresPerTarget` | number | `3` | Consecutive failed results from the same tool on the same path before the loop pauses or stops (minimum 0, `0` disables it). Keyed on tool, path and error text, so a model that keeps rewriting the search string of a failing edit is caught even though every call differs, while a poll whose message changes each time is left alone. Both this and the cycle window follow `repeatedToolCallGuard: false`. |
 
@@ -860,12 +880,12 @@ The firewall is opt-in and disabled by default (`mode: "disabled"`).
 | `mode` | `"disabled"` \| `"lenient"` \| `"strict"` | `"disabled"` | In `strict` mode, a violating mutation is refused and the tool returns the violations as its error. In `lenient` mode the change is applied, the violations are appended to the tool result so the model sees them, and a warning is shown in the chat. |
 | `protectedPatterns` | string[] | `[]` | Gitignore-style glob patterns for paths forbidden from modification by tools. Patterns are matched relative to the project root, like a root `.gitignore`; a relative tool path is resolved against the session's working directory first, so the rules hold after a `cd` in bash. |
 | `blockAnyTypes` | boolean | `true` | Prohibits introducing explicit `any` type annotations into previously typed code. |
-| `protectTestCases` | boolean | `true` | Prevents deletion of existing unit test cases in test files. |
+| `protectTestCases` | boolean | `true` | Prevents deleting or skipping existing test cases in test files (`*.spec.*`, `*.test.*`, `__tests__/`), and deleting such a file with `file_op`. |
 | `preserveExportSignatures` | boolean | `true` | Prevents breaking or removing exported functions, interfaces, types, and classes. |
 
 Use `/firewall` in chat to inspect or modify session overrides at runtime.
 
-> **Operational boundaries:** The content rules (`blockAnyTypes`, `protectTestCases`, `preserveExportSignatures`) apply to `write_file`, `string_replace` and `diff_edit`. `file_op` carries no new content, so only `protectedPatterns` applies to it: a `delete` or `move` of a protected file, and a `move` or `copy` onto one, count as modifying it; copying a protected file somewhere else does not. Document formatting via `lsp_format_document`, configured `formatters`, and `execute_bash` bypass the mutation firewall.
+> **Operational boundaries:** The content rules (`blockAnyTypes`, `protectTestCases`, `preserveExportSignatures`) apply to `write_file`, `string_replace` and `diff_edit`. The checks read JavaScript and TypeScript source as text, not as a parsed program, so treat them as a guard against mistakes: they do not see tests in other languages, titles that are not string literals, a skipped `describe`, or changes inside a destructured parameter of a `function`. `file_op` carries no new content, so only `protectedPatterns` and the test-file check apply to it: a `delete` or `move` of a protected file, and a `move` or `copy` onto one, count as modifying it; copying a protected file somewhere else does not. Document formatting via `lsp_format_document`, configured `formatters`, and `execute_bash` bypass the mutation firewall.
 
 ## Ignoring Files
 

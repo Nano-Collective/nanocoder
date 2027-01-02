@@ -55,6 +55,19 @@ test('filterDailyInRange keeps only 7d window', t => {
 	);
 });
 
+test('filterDailyInRange today keeps only the current local date', t => {
+	const daily = [
+		day('2026-08-24', {tokens: 100}),
+		day('2026-08-25', {tokens: 200}),
+		day('2026-08-26', {tokens: 300}),
+	];
+	const filtered = filterDailyInRange(daily, 'today', NOW);
+	t.deepEqual(
+		filtered.map(d => d.date),
+		['2026-08-25'],
+	);
+});
+
 test('filterDailyInRange keeps 3m window (~90 days)', t => {
 	const daily = [
 		day('2026-05-01', {tokens: 50}), // before 3m window (start ≈ May 28)
@@ -134,6 +147,11 @@ test('computeTopPairs ranks by tokens; one provider three models', t => {
 
 test('computeTopPairs returns empty when no pair tokens', t => {
 	t.deepEqual(computeTopPairs([day('2026-08-25', {tokens: 0})]), []);
+});
+
+test('computeCumulative today returns no points', t => {
+	const days = [day('2026-08-25', {tokens: 100})];
+	t.deepEqual(computeCumulative(days, 'today', NOW), []);
 });
 
 test('computeCumulative 7d is daily running total', t => {
@@ -281,4 +299,85 @@ test('buildStatsViewModel 7d uses window sums not lifetime totals', t => {
 	t.is(vm.tokens, 1500);
 	t.is(vm.estCost, 1.5);
 	t.is(vm.since, null);
+});
+
+test("buildStatsViewModel today sums only today's local date and omits the chart", t => {
+	// Capture the IANA zone explicitly: on Windows, deleting process.env.TZ
+	// does not reset Node's cached local timezone for later tests.
+	const originalTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+	process.env.TZ = 'America/Los_Angeles';
+	try {
+		// 02:00 UTC on Mar 15 is still Mar 14 in Los Angeles (PDT).
+		const now = new Date('2026-03-15T02:00:00Z');
+		const ledger: StatsLedger = {
+			...createEmptyLedger(new Date('2026-01-01T00:00:00Z').getTime()),
+			totalSessions: 10,
+			totalPrompts: 20,
+			totalTokens: 30_000,
+			totalCost: 5,
+			daily: [
+				day('2026-03-13', {
+					sessions: 1,
+					prompts: 1,
+					tokens: 100,
+					cost: 0.1,
+				}),
+				day('2026-03-14', {
+					sessions: 2,
+					prompts: 3,
+					tokens: 400,
+					cost: 0.2,
+					pairs: [{provider: 'OpenRouter', model: 'gpt-5', tokens: 400}],
+				}),
+				day('2026-03-15', {
+					sessions: 1,
+					prompts: 1,
+					tokens: 999,
+					cost: 0.9,
+				}),
+			],
+		};
+
+		const vm = buildStatsViewModel(ledger, 'today', now);
+
+		t.is(vm.sessions, 2);
+		t.is(vm.prompts, 3);
+		t.is(vm.tokens, 400);
+		t.is(vm.estCost, 0.2);
+		t.false(vm.isEmpty);
+		t.deepEqual(vm.cumulative, []);
+		t.is(vm.topPairs.length, 1);
+		t.is(vm.topPairs[0]?.provider, 'OpenRouter');
+		t.is(vm.topPairs[0]?.model, 'gpt-5');
+		t.deepEqual(vm.peakDay, {date: '2026-03-14', tokens: 400});
+	} finally {
+		if (originalTz) process.env.TZ = originalTz;
+		else delete process.env.TZ;
+	}
+});
+
+test('buildStatsViewModel today is empty on a quiet local day', t => {
+	const ledger: StatsLedger = {
+		...createEmptyLedger(NOW.getTime()),
+		totalSessions: 1,
+		totalPrompts: 2,
+		totalTokens: 500,
+		totalCost: 0.1,
+		daily: [
+			day('2026-08-24', {
+				sessions: 1,
+				prompts: 2,
+				tokens: 500,
+				cost: 0.1,
+			}),
+		],
+	};
+	const vm = buildStatsViewModel(ledger, 'today', NOW);
+	t.true(vm.isEmpty);
+	t.is(vm.sessions, 0);
+	t.is(vm.prompts, 0);
+	t.is(vm.tokens, 0);
+	t.is(vm.estCost, null);
+	t.deepEqual(vm.cumulative, []);
+	t.deepEqual(vm.topPairs, []);
 });

@@ -8,7 +8,7 @@
 import {execFileSync, spawn} from 'node:child_process';
 import {existsSync, readFileSync} from 'node:fs';
 import {devNull} from 'node:os';
-import {isAbsolute, join} from 'node:path';
+import {isAbsolute, join, resolve} from 'node:path';
 import {TIMEOUT_GH_METADATA_MS, TIMEOUT_GIT_PUSH_MS} from '@/constants';
 import {getProjectRoot} from '@/services/session-cwd';
 import {getLogger} from '@/utils/logging';
@@ -419,7 +419,127 @@ const READ_ONLY_GIT_CONFIG = [
 	'core.fsmonitor=false',
 	'-c',
 	`core.hooksPath=${devNull}`,
+	// Makes `git log` run gpg.program on every signed commit it prints.
+	'-c',
+	'log.showSignature=false',
 ];
+
+/**
+ * `git status` and `git diff` look inside each submodule by running git there,
+ * where that submodule's own config picks the filter commands and none of the
+ * overrides for this repository reach. `dirty` still reports a submodule whose
+ * commit changed, only not one with uncommitted edits. A flag, because
+ * `.gitmodules` outranks the config setting of the same name.
+ */
+function skipSubmoduleWorktrees(args: string[]): string[] {
+	let i = 0;
+	while (args[i]?.startsWith('-')) i += args[i] === '-C' ? 2 : 1;
+	if (args[i] !== 'status' && args[i] !== 'diff') return args;
+	return [
+		...args.slice(0, i + 1),
+		'--ignore-submodules=dirty',
+		...args.slice(i + 1),
+	];
+}
+
+const GIT_FILTER_COMMAND_KEY_RE = /^(filter\..+)\.(clean|process|smudge)$/i;
+
+/**
+ * Resolve the effective working directory for a git invocation, honoring any
+ * leading `-C <path>` flags so filter config is queried from the same repo.
+ */
+function resolveGitCommandCwd(baseCwd: string, args: string[]): string {
+	let cwd = baseCwd;
+	for (let i = 0; i < args.length; i++) {
+		if (args[i] === '-C' && args[i + 1] !== undefined) {
+			cwd = resolve(cwd, args[i + 1]);
+			i++;
+			continue;
+		}
+		if (args[i].startsWith('-C') && args[i].length > 2) {
+			cwd = resolve(cwd, args[i].slice(2));
+			continue;
+		}
+		break;
+	}
+	return cwd;
+}
+
+/**
+ * Turn NUL-delimited `git config --list --name-only -z` output into `-c`
+ * overrides that neutralize every configured filter command (`clean`,
+ * `process`, `smudge`). Original key casing is preserved because git filter
+ * subsection names are case-sensitive. Setting `required=false` keeps git from
+ * aborting with exit 128 on required filters when the command is cleared.
+ *
+ * Throws on a name holding `=`: `-c` splits at the first one, so the override
+ * would set some other key and leave the filter running.
+ */
+function buildFilterDisableArgs(configNamesOutput: string): string[] {
+	const overrides = new Set<string>();
+	for (const rawKey of configNamesOutput.split('\0')) {
+		if (!rawKey) continue;
+		const match = GIT_FILTER_COMMAND_KEY_RE.exec(rawKey);
+		if (!match) continue;
+		if (rawKey.includes('=')) {
+			throw new Error(
+				`Git filter "${match[1]}" has "=" in its name, so it cannot be turned off for a read-only command. Rename it in the git config.`,
+			);
+		}
+		overrides.add(`${rawKey}=`);
+		overrides.add(`${match[1]}.required=false`);
+	}
+	const args: string[] = [];
+	for (const entry of overrides) {
+		args.push('-c', entry);
+	}
+	return args;
+}
+
+// Both throw when the config cannot be listed: running the command anyway
+// would run whatever filter the listing was meant to find.
+function getFilterDisableArgsSync(cwd: string, timeoutMs = 2_000): string[] {
+	const output = execFileSync(
+		'git',
+		[...READ_ONLY_GIT_CONFIG, 'config', '--list', '--name-only', '-z'],
+		{
+			cwd,
+			encoding: 'utf8',
+			stdio: ['ignore', 'pipe', 'ignore'],
+			env: {...GIT_ENV, GIT_OPTIONAL_LOCKS: '0'},
+			timeout: timeoutMs,
+			maxBuffer: 1024 * 1024,
+			windowsHide: true,
+		},
+	);
+	return buildFilterDisableArgs(output);
+}
+
+async function getFilterDisableArgs(
+	cwd: string,
+	timeoutMs?: number,
+	options?: ExecOptions,
+): Promise<string[]> {
+	const output = await execProcessRaw(
+		'git',
+		[
+			...READ_ONLY_GIT_CONFIG,
+			'-C',
+			cwd,
+			'config',
+			'--list',
+			'--name-only',
+			'-z',
+		],
+		'Git',
+		timeoutMs ?? 10_000,
+		{
+			signal: options?.signal,
+			env: {...options?.env, GIT_OPTIONAL_LOCKS: '0'},
+		},
+	);
+	return buildFilterDisableArgs(output.toString('utf8'));
+}
 
 /** execGit for commands that only read: see READ_ONLY_GIT_CONFIG. */
 export async function execGitReadOnly(
@@ -427,7 +547,17 @@ export async function execGitReadOnly(
 	timeoutMs?: number,
 	options?: ExecOptions,
 ): Promise<string> {
-	return execGit([...READ_ONLY_GIT_CONFIG, ...args], timeoutMs, options);
+	const cwd = resolveGitCommandCwd(getProjectRoot(), args);
+	const filterOverrides = await getFilterDisableArgs(cwd, timeoutMs, options);
+	return execGit(
+		[
+			...READ_ONLY_GIT_CONFIG,
+			...filterOverrides,
+			...skipSubmoduleWorktrees(args),
+		],
+		timeoutMs,
+		options,
+	);
 }
 
 /**
@@ -441,15 +571,25 @@ export function execGitReadOnlySync(
 	args: string[],
 	{cwd = getProjectRoot(), timeoutMs = 2_000, maxBuffer = 1024 * 1024} = {},
 ): string {
-	return execFileSync('git', [...READ_ONLY_GIT_CONFIG, ...args], {
-		cwd,
-		encoding: 'utf8',
-		stdio: ['ignore', 'pipe', 'ignore'],
-		env: {...GIT_ENV, GIT_OPTIONAL_LOCKS: '0'},
-		timeout: timeoutMs,
-		maxBuffer,
-		windowsHide: true,
-	}).trimEnd();
+	const effectiveCwd = resolveGitCommandCwd(cwd, args);
+	const filterOverrides = getFilterDisableArgsSync(effectiveCwd, timeoutMs);
+	return execFileSync(
+		'git',
+		[
+			...READ_ONLY_GIT_CONFIG,
+			...filterOverrides,
+			...skipSubmoduleWorktrees(args),
+		],
+		{
+			cwd,
+			encoding: 'utf8',
+			stdio: ['ignore', 'pipe', 'ignore'],
+			env: {...GIT_ENV, GIT_OPTIONAL_LOCKS: '0'},
+			timeout: timeoutMs,
+			maxBuffer,
+			windowsHide: true,
+		},
+	).trimEnd();
 }
 
 /** Execute git and preserve stdout bytes exactly for target file snapshots. */
@@ -605,17 +745,31 @@ export async function getPrChangedFiles(pr: number): Promise<string[]> {
  * Resolve the open PR number for a branch, if one exists. Used by the daemon
  * to decide whether a CI-failure diagnosis should be posted as a PR comment
  * (no PR yet — e.g. a branch pushed before opening one — just means there's
- * nowhere to post it). Bounded by TIMEOUT_GH_METADATA_MS — see {@link getPrRefs}.
+ * nowhere to post it). `--head` matches the branch name alone, so a fork's PR
+ * from its own `main` would match ours; PRs from other repositories are
+ * skipped. Bounded by TIMEOUT_GH_METADATA_MS — see {@link getPrRefs}.
  */
 export async function getPrNumberForBranch(
 	branch: string,
 ): Promise<number | undefined> {
 	const output = await execGh(
-		['pr', 'list', '--head', branch, '--json', 'number', '--limit', '1'],
+		[
+			'pr',
+			'list',
+			'--head',
+			branch,
+			'--json',
+			'number,isCrossRepository',
+			'--limit',
+			'100',
+		],
 		TIMEOUT_GH_METADATA_MS,
 	);
-	const results = JSON.parse(output) as Array<{number: number}>;
-	return results[0]?.number;
+	const results = JSON.parse(output) as Array<{
+		number: number;
+		isCrossRepository: boolean;
+	}>;
+	return results.find(pr => !pr.isCrossRepository)?.number;
 }
 
 /**
@@ -780,7 +934,7 @@ type CommitSelection =
 	| {branch?: string; range?: never};
 
 /**
- * Get commits with various filters
+ * Return an empty list for no matches and propagate git errors to the caller.
  */
 export async function getCommits(
 	options: CommitSelection & {
@@ -811,7 +965,7 @@ export async function getCommits(
 		if (options.follow && options.file) args.push('--follow');
 		// Always close the revisions with `--`: a branch that shares its name
 		// with a file or folder (a `docs` branch next to `docs/`) is otherwise
-		// rejected as ambiguous, which would surface here as "no commits".
+		// rejected as ambiguous.
 		args.push('--');
 		if (options.file) args.push(options.file);
 
@@ -834,7 +988,7 @@ export async function getCommits(
 		});
 	} catch (error) {
 		logger.debug('Failed to get commits', {error});
-		return [];
+		throw error;
 	}
 }
 

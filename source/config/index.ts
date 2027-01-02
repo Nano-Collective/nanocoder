@@ -1000,7 +1000,10 @@ function loadModeProvidersConfig(
 						continue;
 					}
 
+					// ChatGPT/Codex discovers more models than the config lists; the
+					// client checks those when it switches.
 					if (
+						matchedProvider.sdkProvider !== 'chatgpt-codex' &&
 						matchedProvider.models.length > 0 &&
 						!matchedProvider.models.includes(modelName)
 					) {
@@ -1025,6 +1028,22 @@ function loadModeProvidersConfig(
 // Load notifications configuration from preferences
 function loadNotificationsConfig(): NotificationsConfig | undefined {
 	return getNotificationsPreference();
+}
+
+// Load the terminal title preference from agents.config.json. Only a real
+// boolean counts; anything else is left for the default (on).
+function loadTerminalTitleConfig(cwd: string): boolean | undefined {
+	return (
+		loadHierarchicalConfig(
+			cwd,
+			'agents.config.json',
+			'terminalTitle',
+			config => {
+				const value = config.nanocoder?.terminalTitle;
+				return typeof value === 'boolean' ? value : null;
+			},
+		) ?? undefined
+	);
 }
 
 // Load project-level verify policy (trust level, poll cadence overrides, and
@@ -1156,6 +1175,8 @@ function loadAppConfig(cwd: string): AppConfig {
 
 	// Load notifications configuration
 	const notifications = loadNotificationsConfig();
+	// Load the terminal title preference (default on)
+	const terminalTitle = loadTerminalTitleConfig(cwd);
 	// Load project-level verify policy (must load before ciWatch, which
 	// layers its poll-cadence overrides on top of the preferences value)
 	const verify = loadVerifyConfig(cwd);
@@ -1202,6 +1223,7 @@ function loadAppConfig(cwd: string): AppConfig {
 		hooks,
 		formatters,
 		notifications,
+		terminalTitle,
 		ciWatch,
 		verify,
 		modeProviders,

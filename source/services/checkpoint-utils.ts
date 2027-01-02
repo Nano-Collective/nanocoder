@@ -123,9 +123,9 @@ export function validateCheckpointName(name: string): {
  * Describe every way a restore of this checkpoint puts back less than the whole
  * workspace.
  *
- * Three ways, two recorded when the checkpoint was taken and one discovered
+ * Four ways, three recorded when the checkpoint was taken and one discovered
  * when it is read back: a file was unreadable at capture, the file cap dropped
- * files before capture began, or a file that was captured could not be read out
+ * files before capture began, the untracked listing overflowed, or a file that was captured could not be read out
  * of the checkpoint again. Returns one line per gap and nothing at all when the
  * restore is complete, so callers are expected to surface every line they get -
  * a partial restore reporting plain success is what this exists to prevent.
@@ -150,6 +150,12 @@ export function describeCheckpointGaps(
 	if (truncatedCount > 0) {
 		gaps.push(
 			`${truncatedCount} further modified file(s) exceeded the ${MAX_CHECKPOINT_FILES}-file limit and were never captured, so they have NOT been restored.`,
+		);
+	}
+
+	if (metadata.untrackedOmitted) {
+		gaps.push(
+			'The list of new (untracked) files was too large to read when this checkpoint was taken, so none of them were captured and they have NOT been restored.',
 		);
 	}
 
@@ -178,4 +184,12 @@ export function describeGapsMessage(gaps: string[]): string {
 		'This restore did not put back the whole workspace:',
 		...gaps.map(gap => `${GAP_BULLET}${gap}`),
 	].join('\n');
+}
+
+/**
+ * What a restore deleted. Restoring brings back the absence of files too, and a
+ * count of restored files alone would hide that some were removed.
+ */
+export function describeDeletedFiles(paths: string[]): string {
+	return `Deleted ${paths.length} file(s) that did not exist when the checkpoint was taken:\n${formatGapDetail(paths)}`;
 }

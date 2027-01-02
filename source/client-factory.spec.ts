@@ -1,4 +1,4 @@
-import {existsSync, mkdirSync, rmSync, writeFileSync} from 'fs';
+import {existsSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'fs';
 import {tmpdir} from 'os';
 import {join} from 'path';
 import test from 'ava';
@@ -916,7 +916,7 @@ test.serial(
 );
 
 test.serial(
-	'createLLMClient: falls back when a non-strict requested provider fails',
+	'createLLMClient: never falls back from a requested provider, strict or not',
 	async t => {
 		const failingProvider = 'TestProviderWithoutStoredCopilotCredential';
 		// Create config with multiple providers
@@ -951,12 +951,107 @@ test.serial(
 		// Reload config to pick up new config
 		reloadAppConfig();
 
-		// Request Provider2, which will fail, then fallback to Provider1
-		const result = await createLLMClient(failingProvider);
+		const error = await t.throwsAsync(createLLMClient(failingProvider));
+		t.true(error.message.includes(`Provider '${failingProvider}' can't be used`));
+		t.false(error.message.includes('Provider1'));
+	},
+);
 
-		t.truthy(result);
-		t.truthy(result.client);
-		t.is(result.actualProvider, 'Provider1');
+const KEYLESS_HOSTED = {
+	name: 'KeylessHosted',
+	baseUrl: 'https://api.example.com/v1',
+	models: ['m'],
+};
+const OTHER_CLOUD = {
+	name: 'OtherCloud',
+	baseUrl: 'https://other.example.com/v1',
+	apiKey: 'k',
+	models: ['m2'],
+};
+
+function useProvidersAndPreferences(
+	name: string,
+	providers: unknown[],
+	preferences?: Record<string, unknown>,
+): string {
+	const configDir = join(testDir, name);
+	mkdirSync(configDir, {recursive: true});
+	process.env.NANOCODER_CONFIG_DIR = configDir;
+	createTestConfig({nanocoder: {providers}}, configDir);
+	if (preferences) {
+		writeFileSync(
+			join(configDir, 'nanocoder-preferences.json'),
+			JSON.stringify(preferences),
+		);
+	}
+	process.cwd = () => configDir;
+	resetPreferencesCache();
+	clearAppConfig();
+	reloadAppConfig();
+	return configDir;
+}
+
+test.serial(
+	'createLLMClient: a saved provider that fails never moves prompts elsewhere',
+	async t => {
+		useProvidersAndPreferences('saved-fails', [KEYLESS_HOSTED, OTHER_CLOUD], {
+			lastProvider: 'KeylessHosted',
+		});
+		const error = await t.throwsAsync(createLLMClient());
+		t.regex(error.message, /Provider 'KeylessHosted' can't be used/);
+		t.regex(error.message, /set `apiKey`/);
+	},
+);
+
+test.serial(
+	'createLLMClient: a saved keyless provider on a LAN host is used',
+	async t => {
+		useProvidersAndPreferences(
+			'saved-lan',
+			[
+				OTHER_CLOUD,
+				{name: 'Lan', baseUrl: 'http://gpu.lan:8000/v1', models: ['x']},
+			],
+			{lastProvider: 'Lan'},
+		);
+		const {actualProvider, skippedReason} = await createLLMClient();
+		t.is(actualProvider, 'Lan');
+		t.is(skippedReason, undefined);
+	},
+);
+
+test.serial(
+	'createLLMClient: with nothing saved, the next provider is used and the reason reported',
+	async t => {
+		useProvidersAndPreferences('unset-default', [KEYLESS_HOSTED, OTHER_CLOUD]);
+		const {actualProvider, skippedReason} = await createLLMClient();
+		t.is(actualProvider, 'OtherCloud');
+		t.regex(skippedReason ?? '', /KeylessHosted: No credentials/);
+	},
+);
+
+test.serial(
+	'initializePlain reports a fallback and does not save it as the choice',
+	async t => {
+		const {initializePlain} = await import('@/plain/initialize');
+		for (const [name, preferences] of [
+			['plain-unset', {selectedTheme: 'tokyo-night'}],
+			['plain-stale', {lastProvider: 'Removed'}],
+		] as const) {
+			const dir = useProvidersAndPreferences(
+				name,
+				[KEYLESS_HOSTED, OTHER_CLOUD],
+				preferences,
+			);
+			const init = await initializePlain();
+			t.is(init.provider, 'OtherCloud');
+			t.deepEqual(
+				JSON.parse(
+					readFileSync(join(dir, 'nanocoder-preferences.json'), 'utf-8'),
+				),
+				preferences,
+			);
+		}
 	},
 );
 

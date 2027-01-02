@@ -26,7 +26,10 @@ import {CustomCommandLoader} from '@/custom-commands/loader';
 import {getModelContextLimit} from '@/models/index';
 import {bashExecutor} from '@/services/bash-executor';
 import {CheckpointManager} from '@/services/checkpoint-manager';
-import {describeGapsMessage} from '@/services/checkpoint-utils';
+import {
+	describeDeletedFiles,
+	describeGapsMessage,
+} from '@/services/checkpoint-utils';
 import {
 	runLifecycleHooks,
 	takePendingHookContext,
@@ -97,7 +100,7 @@ interface UseAppHandlersProps {
 	 * and the debounced save for its last turns is dropped by the switch, so
 	 * those turns were lost (#2540).
 	 */
-	flushSessionAutosave?: () => Promise<void>;
+	flushSessionAutosave?: () => Promise<string | null>;
 
 	// State setters
 	updateMessages: (newMessages: Message[]) => void;
@@ -593,6 +596,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 					validateIntegrity: true,
 				});
 
+				const deleted = manager.filesToDelete(checkpointData);
 				const gaps = await manager.restoreFiles(checkpointData);
 
 				addToChatQueue(
@@ -602,6 +606,16 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 						hideBox={true}
 					/>,
 				);
+
+				if (deleted.length > 0) {
+					addToChatQueue(
+						<WarningMessage
+							key={generateKey('restore-deleted')}
+							message={describeDeletedFiles(deleted)}
+							hideBox={true}
+						/>,
+					);
+				}
 
 				// A restore that reports only success, when the checkpoint never held
 				// every file, leaves the user believing the workspace is back.
@@ -1163,6 +1177,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 					onClearMessages: clearMessages,
 					onClearCounterIncrement: onClearCounterIncrement,
 					onRenameSession: setSessionName,
+					onFlushSession: flushSessionAutosave,
 					commandArgs,
 					onEnterModelSelectionMode: enterModelSelectionMode,
 					onEnterModelDatabaseMode: enterModelDatabaseMode,
@@ -1248,6 +1263,7 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 			enterSessionSelectorMode,
 			onClearCounterIncrement,
 			setLiveComponentCapturesInput,
+			flushSessionAutosave,
 			setSessionName,
 			handleModelSelect,
 			client,

@@ -41,8 +41,12 @@ A checkpoint can cover less than your whole workspace:
 - At most 50 modified files are captured; anything beyond that is left out
 - A changed file outside the workspace is skipped rather than captured
 - A file that was captured but whose stored copy has since gone missing cannot be restored
+- A symbolic link is never captured. When a tool edits a file through a link, the file behind it is
+- When the list of new files is too large to read (64 MB of paths), only changes to tracked files are captured
 
 Any of these are reported when you restore, naming the files that were not put back, so a partial restore never looks like a complete one.
+
+A file that did not exist when the checkpoint was taken and exists now is deleted by the restore if the checkpoint recorded it as missing (for example, a tracked file you had deleted). Deleted files are listed after the restore.
 
 ## Example Workflow
 
@@ -82,4 +86,3 @@ Snapshots skip anything matched by `.gitignore`, but deliberately ignore [`.nano
 
 ## Daemon Checkpoints
 
-The [daemon](skills.md#the-daemon) saves a `trigger-<timestamp>` checkpoint before each triggered run, under the provider name `trigger`. It keeps the newest 20: after each save it deletes older checkpoints that have both that name prefix and that provider. Checkpoints you save yourself are never deleted, even if your provider is called `trigger`.

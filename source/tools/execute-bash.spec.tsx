@@ -983,3 +983,50 @@ test('execute_bash leaves short failing output untouched', async t => {
 	t.false(result.includes('FAILURE CAPSULE'));
 	t.true(result.includes('Expected: 1'));
 });
+
+test('the delete guard follows a cd inside a subshell or group', async t => {
+	const valid = async (command: string) =>
+		(await executeBashTool.validator!({command})).valid;
+
+	for (const command of [
+		'(cd ~ && rm -rf ..)',
+		'{ cd ~; rm -rf ..; }',
+		'(cd ~; (cd x; ls); rm -rf *)',
+	]) {
+		t.false(await valid(command), command);
+	}
+	// The cd ends with its subshell.
+	t.true(await valid('(cd ~ && ls); rm -rf ..'));
+});
+
+test('the guard allows commands that only mention a destructive one', async t => {
+	const valid = async (command: string) =>
+		(await executeBashTool.validator!({command})).valid;
+
+	for (const command of [
+		'man mkfs',
+		'which mkfs',
+		'grep -rn mkfs src',
+		'ls src/mkfs.ts',
+		'rm -rf dist # clean /',
+		'git log --grep="rm -rf /"',
+		'gh pr create --title "Block rm -rf /" --body "x"',
+		"grep -rn 'rm -rf /' docs | wc -l",
+	]) {
+		t.true(await valid(command), command);
+	}
+	for (const command of [
+		'which mkfs && sudo mkfs /dev/sda',
+		'ls | xargs mkfs',
+		'cat $(mkfs /dev/sda)',
+		'echo mkfs /dev/sda | sh',
+		'man -P "rm -rf /" ls',
+		'git push --exec="rm -rf /" .',
+		'rm -rf "a #" /',
+		'rm -rf dist # x\nrm -rf /',
+		'dd if=x of="/dev/sda"',
+		'cat x | tee /dev/sda',
+	]) {
+		t.false(await valid(command), command);
+	}
+});

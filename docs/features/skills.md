@@ -178,6 +178,8 @@ Event kinds:
   root `.gitignore` / `.nanocoderignore` (loaded once at daemon startup via
   standalone pattern matching, without querying Git's tracked-file index)
   are not reported.
+- `file.ai-comment` - a code comment ending in `AI!` or `AI?` was added.
+  Filter: `paths`, as above. See [AI comments](#ai-comments).
 - `schedule.cron` - filter: `cron`, a standard 5-field expression (or
   6-field with seconds). An invalid expression is rejected when the
   file loads instead of reaching the daemon.
@@ -190,6 +192,48 @@ A malformed `subscribe:` block on a single-file command, agent or tool
 is logged and dropped: the member still loads, just without triggers.
 In `skill.yaml` it fails the bundle's load, with the error shown by
 `/skills` and in the daemon log.
+
+### AI comments
+
+Ask for a change from any editor: end a code comment with `AI!` to have
+something done, or `AI?` to ask a question, and save the file.
+
+```ts
+// handle a missing user here AI!
+// why is this cached twice? AI?
+```
+
+Nothing runs until something subscribes and the [daemon](#the-daemon) is
+running. This agent in `.nanocoder/agents/ai-comments.md` is enough:
+
+```markdown
+---
+name: ai-comments
+description: Resolves AI! and AI? comments left in the code
+tools: [read_file, search_file_contents, string_replace]
+subscribe:
+  - kind: file.ai-comment
+    paths: ["src/**"]
+---
+
+Do what the comment asks, then delete the comment. For a question, replace
+the comment with a short answer.
+```
+
+The run is given the file, line, comment and the five lines on either side.
+Its result goes to the daemon log, so have the agent write any answer you want
+to see into the file.
+
+- The marker is case-sensitive, needs the `!` or `?`, and must end the
+  comment, with no code after it on that line. These comments count: `// …`, `# …`, `-- …`, `/* … */`,
+  `{/* … */}`, `<!-- … -->` and ` * …` lines inside a block comment.
+- Prose files (`.md`, `.mdx`, `.markdown`, `.txt`, `.rst`, `.adoc`), ignored
+  files and files over 1 MB are not scanned.
+- Only new markers fire. Those already in the project when the daemon starts
+  are left alone, and moving a comment does not fire it again.
+- Several markers run one at a time, in order. One that is gone by its turn,
+  because an earlier run resolved it, is skipped. Up to 50 wait per
+  subscription, and those still waiting when the daemon stops do not run.
 
 ### `confirm: true`
 
@@ -251,9 +295,9 @@ API keys, so a key that your config reads as `$VAR` must come from the project's
 
 The daemon writes a JSON lockfile at `.nanocoder/daemon.json` (PID,
 socket path, start time) and an append-only log at
-`.nanocoder/daemon.log`. Stale lockfiles (PID no longer alive, or nothing
-listening on the recorded socket because the OS reused the PID) are
-reaped automatically on the next `daemon start` or `daemon status`.
+`.nanocoder/daemon.log`. Stale lockfiles (PID no longer alive, nothing
+listening on the recorded socket because the OS reused the PID, or a file
+that cannot be read) are reaped automatically on the next `daemon start` or `daemon status`.
 
 Auto-start ships for **macOS** (LaunchAgent under
 `~/Library/LaunchAgents/`), **Linux** (systemd user unit under
