@@ -294,6 +294,10 @@
 					"$ref": "#/definitions/SystemPromptConfig",
 					"description": "Custom system prompt — replaces or extends the built-in prompt."
 				},
+				"terminalTitle": {
+					"description": "Mirror the project and state into the terminal tab title while the\ninteractive TUI runs (`nanocoder: my-app (working)`). Default true;\n`false` keeps the shell's title. `--no-title` and the\n`NANOCODER_TERMINAL_TITLE` environment variable override it.",
+					"type": "boolean"
+				},
 				"tune": {
 					"$ref": "#/definitions/TuneConfig",
 					"description": "Model mode defaults (tool profile, tool mode, model parameters)."
@@ -504,6 +508,10 @@
 				"systemPrompt": {
 					"$ref": "#/definitions/SystemPromptConfig",
 					"description": "Custom system prompt — replaces or extends the built-in prompt."
+				},
+				"terminalTitle": {
+					"description": "Mirror the project and state into the terminal tab title while the\ninteractive TUI runs (`nanocoder: my-app (working)`). Default true;\n`false` keeps the shell's title. `--no-title` and the\n`NANOCODER_TERMINAL_TITLE` environment variable override it.",
+					"type": "boolean"
 				},
 				"tune": {
 					"$ref": "#/definitions/TuneConfig",

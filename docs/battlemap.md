@@ -94,7 +94,7 @@ Nanocoder is the only project in this survey that is **collectively owned, non-p
 
 | Tool | Local models | MCP | Extensibility | Tool calling | Subagents / scheduled |
 |---|---|---|---|---|---|
-| **Nanocoder** | **9 local servers (Atomic Chat, Ollama, llama.cpp, llama-swap, LM Studio, LocalAI, MLX, Rapid-MLX, vLLM)** | **Client** | **Slash + custom markdown commands, custom tools, Skills (bundles + flat-file), lifecycle hooks, in-process JavaScript plugins, MCP, LSP, runtime model tuning** | **Native function calling + XML fallback + JSON fallback (malformed calls are sent back to the model to self-correct)** | **Subagents + cron scheduler + event-driven triggers via per-project daemon** |
+| **Nanocoder** | **9 local servers (Atomic Chat, Ollama, llama.cpp, llama-swap, LM Studio, LocalAI, MLX, Rapid-MLX, vLLM)** | **Client, and server (`nanocoder mcp serve`)** | **Slash + custom markdown commands, custom tools, Skills (bundles + flat-file), lifecycle hooks, in-process JavaScript plugins, MCP, LSP, runtime model tuning** | **Native function calling + XML fallback + JSON fallback (malformed calls are sent back to the model to self-correct)** | **Subagents, parallel agents in separate Git worktrees (`nanocoder swarm`), cron scheduler + event-driven triggers via per-project daemon** |
 | Claude Code | None (cloud only) | Client | Slash commands, Skills, Hooks, Agent SDK | Native | Subagents + Routines (cloud cron) |
 | Codex CLI | Via OpenAI-compatible config | Client | Slash commands, AGENTS.md, Skills, lifecycle hooks | Native | Subagents; no cron |
 | Gemini CLI | Not documented | Client | Custom commands, Extensions, tools, hooks | Native | Subagents; no scheduler |
@@ -106,7 +106,7 @@ Nanocoder is the only project in this survey that is **collectively owned, non-p
 
 Nanocoder is the **only tool in this survey that combines all four** of: deep local-model support, MCP, subagents, and a local scheduler. That claim now rests mostly on the last one. OMP matches the first three and goes further on IDE integration (full LSP plus DAP against Nanocoder's LSP client). Claude Code has a scheduler, but it is cloud-only, tied to a paid subscription, and it has no local model story at all. Codex CLI, Gemini CLI, OpenCode, and OMP all ship subagents with no scheduler.
 
-Where Nanocoder is genuinely alone is the trigger side: a per-project daemon (`nanocoder daemon start`) owns file-watch and cron sources, so Skills can subscribe to `file.changed` or `schedule.cron` events and run headless without the TUI being open. No other tool surveyed has an event-driven local trigger story.
+Where Nanocoder is genuinely alone is the trigger side: a per-project daemon (`nanocoder daemon start`) owns file-watch and cron sources, so Skills can subscribe to `file.changed`, `schedule.cron` or `file.ai-comment` events and run headless without the TUI being open. The last one fires when you end a code comment with `AI!` or `AI?`. No other tool surveyed has an event-driven local trigger story.
 
 ### Workflow features
 
@@ -130,7 +130,7 @@ Runtime model tuning at this scope (changing tool profiles, compaction strategy,
 
 | Tool | Interface | Plain / non-TTY |
 |---|---|---|
-| **Nanocoder** | TUI (Ink) with optional voice mode, VS Code extension with live diffs, ACP agent for editor integration, `--plain` shell | Yes (`--plain`, `run` subcommand) |
+| **Nanocoder** | TUI (Ink) with optional voice mode, VS Code sidebar chat with live diffs, ACP agent for editor integration, MCP server, `--plain` shell | Yes (`--plain`, `run` with JSON output, piped input and `--json-schema`; headless `review`) |
 | Claude Code | TUI, VS Code, Cursor, JetBrains, Desktop, Web, iOS, Slack | Yes (`claude -p`) |
 | Codex CLI | Rust TUI, IDE extensions, Desktop, Web | Yes (`codex exec`) |
 | Gemini CLI | TUI, VS Code companion, ACP IDE integration | Yes (`-p` with JSON output) |
@@ -175,6 +175,8 @@ What this means in practice: the project's incentives are aligned with the peopl
 
 Compare that to the rest of the field: Anthropic and OpenAI's default postures are not transparent in their public repos; OpenCode's telemetry posture is under-documented and OMP states none at all; Crush and Pi ship version checks and install pings too.
 
+The `--telemetry` flag on `nanocoder run` is unrelated to tracking: it prints one JSON line per step to your own terminal, for scripts, and sends nothing.
+
 Against a local model, those two lookups are the only outbound traffic, and both fail quietly when you are offline. What you do in Nanocoder stays in Nanocoder.
 
 ### 3. Local-first by design
@@ -191,27 +193,36 @@ OpenCode lists more raw providers, but Nanocoder is the broadest project that is
 
 ### 5. Works with models of all shapes and sizes
 
-Nanocoder ships three tool-calling paths: native function calling for modern models, an XML fallback, and a JSON fallback. You pick the path per model (`disableToolModels`, or the tool mode in [`/tune`](features/tune.md)), and the loop also parses tool-call text when a native-tool model regresses to emitting it. If the model emits broken XML or JSON, the malformed call is detected and sent back to the model with an explanation so it can correct itself, up to a configurable retry limit, instead of failing the turn. The practical result: small local models, older models, fine-tuned models, and models that simply do not implement function calling reliably all still work end to end.
+Nanocoder ships three tool-calling paths: native function calling for modern models, an XML fallback, and a JSON fallback. You pick the path per model (`disableToolModels`, or the tool mode in [`/tune`](features/tune.md)), and the interactive TUI and `/review` also recognise tool calls that a native-tool model writes as text. If a call like that might only be an example quoted in an answer, the TUI asks you before running it. If the model emits broken XML or JSON, the malformed call is detected and sent back to the model with an explanation so it can correct itself, up to a configurable retry limit, instead of failing the turn. The practical result: small local models, older models, fine-tuned models, and models that simply do not implement function calling reliably all still work end to end.
 
 Aider achieves something analogous with its diff formats. No other tool in this survey ships all three paths plus self-correction.
 
 ### 6. Local scheduler, subagents, and event-driven Skills
 
-A cron-driven scheduler (powered by `croner`) runs agent sessions on a schedule. Subagents delegate focused tasks to isolated contexts. **Skills** unify both of the above with file-based extensions: a Skill is either a single `.md` file in `.nanocoder/commands|agents|tools/` or a bundle under `.nanocoder/skills/<name>/` that ships a command, subagent, and scoped tools together. Skills can declare a `subscribe:` block in frontmatter to fire on `file.changed` or `schedule.cron` events.
+A cron-driven scheduler (powered by `croner`) runs agent sessions on a schedule. Subagents delegate focused tasks to isolated contexts. **Skills** unify both of the above with file-based extensions: a Skill is either a single `.md` file in `.nanocoder/commands|agents|tools/` or a bundle under `.nanocoder/skills/<name>/` that ships a command, subagent, and scoped tools together. Skills can declare a `subscribe:` block in frontmatter to fire on `file.changed`, `schedule.cron` or `file.ai-comment` events.
 
 These triggers are owned by a **per-project daemon** (`nanocoder daemon start`, with launchd plist and systemd user-unit installers shipped in-tree), which runs Skills in a non-interactive `headless` mode independent of the TUI. Among the tools surveyed, only Claude Code ships a comparable scheduler — and it is cloud-only, tied to a paid subscription, and has no event-driven file-watch story.
 
+For bigger jobs, [`nanocoder swarm`](features/swarm.md) splits a goal into tasks with separate file scopes and runs one agent per task, each in its own Git worktree. By default it only saves patches for you to review.
+
 ### 7. Workflow features usually gated behind paid tools
 
-Checkpointing (snapshot and restore conversation state), context compression (manage token usage in long sessions), session autosave + resume, task management, an interactive file explorer, desktop notifications, plan mode, and runtime model tuning. Runtime model tuning, in particular, is unique to Nanocoder: you can change tool profiles, the compaction strategy, native-tool-calling, and model parameters live during a session.
+- **Undo that respects your work.** `/rewind` takes you back to an earlier prompt and restores the files, the conversation or both. Files that changed since the agent last touched them are left alone unless you choose to overwrite them. It does not undo the side effects of shell commands. Named [checkpoints](features/checkpointing.md) save a snapshot of your files and restore it later.
+- **Reviews you can check.** [`/review`](features/review.md) must cite a file and line for every issue, and an independent pass re-checks each one before it is reported. `/review deep` adds three specialist finders, and `nanocoder review` runs headless with an exit code for CI.
+- **Sessions you can branch and share.** Autosave and resume, `/fork` to try another direction, and `/share` to write the session to one static HTML page. Nothing is uploaded, and known secret formats are redacted.
+- **Plans that outlive the chat.** Plan mode can save a plan as a [dependency graph](features/persistent-plans.md) that survives closing the terminal.
+- **Everyday tools.** Context compression, task management, background shell jobs, side questions with `/btw`, image and Jupyter notebook support in the file tools, an interactive file explorer and desktop notifications.
+- **Runtime model tuning.** Change tool profiles, the compaction strategy, native tool calling and model parameters live during a session. Among the tools surveyed, this is unique to Nanocoder.
 
-### 8. VS Code extension with live diffs
+### 8. A VS Code extension that runs the agent itself
 
-The companion VS Code extension shows live diff previews of agent edits in the editor while the conversation runs in the terminal. Among OSS peers, Gemini CLI's VS Code companion ships a comparable native diff viewer; OpenCode's official extension does not (only a third-party extension does).
+The [VS Code extension](features/vscode-extension.md) is a full sidebar chat. It starts and manages Nanocoder for you, shows live diffs, handles approvals inline, and keeps sessions, models and settings in the editor, with nothing to run in a terminal. The older terminal companion still works but is deprecated.
 
-### 9. Editor interoperability via ACP
+### 9. Works with other editors and agents through open protocols
 
-Nanocoder runs as an [Agent Client Protocol](https://agentclientprotocol.com) agent (`nanocoder --acp`), exposing its conversation, tool-calling, and permission flows over the protocol so any ACP-compatible editor (Zed and others) can drive it directly. This is the same standard Gemini CLI uses for its IDE integration, so Nanocoder plugs into that ecosystem rather than needing a bespoke extension per editor. Among the tools surveyed, Nanocoder and Gemini CLI are the two that speak ACP.
+Nanocoder runs as an [Agent Client Protocol](https://agentclientprotocol.com) agent (`nanocoder --acp`), exposing its conversation, tool-calling and permission flows so any ACP-compatible editor can drive it directly. There are [setup guides](features/acp.md) for Zed, Xcode, JetBrains IDEs, Neovim and Emacs. Gemini CLI and OpenCode speak ACP too, so this is an open standard Nanocoder shares rather than an exclusive.
+
+It also works the other way round: `nanocoder mcp serve` runs Nanocoder as an [MCP server](features/mcp-server.md), so another coding agent can hand it a task or ask it to review a diff. It starts in plan mode and checks directory trust by default.
 
 ## Per-tool notes
 
@@ -258,8 +269,8 @@ This is real and worth being clear about.
 - **Community size.** Every other tool here sits above Nanocoder (<!--stars:Nano-Collective/nanocoder-->2.4k<!--/stars--> stars): OpenCode <!--stars:anomalyco/opencode-->203k<!--/stars-->, Claude Code <!--stars:anthropics/claude-code-->143k<!--/stars-->, Codex <!--stars:openai/codex-->120k<!--/stars-->, Gemini CLI <!--stars:google-gemini/gemini-cli-->107k<!--/stars-->, Pi <!--stars:earendil-works/pi-->99k<!--/stars-->, Aider <!--stars:Aider-AI/aider-->49k<!--/stars-->, OMP <!--stars:can1357/oh-my-pi-->28k<!--/stars-->, Crush <!--stars:charmbracelet/crush-->28k<!--/stars-->. Growth and contribution velocity matter more than absolute count, but the gap is large and it is not closing on its own.
 - **Surface breadth.** Claude Code, Codex, and OpenCode ship desktop and / or web surfaces. Nanocoder is TUI plus VS Code plus ACP plus `--plain`. Enough for most CLI users, not all.
 - **Extension depth.** Pi's TypeScript extension API is still deeper and more programmable than Nanocoder's file-based Skills + MCP + custom-tools + hooks combination. Nanocoder's in-process plugins (`.nanocoder/plugins/*.mjs`) can block or annotate tool calls, observe compaction, deny permission prompts and append prompt context, but they cannot add tools, commands or UI.
-- **IDE-level code intelligence.** OMP wires full LSP and DAP into the agent's tool surface. Nanocoder has an LSP client but nothing at that depth, and no debugger integration at all.
-- **Distribution polish.** Crush's single Go binary and OMP's prebuilt binaries are both smoother than Node + pnpm. Nanocoder mitigates with Homebrew and Nix Flakes.
+- **IDE-level code intelligence.** OMP wires full LSP and DAP into the agent's tool surface. Nanocoder's LSP client covers diagnostics and formatting but nothing at that depth, and there is no debugger integration at all.
+- **Distribution polish.** Crush's single Go binary and OMP's prebuilt binaries are both smoother than an npm package that needs Node 22.19 or newer. Nanocoder mitigates with Homebrew and Nix Flakes.
 
 Everywhere else, Nanocoder is at parity or ahead.
 
@@ -270,6 +281,7 @@ Everywhere else, Nanocoder is at parity or ahead.
 - **OSS license.** Matched by Codex, Gemini, Aider, OpenCode, Crush, Pi, OMP.
 - **Plain / non-TTY mode for CI.** Matched by every tool in this survey.
 - **Native tool calling.** Matched by every tool except Aider.
+- **Editor integration through ACP.** Matched by Gemini CLI and OpenCode.
 - **Subagents.** Matched by Claude Code, Codex, Gemini, OpenCode, OMP.
 
 ## Who Nanocoder is for

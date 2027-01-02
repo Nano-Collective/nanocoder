@@ -43,6 +43,7 @@ export default memo(function AssistantMessage({
 	model,
 	usage,
 	showUsageFooter = true,
+	hugNext = false,
 }: AssistantMessageProps) {
 	const {colors} = useTheme();
 	const boxWidth = useTerminalWidth();
@@ -107,7 +108,7 @@ export default memo(function AssistantMessage({
 
 	return (
 		<>
-			<Box marginTop={1}>
+			<Box marginTop={1} marginBottom={1}>
 				<Text color={colors.info} bold>
 					{model}:
 				</Text>
@@ -129,7 +130,7 @@ export default memo(function AssistantMessage({
 						{usageIndicator ?? `~${tokens.toLocaleString('en-US')} tokens`}
 					</Text>
 				</Box>
-			) : (
+			) : hugNext ? null : (
 				// Keep the trailing gap the footer used to provide, so turning
 				// the footer off doesn't visually cram messages together.
 				<Box marginBottom={1} />

@@ -115,7 +115,10 @@ function CompactBashFailure({
  * Generate a compact grouped description for N calls of the same tool.
  * Always uses count-based phrasing for consistency.
  */
-function getGroupedCompactDescription(toolName: string, count: number): string {
+export function getGroupedCompactDescription(
+	toolName: string,
+	count: number,
+): string {
 	const s = count === 1 ? '' : 's';
 	switch (toolName) {
 		case 'read_file':

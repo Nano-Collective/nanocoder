@@ -58,7 +58,7 @@ test.serial('renders the attached agent transcript and header', async t => {
 	);
 	await tick();
 
-	t.regex(stripAnsi(lastFrame() ?? ''), /explorer/);
+	t.regex(stripAnsi(lastFrame() ?? ''), /Explorer/);
 	t.regex(allOutput(frames), /find the auth flow/);
 	unmount();
 });
@@ -105,7 +105,7 @@ test.serial(
 		);
 		await tick();
 
-		t.regex(stripAnsi(lastFrame() ?? ''), /reviewer/);
+		t.regex(stripAnsi(lastFrame() ?? ''), /Reviewer/);
 		t.regex(allOutput(frames), /agent B task/);
 		unmount();
 	},
@@ -159,49 +159,32 @@ test.serial('Ctrl+C cancels the turn and detaches; Esc only detaches', async t =
 	t.deepEqual(calls, ['detach', 'cancel', 'detach']);
 });
 
-// Regression: the tool line sliced every result to 100 characters and
-// appended "..." unconditionally, so a short result like "OK" rendered
-// as "OK..." and implied output that was never truncated. The ellipsis
-// belongs only on results that were actually cut, matching the guarded
-// pattern in tools/git/git-commit.tsx.
-test.serial(
-	'short tool results render without a truncation ellipsis',
-	async t => {
-		initSubagentSession('agent-a', 'explorer', [
-			{role: 'user', content: 'list the directory'},
-			{role: 'tool', name: 'list_directory', content: 'OK'},
-		]);
-
-		const {frames, unmount} = render(
-			wrap(
-				<SubagentView
-					agentId="agent-a"
-					onDetach={() => {}}
-					reasoningExpanded={false}
-				/>,
-			),
-		);
-		await tick();
-
-		const output = allOutput(frames);
-		t.regex(output, /⚒ list_directory: OK/);
-		t.notRegex(output, /OK\.\.\./);
-		unmount();
-	},
-);
-
-// The companion case: a result past the limit still carries the ellipsis,
-// so the guard cannot pass by never truncating. The box wraps long lines,
-// so count the rendered characters instead of matching one line.
-test.serial('long tool results keep the truncation ellipsis', async t => {
-	const long = 'x'.repeat(150);
-
-	initSubagentSession('agent-a', 'explorer', [
-		{role: 'user', content: 'read the file'},
-		{role: 'tool', name: 'read_file', content: long},
+// The transcript used to print the first 100 characters of every result, so a
+// file read filled the screen with pieces of code.
+test.serial('each tool call is one line naming what it did, not its output', async t => {
+	const call = (id: string, name: string, args: Record<string, unknown>) => ({
+		id,
+		function: {name, arguments: args},
+	});
+	initSubagentSession('agent-a', 'code-explorer', [
+		{role: 'user', content: 'map the engine'},
+		{
+			role: 'assistant',
+			content: 'Reading.',
+			tool_calls: [
+				call('1', 'read_file', {path: 'src/engine.ts'}),
+				call('2', 'search_file_contents', {query: 'run\nTurn', path: 'src'}),
+				call('3', 'execute_bash', {command: 'npm test'}),
+				call('4', 'read_file', {path: 'gone.ts'}),
+			],
+		},
+		{role: 'tool', tool_call_id: '1', name: 'read_file', content: 'import a;\nimport b;'},
+		{role: 'tool', tool_call_id: '2', name: 'search_file_contents', content: 'Found 5 matches'},
+		{role: 'tool', tool_call_id: '3', name: 'execute_bash', content: 'EXIT_CODE: 1\nboom'},
+		{role: 'tool', tool_call_id: '4', name: 'read_file', content: 'Error: no such file'},
 	]);
 
-	const {frames, lastFrame, unmount} = render(
+	const {frames, unmount} = render(
 		wrap(
 			<SubagentView
 				agentId="agent-a"
@@ -212,14 +195,13 @@ test.serial('long tool results keep the truncation ellipsis', async t => {
 	);
 	await tick();
 
-	const output = stripAnsi(lastFrame() ?? '');
-	// Isolate the tool line and its wrapped continuation: the status bar
-	// after it carries its own x in the agent name.
-	const toolOutput = output.slice(
-		output.indexOf('⚒ read_file:'),
-		output.indexOf('Main Session'),
-	);
-	t.is((toolOutput.match(/x/g) ?? []).length, 100);
-	t.regex(output, /\.\.\./);
+	const output = allOutput(frames);
+	t.regex(output, /^\s*Task:$/m);
+	t.regex(output, /^\s*Code explorer:$/m);
+	t.regex(output, /⚒ Read src\/engine\.ts\s*$/m);
+	t.regex(output, /⚒ Searched for "run Turn" in src\s*$/m);
+	t.regex(output, /⚒ Ran npm test \(failed\)/);
+	t.regex(output, /⚒ Read gone\.ts \(failed\)/);
+	t.notRegex(output, /import a|Found 5|boom/);
 	unmount();
 });

@@ -1,8 +1,10 @@
 import test from 'ava';
 import {render} from 'ink-testing-library';
 import React from 'react';
+import stripAnsi from 'strip-ansi';
 import {themes} from '../config/themes';
 import {ThemeContext} from '../hooks/useTheme';
+import AssistantMessage from './assistant-message';
 import UserMessage from './user-message';
 
 console.log(`\nuser-message.spec.tsx – ${React.version}`);
@@ -491,4 +493,29 @@ test('UserMessage shows a compaction summary as one line', t => {
 		t.notRegex(output, /You:|<|SECRETDETAIL/);
 		t.is(output.trim().split('\n').length, 1);
 	}
+});
+
+test('UserMessage and AssistantMessage share one layout', t => {
+	const linesOf = (element: React.ReactElement) =>
+		stripAnsi(render(<MockThemeProvider>{element}</MockThemeProvider>).lastFrame()!)
+			.trim()
+			.split('\n')
+			.map(line => line.trimEnd());
+
+	t.deepEqual(linesOf(<UserMessage message={'Hello\n\nworld'} />), [
+		'You:',
+		'',
+		'┃ Hello',
+		'┃',
+		'┃ world',
+		'',
+		'~3 tokens',
+	]);
+	t.deepEqual(linesOf(<AssistantMessage message="Hi" model="m" />), [
+		'm:',
+		'',
+		'┃ Hi',
+		'',
+		'~1 tokens',
+	]);
 });

@@ -934,7 +934,7 @@ type CommitSelection =
 	| {branch?: string; range?: never};
 
 /**
- * Get commits with various filters
+ * Return an empty list for no matches and propagate git errors to the caller.
  */
 export async function getCommits(
 	options: CommitSelection & {
@@ -965,7 +965,7 @@ export async function getCommits(
 		if (options.follow && options.file) args.push('--follow');
 		// Always close the revisions with `--`: a branch that shares its name
 		// with a file or folder (a `docs` branch next to `docs/`) is otherwise
-		// rejected as ambiguous, which would surface here as "no commits".
+		// rejected as ambiguous.
 		args.push('--');
 		if (options.file) args.push(options.file);
 
@@ -988,7 +988,7 @@ export async function getCommits(
 		});
 	} catch (error) {
 		logger.debug('Failed to get commits', {error});
-		return [];
+		throw error;
 	}
 }
 

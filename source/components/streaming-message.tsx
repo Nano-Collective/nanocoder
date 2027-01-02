@@ -100,7 +100,7 @@ export default memo(function StreamingMessage({
 
 	return (
 		<>
-			<Box marginTop={1}>
+			<Box marginTop={1} marginBottom={1}>
 				<Text color={colors.info} bold>
 					<Spinner type="dots" /> {model}
 				</Text>

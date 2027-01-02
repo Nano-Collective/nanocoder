@@ -1,12 +1,15 @@
 import {Box, Text} from 'ink';
 import {useEffect, useReducer} from 'react';
 
+import {formatAgentName} from '@/components/tool-call-line';
 import ToolMessage from '@/components/tool-message';
+import {getGroupedCompactDescription} from '@/components/tool-result-display';
 import {useTheme} from '@/hooks/useTheme';
 import {
 	getSubagentProgress,
 	subagentProgress,
 } from '@/services/subagent-events';
+import {formatCompactTokenCount} from '@/usage/format';
 
 interface AgentProgressProps {
 	subagentName: string;
@@ -22,8 +25,8 @@ interface AgentProgressProps {
 }
 
 /**
- * Collapse consecutive duplicates into `name (×N)` so a chatty agent that
- * hammers the same tool stays readable.
+ * Count consecutive calls of one tool, so a chatty agent that hammers the same
+ * tool stays readable ("Read 3 files").
  */
 function groupConsecutive(
 	history: string[],
@@ -79,84 +82,55 @@ export default function AgentProgress({
 	const toolGroups = allGroups.slice(-MAX_VISIBLE_GROUPS);
 	const hiddenEarlierCount = Math.max(0, allGroups.length - toolGroups.length);
 
-	const dotColor = isComplete
-		? completedState?.success
-			? colors.success
-			: colors.error
-		: colors.secondary;
-
 	// Defensive: callers should pass a string, but a malformed model tool call
 	// can supply a non-string. Coerce so we never render a raw object/array.
 	const safeDescription =
 		typeof description === 'string' ? description : String(description ?? '');
-	const terminalWidth = process.stdout.columns || 80;
-	const maxDescLen = Math.max(terminalWidth - 4, 40);
-	const shortDesc =
-		safeDescription.length > maxDescLen
-			? `${safeDescription.slice(0, maxDescLen)}...`
-			: safeDescription;
+	const details = [
+		toolCallCount > 0
+			? `${toolCallCount} tool call${toolCallCount === 1 ? '' : 's'}`
+			: '',
+		tokenCount > 0 ? `~${formatCompactTokenCount(tokenCount)} tokens` : '',
+		!isComplete && agentId ? 'Ctrl+S to view' : '',
+	]
+		.filter(Boolean)
+		.join(' · ');
 
 	const messageContent = (
 		<Box flexDirection="column">
-			<Text color={colors.tool}>⚒ agent: {subagentName}</Text>
-
-			<Box flexShrink={1}>
-				<Text wrap="truncate-end" color={colors.primary}>
-					{shortDesc}
+			<Text wrap="truncate-end" color={colors.tool}>
+				⚒ <Text bold>{formatAgentName(subagentName)}</Text>
+				<Text color={colors.text}>
+					{' '}
+					· {safeDescription.replace(/\s+/g, ' ')}
 				</Text>
+			</Text>
+
+			<Box flexDirection="column" marginLeft={2}>
+				<Text wrap="truncate-end" color={colors.secondary}>
+					{completedState && (
+						<Text
+							color={completedState.success ? colors.success : colors.error}
+						>
+							{completedState.success ? '✓ Done' : '✗ Failed'}
+							{details ? ' · ' : ''}
+						</Text>
+					)}
+					{details}
+				</Text>
+				{hiddenEarlierCount > 0 && (
+					<Text color={colors.secondary}>↳ {hiddenEarlierCount} earlier</Text>
+				)}
+				{toolGroups.map((g, i) => (
+					<Text
+						key={`${g.name}-${i}`}
+						color={colors.secondary}
+						wrap="truncate-end"
+					>
+						↳ {getGroupedCompactDescription(g.name, g.count)}
+					</Text>
+				))}
 			</Box>
-
-			{!isComplete && (
-				<Box flexDirection="column">
-					<Box>
-						<Text color={colors.secondary}>
-							{toolCallCount > 0 ? `${toolCallCount} tool calls` : ''}
-							{toolCallCount > 0 && tokenCount > 0 ? ' · ' : ''}
-							{tokenCount > 0
-								? `~${tokenCount.toLocaleString('en-US')} tokens`
-								: ''}
-						</Text>
-					</Box>
-					{agentId && (
-						<Box>
-							<Text color={colors.secondary} italic>
-								Press Ctrl+S to attach/cycle sessions
-							</Text>
-						</Box>
-					)}
-				</Box>
-			)}
-
-			{isComplete && (
-				<>
-					<Box>
-						<Text color={colors.secondary}>Status: </Text>
-						<Text color={dotColor}>●</Text>
-					</Box>
-					<Box>
-						<Text color={colors.secondary}>
-							{completedState.toolCallCount} tool calls · ~
-							{completedState.tokenCount.toLocaleString('en-US')} tokens
-						</Text>
-					</Box>
-				</>
-			)}
-
-			{toolGroups.length > 0 && (
-				<Box flexDirection="column" marginLeft={2}>
-					{hiddenEarlierCount > 0 && (
-						<Text color={colors.secondary}>
-							↳ + {hiddenEarlierCount} earlier
-						</Text>
-					)}
-					{toolGroups.map((g, i) => (
-						<Text key={`${g.name}-${i}`} color={colors.secondary}>
-							↳ {g.name}
-							{g.count > 1 ? ` (×${g.count})` : ''}
-						</Text>
-					))}
-				</Box>
-			)}
 		</Box>
 	);
 

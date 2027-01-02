@@ -16,6 +16,8 @@ export interface AssistantMessageProps {
 	 * footer line (both the provider-reported form and the estimate).
 	 */
 	showUsageFooter?: boolean;
+	/** Leave out the space after a reply, when related lines follow it. */
+	hugNext?: boolean;
 }
 
 export interface AssistantReasoningProps {
@@ -55,4 +57,5 @@ export interface UserMessageProps {
 	message: string;
 	tokenContent?: string; // Full assembled content for accurate token counting
 	imageCount?: number; // Number of image attachments sent with this message
+	label?: string; // Who the message is from, "You" by default
 }
