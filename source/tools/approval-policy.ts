@@ -1,5 +1,9 @@
 import {resolve} from 'node:path';
 import {getProjectRoot, getSessionCwd} from '@/services/session-cwd';
+import {
+	type SessionApprovalRule,
+	sessionRulesCover,
+} from '@/tools/runtime/session-approval-rules';
 import {isFileMutationTool} from '@/tools/runtime/tool-approval';
 import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
 import type {
@@ -36,6 +40,11 @@ export interface ApprovalContext {
 	alwaysAllow?: readonly string[];
 	/** Set when the model has read text from outside the workspace. */
 	externalContent?: ExternalContentApproval;
+	/**
+	 * "Don't ask again this session" approvals the user granted from the
+	 * prompt. Narrower than `alwaysAllow`: see #3b in `resolveToolApproval`.
+	 */
+	sessionRules?: readonly SessionApprovalRule[];
 }
 
 /** The slice of a tool entry the resolver needs to make its decision. */
@@ -195,6 +204,7 @@ export function getFileMutationCheckpointWarning(
  *   | 1 | ctx.mode === 'yolo'                | no approval       |
  *   | 2 | external content is in context     | approval          |
  *   | 3 | toolName in ctx.alwaysAllow        | no approval       |
+ *   | 3b| a session rule covers the call     | no approval       |
  *   | 4 | approval is boolean                | that boolean      |
  *   | 5 | approval is (args, mode) => bool   | call it           |
  *   | 6 | otherwise (no explicit policy)     | !readOnly         |
@@ -214,6 +224,10 @@ export function getFileMutationCheckpointWarning(
  *     escape hatch; there is deliberately no per-tool one.
  *   - #3 lets a caller pre-authorize a tool for the calls #0 and #2 do not
  *     escalate.
+ *   - #3b is what the user granted from the prompt this session. It is
+ *     narrower than #3 on purpose: it never covers a call the tool flags
+ *     irreversible (a delete, an overwrite) or a change outside the primary
+ *     project, and it does nothing in plan mode. Those keep asking.
  *   - #6 means read-only tools default to no approval; anything else (or an
  *     unknown tool) defaults to requiring it.
  *
@@ -250,6 +264,17 @@ export async function resolveToolApproval(
 
 	// Caller pre-authorization (the alwaysAllow list) wins next.
 	if (ctx.alwaysAllow?.includes(toolName)) {
+		return false;
+	}
+
+	// Approvals granted from the prompt this session.
+	if (
+		ctx.mode !== 'plan' &&
+		ctx.sessionRules &&
+		ctx.sessionRules.length > 0 &&
+		!getFileMutationCheckpointWarning(toolName, rawArguments) &&
+		sessionRulesCover(ctx.sessionRules, toolName, rawArguments)
+	) {
 		return false;
 	}
 

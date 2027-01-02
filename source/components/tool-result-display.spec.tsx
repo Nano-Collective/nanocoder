@@ -1,4 +1,5 @@
 import test from 'ava';
+import stripAnsi from 'strip-ansi';
 import type {BashExecutionState} from '../services/bash-executor';
 import React from 'react';
 import {ErrorMessage} from './message-box.js';
@@ -835,7 +836,7 @@ async function renderCompactBash(
 		},
 	);
 	const {lastFrame, unmount} = renderWithTheme(queue[0] as React.ReactElement);
-	const frame = lastFrame()!;
+	const frame = stripAnsi(lastFrame()!);
 	unmount();
 	return frame;
 }
