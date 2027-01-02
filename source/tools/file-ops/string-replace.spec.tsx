@@ -1875,7 +1875,7 @@ test('string_replace formatter: the approval preview shows long lines whole', as
 	};
 	const element = await stringReplaceTool.formatter!(args);
 	const {lastFrame} = render(<TestThemeProvider>{element}</TestThemeProvider>);
-	const output = lastFrame()!;
+	const output = stripAnsi(lastFrame()!);
 	t.true(output.replace(/\s/g, '').includes(longLine.replace(/\s/g, '')), output);
 	t.regex(output, / 2 \+/, 'the added line keeps its marker');
 });

@@ -14,8 +14,8 @@ overrides:
   "fast-uri@^3": "^3.1.9"
   "zod@^4": "^4.6.7"
   "brace-expansion@^5": "^5.0.11"
-  "js-yaml@^3": "^3.15.2"
-  "js-yaml@^4": "^4.3.2"
+  "js-yaml@^3": "^3.15.3"
+  "js-yaml@^4": "^4.3.3"
   "launch-editor@^2": "^2.14.2"
   "shell-quote@^1": "^1.11.0"
   "markdown-it@^14": "^14.3.3"
@@ -27,7 +27,7 @@ overrides:
   "domutils@^3": "4.1.2"
   # node-tar: dev-only via ava -> @vercel/nft -> @mapbox/node-pre-gyp, whose ^7 range only
   # reaches the vulnerable releases. Remove once node-pre-gyp supports tar 8.
-  "@mapbox/node-pre-gyp>tar": "^8.0.2"
+  "@mapbox/node-pre-gyp>tar": "^8.2.1"
 
 allowBuilds:
   # Native file-watcher pulled in by @tailwindcss/cli. Only needed for
