@@ -209,6 +209,22 @@ test('readGitSnapshot - reports a detached HEAD', t => {
 	t.true(formatGitSnapshot(snapshot as GitSnapshot).includes('detached HEAD'));
 });
 
+test('readGitSnapshot - names the default branch in a linked worktree', t => {
+	const repo = makeRepo(t);
+	commit(repo, 'a.txt', 'one');
+	const worktree = `${repo}-worktree`;
+	t.teardown(() => rmSync(worktree, {recursive: true, force: true}));
+	git(repo, 'worktree', 'add', '-b', 'topic', worktree);
+
+	const snapshot = readGitSnapshot(worktree);
+	t.is(snapshot?.defaultBranch, 'main');
+	t.true(
+		formatGitSnapshot(snapshot as GitSnapshot).includes(
+			'Branch: topic (default branch: main)',
+		),
+	);
+});
+
 // ============================================================================
 // getGitContextSection / buildSystemPrompt
 // ============================================================================

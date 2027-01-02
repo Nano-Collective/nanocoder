@@ -161,6 +161,21 @@ function findGitDirSync(startDir: string = process.cwd()): string | null {
 }
 
 /**
+ * Resolve the directory that holds the refs every worktree shares. A linked
+ * worktree's git directory (`.git/worktrees/<name>`) has its own HEAD, but its
+ * `commondir` file points to the main one, where branches and remotes live.
+ * Any other git directory has no such file and is returned as is. Synchronous.
+ */
+function getCommonGitDirSync(gitDir: string): string {
+	try {
+		const commonDir = readFileSync(join(gitDir, 'commondir'), 'utf8').trim();
+		return commonDir ? resolve(gitDir, commonDir) : gitDir;
+	} catch {
+		return gitDir;
+	}
+}
+
+/**
  * Read the current branch name synchronously by parsing .git/HEAD.
  * Returns null when not in a repo or HEAD can't be read.
  * When HEAD is detached, returns a short SHA prefix.
@@ -197,8 +212,9 @@ export function getCurrentBranchSync(
 export function getDefaultBranchSync(
 	startDir: string = process.cwd(),
 ): string | null {
-	const gitDir = findGitDirSync(startDir);
-	if (!gitDir) return null;
+	const worktreeGitDir = findGitDirSync(startDir);
+	if (!worktreeGitDir) return null;
+	const gitDir = getCommonGitDirSync(worktreeGitDir);
 
 	try {
 		const originHead = join(gitDir, 'refs', 'remotes', 'origin', 'HEAD');
