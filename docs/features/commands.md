@@ -15,10 +15,11 @@ Type `/` in the chat input to see available commands. All commands start with `/
 | `/help [command]` | Show available commands by category. `/help <command>` shows that command's usage, options, subcommands, aliases and examples |
 | `/init` | Initialize the project with intelligent analysis and create `AGENTS.md`. Use `/init --preset <react\|nextjs\|rust>` for bundled stack guidance, ignore patterns, and a `/check` command skill; `/init --force` regenerates `AGENTS.md`, and `/init --lean` skips merging `CLAUDE.md` |
 | `/setup-config` | Open a config file (`agents.config.json`, `.mcp.json`, preferences) in your `$EDITOR`; lists the project and global copies to pick from |
-| `/clear` | Clear chat history |
+| `/clear` | Clear chat history (and forget "don't ask again this session" approvals) |
 | `/model [browse]` | Switch between available models from any configured provider. `/model browse` opens the OpenRouter model browser (searchable, filterable by open/proprietary): Enter copies the highlighted model's ID to the clipboard and, when the active provider is OpenRouter, also switches the session to that model |
 | `/profile [name\|--clear]` | List configuration profiles, switch to a named profile, or clear the active profile (`/profile --clear`) (see [Named Configuration Profiles](../configuration/index.md#named-configuration-profiles)) |
-| `/status` | Display current status (CWD, provider, model, theme, available updates, AGENTS setup) |
+| `/status` | Display current status (CWD, provider, model, theme, available updates, AGENTS setup, session approvals) |
+| `/approvals` | List this session's "don't ask again" approvals, numbered. `/approvals revoke <number>` makes that call ask again, `/approvals revoke all` makes everything ask again. Nothing else in the session changes |
 | `/tasks` | Manage task list for tracking complex work (see [Task Management](task-management.md)) |
 | `/jobs` | Inspect and stop background bash jobs started with `execute_bash` `run_in_background: true`: `/jobs` lists them (id, status, runtime, command), `/jobs <id>` shows a bounded tail of the job's retained output — including text the model already read — without moving its `bash_output` cursor, `/jobs kill <id>` stops one and `/jobs kill all` stops every running job. A running-jobs count also appears in the status bar |
 | `/plans` | View and manage persistent plan graphs: `/plans` (list), `/plans show [id]`, `/plans use <id\|none>`, `/plans delete <id>` (see [Persistent Plan Graphs](persistent-plans.md)) |

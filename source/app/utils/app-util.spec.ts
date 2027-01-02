@@ -1,3 +1,7 @@
+import {
+	addSessionApprovalRule,
+	getSessionApprovalRules,
+} from '@/tools/runtime/session-approval-rules';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -1675,4 +1679,10 @@ test.serial('alias - a project command named like an old alias still wins', asyn
 		onAddToChatQueue: () => t.fail('the built-in /memory add should not run'),
 	});
 	t.true(completed);
+});
+
+test.serial('createClearMessagesHandler - forgets the session approvals', async t => {
+	addSessionApprovalRule({kind: 'bash-command', command: 'pnpm test'});
+	await createClearMessagesHandler(() => {}, null)();
+	t.deepEqual(getSessionApprovalRules(), []);
 });

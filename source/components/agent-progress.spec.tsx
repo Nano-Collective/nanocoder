@@ -11,8 +11,9 @@ test('AgentProgress renders a string description', t => {
 			description: 'investigate the auth flow',
 		}),
 	);
-	t.regex(lastFrame()!, /investigate the auth flow/);
-	t.regex(lastFrame()!, /⚒ Explorer/);
+	const output = stripAnsi(lastFrame()!);
+	t.regex(output, /investigate the auth flow/);
+	t.regex(output, /⚒ Explorer/);
 });
 
 // Regression: a weak model can emit the agent tool's `description` arg as a

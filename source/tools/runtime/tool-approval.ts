@@ -1,6 +1,7 @@
 import {posix, resolve} from 'node:path';
 import {isNanocoderToolAlwaysAllowed} from '@/config/nanocoder-tools-config';
 import {getSafeSessionCwd} from '@/services/session-cwd';
+import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
 import type {DevelopmentMode} from '@/types/core';
 import {realResolvedPrefix} from '@/utils/fs/path-validation';
 
@@ -36,7 +37,7 @@ function isGitInternalPath(value: unknown): boolean {
 	}
 }
 
-function targetsGitInternalPath(args: unknown): boolean {
+export function targetsGitInternalPath(args: unknown): boolean {
 	if (!args || typeof args !== 'object') return false;
 	const {path, file_path, destination} = args as Record<string, unknown>;
 	return [path, file_path, destination].some(isGitInternalPath);
@@ -55,6 +56,13 @@ function targetsGitInternalPath(args: unknown): boolean {
 const fileMutationToolNames = new Set<string>();
 
 /**
+ * The `isIrreversible` check of every file tool that declares one, so callers
+ * outside the tool's own policy (session approvals) can tell a delete or an
+ * overwrite apart from an ordinary edit without knowing each tool's arguments.
+ */
+const irreversibleChecks = new Map<string, (args: unknown) => boolean>();
+
+/**
  * Whether `toolName` mutates files, by virtue of having been registered
  * through `createFileToolApproval`.
  *
@@ -64,6 +72,31 @@ const fileMutationToolNames = new Set<string>();
  */
 export function isFileMutationTool(toolName: string): boolean {
 	return fileMutationToolNames.has(toolName);
+}
+
+/**
+ * Whether `toolName` has calls it flags irreversible (a delete, an overwrite),
+ * so a label can say those still ask.
+ */
+export function hasIrreversibleCalls(toolName: string): boolean {
+	return irreversibleChecks.has(toolName);
+}
+
+/**
+ * Whether this call is one its tool flags irreversible. Fails safe: arguments
+ * that cannot be parsed, or a check that throws, count as irreversible.
+ */
+export function isIrreversibleToolCall(
+	toolName: string,
+	rawArguments: unknown,
+): boolean {
+	const check = irreversibleChecks.get(toolName);
+	if (!check) return false;
+	try {
+		return check(parseToolArguments(rawArguments, {strict: true}));
+	} catch {
+		return true;
+	}
 }
 
 interface FileToolApprovalOptions<Args> {
@@ -98,6 +131,12 @@ export function createFileToolApproval<Args = unknown>(
 	{isIrreversible}: FileToolApprovalOptions<Args> = {},
 ): (args: Args, mode: DevelopmentMode) => boolean {
 	fileMutationToolNames.add(toolName);
+	if (isIrreversible) {
+		irreversibleChecks.set(
+			toolName,
+			isIrreversible as (args: unknown) => boolean,
+		);
+	}
 
 	return (args, mode) => {
 		if (isNanocoderToolAlwaysAllowed(toolName)) return false;
