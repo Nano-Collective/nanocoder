@@ -1,7 +1,7 @@
 {
 	"name": "@nanocollective/nanocoder",
 	"main": "dist/cli.js",
-	"version": "1.32.0",
+	"version": "1.33.0",
 	"description": "An open coding agent for your terminal, built by a community collective rather than a company. Bring your own model, keep your code on your machine, and owe nothing to anyone.",
 	"keywords": [
 		"cli",
@@ -30,7 +30,7 @@
 	"type": "module",
 	"packageManager": "pnpm@11.0.9",
 	"engines": {
-		"node": ">=22"
+		"node": ">=22.19"
 	},
 	"scripts": {
 		"build": "pnpm --filter @nanocollective/nanocoder-voice build && tsc && tsc-alias && node scripts/post-build.js",
@@ -67,6 +67,7 @@
 	"files": [
 		"dist",
 		"!dist/test-utils",
+		"!dist/review/*test-helpers*",
 		"schemas",
 		"source/app/prompts/sections",
 		"source/subagents/built-in",
@@ -93,7 +94,7 @@
 		"cli-truncate": "^5.2.0",
 		"clipboardy": "^5.3.1",
 		"croner": "^10.0.1",
-		"cross-spawn": "^7.0.6",
+		"cross-spawn": "^7.1.2",
 		"diff": "^9.0.0",
 		"dotenv": "^18.0.5",
 		"ignore": "^7.0.5",
@@ -101,7 +102,6 @@
 		"ink-big-text": "^2.0.0",
 		"ink-gradient": "^4.0.1",
 		"ink-spinner": "^5.0.0",
-		"ink-tab": "^5.2.0",
 		"jsonc-parser": "3.3.1",
 		"llama-tokenizer-js": "^1.2.2",
 		"lru-cache": "^11.5.1",
@@ -162,7 +162,8 @@
 			"!source/**/test-helpers.ts"
 		],
 		"require": [
-			"./source/test-utils/isolated-models-cache.ts"
+			"./source/test-utils/isolated-models-cache.ts",
+			"./source/test-utils/isolated-config-dir.ts"
 		],
 		"workerThreads": false,
 		"serial": true,

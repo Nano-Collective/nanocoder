@@ -318,3 +318,76 @@ test('detectAnyTypeInjections terminates single/double quotes at newline avoidin
 	t.true(violations[0].message.includes("Injected 1 explicit 'any'"));
 });
 
+
+const testRule = (path: string, before: string, after: string) =>
+	detectDeletedTestBlocks(path, before, after).length;
+
+test('counts skipping, test.each and other test file names as test changes', (t) => {
+	t.is(testRule('a.spec.ts', "test('a', fn)", "test.skip('a', fn)"), 1);
+	t.is(testRule('a.spec.ts', "it('a', fn)", "xit('a', fn)"), 1);
+	t.is(testRule('a.spec.ts', "test.skip('a', fn)", "test('a', fn)"), 0);
+	t.is(testRule('a.spec.ts', "test.each([[1, 2]])('n %s', fn)", ''), 1);
+	t.is(testRule('a.test.mts', "test('a', fn)", ''), 1);
+	t.is(testRule('src/__tests__/a.ts', "test('a', fn)", ''), 1);
+	t.is(testRule('src/a.ts', "test('a', fn)", ''), 0);
+});
+
+const exportRule = (before: string, after: string) =>
+	detectExportSignatureModifications('a.ts', before, after).length;
+
+test('sees default exports, re-exports and arrow function parameters', (t) => {
+	t.is(exportRule('export default foo', ''), 1);
+	t.is(exportRule("export * from './x'", ''), 1);
+	t.is(exportRule("export * from './x'", "export * from './y'"), 1);
+	t.is(
+		exportRule(
+			'export const f = (a: number) => a;',
+			'export const f = (a: string) => a;',
+		),
+		1,
+	);
+	t.is(
+		exportRule(
+			'export const f = async <T>(a: T): Promise<T | null> => { return a; };',
+			'export const f = async <T>(a: T): Promise<T | null> => { return null; };',
+		),
+		0,
+	);
+	// A value in parentheses is not a function, with later code left alone.
+	t.is(
+		exportRule(
+			'export const n = (1 + 2) * 3\nconst g = (a) => a\n',
+			'export const n = (1 + 2) * 3\nconst g = (b) => b\n',
+		),
+		0,
+	);
+});
+
+test('a type alias without a semicolon ends where the type does', (t) => {
+	t.is(
+		exportRule(
+			'export type A = string\n\nfunction g() { return 1 }\n',
+			'export type A = string\n\nfunction g() { return 2 }\n',
+		),
+		0,
+	);
+	t.is(
+		exportRule(
+			"export type A =\n\t| 'a'\n\t| 'b'\n\nfunction g() { return 1 }\n",
+			"export type A =\n\t| 'a'\n\t| 'b'\n\nfunction g() { return 2 }\n",
+		),
+		0,
+	);
+	t.is(
+		exportRule(
+			"export type A =\n\t| {a: 1}\n\t| {b: 2}\nconst z = 1\n",
+			"export type A =\n\t| {a: 1}\n\t| {b: 3}\nconst z = 1\n",
+		),
+		1,
+	);
+});
+
+test('sees any in a union', (t) => {
+	t.is(detectAnyTypeInjections('a.ts', 'let x: string', 'let x: string | any').length, 1);
+	t.is(detectAnyTypeInjections('a.ts', 'let x', 'let x = a || any').length, 0);
+});

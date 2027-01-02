@@ -112,19 +112,24 @@ export const forkCommand: StatefulCommand = {
 		try {
 			await sessionManager.initialize();
 
-			// Every submission preallocates an id, but fall back to one rather than
-			// refusing to fork if a caller drives this command directly.
-			const parentId =
-				context.handlerMetadata().sessionId ?? crypto.randomUUID();
-			await saveConversationForFork(
-				parentId,
-				messages,
-				context.provider,
-				context.model,
-			);
+			// Saved through autosave when it is on: it knows when another window
+			// has added turns to this session, which a plain write would erase.
+			let parentId = (await context.flushSession?.()) ?? null;
+			if (!parentId) {
+				// Every submission preallocates an id, but fall back to one rather
+				// than refusing to fork if a caller drives this command directly.
+				parentId = context.handlerMetadata().sessionId ?? crypto.randomUUID();
+				await saveConversationForFork(
+					parentId,
+					messages,
+					context.provider,
+					context.model,
+				);
+			}
 
 			const forked = await sessionManager.forkSession(parentId, {
 				title: requestedTitle || undefined,
+				messages: pairUnansweredToolCalls(messages),
 			});
 			if (!forked) {
 				addToChatQueue(

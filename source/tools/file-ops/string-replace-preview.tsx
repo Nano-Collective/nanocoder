@@ -42,6 +42,17 @@ export function stringReplaceDisplayPath(path: string): string {
 const truncateLine = (line: string, maxWidth: number): string =>
 	truncateText(line, maxWidth, {unit: 'code-units'});
 
+// A minified file is one huge line; past this many rows, say how much is left.
+const MAX_WRAPPED_ROWS = 20;
+
+/** A changed line awaiting approval: shown whole, wrapped, however long. */
+const fitWrappedLine = (line: string, maxWidth: number): string => {
+	const limit = maxWidth * MAX_WRAPPED_ROWS;
+	return line.length <= limit
+		? line
+		: `${line.slice(0, limit)}… (+${line.length - limit} more characters)`;
+};
+
 export async function formatStringReplacePreview(
 	args: StringReplaceArgs,
 	result?: string,
@@ -55,6 +66,10 @@ export async function formatStringReplacePreview(
 	const availableWidth = Math.max(terminalWidth - lineNumPrefixWidth - 2, 20);
 
 	const isResult = result !== undefined;
+	// Before approval nothing may be hidden: the end of a changed line is as
+	// much a part of the edit as its start.
+	const fitChangedLine = isResult ? truncateLine : fitWrappedLine;
+	const changedLineWrap = isResult ? 'truncate-end' : 'wrap';
 	const displayPath = stringReplaceDisplayPath(path);
 
 	try {
@@ -255,9 +270,9 @@ export async function formatStringReplacePreview(
 				newLine !== null &&
 				areLinesSimilar(oldLine, newLine)
 			) {
-				const truncatedOldLine = truncateLine(oldLine, availableWidth);
-				const truncatedNewLine = truncateLine(newLine, availableWidth);
-				const segments = computeInlineDiff(truncatedOldLine, truncatedNewLine);
+				const shownOldLine = fitChangedLine(oldLine, availableWidth);
+				const shownNewLine = fitChangedLine(newLine, availableWidth);
+				const segments = computeInlineDiff(shownOldLine, shownNewLine);
 				const lineNumStr = String(startLine + oldIdx).padStart(4, ' ');
 
 				const oldParts = segments
@@ -274,14 +289,16 @@ export async function formatStringReplacePreview(
 
 				diffLines.push(
 					<Box key={`diff-${diffKey++}`}>
+						<Box flexShrink={0}>
+							<Text
+								backgroundColor={themeColors.diffRemoved}
+								color={themeColors.diffRemovedText}
+							>
+								{lineNumStr} -
+							</Text>
+						</Box>
 						<Text
-							backgroundColor={themeColors.diffRemoved}
-							color={themeColors.diffRemovedText}
-						>
-							{lineNumStr} -
-						</Text>
-						<Text
-							wrap="truncate-end"
+							wrap={changedLineWrap}
 							backgroundColor={themeColors.diffRemoved}
 							color={themeColors.diffRemovedText}
 						>
@@ -304,14 +321,16 @@ export async function formatStringReplacePreview(
 
 				diffLines.push(
 					<Box key={`diff-${diffKey++}`}>
+						<Box flexShrink={0}>
+							<Text
+								backgroundColor={themeColors.diffAdded}
+								color={themeColors.diffAddedText}
+							>
+								{lineNumStr} +
+							</Text>
+						</Box>
 						<Text
-							backgroundColor={themeColors.diffAdded}
-							color={themeColors.diffAddedText}
-						>
-							{lineNumStr} +
-						</Text>
-						<Text
-							wrap="truncate-end"
+							wrap={changedLineWrap}
 							backgroundColor={themeColors.diffAdded}
 							color={themeColors.diffAddedText}
 						>
@@ -326,18 +345,20 @@ export async function formatStringReplacePreview(
 				const lineNumStr = String(startLine + oldIdx).padStart(4, ' ');
 				diffLines.push(
 					<Box key={`diff-${diffKey++}`}>
+						<Box flexShrink={0}>
+							<Text
+								backgroundColor={themeColors.diffRemoved}
+								color={themeColors.diffRemovedText}
+							>
+								{lineNumStr} -
+							</Text>
+						</Box>
 						<Text
+							wrap={changedLineWrap}
 							backgroundColor={themeColors.diffRemoved}
 							color={themeColors.diffRemovedText}
 						>
-							{lineNumStr} -
-						</Text>
-						<Text
-							wrap="truncate-end"
-							backgroundColor={themeColors.diffRemoved}
-							color={themeColors.diffRemovedText}
-						>
-							{truncateLine(oldLine, availableWidth)}
+							{fitChangedLine(oldLine, availableWidth)}
 						</Text>
 					</Box>,
 				);
@@ -346,18 +367,20 @@ export async function formatStringReplacePreview(
 				const lineNumStr = String(startLine + newIdx).padStart(4, ' ');
 				diffLines.push(
 					<Box key={`diff-${diffKey++}`}>
+						<Box flexShrink={0}>
+							<Text
+								backgroundColor={themeColors.diffAdded}
+								color={themeColors.diffAddedText}
+							>
+								{lineNumStr} +
+							</Text>
+						</Box>
 						<Text
+							wrap={changedLineWrap}
 							backgroundColor={themeColors.diffAdded}
 							color={themeColors.diffAddedText}
 						>
-							{lineNumStr} +
-						</Text>
-						<Text
-							wrap="truncate-end"
-							backgroundColor={themeColors.diffAdded}
-							color={themeColors.diffAddedText}
-						>
-							{truncateLine(newLine, availableWidth)}
+							{fitChangedLine(newLine, availableWidth)}
 						</Text>
 					</Box>,
 				);

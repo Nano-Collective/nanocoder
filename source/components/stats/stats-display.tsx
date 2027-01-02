@@ -154,7 +154,9 @@ export function StatsDisplay({
 					<>
 						<Box>
 							<Text color={colors.secondary}>Sessions </Text>
-							<Text color={colors.text}>{vm.sessions.toLocaleString()}</Text>
+							<Text color={colors.text}>
+								{vm.sessions.toLocaleString('en-US')}
+							</Text>
 							{vm.since ? (
 								<Text color={colors.secondary}>
 									{'  '}Since {formatSince(vm.since.createdAt, vm.since.days)}
@@ -163,7 +165,9 @@ export function StatsDisplay({
 						</Box>
 						<Box>
 							<Text color={colors.secondary}>Prompts </Text>
-							<Text color={colors.text}>{vm.prompts.toLocaleString()}</Text>
+							<Text color={colors.text}>
+								{vm.prompts.toLocaleString('en-US')}
+							</Text>
 						</Box>
 						<Box>
 							<Text color={colors.secondary}>Tokens </Text>
@@ -193,21 +197,23 @@ export function StatsDisplay({
 							</Text>
 						</Box>
 
-						<Box marginTop={1} flexDirection="column" width={contentWidth}>
-							<Text color={colors.primary} bold>
-								Cumulative tokens ({range})
-							</Text>
-							{chart.rows.map((row, i) => (
-								<Text key={`r-${i}`} color={colors.text} wrap="truncate-end">
-									{row}
+						{vm.cumulative.length > 0 ? (
+							<Box marginTop={1} flexDirection="column" width={contentWidth}>
+								<Text color={colors.primary} bold>
+									Cumulative tokens ({range})
 								</Text>
-							))}
-							{chart.axis ? (
-								<Text color={colors.secondary} wrap="truncate-end">
-									{chart.axis}
-								</Text>
-							) : null}
-						</Box>
+								{chart.rows.map((row, i) => (
+									<Text key={`r-${i}`} color={colors.text} wrap="truncate-end">
+										{row}
+									</Text>
+								))}
+								{chart.axis ? (
+									<Text color={colors.secondary} wrap="truncate-end">
+										{chart.axis}
+									</Text>
+								) : null}
+							</Box>
+						) : null}
 
 						<Box marginTop={1} flexDirection="column" width={contentWidth}>
 							<Text color={colors.primary} bold>

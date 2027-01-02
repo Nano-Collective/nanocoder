@@ -1,3 +1,6 @@
+import {mkdirSync, mkdtempSync, rmSync, symlinkSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -56,6 +59,72 @@ test('isIrreversible is not consulted outside auto-accept', t => {
 	approvalFn({}, 'headless');
 	approvalFn({}, 'architect');
 	t.is(calls, 0);
+});
+
+test('auto-accept requires approval when path or destination targets .git/', t => {
+	const approvalFn = createFileToolApproval<{
+		path?: string;
+		destination?: string;
+	}>('write_file');
+
+	for (const path of [
+		'.git',
+		'.git/config',
+		'.GIT/config',
+		'.git\\hooks\\pre-commit',
+		'sub/../.git/config',
+		'/repo/.git/config',
+		'C:\\repo\\.git\\config',
+	]) {
+		t.true(
+			approvalFn({path}, 'auto-accept'),
+			`path=${path} should require approval`,
+		);
+		t.true(
+			approvalFn({destination: path}, 'auto-accept'),
+			`destination=${path} should require approval`,
+		);
+	}
+
+	for (const path of [
+		'.gitignore',
+		'.gitattributes',
+		'.gitmodules',
+		'.github/workflows/ci.yml',
+		'src/index.ts',
+		'foo/.git/../README.md',
+	]) {
+		t.false(
+			approvalFn({path}, 'auto-accept'),
+			`path=${path} should not require approval`,
+		);
+	}
+
+	// Headless runs bash unasked, so asking here would guard nothing.
+	t.false(approvalFn({path: '.git/config'}, 'headless'));
+	t.true(approvalFn({path: '.git/config'}, 'architect'));
+	t.false(approvalFn({path: 'src/index.ts'}, 'architect'));
+	t.true(approvalFn({path: '.git/config'}, 'normal'));
+});
+
+test('other spellings of .git/ require approval too', t => {
+	const dir = mkdtempSync(join(tmpdir(), 'nanocoder-git-alias-'));
+	try {
+		mkdirSync(join(dir, '.git'));
+		symlinkSync(join(dir, '.git'), join(dir, 'link'), 'junction');
+		const approvalFn = createFileToolApproval<Record<string, string>>('write_file');
+		for (const args of [
+			{path: join(dir, 'link', 'config')},
+			{file_path: '.git/config'},
+			{path: 'GIT~1\\config'},
+			{path: '.git./config'},
+		]) {
+			t.true(approvalFn(args, 'auto-accept'), JSON.stringify(args));
+		}
+		t.false(approvalFn({path: join(dir, 'a.ts')}, 'auto-accept'));
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
 });
 
 test('different tool names produce independent functions', t => {

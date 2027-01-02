@@ -1746,7 +1746,10 @@ test.serial('read_file matches image extensions case-insensitively', async t => 
 
 	try {
 		mkdirSync(testDir, {recursive: true});
-		writeFileSync(join(testDir, 'PHOTO.JPG'), TINY_PNG);
+		writeFileSync(
+			join(testDir, 'PHOTO.JPG'),
+			Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+		);
 
 		const result = (await readFileTool.tool.execute!(
 			{path: join(testDir, 'PHOTO.JPG')},
@@ -1754,6 +1757,52 @@ test.serial('read_file matches image extensions case-insensitively', async t => 
 		)) as VisualToolOutput;
 
 		t.is(result.images[0]?.mediaType, 'image/jpeg');
+	} finally {
+		rmSync(testDir, {recursive: true, force: true});
+	}
+});
+
+test.serial('read_file labels an image by its contents, not its extension', async t => {
+	t.timeout(10000);
+	const testDir = join(process.cwd(), 'test-read-image-label-temp');
+
+	try {
+		mkdirSync(testDir, {recursive: true});
+		writeFileSync(join(testDir, 'really-a-png.jpg'), TINY_PNG);
+
+		const result = (await readFileTool.tool.execute!(
+			{path: join(testDir, 'really-a-png.jpg')},
+			{toolCallId: 'test', messages: []},
+		)) as VisualToolOutput;
+
+		t.is(result.images[0]?.mediaType, 'image/png');
+	} finally {
+		rmSync(testDir, {recursive: true, force: true});
+	}
+});
+
+test.serial('read_file refuses an image file without image data', async t => {
+	t.timeout(10000);
+	const testDir = join(process.cwd(), 'test-read-image-invalid-temp');
+
+	try {
+		mkdirSync(testDir, {recursive: true});
+		const contents = [
+			'version https://git-lfs.github.com/spec/v1\noid sha256:4d7a\nsize 12345\n',
+			'<!DOCTYPE html><title>404</title>',
+			'',
+		];
+		for (const content of contents) {
+			writeFileSync(join(testDir, 'logo.png'), content);
+			await t.throwsAsync(
+				async () =>
+					readFileTool.tool.execute!(
+						{path: join(testDir, 'logo.png')},
+						{toolCallId: 'test', messages: []},
+					),
+				{message: /could not be read as an image/},
+			);
+		}
 	} finally {
 		rmSync(testDir, {recursive: true, force: true});
 	}
@@ -1879,6 +1928,25 @@ test.serial('ReadFileFormatter labels an image read without line or token counts
 		t.regex(output, /\(image\)/);
 		t.notRegex(output, /Lines:/);
 		t.notRegex(output, /Tokens:/);
+	} finally {
+		rmSync(testDir, {recursive: true, force: true});
+	}
+});
+
+test.serial('read_file rounds fractional line numbers and rejects a negative end_line', async t => {
+	const testDir = mkdtempSync(join(process.cwd(), 'test-read-fraction-temp-'));
+	try {
+		const path = join(testDir, 'a.txt');
+		writeFileSync(path, 'one\ntwo\nthree\n');
+		t.is(
+			await readFileTool.tool.execute!(
+				{path, start_line: 1.5, end_line: 2.5},
+				{toolCallId: 'test', messages: []},
+			),
+			'one\ntwo',
+		);
+		const negative = await readFileTool.validator!({path, end_line: -3});
+		t.false(negative.valid);
 	} finally {
 		rmSync(testDir, {recursive: true, force: true});
 	}

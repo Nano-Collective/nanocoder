@@ -8,7 +8,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
 import {Agent, EnvHttpProxyAgent, request} from 'undici';
-import {createDispatcher, hasProxyEnv} from './proxy-dispatcher.js';
+import {createDispatcher} from './proxy-dispatcher.js';
+import {hasProxyEnv} from './proxy-env.js';
 
 const PROXY_KEYS = [
 	'HTTP_PROXY',
@@ -112,21 +113,37 @@ test.serial(
 			process.env.HTTP_PROXY = `http://127.0.0.1:${proxyPort}`;
 
 			const viaProxy = createDispatcher();
-			const proxied = await request(`http://127.0.0.1:${originPort}/a`, {
+			const proxied = await request('http://host.invalid/a', {
 				dispatcher: viaProxy,
 			});
 			t.is(await proxied.body.text(), 'proxy');
-			t.deepEqual(seenByProxy, [`http://127.0.0.1:${originPort}/a`]);
+			t.deepEqual(seenByProxy, ['http://host.invalid/a']);
 
-			process.env.NO_PROXY = '127.0.0.1';
-			const bypass = createDispatcher();
-			const direct = await request(`http://127.0.0.1:${originPort}/b`, {
-				dispatcher: bypass,
-			});
-			t.is(await direct.body.text(), 'origin');
+			// Loopback never goes to the proxy, with or without NO_PROXY.
+			for (const [noProxy, host] of [
+				[undefined, '127.0.0.1'],
+				[undefined, 'localhost'],
+				['host.invalid', '127.0.0.1'],
+			]) {
+				if (noProxy) process.env.NO_PROXY = noProxy;
+				const bypass = createDispatcher();
+				const direct = await request(`http://${host}:${originPort}/b`, {
+					dispatcher: bypass,
+				});
+				t.is(await direct.body.text(), 'origin');
+				await bypass.close();
+			}
 			t.is(seenByProxy.length, 1);
 
-			await Promise.all([viaProxy.close(), bypass.close()]);
+			const excluded = createDispatcher();
+			await t.throwsAsync(
+				request('http://host.invalid/c', {dispatcher: excluded}),
+				{code: 'ENOTFOUND'},
+			);
+			t.is(seenByProxy.length, 1);
+			await excluded.close();
+
+			await viaProxy.close();
 		} finally {
 			await Promise.all([close(origin), close(proxy)]);
 		}
@@ -154,9 +171,9 @@ test.serial(
 						'-days',
 						'1',
 						'-subj',
-						'/CN=localhost',
+						'/CN=secure.test',
 						'-addext',
-						'subjectAltName=DNS:localhost,IP:127.0.0.1',
+						'subjectAltName=DNS:secure.test',
 					],
 					{stdio: 'ignore'},
 				);
@@ -176,8 +193,9 @@ test.serial(
 			const proxy = http.createServer();
 			proxy.on('connect', (req, clientSocket: Socket, head) => {
 				connectTargets++;
-				const [host, port] = (req.url ?? '').split(':');
-				const upstream = net.connect(Number(port), host, () => {
+				// Not a loopback name, which would bypass the proxy.
+				const port = (req.url ?? '').split(':')[1];
+				const upstream = net.connect(Number(port), '127.0.0.1', () => {
 					clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
 					upstream.write(head);
 					upstream.pipe(clientSocket);
@@ -190,7 +208,7 @@ test.serial(
 
 			try {
 				process.env.HTTPS_PROXY = `http://127.0.0.1:${proxyPort}`;
-				const url = `https://localhost:${originPort}/`;
+				const url = `https://secure.test:${originPort}/`;
 
 				const trusted = createDispatcher({connect: {timeout: 5000, ca: cert}});
 				const ok = await request(url, {dispatcher: trusted});

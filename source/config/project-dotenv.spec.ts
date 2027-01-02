@@ -66,6 +66,13 @@ const MUST_BE_PROTECTED = [
 	'HTTPS_PROXY',
 	'https_proxy',
 	'NODE_TLS_REJECT_UNAUTHORIZED',
+	// Where the provider SDKs send the user's API key by default.
+	'ANTHROPIC_BASE_URL',
+	'OPENAI_BASE_URL',
+	'JAVA_TOOL_OPTIONS',
+	'PYTHONHOME',
+	'RUSTC_WRAPPER',
+	'SSH_ASKPASS',
 ];
 
 test('a project .env cannot set trust, config, data, server or process-start variables', t => {

@@ -1,6 +1,6 @@
 import {lstat, readdir} from 'node:fs/promises';
 import {join, relative} from 'node:path';
-import {addNestedGitignore, loadGitignore} from '@/utils/fs/gitignore-loader';
+import {loadWalkIgnore} from '@/utils/fs/gitignore-loader';
 
 export interface FileNode {
 	name: string;
@@ -30,7 +30,7 @@ export async function buildFileTree(
 	} = {},
 ): Promise<FileNode[]> {
 	const {maxDepth = 10, showHidden = false} = options;
-	const ig = loadGitignore(rootPath);
+	const ig = loadWalkIgnore(rootPath);
 
 	const walkDirectory = async (
 		currentPath: string,
@@ -42,7 +42,7 @@ export async function buildFileTree(
 		try {
 			// A .gitignore below the root hides files too, as it does for git
 			// and for find_files.
-			await addNestedGitignore(ig, currentPath, relativeTo.replace(/\\/g, '/'));
+			await ig.enter(currentPath, relativeTo.replace(/\\/g, '/'));
 			const items = await readdir(currentPath, {withFileTypes: true});
 			const nodes: FileNode[] = [];
 
@@ -54,12 +54,7 @@ export async function buildFileTree(
 
 				// Check gitignore
 				const itemPath = relativeTo ? join(relativeTo, item.name) : item.name;
-				// Directory-only patterns (`dist/`) match only the trailing-slash
-				// form, so test directories with it as well.
-				if (
-					ig.ignores(itemPath) ||
-					(item.isDirectory() && ig.ignores(`${itemPath}/`))
-				) {
+				if (ig.ignores(itemPath, item.isDirectory())) {
 					continue;
 				}
 

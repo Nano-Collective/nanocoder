@@ -2,7 +2,7 @@ import childProcess, {execSync} from 'child_process';
 import {existsSync} from 'fs';
 import {basename, dirname, join} from 'path';
 import {fileURLToPath} from 'url';
-import type {NotificationsConfig} from '@/types/config';
+import type {NotificationMethod, NotificationsConfig} from '@/types/config';
 import {notifyInfo} from '@/utils/message-queue-core';
 
 export type NotificationEvent =
@@ -230,19 +230,116 @@ function sendWindows(title: string, message: string): void {
 	);
 }
 
-// A terminal bell is delivered by the terminal emulator itself, so it still
-// lands over SSH or inside tmux where the desktop notifier daemons are not
-// reachable. BEL is non-printing, so writing it mid-render leaves Ink frames
+const ESC = '\u001b';
+const BEL = '\u0007';
+const ST = `${ESC}\\`;
+
+// The bell and the OSC sequences are delivered by the terminal emulator itself,
+// so they still land over SSH or inside tmux where the desktop notifier daemons
+// are not reachable. They go to process.stdout, the stream Ink renders to, in
+// one write: they are non-printing, so landing between frames leaves them
 // intact.
-function ringTerminalBell(): void {
+function writeToTerminal(data: string): void {
 	if (!process.stdout.isTTY) {
 		return;
 	}
 	try {
-		process.stdout.write('\x07');
+		process.stdout.write(data);
 	} catch {
-		// stdout can already be closed during shutdown - a missed bell is harmless
+		// stdout can already be closed during shutdown - a missed notification is harmless
 	}
+}
+
+function ringTerminalBell(): void {
+	writeToTerminal(BEL);
+}
+
+type TerminalProtocol = 'osc9' | 'osc777' | 'osc99';
+
+// First match wins. Terminals that speak both OSC 9 and OSC 777 get OSC 777
+// because it carries a separate title.
+const TERMINAL_PROTOCOLS: ReadonlyArray<{
+	variable: string;
+	pattern: RegExp;
+	protocol: TerminalProtocol;
+}> = [
+	{variable: 'KITTY_WINDOW_ID', pattern: /./, protocol: 'osc99'},
+	{variable: 'TERM', pattern: /^xterm-kitty$/, protocol: 'osc99'},
+	{
+		variable: 'TERM_PROGRAM',
+		pattern: /^(WezTerm|ghostty)$/,
+		protocol: 'osc777',
+	},
+	{
+		variable: 'TERM',
+		pattern: /^(foot|rxvt-unicode|xterm-ghostty)/,
+		protocol: 'osc777',
+	},
+	{variable: 'TERM_PROGRAM', pattern: /^iTerm\.app$/, protocol: 'osc9'},
+	{variable: 'WT_SESSION', pattern: /./, protocol: 'osc9'},
+];
+
+function detectTerminalProtocol(env: NodeJS.ProcessEnv): TerminalProtocol {
+	return (
+		TERMINAL_PROTOCOLS.find(({variable, pattern}) =>
+			pattern.test(env[variable] ?? ''),
+		)?.protocol ?? 'osc9'
+	);
+}
+
+const TERMINAL_SEQUENCES: Record<
+	TerminalProtocol,
+	(title: string, message: string) => string
+> = {
+	osc9: (title, message) => `${ESC}]9;${title}: ${message}${BEL}`,
+	osc777: (title, message) => `${ESC}]777;notify;${title};${message}${BEL}`,
+	// d=0 marks the title chunk unfinished, so the body chunk with the same id
+	// joins the same notification.
+	osc99: (title, message) =>
+		`${ESC}]99;i=1:d=0;${title}${ST}${ESC}]99;i=1:p=body;${message}${ST}`,
+};
+
+// Removes C0, DEL and C1 controls, so title and message text cannot end the
+// sequence early or start one of its own.
+function stripControlCharacters(text: string): string {
+	return text.replace(/\p{Cc}/gu, '');
+}
+
+export function buildTerminalNotification(
+	title: string,
+	message: string,
+	env: NodeJS.ProcessEnv,
+): string {
+	const sequence = TERMINAL_SEQUENCES[detectTerminalProtocol(env)](
+		stripControlCharacters(title),
+		stripControlCharacters(message),
+	);
+	if (!env.TMUX) {
+		return sequence;
+	}
+	// tmux passthrough: every ESC inside the wrapped sequence is doubled.
+	return `${ESC}Ptmux;${sequence.replaceAll(ESC, `${ESC}${ESC}`)}${ST}`;
+}
+
+function sendTerminalNotification(title: string, message: string): void {
+	writeToTerminal(buildTerminalNotification(title, message, process.env));
+}
+
+function runNotificationCommand(title: string, message: string): void {
+	if (!_config.command) {
+		return;
+	}
+	childProcess.exec(
+		_config.command,
+		{
+			env: {
+				...process.env,
+				NANOCODER_NOTIFICATION_TITLE: title,
+				NANOCODER_NOTIFICATION_MESSAGE: message,
+			},
+		},
+		() => {},
+	);
 }
 
 function sendNativeNotification(title: string, message: string): void {
@@ -257,6 +354,31 @@ function sendNativeNotification(title: string, message: string): void {
 			sendWindows(title, message);
 			break;
 	}
+}
+
+type DeliveryMethod = Exclude<NotificationMethod, 'auto'>;
+
+const DELIVERY: Record<
+	DeliveryMethod,
+	(title: string, message: string) => void
+> = {
+	os: sendNativeNotification,
+	terminal: sendTerminalNotification,
+	bell: ringTerminalBell,
+	command: runNotificationCommand,
+};
+
+// The OS notifiers fire on the machine nanocoder runs on, which over SSH is
+// not the one the user is looking at. An unknown method from a hand-edited
+// preferences file falls back to `auto`.
+export function resolveNotificationMethod(
+	method: NotificationMethod | undefined,
+	env: NodeJS.ProcessEnv,
+): DeliveryMethod {
+	if (method && method !== 'auto' && Object.hasOwn(DELIVERY, method)) {
+		return method;
+	}
+	return env.SSH_CONNECTION || env.SSH_TTY ? 'terminal' : 'os';
 }
 
 export function sendNotification(event: NotificationEvent): void {
@@ -281,9 +403,10 @@ export function sendNotification(event: NotificationEvent): void {
 		console.log(`Notification fired: event=${event} title="${title}"`);
 	}
 
-	if (_config.bell) {
+	const method = resolveNotificationMethod(_config.method, process.env);
+	if (_config.bell && method !== 'bell') {
 		ringTerminalBell();
 	}
 
-	sendNativeNotification(title, message);
+	DELIVERY[method](title, message);
 }

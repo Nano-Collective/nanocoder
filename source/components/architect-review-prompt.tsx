@@ -4,6 +4,7 @@ import TextInput from '@/components/text-input';
 import {StyledSelectInput} from '@/components/ui/styled-select-input';
 import {useTerminalWidth} from '@/hooks/useTerminalWidth';
 import {useTheme} from '@/hooks/useTheme';
+import {TYPING_GUARD_HINT, useTypingGuard} from '@/hooks/useTypingGuard';
 
 export interface ArchitectReviewPromptProps {
 	/** Keep the changes made during the Architect turn. */
@@ -77,6 +78,7 @@ export default function ArchitectReviewPrompt({
 	filesMissing,
 }: ArchitectReviewPromptProps) {
 	const {colors} = useTheme();
+	const typingGuard = useTypingGuard();
 	const boxWidth = useTerminalWidth();
 	const [highlighted, setHighlighted] = useState<ArchitectAction>('keep');
 	const [isReviseMode, setIsReviseMode] = useState(false);
@@ -180,6 +182,7 @@ export default function ArchitectReviewPrompt({
 				<StyledSelectInput
 					items={OPTIONS}
 					onSelect={handleSelect}
+					typingGuard={typingGuard}
 					onHighlight={item => setHighlighted(item.value)}
 				/>
 			)}
@@ -193,7 +196,10 @@ export default function ArchitectReviewPrompt({
 			{/* Menu-only: while typing revise instructions Escape goes back rather
 			    than keeping, and the input carries its own hint for that. */}
 			{!isReviseMode && (
-				<Box marginTop={1}>
+				<Box marginTop={1} flexDirection="column">
+					{typingGuard.isLocked && (
+						<Text color={colors.warning}>{TYPING_GUARD_HINT}</Text>
+					)}
 					<Text color={colors.secondary}>
 						↑/↓ to move · Enter to select · Esc to keep
 					</Text>

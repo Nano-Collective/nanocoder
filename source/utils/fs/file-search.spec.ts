@@ -1601,3 +1601,58 @@ test.serial(
 		}
 	},
 );
+
+test.serial('searchProjectContents returns lines that are not valid UTF-8', async t => {
+	const testDir = createTempDir('test-search-latin1');
+	mkdirSync(testDir, {recursive: true});
+	try {
+		writeFileSync(
+			join(testDir, 'latin.txt'),
+			Buffer.from('first\ncaf\xe9 ONLYHERE\n', 'latin1'),
+		);
+		for (const context of [0, 1]) {
+			const {matches} = await searchProjectContents(
+				'ONLYHERE',
+				testDir,
+				10,
+				true,
+				undefined,
+				undefined,
+				false,
+				context,
+			);
+			t.is(matches.length, 1);
+			t.is(matches[0]?.line, 2);
+			t.regex(matches[0]?.content ?? '', /caf\uFFFD ONLYHERE/);
+		}
+	} finally {
+		rmSync(testDir, {recursive: true, force: true});
+	}
+});
+
+test.serial('searchProjectContents include does not reveal files a nested .gitignore hides', async t => {
+	const testDir = createTempDir('test-search-include-ignored');
+	mkdirSync(join(testDir, 'pkg'), {recursive: true});
+	try {
+		writeFileSync(join(testDir, 'pkg', '.gitignore'), '*.gen.ts\n');
+		writeFileSync(join(testDir, 'pkg', 'a.gen.ts'), 'needle');
+		writeFileSync(join(testDir, 'pkg', 'a.ts'), 'needle');
+		writeFileSync(join(testDir, 'pkg', 'a.js'), 'needle');
+		for (const include of ['*.ts', '**/*.ts', '*.{ts,tsx}']) {
+			const {matches} = await searchProjectContents(
+				'needle',
+				testDir,
+				10,
+				true,
+				include,
+			);
+			t.deepEqual(
+				matches.map(match => match.file),
+				['pkg/a.ts'],
+				include,
+			);
+		}
+	} finally {
+		rmSync(testDir, {recursive: true, force: true});
+	}
+});

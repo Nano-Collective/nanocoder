@@ -192,16 +192,19 @@ export class MCPOAuthProvider implements OAuthClientProvider {
 	private currentCodeVerifier: string | undefined;
 	private pending: PendingCallback | undefined;
 	private resolvedRedirectUrl: URL | undefined;
+	/** Tokens from a forced login, which must not see the stored ones. */
+	private loginTokens: OAuthTokens | undefined;
 	/**
-	 * The transport asks for tokens on every request; cache them so a tool
-	 * call does not re-read the credentials file. `null` means "not loaded".
+	 * Refresh tokens handed to the SDK since the last save. When one is
+	 * rejected, a stored token that is not the only candidate is newer than
+	 * the rejected one and must be kept.
 	 */
-	private cachedTokens: OAuthTokens | undefined | null = null;
+	private usedRefreshTokens = new Set<string | undefined>();
+	private usedClientId: string | undefined;
 
 	constructor(options: MCPOAuthProviderOptions) {
 		this.serverName = options.serverName;
 		this.forceAuthorization = options.forceAuthorization ?? false;
-		if (options.forceAuthorization) this.cachedTokens = undefined;
 		this.serverUrl = options.serverUrl;
 		this.interactive = options.interactive ?? false;
 		this.onAuthorizationUrl = options.onAuthorizationUrl;
@@ -244,7 +247,9 @@ export class MCPOAuthProvider implements OAuthClientProvider {
 	}
 
 	clientInformation(): OAuthClientInformationMixed | undefined {
-		return loadMCPOAuthCredential(this.serverUrl)?.clientInformation;
+		const client = loadMCPOAuthCredential(this.serverUrl)?.clientInformation;
+		this.usedClientId = client?.client_id;
+		return client;
 	}
 
 	async saveClientInformation(
@@ -254,10 +259,12 @@ export class MCPOAuthProvider implements OAuthClientProvider {
 	}
 
 	tokens(): OAuthTokens | undefined {
-		if (this.cachedTokens === null) {
-			this.cachedTokens = loadMCPOAuthCredential(this.serverUrl)?.tokens;
-		}
-		return this.cachedTokens;
+		if (this.forceAuthorization) return this.loginTokens;
+		// Always from the store, never a copy: another Nanocoder process may have
+		// refreshed since, and with rotating refresh tokens the old one is dead.
+		const tokens = loadMCPOAuthCredential(this.serverUrl)?.tokens;
+		if (tokens) this.usedRefreshTokens.add(tokens.refresh_token);
+		return tokens;
 	}
 
 	async saveTokens(tokens: OAuthTokens): Promise<void> {
@@ -265,7 +272,8 @@ export class MCPOAuthProvider implements OAuthClientProvider {
 			tokens,
 			tokensSavedAt: Date.now(),
 		});
-		this.cachedTokens = tokens;
+		this.loginTokens = tokens;
+		this.usedRefreshTokens = new Set([tokens.refresh_token]);
 	}
 
 	saveCodeVerifier(codeVerifier: string): void {
@@ -288,16 +296,23 @@ export class MCPOAuthProvider implements OAuthClientProvider {
 			this.currentCodeVerifier = undefined;
 			return;
 		}
-		if (scope !== 'client') {
-			this.cachedTokens = undefined;
-		}
 		if (this.forceAuthorization && scope !== 'client') {
+			this.loginTokens = undefined;
 			if (scope === 'all') {
 				await removeMCPOAuthCredential(this.serverUrl, 'client');
 			}
 			return;
 		}
-		await removeMCPOAuthCredential(this.serverUrl, scope);
+		const {usedRefreshTokens, usedClientId} = this;
+		this.usedRefreshTokens = new Set();
+		await removeMCPOAuthCredential(this.serverUrl, scope, entry =>
+			scope === 'tokens'
+				? usedRefreshTokens.size <= 1 &&
+					(usedRefreshTokens.size === 0 ||
+						usedRefreshTokens.has(entry.tokens?.refresh_token))
+				: usedClientId === undefined ||
+					entry.clientInformation?.client_id === usedClientId,
+		);
 	}
 
 	redirectToAuthorization(authorizationUrl: URL): void {

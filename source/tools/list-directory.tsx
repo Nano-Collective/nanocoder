@@ -50,7 +50,7 @@ const executeListDirectory = async (
 	const root = realResolvedPrefix(getContainingWorkingRoot(resolvedPath));
 
 	try {
-		const {entries} = await walkDirectory({
+		const {entries, omitted} = await walkDirectory({
 			root,
 			dirPath: resolvedPath,
 			getContainingRoot: getContainingWorkingRoot,
@@ -61,6 +61,18 @@ const executeListDirectory = async (
 		});
 
 		if (entries.length === 0) {
+			// "Empty" would tell the model that, say, a build produced nothing.
+			const reasons = [
+				...(omitted.ignored > 0
+					? [`${omitted.ignored} ignored by .gitignore or .nanocoderignore`]
+					: []),
+				...(omitted.hidden > 0
+					? [`${omitted.hidden} hidden (showHiddenFiles=true lists them)`]
+					: []),
+			];
+			if (reasons.length > 0) {
+				return `Directory "${dirPath}" is not empty, but nothing in it is listed: ${reasons.join(', ')}.`;
+			}
 			return `Directory "${dirPath}" is empty`;
 		}
 
@@ -235,7 +247,7 @@ const ListDirectoryFormatter = React.memo(
 				{tokens !== undefined && tokens > 0 && (
 					<Box>
 						<Text color={colors.secondary}>Tokens: </Text>
-						<Text color={colors.text}>~{tokens.toLocaleString()}</Text>
+						<Text color={colors.text}>~{tokens.toLocaleString('en-US')}</Text>
 					</Box>
 				)}
 			</Box>

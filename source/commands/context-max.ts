@@ -67,7 +67,7 @@ export const contextMaxCommand: StatefulCommand = {
 			setSessionContextLimit(limit, {provider, model});
 			onAddToChatQueue(
 				successMsg(
-					`Session context limit set to ${limit.toLocaleString()} tokens for ${model}. It does not apply to other models or providers.`,
+					`Session context limit set to ${limit.toLocaleString('en-US')} tokens for ${model}. It does not apply to other models or providers.`,
 					'context-max-set',
 				),
 			);
@@ -91,7 +91,7 @@ export const contextMaxCommand: StatefulCommand = {
 			onAddToChatQueue(
 				React.createElement(InfoMessage, {
 					key: generateKey('context-max-info'),
-					message: `Context limit: ${resolved.limit.toLocaleString()} tokens (${sourceLabels[resolved.source]})`,
+					message: `Context limit: ${resolved.limit.toLocaleString('en-US')} tokens (${sourceLabels[resolved.source]})`,
 					hideBox: true,
 					marginTop: 1,
 				}),

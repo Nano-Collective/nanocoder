@@ -4,6 +4,7 @@ import {parseReviewCliArgs} from './commands/review-cli.js';
 import {isCiEnvironment} from './utils/ci-environment.js';
 import {
 	KNOWN_RUN_FLAGS,
+	findSessionFlags,
 	parseRunPrompt,
 	RUN_FLAGS_STANDALONE,
 	RUN_FLAGS_WITH_VALUES,
@@ -423,11 +424,8 @@ function resolveResumeFlags(args: string[]): {
 } {
 	const nonInteractiveMode = args.findIndex(arg => arg === 'run') !== -1;
 
-	const continueRequested =
-		args.includes('--continue') || args.includes('-c');
-	const resumeFlagIndex = args.findIndex(
-		arg => arg === '--resume' || arg === '-r',
-	);
+	const {continueRequested, resumeIndex: resumeFlagIndex} =
+		findSessionFlags(args);
 	const resumeRequested = resumeFlagIndex !== -1;
 
 	const mutuallyExclusiveError = continueRequested && resumeRequested;
@@ -567,7 +565,9 @@ test('every flag the parser knows is stripped from the prompt', t => {
 		t.is(parsePrompt(['run', 'x', `${flag}=value`]), 'x', `${flag}=value`);
 	}
 	for (const flag of RUN_FLAGS_STANDALONE) {
-		t.is(parsePrompt(['run', 'x', flag]), 'x', flag);
+		t.is(parsePrompt(['run', flag, 'x']), 'x', flag);
+		// After a prompt word the short form is prompt text.
+		if (flag !== '-c') t.is(parsePrompt(['run', 'x', flag]), 'x', flag);
 	}
 });
 

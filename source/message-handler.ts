@@ -95,6 +95,8 @@ export async function processToolUse(
 	)?.externalSource;
 
 	let handlerStarted = false;
+	let captureTimeline: TimelineManager | null = null;
+	let timelineCapture: TimelineCaptureContext = null;
 	try {
 		const toolRegistry =
 			options?.toolManager?.getToolRegistry() ?? toolRegistryGetter?.();
@@ -138,8 +140,6 @@ export async function processToolUse(
 		// Per-tool before-images, only for the interactive loop: it sets turnId
 		// so `/rewind` can put back exactly the files a turn touched. ACP wraps
 		// its own capture and never sets it here, so the two cannot double up.
-		let captureTimeline: TimelineManager | null = null;
-		let timelineCapture: TimelineCaptureContext = null;
 		if (options?.turnId && options.sessionId) {
 			try {
 				captureTimeline = getSessionTimeline(
@@ -162,22 +162,7 @@ export async function processToolUse(
 			}
 		}
 
-		const result = await (async () => {
-			try {
-				return await handler(parsedArgs, options);
-			} finally {
-				if (captureTimeline) {
-					try {
-						await finishTimelineCapture(
-							{timeline: captureTimeline},
-							timelineCapture,
-						);
-					} catch {
-						// Same: the tool already ran, a capture failure changes nothing.
-					}
-				}
-			}
-		})();
+		const result = await handler(parsedArgs, options);
 
 		// A handler may declare that this particular answer came from outside
 		// even though the tool itself is not an external source: `agent` does
@@ -309,5 +294,17 @@ export async function processToolUse(
 			isError: true,
 			...(externalSource ? {externalSource} : {}),
 		};
+	} finally {
+		// Last, so the formatter and the hooks above count as part of the call.
+		if (captureTimeline) {
+			try {
+				await finishTimelineCapture(
+					{timeline: captureTimeline},
+					timelineCapture,
+				);
+			} catch {
+				// The tool already ran, a capture failure changes nothing.
+			}
+		}
 	}
 }

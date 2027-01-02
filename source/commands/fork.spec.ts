@@ -1,4 +1,4 @@
-import {mkdtemp, rm} from 'node:fs/promises';
+import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import React from 'react';
@@ -44,6 +44,7 @@ function makeContext(
 			session: Session,
 			action?: 'resume' | 'fork',
 		) => void | Promise<void>;
+		flushSession?: () => Promise<string | null>;
 	} = {},
 ): {context: CommandContext; queue: React.ReactNode[]} {
 	const queue: React.ReactNode[] = [];
@@ -80,6 +81,7 @@ function makeContext(
 		enterTune: () => {},
 		enterCheckpointLoadMode: () => {},
 		resumeSession: overrides.resumeSession,
+		flushSession: overrides.flushSession,
 		submitChatMessage: async () => {},
 	};
 	return {context, queue};
@@ -142,6 +144,32 @@ test.serial('fork - saves the live conversation and switches to the fork', async
 		t.deepEqual(forkArgs, {id: parent.id, title: undefined});
 		t.is(resumed?.id, child.id);
 		t.is(action, 'fork');
+	} finally {
+		restore();
+	}
+});
+
+// Autosave knows about other windows; writing the parent here would not.
+test.serial('fork - lets autosave save the parent and copies the live conversation', async t => {
+	let forkArgs: unknown;
+	const restore = stubSessionManager({
+		initialize: async () => {},
+		readSession: async () => {
+			throw new Error('must not be read or written here');
+		},
+		forkSession: async (id: string, options?: {messages?: Message[]}) => {
+			forkArgs = {id, messages: options?.messages};
+			return child;
+		},
+	});
+	try {
+		const {context} = makeContext({
+			messages: parent.messages,
+			resumeSession: () => {},
+			flushSession: async () => 'saved-elsewhere',
+		});
+		t.is(await forkCommand.run(context), 'done');
+		t.deepEqual(forkArgs, {id: 'saved-elsewhere', messages: parent.messages});
 	} finally {
 		restore();
 	}
@@ -347,6 +375,74 @@ test.serial('fork - carries the parent rewind timeline into the fork', async t =
 		t.is(points.length, 1);
 		t.is(points[0]?.promptText, 'hello');
 		t.is(points[0]?.messageIndex, 0);
+	} finally {
+		restore();
+		setProjectRoot(previousRoot);
+		await rm(root, {recursive: true, force: true});
+	}
+});
+test.serial('fork - still switches and warns when the timeline copy fails', async t => {
+	const root = await mkdtemp(join(tmpdir(), 'nanocoder-fork-rewind-fail-'));
+	const previousRoot = getProjectRoot();
+	const parentId = '55555555-5555-4555-8555-555555555555';
+	const forkedId = '66666666-6666-4666-8666-666666666666';
+	const messages: Message[] = [{role: 'user', content: 'hello', id: 'm-fail'}];
+	const restore = stubSessionManager({
+		initialize: async () => {},
+		readSession: async id =>
+			id === parentId ? {...parent, id: parentId, messages} : null,
+		saveSession: async () => {},
+		forkSession: async () => ({...child, id: forkedId, messages}),
+	});
+	try {
+		setProjectRoot(root);
+		const parentTimeline = new TimelineManager(root, parentId);
+		await recordPromptStart({
+			timeline: parentTimeline,
+			promptText: 'hello',
+			messageIndex: 0,
+			turnId: 'turn-1',
+			messageId: 'm-fail',
+		});
+		const entry = await parentTimeline.capture({
+			toolCallId: 'call-1',
+			toolName: 'write_file',
+			title: 'write_file: a.ts',
+			truncateToMessageIndex: 1,
+			turnId: 'turn-1',
+			files: new Map([['a.ts', Buffer.from('a0')]]),
+		});
+		await writeFile(join(root, 'a.ts'), 'a1');
+		await parentTimeline.recordAfter(entry!.id);
+		// Lose the saved before-images but keep the index.
+		await rm(
+			join(
+				root,
+				'.nanocoder',
+				'timeline',
+				parentId,
+				'entries',
+				entry!.id,
+				'files',
+			),
+			{recursive: true, force: true},
+		);
+
+		let resumed: Session | null = null;
+		const {context, queue} = makeContext({
+			messages,
+			sessionId: parentId,
+			resumeSession: session => {
+				resumed = session;
+			},
+		});
+		t.is(await forkCommand.run(context), 'done');
+		t.is(resumed?.id, forkedId);
+		t.true(
+			messagesInQueue(queue).some(message =>
+				message.includes('rewind timeline could not be copied'),
+			),
+		);
 	} finally {
 		restore();
 		setProjectRoot(previousRoot);

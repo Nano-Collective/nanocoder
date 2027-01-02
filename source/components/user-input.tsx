@@ -34,6 +34,7 @@ import {useTheme} from '@/hooks/useTheme';
 import {useUIStateContext} from '@/hooks/useUIState';
 import type {
 	QueuedUserMessage,
+	QueueMoveDirection,
 	UserMessageQueueDraft,
 } from '@/hooks/useUserMessageQueue';
 import {assemblePrompt} from '@/input/prompt-processor';
@@ -61,9 +62,6 @@ import type {
 import {subscribeComposerPrefill} from '@/utils/composer-draft';
 import type {ActiveEditorState} from '@/vscode/vscode-server';
 
-// Prompt box width floor: keeps narrow terminals legible.
-const PROMPT_WIDTH_MIN = 40;
-
 interface MentionWarning {
 	/** The prompt value the warning was produced for. */
 	displayValue: string;
@@ -89,6 +87,7 @@ interface ChatProps {
 	onQueueMessage?: (message: UserMessageQueueDraft) => void;
 	queuedMessages?: QueuedUserMessage[];
 	onRemoveQueuedMessage?: (id: string) => void;
+	onMoveQueuedMessage?: (id: string, direction: QueueMoveDirection) => void;
 	placeholder?: string;
 	customCommands?: string[]; // List of custom command names and aliases
 	disabled?: boolean; // Disable input when AI is processing
@@ -141,6 +140,7 @@ export default function UserInput({
 	onQueueMessage,
 	queuedMessages = [],
 	onRemoveQueuedMessage,
+	onMoveQueuedMessage,
 	placeholder,
 	customCommands = [],
 	disabled = false,
@@ -175,19 +175,15 @@ export default function UserInput({
 	const effectiveFocus = forceFocus || isFocused;
 	const {colors} = useTheme();
 	const backgroundJobCount = useBackgroundJobCount();
-	const inputState = useInputState();
 	const uiState = useUIStateContext();
+	// The draft lives outside this component, which unmounts whenever an
+	// approval, a question or a picker takes its place.
+	const {composerDraft} = uiState;
+	const inputState = useInputState(composerDraft.editor);
 	const {isNarrow, actualWidth, truncate} = useResponsiveTerminal();
 	// Prompt spans the full terminal width at every size (minus a 4-col
-	// margin so the rounded border never wraps and shatters), floored at 40
-	// cols for legibility on tiny terminals. Clamped back down to actualWidth
-	// so that floor can never exceed the parent it's centered in - Ink centers
-	// an over-wide child by giving it a negative left offset, which clips the
-	// border, the prompt marker, and the start of the text instead of the end.
-	const promptWidth = Math.min(
-		actualWidth,
-		Math.max(PROMPT_WIDTH_MIN, actualWidth - 4),
-	);
+	// margin so the rounded border never wraps and shatters).
+	const promptWidth = Math.max(actualWidth - 4, 1);
 	// Must match the wrapWidth passed to TextInput below — both sides use it to
 	// decide whether Up/Down means line navigation or history.
 	const inputWrapWidth = promptWidth - 4;
@@ -208,7 +204,7 @@ export default function UserInput({
 	// pasted text would always land at the end of the value.
 	const textInputRef = useRef<TextInputHandle>(null);
 	// Pending image attachments sent with the next submitted message.
-	const images = useImageAttachments();
+	const images = useImageAttachments(composerDraft.attachments);
 	const {attachments} = images;
 	const lastRestoredDraftIdRef = useRef<number | null>(null);
 	// Shown above the input when a submitted prompt contains @mentions that
@@ -372,6 +368,7 @@ export default function UserInput({
 		queuedMessages,
 		input,
 		onRemoveQueuedMessage,
+		onMoveQueuedMessage,
 		onLoadForEditing: loadQueuedForEditing,
 	});
 	// `@` file / MCP-resource mentions and the explorer's file handoff.
@@ -600,7 +597,8 @@ export default function UserInput({
 		(value: string) => {
 			// Nothing reaches the prompt while the shortcuts overlay is open, and a
 			// lone `?` in an empty prompt is the overlay toggle (see useInput).
-			if (isShortcutsOpenNow() || value === '?') return;
+			if (isShortcutsOpenNow()) return;
+			if (value === '?' && inputRef.current === '') return;
 			history.markTyped();
 			// Editing the prompt invalidates a warning about the previous text.
 			if (mentionWarningRef.current) {
@@ -621,6 +619,7 @@ export default function UserInput({
 	}, [currentState.displayValue, updateMentionWarning]);
 
 	useInput((inputChar, key) => {
+		composerDraft.lastKeyAt = Date.now();
 		// Ink's App resets the active focus id on every Escape, and TextInput only
 		// accepts keys while focused. Every Escape that leaves the composer on
 		// screen (dismissing a suggestion, closing the legend or a menu, arming
@@ -716,6 +715,18 @@ export default function UserInput({
 			return;
 		}
 
+		// ←/→ move the highlighted queued message. moveSelected no-ops without a
+		// selection, and TextInput has no cursor to move in the empty prompt.
+		if (
+			(key.leftArrow || key.rightArrow) &&
+			!key.ctrl &&
+			!key.meta &&
+			!key.shift &&
+			queue.moveSelected(key.leftArrow ? 'earlier' : 'later')
+		) {
+			return;
+		}
+
 		// Handle ctrl+r to enter reverse prompt search
 		if (isComposerKey('reverseSearch', inputChar, key)) {
 			reverseSearch.start(currentState);
@@ -800,6 +811,14 @@ export default function UserInput({
 		// any of the Enter handling below, since ESC+CR and the kitty CSI-u
 		// encoding of Shift+Enter both arrive with `key.return` set.
 		if (isNewlineKey(inputChar, key)) {
+			return;
+		}
+
+		if (
+			key.return &&
+			!key.shift &&
+			mentions.completeOnEnter(currentStateRef.current.displayValue)
+		) {
 			return;
 		}
 

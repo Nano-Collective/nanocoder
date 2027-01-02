@@ -193,12 +193,26 @@ function sameSnapshot(
 	return a.equals(b);
 }
 
+/**
+ * Complete a capture once the call is over, including anything that rewrites its
+ * files on its behalf (formatters, post-tool-use hooks): whatever is on disk now
+ * is what a later revert will recognise as the agent's own work.
+ */
 export async function finishTimelineCapture(
 	session: TimelineCaptureSource,
 	context: TimelineCaptureContext,
 ): Promise<TimelineEntryMeta | null> {
-	if (!context || context.mode !== 'opaque') {
-		return context?.mode === 'direct' ? context.entry : null;
+	if (!context) return null;
+	if (context.mode === 'direct') {
+		if (!context.entry) return null;
+		try {
+			return await session.timeline.recordAfter(context.entry.id);
+		} catch (error) {
+			notifyWarning('Failed to finalize action timeline checkpoint', true, {
+				context: {error: formatError(error)},
+			});
+			return context.entry;
+		}
 	}
 
 	try {
@@ -264,6 +278,7 @@ export async function finishTimelineCapture(
 			truncateToMessageIndex: context.truncateToMessageIndex,
 			turnId: context.turnId,
 			files: context.files,
+			finished: true,
 		});
 	} catch (error) {
 		notifyWarning('Failed to finalize action timeline checkpoint', true, {

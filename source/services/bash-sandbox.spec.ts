@@ -234,6 +234,8 @@ test('macSandboxProfile keeps git and nanocoder config read-only inside the proj
 		t.true(readOnly.includes(`(subpath "/Users/me/proj/${entry}")`), entry);
 	}
 	t.true(profile.includes('(deny appleevent-send)'));
+	t.true(profile.includes('(deny job-creation)'));
+	t.true(profile.includes('(deny process-exec (literal "/bin/launchctl"))'));
 	t.true(profile.includes('com.apple.coreservices.launchservicesd'));
 });
 

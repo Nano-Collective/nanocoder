@@ -2,12 +2,15 @@ import {Box, Text, useInput} from 'ink';
 import Spinner from 'ink-spinner';
 import {useEffect, useRef, useState} from 'react';
 import {StyledSelectInput} from '@/components/ui/styled-select-input';
+import {substituteEnvVars} from '@/config/env-substitution';
 import {getColors} from '@/config/index';
 import {useResponsiveTerminal} from '@/hooks/useTerminalWidth';
 import type {ProviderConfig} from '../../types/config';
+import {applyFormEdits} from '../edit-merge';
 import {
 	PROVIDER_TEMPLATES,
 	type ProviderTemplate,
+	providerAnswers,
 } from '../templates/provider-templates';
 import {
 	type ApiCompatibility,
@@ -134,6 +137,7 @@ export function ProviderStep({
 		currentFieldIndex,
 		fieldAnswers,
 		setFieldAnswers,
+		startingAnswers,
 		currentValue,
 		setCurrentValue,
 		error,
@@ -272,19 +276,25 @@ export function ProviderStep({
 				const template = findTemplateForProvider(provider);
 
 				if (template) {
-					const answers: Record<string, string> = {};
-					if (provider.name) answers.providerName = provider.name;
-					if (provider.baseUrl) answers.baseUrl = provider.baseUrl;
-					if (provider.apiKey) answers.apiKey = provider.apiKey;
-					if (provider.models) answers.model = provider.models.join(', ');
-
-					beginTemplate(template, answers);
+					beginTemplate(template, providerAnswers(provider));
 					setMode('field-input');
 					setCameFromCustom(false);
 				}
 			}
 		}
 	};
+
+	const editedProvider =
+		editingIndex === null ? undefined : providers[editingIndex];
+
+	// Editing keeps every setting the form doesn't show.
+	const buildProvider = (
+		template: ProviderTemplate,
+		answers: Record<string, string>,
+	): ProviderConfig =>
+		editedProvider
+			? applyFormEdits(template, editedProvider, startingAnswers, answers)
+			: template.buildConfig(answers);
 
 	// `overrideValue` lets boolean SelectInput pass its chosen value straight
 	// in — the state update for `currentValue` is async, so reading from state
@@ -358,7 +368,7 @@ export function ProviderStep({
 
 			// Build config and add/update provider
 			try {
-				const providerConfig = selectedTemplate.buildConfig(newAnswers);
+				const providerConfig = buildProvider(selectedTemplate, newAnswers);
 
 				if (editingIndex !== null) {
 					// Replace existing provider
@@ -409,10 +419,9 @@ export function ProviderStep({
 		if (!selectedTemplate) return;
 
 		// Build a partial config to get the baseUrl, apiKey, and sdkProvider
-		const partialConfig = selectedTemplate.buildConfig({
-			...answers,
-			model: '_',
-		});
+		const partialConfig = substituteEnvVars(
+			buildProvider(selectedTemplate, {...answers, model: '_'}),
+		);
 		const baseUrl = partialConfig.baseUrl;
 		const apiKey = partialConfig.apiKey;
 		const sdkProvider = partialConfig.sdkProvider;
@@ -440,13 +449,28 @@ export function ProviderStep({
 		setMode('fetching-models');
 
 		try {
-			const result = await fetchModels(baseUrl, apiCompatibility, apiKey);
+			const result = await fetchModels(
+				baseUrl,
+				apiCompatibility,
+				apiKey,
+				partialConfig.headers ? {headers: partialConfig.headers} : {},
+			);
 
 			if (!isMountedRef.current) return;
 
 			if (result.success && result.models.length > 0) {
-				setFetchedModels(result.models);
-				setSelectedModelIds(new Set());
+				// An edited provider starts with its own models selected, in their
+				// order (the first is the default), including any the server
+				// doesn't list.
+				const configured = editedProvider?.models ?? [];
+				const listed = new Set(result.models.map(model => model.id));
+				setFetchedModels([
+					...configured
+						.filter(id => !listed.has(id))
+						.map(id => ({id, name: id})),
+					...result.models,
+				]);
+				setSelectedModelIds(new Set(configured));
 				setError(null);
 				setMode('model-selection');
 				return;
@@ -517,7 +541,7 @@ export function ProviderStep({
 		} else {
 			// Model was the last field - build config
 			try {
-				const providerConfig = selectedTemplate.buildConfig(newAnswers);
+				const providerConfig = buildProvider(selectedTemplate, newAnswers);
 
 				if (editingIndex !== null) {
 					const newProviders = [...providers];

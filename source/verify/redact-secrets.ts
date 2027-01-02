@@ -64,8 +64,15 @@ const SECRET_PATTERNS: readonly RedactionRule[] = [
 	// line still reads as an auth header. 16 characters is longer than any
 	// ordinary word, so prose that merely mentions the scheme is untouched.
 	{
-		pattern: /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{16,}/g,
+		pattern: /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{16,}/gi,
 		replace: (_match, scheme) => `${scheme} ${REDACTED}`,
+	},
+	// `Authorization: Basic <base64 of user:password>`. Tied to the header name
+	// because "basic" is an ordinary word.
+	{
+		pattern:
+			/\b(Authorization["']?\s*[:=]\s*["']?Basic)\s+[A-Za-z0-9+/_-]{6,}={0,2}/gi,
+		replace: (_match, header) => `${header} ${REDACTED}`,
 	},
 	// An AWS secret access key written next to its name, with `=` or `:`.
 	{
@@ -76,19 +83,21 @@ const SECRET_PATTERNS: readonly RedactionRule[] = [
 	},
 	// The password in a URL that carries credentials, as in
 	// `postgres://user:password@host`. The user and host stay readable: that is
-	// what makes the leaked line diagnosable without the credential in it.
+	// what makes the leaked line diagnosable without the credential in it. The
+	// password runs to the last `@` before the path, since it can hold one.
 	{
-		pattern: /(?<=\/\/[^\s/:@]*:)[^\s/@]+(?=@)/g,
+		pattern: /(?<=\/\/[^\s/:@]*:)[^\s/]+(?=@)/g,
 	},
 ];
 
 // `PASS`, `PASSWD` and `CREDENTIALS` cover `DB_PASS` and `AWS_CREDENTIALS`,
 // which the longer words alone miss. They must be a whole part of the name so
-// `BYPASS_CACHE` is left alone. `PWD` and `AUTH` are deliberately absent: `PWD`
-// is the working directory, so masking it would hide every absolute path in a
-// report, and `AUTH` matches `GIT_AUTHOR_NAME`.
-const SECRET_ENV_NAME =
-	/TOKEN|KEY|SECRET|PASSWORD|(?:^|_)(?:PASS|PASSWD|CREDENTIALS?)(?:_|$)/i;
+// `BYPASS_CACHE` is left alone. `PWD` and `AUTH` count only as the last part of
+// a longer name (`DB_PWD`, `NPM_AUTH`): bare `PWD` is the working directory, so
+// masking it would hide every absolute path in a report, and `AUTH` anywhere
+// would match `GIT_AUTHOR_NAME`. `PGPASS` and `SMTPPASS` have no separator.
+export const SECRET_ENV_NAME =
+	/TOKEN|KEY|SECRET|PASSWORD|(?:^|_)(?:PASS|PASSWD|CREDENTIALS?)(?:_|$)|_(?:PWD|AUTH)$|(?:PG|SMTP)PASS$/i;
 const MIN_ENV_SECRET_LENGTH = 8;
 
 /**

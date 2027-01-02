@@ -1,0 +1,8 @@
+{
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"preview": "vite build --mode preview",
+		"build": "vite build --mode staging"
+	}
+}

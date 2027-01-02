@@ -10,7 +10,8 @@ import type {TimelineRevertPlan} from '@/types/timeline';
 interface RewindConfirmProps {
 	point: RewindPoint;
 	plan: TimelineRevertPlan;
-	onConfirm: () => void;
+	/** `overwrite`: also restore or delete the files in `plan.keep`. */
+	onConfirm: (overwrite: boolean) => void;
 	onCancel: () => void;
 }
 
@@ -62,12 +63,38 @@ export default function RewindConfirm({
 	const boxWidth = useTerminalWidth();
 	const {colors} = useTheme();
 
+	const count = plan.restore.length + plan.remove.length;
+	const describeKept = (reason: 'changed' | 'unknown') =>
+		plan.keep
+			.filter(file => file.reason === reason)
+			.map(file =>
+				file.action === 'delete'
+					? `${file.path} (overwriting would delete it)`
+					: file.path,
+			);
+	const changed = describeKept('changed');
+	const unknown = describeKept('unknown');
+
 	const options: ItemSelectorOption[] = [
 		{
-			label: `Restore ${plan.restore.length + plan.remove.length} file(s)`,
+			label:
+				plan.keep.length === 0
+					? `Restore ${count} file(s)`
+					: count === 0
+						? `Leave ${plan.keep.length} file(s) as they are and continue`
+						: `Restore ${count} file(s), leave ${plan.keep.length} as they are`,
 			value: 'confirm',
 			searchText: 'confirm restore',
 		},
+		...(plan.keep.length > 0
+			? [
+					{
+						label: `Overwrite everything, losing the changes in ${plan.keep.length} file(s)`,
+						value: 'overwrite',
+						searchText: 'overwrite everything',
+					},
+				]
+			: []),
 		{
 			label: 'Cancel',
 			value: 'cancel',
@@ -92,9 +119,11 @@ export default function RewindConfirm({
 							{promptTitle(point.promptText) || '(empty prompt)'}
 						</Text>
 					</Text>
-					<Text color={colors.warning}>
-						These workspace changes will be overwritten or deleted.
-					</Text>
+					{count > 0 ? (
+						<Text color={colors.warning}>
+							The agent's changes to these files will be overwritten or deleted.
+						</Text>
+					) : null}
 				</Box>
 
 				<FileList
@@ -107,13 +136,25 @@ export default function RewindConfirm({
 					paths={plan.remove}
 					color={colors.error}
 				/>
+				<FileList
+					title="Leave alone: changed by you or another program since the agent touched them"
+					paths={changed}
+					color={colors.warning}
+				/>
+				<FileList
+					title="Leave alone: no record of how the agent left them, so they may hold your changes"
+					paths={unknown}
+					color={colors.warning}
+				/>
 
 				<Box marginTop={1}>
 					<FilterableSelectList
 						items={options}
-						onSelect={value => (value === 'confirm' ? onConfirm() : onCancel())}
+						onSelect={value =>
+							value === 'cancel' ? onCancel() : onConfirm(value === 'overwrite')
+						}
 						onCancel={onCancel}
-						visibleCount={2}
+						visibleCount={options.length}
 					/>
 				</Box>
 

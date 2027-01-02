@@ -4,28 +4,18 @@ import {
 	EnvHttpProxyAgent,
 	setGlobalDispatcher,
 } from 'undici';
+import {hasProxyEnv} from './proxy-env.js';
 
-const PROXY_ENV_VARS = [
-	'HTTP_PROXY',
-	'http_proxy',
-	'HTTPS_PROXY',
-	'https_proxy',
-] as const;
-
-/**
- * True when an HTTP(S) proxy is configured in the environment. `NO_PROXY` on
- * its own does not count: it only carves exceptions out of a proxy.
- */
-export function hasProxyEnv(env: NodeJS.ProcessEnv = process.env): boolean {
-	return PROXY_ENV_VARS.some(name => Boolean(env[name]?.trim()));
-}
+/** Hosts on this machine: a proxy can't reach them, so they bypass it. */
+const LOOPBACK_NO_PROXY = 'localhost,127.0.0.1,0.0.0.0,::1';
 
 /**
  * Build the undici dispatcher for outbound traffic.
  *
  * Without proxy variables this is the plain `Agent` nanocoder has always
  * used. With `HTTP_PROXY` / `HTTPS_PROXY` (either case) it is an
- * `EnvHttpProxyAgent`, which also applies `NO_PROXY`.
+ * `EnvHttpProxyAgent`, which also applies `NO_PROXY`. Loopback hosts always
+ * connect directly, so local model servers work without setting `NO_PROXY`.
  *
  * `options` are the usual `Agent` options. A proxying agent ignores `connect`
  * for upstream sockets (it is used for the proxy hop), so the connect timeout
@@ -47,6 +37,9 @@ export function createDispatcher(
 	return new EnvHttpProxyAgent({
 		...options,
 		...(timeout !== undefined ? {connectTimeout: timeout} : {}),
+		noProxy: [env.no_proxy ?? env.NO_PROXY, LOOPBACK_NO_PROXY]
+			.filter(Boolean)
+			.join(','),
 		requestTls: tls,
 		proxyTls: tls,
 	});
@@ -55,9 +48,9 @@ export function createDispatcher(
 let globalInstalled = false;
 
 /**
- * Route Node's global `fetch` (used by libraries such as get-md that take no
- * dispatcher option) through the proxy too. A no-op without proxy variables,
- * and only installs once.
+ * Route Node's global `fetch` (sign-in, model lists, HTTP MCP servers, and
+ * libraries that take no dispatcher option) through the proxy too. Called at
+ * startup. A no-op without proxy variables, and only installs once.
  */
 export async function installProxyGlobalDispatcher(
 	env: NodeJS.ProcessEnv = process.env,

@@ -1,14 +1,17 @@
 import {Box, Text, useInput} from 'ink';
-import React, {useEffect, useMemo, useReducer} from 'react';
+import React, {useEffect, useReducer} from 'react';
 import AssistantMessage from '@/components/assistant-message';
+import AssistantReasoning from '@/components/assistant-reasoning';
 import ChatQueue from '@/components/chat-queue';
 import StreamingMessage from '@/components/streaming-message';
 import StreamingReasoning from '@/components/streaming-reasoning';
-import ToolMessage from '@/components/tool-message';
+import {formatAgentName, ToolCallLine} from '@/components/tool-call-line';
+import {isToolResultError} from '@/components/tool-result-display';
 import UserMessage from '@/components/user-message';
-import {getShowUsageFooter} from '@/config/preferences';
+import {useTerminalWidth} from '@/hooks/useTerminalWidth';
 import {useTheme} from '@/hooks/useTheme';
 import {getSubagentSession} from '@/services/subagent-session-store';
+import {parseToolArguments} from '@/tools/runtime/tool-args-parser';
 
 interface SubagentViewProps {
 	agentId: string;
@@ -27,6 +30,7 @@ export function SubagentView({
 	altScreenActive = false,
 }: SubagentViewProps) {
 	const {colors} = useTheme();
+	const width = useTerminalWidth();
 	const [, forceRender] = useReducer((x: number) => x + 1, 0);
 
 	// Poll the mutable session store every 100ms for updates
@@ -47,10 +51,6 @@ export function SubagentView({
 		}
 	});
 
-	// Read once on mount: this view force-renders on a 100ms interval, so
-	// hitting the preferences file every frame would be pure waste.
-	const showUsageFooter = useMemo(() => getShowUsageFooter(), []);
-
 	const session = getSubagentSession(agentId);
 
 	// Automatically detach if session cleans up or completes
@@ -65,31 +65,55 @@ export function SubagentView({
 		return null;
 	}
 
+	const padding = altScreenActive ? 1 : 0;
+	const agentName = formatAgentName(session.subagentName);
+	const toolCalls = new Map(
+		session.messages.flatMap(msg =>
+			(msg.tool_calls ?? []).map(call => [call.id, call] as const),
+		),
+	);
+
 	const chatComponents = session.messages
 		.map((msg, index) => {
 			if (msg.role === 'user') {
-				return <UserMessage key={`user-${index}`} message={msg.content} />;
+				return (
+					<UserMessage
+						key={`user-${index}`}
+						message={msg.content.replace(/^Task:\s*/, '').trimEnd()}
+						label="Task"
+					/>
+				);
 			}
 			if (msg.role === 'assistant' && msg.content) {
 				return (
 					<AssistantMessage
 						key={`assistant-${index}`}
 						message={msg.content}
-						model="subagent"
-						showUsageFooter={showUsageFooter}
+						model={agentName}
+						showUsageFooter={false}
+						hugNext={true}
 					/>
 				);
 			}
 			if (msg.role === 'tool') {
+				const call = toolCalls.get(msg.tool_call_id ?? '');
+				const args = parseToolArguments(call?.function.arguments);
 				return (
-					<ToolMessage
+					<ToolCallLine
 						key={`tool-${index}`}
-						message={`⚒ ${msg.name}: ${
-							msg.content.length > 100
-								? `${msg.content.slice(0, 100)}...`
-								: msg.content
-						}`}
-						hideBox={true}
+						toolName={msg.name ?? call?.function.name ?? 'tool'}
+						args={typeof args === 'object' && args !== null ? args : undefined}
+						failed={
+							// A saved message holds the text but not the failure flag.
+							/^EXIT_CODE: (?!0\b)/.test(msg.content) ||
+							isToolResultError({
+								tool_call_id: msg.tool_call_id ?? '',
+								role: 'tool',
+								name: msg.name ?? '',
+								content: msg.content,
+							})
+						}
+						width={width}
 					/>
 				);
 			}
@@ -107,14 +131,13 @@ export function SubagentView({
 					/>
 				)}
 				{session.streamingReasoning && session.streamingText && (
-					<AssistantMessage
-						message={`[Reasoning complete]\n${session.streamingReasoning}`}
-						model="subagent"
-						showUsageFooter={showUsageFooter}
+					<AssistantReasoning
+						reasoning={session.streamingReasoning}
+						expand={reasoningExpanded}
 					/>
 				)}
 				{session.streamingText && (
-					<StreamingMessage message={session.streamingText} model="subagent" />
+					<StreamingMessage message={session.streamingText} model={agentName} />
 				)}
 			</React.Fragment>
 		) : null;
@@ -122,7 +145,7 @@ export function SubagentView({
 	return (
 		<Box flexDirection="column" flexGrow={1} height="100%">
 			<Box
-				paddingX={1}
+				paddingX={padding}
 				borderBottomColor={colors.secondary}
 				borderStyle="single"
 				borderTop={false}
@@ -131,13 +154,14 @@ export function SubagentView({
 			>
 				<Text color={colors.secondary}>Main Session &gt; </Text>
 				<Text color={colors.primary} bold>
-					{session.subagentName}
+					{agentName}
 				</Text>
 				<Box flexGrow={1} />
 				<Text color={colors.secondary}>Press Esc to detach</Text>
 			</Box>
 
-			<Box flexGrow={1} flexDirection="column">
+			{/* Inline mode prints through <Static>, which this padding cannot reach. */}
+			<Box flexGrow={1} flexDirection="column" paddingX={padding}>
 				<ChatQueue
 					staticComponents={[]}
 					queuedComponents={chatComponents}
@@ -149,11 +173,7 @@ export function SubagentView({
 					disableStatic={altScreenActive}
 					renderLastQueuedComponentLive={false}
 				/>
-				{liveComponent && (
-					<Box paddingX={1} flexDirection="column">
-						{liveComponent}
-					</Box>
-				)}
+				{liveComponent && <Box flexDirection="column">{liveComponent}</Box>}
 			</Box>
 		</Box>
 	);

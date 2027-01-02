@@ -393,6 +393,7 @@ export async function recordApiCallForStats(
 			{
 				getPricing: options?.getPricing,
 				baseURL: record.baseURL,
+				providerName: record.provider,
 				pricingOverride: options?.pricingOverride ?? record.pricingOverride,
 			},
 		);

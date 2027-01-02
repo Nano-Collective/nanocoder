@@ -647,6 +647,29 @@ test('TransportFactory.createTransport: stdio server with env passes proxy and C
 	}
 });
 
+test('TransportFactory.createTransport: a stdio server without env gets proxy variables too', t => {
+	const previous = process.env.HTTPS_PROXY;
+	try {
+		process.env.HTTPS_PROXY = 'http://proxy.example:8080';
+		process.env.NC_VERIFY_SECRET_KEY = 'secret';
+		const transport = TransportFactory.createTransport({
+			name: 'test-stdio-no-env',
+			transport: 'stdio',
+			command: 'node',
+		});
+		const env = (
+			transport as unknown as {_serverParams: {env?: Record<string, string>}}
+		)._serverParams.env;
+		t.is(env?.HTTPS_PROXY, 'http://proxy.example:8080');
+		t.is(env?.PATH, process.env.PATH);
+		t.false('NC_VERIFY_SECRET_KEY' in (env ?? {}));
+	} finally {
+		delete process.env.NC_VERIFY_SECRET_KEY;
+		if (previous === undefined) delete process.env.HTTPS_PROXY;
+		else process.env.HTTPS_PROXY = previous;
+	}
+});
+
 test('TransportFactory.createTransport: explicit server env wins over passed-through proxy variables', t => {
 	const previous = process.env.HTTPS_PROXY;
 	try {
@@ -671,15 +694,3 @@ test('TransportFactory.createTransport: explicit server env wins over passed-thr
 	}
 });
 
-test('TransportFactory.createTransport: stdio server without env passes undefined so the SDK uses its safe defaults', t => {
-	const transport = TransportFactory.createTransport({
-		name: 'test-stdio-no-env',
-		transport: 'stdio',
-		command: 'node',
-	});
-	const env = (
-		transport as unknown as {_serverParams: {env?: Record<string, string>}}
-	)._serverParams.env;
-
-	t.is(env, undefined);
-});

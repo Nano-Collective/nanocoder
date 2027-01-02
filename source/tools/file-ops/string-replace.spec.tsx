@@ -1864,3 +1864,18 @@ test('string_replace formatter: previews overlapping matches as ambiguous', asyn
 
 	t.regex(lastFrame() ?? '', /Found 2 matches/);
 });
+
+test('string_replace formatter: the approval preview shows long lines whole', async t => {
+	const filePath = await createTestFile('long.ts', 'const a = 1;\nconst z = 3;\n');
+	const longLine = `const url = "${'x'.repeat(200)}"; hiddenTail();`;
+	const args = {
+		path: filePath,
+		old_str: 'const a = 1;',
+		new_str: `const a = 1;\n${longLine}`,
+	};
+	const element = await stringReplaceTool.formatter!(args);
+	const {lastFrame} = render(<TestThemeProvider>{element}</TestThemeProvider>);
+	const output = lastFrame()!;
+	t.true(output.replace(/\s/g, '').includes(longLine.replace(/\s/g, '')), output);
+	t.regex(output, / 2 \+/, 'the added line keeps its marker');
+});

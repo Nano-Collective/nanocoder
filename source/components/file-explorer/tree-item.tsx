@@ -1,3 +1,4 @@
+import chalk from 'chalk';
 import {Box, Text} from 'ink';
 import type {TreeItemProps} from '@/types/file-explorer';
 import {getAllFilesInDirectory} from './utils';
@@ -13,7 +14,11 @@ export function TreeItem({
 	const indent = '  '.repeat(depth);
 
 	// Add trailing slash for directories
-	const displayName = node.isDirectory ? `${node.name}/` : node.name;
+	const name = node.isDirectory ? `${node.name}/` : node.name;
+	// NO_COLOR turns chalk off, and `inverse` with it, which would leave the
+	// highlighted row unmarked. Inverse is not a colour, so emit it directly.
+	const displayName =
+		isHighlighted && chalk.level === 0 ? `\u001B[7m${name}\u001B[27m` : name;
 
 	if (node.isDirectory) {
 		// Check if directory has any/all files selected

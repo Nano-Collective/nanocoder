@@ -237,3 +237,42 @@ test('redacts extra literal values, longest first with env values', t => {
 test('ignores extra literal values shorter than 8 characters', t => {
 	t.is(redactSecrets('the abc test', EMPTY_ENV, ['abc', '']), 'the abc test');
 });
+
+test('redacts env values whose name ends in _PWD or _AUTH', t => {
+	for (const name of [
+		'DB_PWD',
+		'MYSQL_PWD',
+		'BASIC_AUTH',
+		'NPM_AUTH',
+		'SMTPPASS',
+		'PGPASS',
+	]) {
+		t.is(
+			redactSecrets('value hunter2-hunter2 here', {[name]: 'hunter2-hunter2'}),
+			'value [REDACTED] here',
+			name,
+		);
+	}
+});
+
+test('redacts a lower-case bearer token and a Basic credential', t => {
+	t.is(
+		redactSecrets(
+			"curl -H 'authorization: bearer abcdef0123456789abcdef'",
+			EMPTY_ENV,
+		),
+		"curl -H 'authorization: bearer [REDACTED]'",
+	);
+	t.is(
+		redactSecrets('Authorization: Basic YWRtaW46aHVudGVyMg==', EMPTY_ENV),
+		'Authorization: Basic [REDACTED]',
+	);
+	t.is(redactSecrets('Basic authentication only', EMPTY_ENV), 'Basic authentication only');
+});
+
+test('redacts a whole URL password that contains an @', t => {
+	t.is(
+		redactSecrets('postgres://admin:S3cret@Passw0rd@db.internal/app', EMPTY_ENV),
+		'postgres://admin:[REDACTED]@db.internal/app',
+	);
+});

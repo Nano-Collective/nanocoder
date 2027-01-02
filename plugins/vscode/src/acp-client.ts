@@ -30,7 +30,13 @@ export type ConfigSwitchResult =
 const NOT_CONNECTED = 'not connected to the Nanocoder agent';
 const NO_SESSION = 'no active session';
 
+/**
+ * The reason in an error from the agent. A plain error thrown there arrives as
+ * "Internal error" with its own message in `data.details`.
+ */
 function errorText(error: unknown): string {
+	const details = (error as {data?: {details?: unknown}} | null | undefined)?.data?.details;
+	if (typeof details === 'string' && details) return details;
 	return error instanceof Error ? error.message : String(error);
 }
 
@@ -185,7 +191,13 @@ export class NanocoderAcpClient {
 	async handlePermissionRequest(params: any): Promise<unknown> {
 		const toolCall = params.toolCall;
 		const toolCallId = toolCall.toolCallId;
-		
+
+		// A request already on its way when the user left that conversation: no
+		// card belongs to it, and leaving it open would block the next message.
+		if (params.sessionId && params.sessionId !== this._sessionId) {
+			return {outcome: {outcome: 'cancelled'}};
+		}
+
 		return new Promise<unknown>((resolve) => {
 			this.pendingPermissions.set(toolCallId, resolve);
 			if (this.onPermissionRequested) {
@@ -231,7 +243,7 @@ export class NanocoderAcpClient {
 
 		try {
 			const ext = vscode.extensions.getExtension('nanocollective.nanocoder-vscode');
-			const version = ext?.packageJSON?.version || '0.4.0';
+			const version = ext?.packageJSON?.version || 'unknown';
 
 			// Perform ACP initialize handshake
 			const initResult = await this.connection.initialize({
@@ -512,7 +524,7 @@ export class NanocoderAcpClient {
 				return {stopReason: 'cancelled'};
 			} else {
 				this.outputChannel.appendLine(`Prompt failed: ${error}`);
-				vscode.window.showErrorMessage(`Nanocoder prompt failed: ${error}`);
+				vscode.window.showErrorMessage(`Nanocoder prompt failed: ${errorText(error)}`);
 			}
 			return undefined;
 		} finally {
@@ -599,7 +611,7 @@ export class NanocoderAcpClient {
 			);
 		} catch (error) {
 			this.outputChannel.appendLine(`renameSession failed: ${error}`);
-			vscode.window.showErrorMessage(`Failed to rename session: ${error}`);
+			vscode.window.showErrorMessage(`Failed to rename session: ${errorText(error)}`);
 		}
 	}
 
@@ -612,7 +624,7 @@ export class NanocoderAcpClient {
 			}
 		} catch (error) {
 			this.outputChannel.appendLine(`deleteSession failed: ${error}`);
-			vscode.window.showErrorMessage(`Failed to delete session: ${error}`);
+			vscode.window.showErrorMessage(`Failed to delete session: ${errorText(error)}`);
 		}
 	}
 
@@ -638,7 +650,7 @@ export class NanocoderAcpClient {
 		} catch (error) {
 			this.outputChannel.appendLine(`resumeSession failed: ${error}`);
 			if (!options?.silent) {
-				vscode.window.showErrorMessage(`Failed to resume session: ${error}`);
+				vscode.window.showErrorMessage(`Failed to resume session: ${errorText(error)}`);
 			}
 			return false;
 		}

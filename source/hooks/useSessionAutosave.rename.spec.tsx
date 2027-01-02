@@ -12,7 +12,10 @@ import test from 'ava';
 import {render} from 'ink-testing-library';
 import React from 'react';
 import {clearAppConfig} from '@/config/index';
-import {sessionManager} from '@/session/session-manager';
+import {
+	SessionManager,
+	sessionManager,
+} from '@/session/session-manager';
 import type {Message} from '@/types/core';
 import {useSessionAutosave} from './useSessionAutosave';
 
@@ -106,6 +109,165 @@ test.serial('a renamed session keeps its name through the next autosave', async 
 	t.is(saved?.title, 'Sprint planning');
 	t.true(saved?.titleManuallySet);
 	t.is(saved?.messageCount, 2);
+	view.unmount();
+});
+
+test.serial('autosave does not overwrite a concurrent writer', async t => {
+	const localFirst: Message = {
+		role: 'user',
+		content: 'concurrent autosave guard',
+	};
+	const view = renderHook([localFirst]);
+	const initial = await sessionTitled('concurrent autosave guard');
+	if (!initial) {
+		t.fail('the first save did not complete');
+		view.unmount();
+		return;
+	}
+
+	const other = new SessionManager(sessionManager.getSessionDirectory());
+	await other.initialize();
+	const concurrent = await other.readSession(initial.id);
+	if (!concurrent) {
+		t.fail('concurrent manager could not read the session');
+		view.unmount();
+		return;
+	}
+	concurrent.messages.push({role: 'assistant', content: 'from another process'});
+	concurrent.messageCount = concurrent.messages.length;
+	await other.saveSession(concurrent);
+
+	view.setMessages([
+		localFirst,
+		{role: 'assistant', content: 'local reply that must not overwrite'},
+	]);
+	await wait(1800);
+
+	const saved = await sessionManager.readSession(initial.id);
+	t.true(saved?.messages.some(message => message.content === 'from another process'));
+	t.false(
+		saved?.messages.some(
+			message => message.content === 'local reply that must not overwrite',
+		),
+	);
+	view.unmount();
+});
+
+/** Another process appends `messages` to a saved session. */
+async function writeElsewhere(id: string, messages: Message[]) {
+	const other = new SessionManager(sessionManager.getSessionDirectory());
+	await other.initialize();
+	const session = await other.readSession(id);
+	if (!session) throw new Error('session is not on disk');
+	session.messages.push(...messages);
+	session.messageCount = session.messages.length;
+	await other.saveSession(session);
+}
+
+const contentsOf = (session: {messages: Message[]} | null) =>
+	session?.messages.map(message => message.content);
+
+const elsewhere: Message = {role: 'user', content: 'typed in window B'};
+
+test.serial('closing an idle window keeps the turns another window added', async t => {
+	const view = renderHook([{role: 'user', content: 'idle window'}]);
+	const initial = await sessionTitled('idle window');
+	await writeElsewhere(initial!.id, [elsewhere]);
+
+	const before = (await sessionManager.listSessions()).length;
+	t.is(await view.hook.flush(), initial!.id);
+	t.deepEqual(contentsOf(await sessionManager.readSession(initial!.id)), [
+		'idle window',
+		'typed in window B',
+	]);
+	t.is((await sessionManager.listSessions()).length, before);
+	view.unmount();
+});
+
+test.serial('a rename in an idle window keeps the other window\'s turns', async t => {
+	const view = renderHook([{role: 'user', content: 'idle rename'}]);
+	const initial = await sessionTitled('idle rename');
+	await writeElsewhere(initial!.id, [elsewhere]);
+
+	view.hook.renameSession('Named here');
+	await view.hook.flush();
+	const saved = await sessionManager.readSession(initial!.id);
+	t.is(saved?.title, 'Named here');
+	t.deepEqual(contentsOf(saved), ['idle rename', 'typed in window B']);
+	view.unmount();
+});
+
+test.serial('two windows that both add turns end up in two sessions', async t => {
+	const start: Message = {role: 'user', content: 'both windows'};
+	const view = renderHook([start]);
+	const initial = await sessionTitled('both windows');
+	await writeElsewhere(initial!.id, [elsewhere]);
+
+	view.setMessages([start, {role: 'user', content: 'typed in window A'}]);
+	const forkId = await view.hook.flush();
+	t.truthy(forkId);
+	t.not(forkId, initial!.id);
+	t.deepEqual(contentsOf(await sessionManager.readSession(initial!.id)), [
+		'both windows',
+		'typed in window B',
+	]);
+	const forked = await sessionManager.readSession(forkId!);
+	t.is(forked?.title, 'both windows (fork)');
+	t.is(forked?.parentId, initial!.id);
+	t.deepEqual(contentsOf(forked), ['both windows', 'typed in window A']);
+
+	// From here on the window saves to its own session, not to a third one.
+	const count = (await sessionManager.listSessions()).length;
+	view.setMessages([start, {role: 'user', content: 'typed in window A'}, reply]);
+	t.is(await view.hook.flush(), forkId);
+	t.is((await sessionManager.listSessions()).length, count);
+	view.unmount();
+});
+
+// The first save after a resume reads the whole file. That read must not make
+// the other window's turns look like something this window already knew.
+test.serial('a resumed window does not overwrite turns added before its first save', async t => {
+	const start: Message = {role: 'user', content: 'resumed window'};
+	await sessionManager.initialize();
+	const created = await sessionManager.createSession({
+		title: 'resumed window',
+		messageCount: 1,
+		provider: 'p',
+		model: 'm',
+		workingDirectory: process.cwd(),
+		messages: [start],
+	});
+	const view = renderHook([start]);
+	view.hook.setSessionId(created.id);
+	await wait(50);
+	await writeElsewhere(created.id, [elsewhere]);
+
+	view.setMessages([start, {role: 'user', content: 'typed in window A'}]);
+	const forkId = await view.hook.flush();
+	t.not(forkId, created.id);
+	t.deepEqual(contentsOf(await sessionManager.readSession(created.id)), [
+		'resumed window',
+		'typed in window B',
+	]);
+	t.deepEqual(contentsOf(await sessionManager.readSession(forkId!)), [
+		'resumed window',
+		'typed in window A',
+	]);
+	view.unmount();
+});
+
+// Compaction and /rewind shorten the conversation. With no other writer that is
+// this window's own change, and it must be saved in place.
+test.serial('a conversation this window shortened is saved in place', async t => {
+	const start: Message = {role: 'user', content: 'shortened here'};
+	const view = renderHook([start, reply]);
+	const initial = await sessionTitled('shortened here');
+	const summary: Message = {role: 'user', content: 'a summary'};
+	view.setMessages([summary]);
+	t.is(await view.hook.flush(), initial!.id);
+	t.deepEqual(contentsOf(await sessionManager.readSession(initial!.id)), [
+		'a summary',
+	]);
 	view.unmount();
 });
 

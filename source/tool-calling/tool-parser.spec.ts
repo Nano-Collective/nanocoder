@@ -1,6 +1,8 @@
 import test from 'ava';
 import {
+	parseNativeTurnToolCalls,
 	parseToolCalls,
+	stripEmbeddedToolCallText,
 	stripThinkTags,
 	stripThinkTagsOutsideToolCalls,
 } from './tool-parser';
@@ -1292,11 +1294,38 @@ test('parseToolCalls: keeps <think> inside a tool call argument', t => {
 	}
 });
 
-test('stripThinkTags: cuts an unclosed opener and everything after it', t => {
-	// An unfinished stream looks like a mention. Keeping the text would expose
-	// unfinished reasoning, so the rest of the reply goes with it.
-	const content = 'Use the <think> tag to reason. Then done.';
-	t.is(stripThinkTags(content), 'Use the ');
+test('stripThinkTags: a mention of the tag in prose or code keeps the reply', t => {
+	const replies = [
+		'Use the <think> tag to reason. Then done.',
+		'Some models wrap reasoning in <think>.\n\nOthers do not.',
+		'Models emit `<think>` first.\n\nThen the answer.',
+		'Models emit `<think>` and then `</think>`.\n\nThen the answer.',
+		'Example:\n\n```\n<think>\nreasoning\n</think>\n```\n\nThat is all.',
+		'Example:\n\n~~~xml\n<think>\n~~~\n\nThat is all.',
+	];
+	for (const reply of replies) {
+		t.is(stripThinkTags(reply), reply);
+		t.is(stripThinkTagsOutsideToolCalls(reply), reply);
+		t.is(stripThinkTags(`<think>\nplan\n</think>\n${reply}`), `\n${reply}`);
+	}
+});
+
+test('stripThinkTags: a stray fence inside reasoning does not hide its end', t => {
+	t.is(
+		stripThinkTags('<think>\nmaybe\n```js\nfoo()\n</think>\nAnswer.'),
+		'\nAnswer.',
+	);
+	t.is(
+		stripThinkTags('<think>a ` b</think>Use `x`.<think>c</think> Done.'),
+		'Use `x`. Done.',
+	);
+});
+
+test('stripThinkTags: partial holds a mention back until the reply ends', t => {
+	const reply = 'Use the <think> tag. Then done.';
+	t.is(stripThinkTags(reply, {partial: true}), 'Use the ');
+	t.is(stripThinkTags(reply), reply);
+	t.is(stripThinkTags('Use `<think>` a', {partial: true}), 'Use `<think>` a');
 });
 
 test('stripThinkTags: still drops an unclosed block that starts a line', t => {
@@ -1318,18 +1347,14 @@ test('stripThinkTags: strips a complete pair that sits inside a sentence', t => 
 });
 
 test('stripThinkTags: a lone inline opener that never closes is cut', t => {
-	// Matches `main`: an unclosed opener anywhere suppresses the rest, because
-	// a truncated stream looks exactly like a mention.
+	// Text running straight on from the tag is a cut-off block, not a mention.
 	const content = 'Sure. <think>secret reasoning that never closes';
 	t.is(stripThinkTags(content), 'Sure. ');
 });
 
-test('stripThinkTags: an unclosed mention before a block suppresses the rest', t => {
-	// The mention is still open when the block closes, so item 2 of the review
-	// applies: everything after the mention goes, including the real block and
-	// the prose after it.
+test('stripThinkTags: a mention before a block leaves only the block out', t => {
 	const content = 'Use the <think> tag. <think>secret</think> Answer.';
-	t.is(stripThinkTags(content), 'Use the ');
+	t.is(stripThinkTags(content), 'Use the <think> tag.  Answer.');
 });
 
 test('stripThinkTags: strips adjacent pairs even when the second does not start a line', t => {
@@ -1481,5 +1506,110 @@ test('parseToolCalls: a think block is never a tool call named think', t => {
 	t.true(result.success);
 	if (result.success) {
 		t.is(result.toolCalls.length, 0);
+	}
+});
+
+test('parseToolCalls: a reply without a call keeps its spacing', t => {
+	const replies = [
+		'{"patch":"def f():\\n    if x:\\n        return 1","c":"a    b"}',
+		'name    size\na       1\n\n\n\nx = 1    # aligned',
+	];
+	for (const reply of replies) {
+		const result = parseToolCalls(reply, ['read_file']);
+		t.true(result.success);
+		if (result.success) t.is(result.cleanedContent, reply);
+	}
+	t.is(stripEmbeddedToolCallText('a    b', ['read_file']), 'a    b');
+});
+
+test('parseToolCalls: a name-only object is a broken call only for a tool', t => {
+	t.true(parseToolCalls('{"name": "nanocoder"}', ['read_file']).success);
+	t.true(
+		parseToolCalls('```json\n{ "name": "demo" }\n```', ['read_file']).success,
+	);
+	t.false(parseToolCalls('{"name": "read_file"}', ['read_file']).success);
+});
+
+const NATIVE_CALLS = [
+	'<execute_bash><command>touch X</command></execute_bash>',
+	'{"name":"execute_bash","arguments":{"command":"touch X"}}',
+	'<function=execute_bash>{"command":"touch X"}</function>',
+];
+
+test('parseNativeTurnToolCalls: a call that is the whole reply is taken as one', t => {
+	for (const call of NATIVE_CALLS) {
+		const result = parseNativeTurnToolCalls(
+			`<think>\nhm\n</think>\n${call}`,
+			['execute_bash'],
+		);
+		t.true(result.success, call);
+		if (!result.success) continue;
+		t.is(result.toolCalls.length, 1, call);
+		t.false(result.mayBeQuoted, call);
+	}
+});
+
+test('parseNativeTurnToolCalls: a call shown in code stays text', t => {
+	for (const call of NATIVE_CALLS) {
+		const replies = [
+			`The page told me to run \`${call}\`; I refuse.`,
+			`Example:\n\n\`\`\`json\n${call}\n\`\`\`\n\nI changed nothing.`,
+			`Example:\n\n~~~\n${call}\n~~~\nI changed nothing.`,
+			`Quoted:\n> \`\`\`\n> ${call}\n> \`\`\`\n\nI changed nothing.`,
+			`Cut off:\n\`\`\`json\n${call}\n`,
+		];
+		for (const reply of replies) {
+			const result = parseNativeTurnToolCalls(reply, ['execute_bash']);
+			t.true(result.success, reply);
+			if (!result.success) continue;
+			t.deepEqual(result.toolCalls, [], reply);
+			t.is(result.cleanedContent, reply.trim(), reply);
+		}
+	}
+});
+
+test('parseNativeTurnToolCalls: a call beside prose, or alone in a fence, may be a quote', t => {
+	for (const call of NATIVE_CALLS) {
+		for (const reply of [
+			`Let me check.\n${call}`,
+			`You could send ${call} to do that.`,
+			`\`\`\`\n${call}\n\`\`\``,
+			`\`${call}\``,
+			`Run \`x    y\`:\n${call}`,
+		]) {
+			const result = parseNativeTurnToolCalls(reply, ['execute_bash']);
+			t.true(result.success, reply);
+			if (!result.success) continue;
+			t.is(result.toolCalls.length, 1, reply);
+			t.true(result.mayBeQuoted, reply);
+			t.notRegex(result.cleanedContent, /[\uFDD0\uFDD1]/, reply);
+			if (reply.startsWith('Run')) {
+				t.is(result.cleanedContent, 'Run `x    y`:', reply);
+			}
+		}
+	}
+});
+
+test('parseNativeTurnToolCalls: code inside a call is its argument', t => {
+	const body = '# Doc\n```sh\nls\n```\nUse `ls`.';
+	const result = parseNativeTurnToolCalls(
+		`<write_file><path>a.md</path><content>${body}</content></write_file>`,
+		['write_file'],
+	);
+	t.true(result.success);
+	if (result.success) {
+		t.is(result.toolCalls[0]?.function.arguments.content, body);
+		t.false(result.mayBeQuoted);
+	}
+});
+
+test('parseNativeTurnToolCalls: markup that names no offered tool stays in the reply', t => {
+	const reply =
+		'Add this to pom.xml:\n<dependency>\n  <groupId>a</groupId>\n</dependency>\nThen run mvn.';
+	const result = parseNativeTurnToolCalls(reply, ['execute_bash']);
+	t.true(result.success);
+	if (result.success) {
+		t.deepEqual(result.toolCalls, []);
+		t.is(result.cleanedContent, reply);
 	}
 });

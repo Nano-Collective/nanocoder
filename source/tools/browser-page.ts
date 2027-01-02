@@ -109,7 +109,7 @@ function blockedResolvedAddress(host: string): Promise<string | null> {
  * such as `169.254.169.254.nip.io` reaches the metadata service without
  * naming it. Returns the hostname (and offending address) to report, or null.
  *
- * Same known gap as fetch_url: the address is checked, not pinned, so DNS
+ * Known gap, unlike fetch_url: the address is checked, not pinned, so DNS
  * rebinding between this lookup and Chromium's is not closed.
  */
 async function blockedBrowserTarget(url: string): Promise<string | null> {

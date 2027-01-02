@@ -879,3 +879,28 @@ test.serial(
 		}
 	},
 );
+
+test.serial('list_directory does not call a directory empty when its contents are left out', async t => {
+	const root = mkdtempSync(join(tmpdir(), 'listdir-omitted-'));
+	try {
+		mkdirSync(join(root, 'generated'));
+		mkdirSync(join(root, 'conf'));
+		writeFileSync(join(root, '.gitignore'), 'generated/\n');
+		writeFileSync(join(root, 'generated', 'a.ts'), '');
+		writeFileSync(join(root, 'conf', '.env'), '');
+		resetSessionCwd();
+		setProjectRoot(root);
+		setSessionCwd(root);
+
+		const list = (path: string) =>
+			listDirectoryTool.tool.execute!(
+				{path},
+				{toolCallId: 'test', messages: []},
+			);
+		t.regex(await list('generated'), /not empty.*1 ignored by \.gitignore/);
+		t.regex(await list('conf'), /not empty.*1 hidden/);
+	} finally {
+		resetSessionCwd();
+		rmSync(root, {recursive: true, force: true});
+	}
+});

@@ -103,6 +103,17 @@ test('buildMcpConfigObject: sets enabled flag for wizard-generated configs', t =
 	t.is(mcpServers.testServer?.enabled, undefined); // The wizard state is not mutated
 });
 
+test('buildMcpConfigObject: a disabled server stays disabled and other keys survive', t => {
+	const server = {name: 's', transport: 'stdio' as const, command: 'x'};
+	t.deepEqual(
+		buildMcpConfigObject(
+			{s: {...server, enabled: false}},
+			{inputs: [1], mcpServers: {gone: server}},
+		),
+		{inputs: [1], mcpServers: {s: {...server, enabled: false}}},
+	);
+});
+
 test('buildMcpConfigObject: handles empty MCP servers', t => {
 	t.deepEqual(buildMcpConfigObject({}), {mcpServers: {}});
 });

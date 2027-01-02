@@ -2,7 +2,11 @@ import type {LLMClient} from '@/types/core';
 import type {ReviewActivitySpan, ReviewActivityStore} from './review-activity';
 import type {ReviewAgentOutcome, ReviewToolMode} from './review-agent';
 import {reviewDiffCharLimit, runReviewAgent} from './review-agent';
-import {checkCitation, citedExcerpt} from './review-citations';
+import {
+	checkCitation,
+	citedExcerpt,
+	withoutDiffPrefix,
+} from './review-citations';
 import {type ReviewAgentTool, renderFileDiff} from './review-context';
 import {
 	formatFindingForVerifier,
@@ -70,7 +74,8 @@ export async function verifyCitedFindings(
 		finding: ReviewFinding;
 		snapshotFile: ReviewTargetSnapshot['files'][number];
 	}> = [];
-	for (const finding of input.findings) {
+	for (const reported of input.findings) {
+		const finding = withoutDiffPrefix(snapshot, reported);
 		const key = `${finding.file}:${finding.line}:${finding.issue.toLowerCase()}`;
 		if (seen.has(key)) continue;
 		seen.add(key);

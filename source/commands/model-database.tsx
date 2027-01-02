@@ -1,8 +1,8 @@
 import {Box, Text, useFocus, useInput} from 'ink';
-import {Tab, Tabs} from 'ink-tab';
 import {useEffect, useState} from 'react';
 import {isOpenRouterProvider} from '@/ai-sdk-client/providers/openrouter';
 import {errorMsg, successMsg} from '@/components/message-factory';
+import {Tabs} from '@/components/ui/tabs';
 import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
 import {
 	COST_SCORE_CHEAP,
@@ -167,12 +167,6 @@ function ModelDatabaseDisplay({
 			setCurrentModelIndex(prev =>
 				Math.min(currentTabModels.length - 1, prev + 1),
 			);
-		} else if (key.tab && !searchMode) {
-			// Cycle through tabs
-			const tabs: TabType[] = ['latest', 'open', 'proprietary'];
-			const currentIndex = tabs.indexOf(activeTab);
-			const nextIndex = (currentIndex + 1) % tabs.length;
-			setActiveTab(tabs[nextIndex]);
 		} else if (key.backspace || key.delete) {
 			if (searchMode) {
 				setSearchQuery(prev => {
@@ -328,6 +322,11 @@ function ModelsTabView({
 	currentTabModels: ModelEntry[];
 }) {
 	const currentModel = currentTabModels[currentModelIndex];
+	const tabs = [
+		{name: 'latest', label: `Latest (${latestModels.length})`},
+		{name: 'open', label: `Open (${openModels.length})`},
+		{name: 'proprietary', label: `Proprietary (${proprietaryModels.length})`},
+	] as const;
 
 	if (!currentModel) {
 		return (
@@ -343,21 +342,7 @@ function ModelsTabView({
 					</Text>
 				</Box>
 				{!searchMode && (
-					<Tabs
-						onChange={name => onTabChange(name as TabType)}
-						defaultValue={activeTab}
-						colors={{
-							activeTab: {
-								color: colors.success,
-							},
-						}}
-					>
-						<Tab name="latest">Latest ({latestModels.length})</Tab>
-						<Tab name="open">Open ({openModels.length})</Tab>
-						<Tab name="proprietary">
-							Proprietary ({proprietaryModels.length})
-						</Tab>
-					</Tabs>
+					<Tabs tabs={tabs} active={activeTab} onChange={onTabChange} />
 				)}
 				<Box marginTop={1}>
 					<Text color={colors.warning}>
@@ -383,19 +368,7 @@ function ModelsTabView({
 				</Text>
 			</Box>
 			{!searchMode && (
-				<Tabs
-					onChange={name => onTabChange(name as TabType)}
-					defaultValue={activeTab}
-					colors={{
-						activeTab: {
-							color: colors.success,
-						},
-					}}
-				>
-					<Tab name="latest">Latest ({latestModels.length})</Tab>
-					<Tab name="open">Open ({openModels.length})</Tab>
-					<Tab name="proprietary">Proprietary ({proprietaryModels.length})</Tab>
-				</Tabs>
+				<Tabs tabs={tabs} active={activeTab} onChange={onTabChange} />
 			)}
 
 			<Box flexDirection="column" marginTop={1}>

@@ -28,7 +28,7 @@ import {
 	setToolManagerGetter,
 } from '@/message-handler';
 import {convertToModelMessages} from '@/ai-sdk-client/converters/message-converter';
-import {sessionManager} from '@/session/session-manager';
+import {SessionManager, sessionManager} from '@/session/session-manager';
 import {registerSubagentRun} from '@/services/subagent-events';
 import {resolveAutoCompactSettings} from '@/conversation/compaction/auto-compact';
 import {getLogger} from '@/utils/logging';
@@ -1939,6 +1939,12 @@ test.serial(
 	async t => {
 		await withProviders(async () => {
 			const {agent} = createAgent();
+			const options = agent['buildConfigOptions'].bind(agent);
+			const selections: string[] = [];
+			agent['buildConfigOptions'] = session => {
+				selections.push(session.model);
+				return options(session);
+			};
 			const created = await agent.newSession({
 				cwd: testConfigDir,
 				_meta: {
@@ -1949,6 +1955,7 @@ test.serial(
 				},
 			});
 			t.is(optionValue(created.configOptions, 'provider'), 'second-provider');
+			t.deepEqual(selections, ['other-model']);
 			t.is(optionValue(created.configOptions, 'model'), 'other-model');
 		});
 	},
@@ -2500,6 +2507,7 @@ test('AcpAgent.extMethod - timeline/revert truncates messages and restores files
 			files: new Map([['a.ts', 'before']]),
 		});
 		writeFileSync(join(cwd, 'a.ts'), 'after');
+		await session.timeline.recordAfter(entry.id);
 
 		const result = await agent.extMethod('timeline/revert', {
 			sessionId: created.sessionId,
@@ -2554,12 +2562,44 @@ test('AcpAgent.extMethod - timeline/revert reports files it could not restore', 
 		const result = await agent.extMethod('timeline/revert', {
 			sessionId: created.sessionId,
 			checkpointId: entry.id,
+			overwriteChanged: true,
 		});
 
 		// A partial failure must reach the client, not be reported as a clean
 		// revert just because the conversation was truncated.
 		t.deepEqual(result.filesRestored, []);
 		t.deepEqual(result.filesFailed, ['a.ts']);
+	} finally {
+		rmSync(cwd, {recursive: true, force: true});
+	}
+});
+
+test('AcpAgent.extMethod - timeline/revert keeps a file the user changed', async t => {
+	const {agent} = createAgent();
+	const cwd = createTimelineWorkspace('revert-kept');
+	try {
+		const created = await agent.newSession({cwd, mcpServers: []});
+		const session = (agent as any).sessions.get(created.sessionId);
+		session.messages = [{role: 'user', content: 'edit a.ts'}];
+		const entry = await session.timeline.capture({
+			toolCallId: 'call-1',
+			toolName: 'write_file',
+			title: 'write_file: a.ts',
+			truncateToMessageIndex: 1,
+			files: new Map([['a.ts', Buffer.from('before')]]),
+		});
+		writeFileSync(join(cwd, 'a.ts'), 'after');
+		await session.timeline.recordAfter(entry.id);
+		writeFileSync(join(cwd, 'a.ts'), 'after, then the user');
+
+		const result = await agent.extMethod('timeline/revert', {
+			sessionId: created.sessionId,
+			checkpointId: entry.id,
+		});
+		t.deepEqual(result.filesRestored, []);
+		t.deepEqual(result.filesKept, ['a.ts']);
+		t.is(readFileSync(join(cwd, 'a.ts'), 'utf-8'), 'after, then the user');
+		t.regex(session.messages.at(-1).content, /Left as they are.*a\.ts/);
 	} finally {
 		rmSync(cwd, {recursive: true, force: true});
 	}
@@ -4586,4 +4626,244 @@ test.serial('AcpAgent - first provider setup honours explicit launch trust only 
 		await agent.endAllSessions();
 		rmSync(cwd, {recursive: true, force: true});
 	}
+});
+
+test.serial(
+	'matching start selection keeps the initial client without rediscovering models',
+	async t => {
+		await withProviders(async () => {
+			const context = createMockInitContext();
+			const agent = new AcpAgent(context, createMockConn());
+			const created = await agent.newSession({
+				cwd: testConfigDir,
+				_meta: {
+					'nanocoder/startWith': {
+						provider: context.provider,
+						model: context.model,
+					},
+				},
+			});
+			t.true(
+				(agent as any).sessions.get(created.sessionId).client ===
+					context.client,
+			);
+		});
+	},
+);
+
+test.serial('startWith keeps the new provider default when its requested model is missing', async t => {
+	await withProviders(async () => {
+		const {agent} = createAgent();
+		const created = await agent.newSession({
+			cwd: testConfigDir,
+			_meta: {'nanocoder/startWith': {provider: 'second-provider', model: 'missing'}},
+		});
+		t.is(optionValue(created.configOptions, 'provider'), 'second-provider');
+		t.is(optionValue(created.configOptions, 'model'), 'second-model');
+		const next = await agent.newSession({cwd: testConfigDir});
+		t.is(optionValue(next.configOptions, 'provider'), 'test-provider');
+		t.is(optionValue(next.configOptions, 'model'), 'test-model');
+	});
+});
+
+const writeProviderConfig = (dir: string, provider: object) =>
+	writeFileSync(
+		join(dir, 'agents.config.json'),
+		JSON.stringify({nanocoder: {providers: [provider]}}),
+	);
+
+test.serial('AcpAgent - a provider picked in another project does not become the launch folder\'s default', async t => {
+	await withProviders(async () => {
+		const other = freshDir('provider-leak');
+		const before = loadPreferences();
+		const agent = trustAgent(testConfigDir);
+		const providerOfNewLaunchSession = async () => {
+			const {configOptions} = await agent.newSession({cwd: testConfigDir});
+			return optionValue(configOptions, 'provider');
+		};
+		const pick = async (configId: string, value: string) => {
+			const {sessionId} = await agent.newSession({cwd: other});
+			return agent.setSessionConfigOption({sessionId, configId, value});
+		};
+		try {
+			// Only the other folder has it.
+			writeProviderConfig(other, {
+				name: 'folder-provider',
+				baseUrl: 'http://localhost:1/v1',
+				apiKey: 'folder-key',
+				models: ['folder-model'],
+			});
+			savePreferences(grantDirectoryTrust(loadPreferences(), other));
+			await pick('provider', 'folder-provider');
+			t.is(await providerOfNewLaunchSession(), 'test-provider');
+			t.is(agent['initContext'].provider, 'test-provider');
+
+			// Same name, another endpoint and key.
+			writeProviderConfig(other, {
+				name: 'second-provider',
+				baseUrl: 'http://localhost:2/v1',
+				apiKey: 'folder-key',
+				models: ['second-model'],
+			});
+			clearAppConfig();
+			savePreferences(grantDirectoryTrust(loadPreferences(), other));
+			await pick('provider', 'second-provider');
+			t.is(await providerOfNewLaunchSession(), 'test-provider');
+
+			// Configured just as in the launch folder: still the new default.
+			writeProviderConfig(other, {
+				name: 'second-provider',
+				baseUrl: 'http://localhost:1/v1',
+				models: ['second-model', 'other-model'],
+			});
+			clearAppConfig();
+			savePreferences(grantDirectoryTrust(loadPreferences(), other));
+			await pick('provider', 'second-provider');
+			t.is(await providerOfNewLaunchSession(), 'second-provider');
+		} finally {
+			await agent.endAllSessions();
+			savePreferences(before);
+			rmSync(other, {recursive: true, force: true});
+		}
+	});
+});
+
+test.serial('AcpAgent.extMethod - trust/revoke does not run the folder\'s session-end hook', async t => {
+	const other = freshDir('revoke-hook');
+	const marker = join(testConfigDir, `revoke-hook-${randomUUID()}.log`);
+	const before = loadPreferences();
+	const agent = trustAgent(testConfigDir);
+	try {
+		writeFileSync(
+			join(other, 'agents.config.json'),
+			JSON.stringify({
+				nanocoder: {
+					hooks: {
+						'session-end': [
+							{
+								command: nodeHook(
+									`require('fs').appendFileSync(${JSON.stringify(marker).replaceAll('"', "'")}, 'end\\n')`,
+								),
+							},
+						],
+					},
+				},
+			}),
+		);
+		savePreferences(grantDirectoryTrust(loadPreferences(), other));
+		const closed = await agent.newSession({cwd: other});
+		await agent.newSession({cwd: other});
+
+		await agent.closeSession({sessionId: closed.sessionId});
+		t.is(readFileSync(marker, 'utf8'), 'end\n', 'a normal close runs it');
+
+		const revoked = await agent.extMethod('_nanocoder/trust/revoke', {cwd: other});
+		t.is((revoked.closedSessions as string[]).length, 1);
+		t.is(readFileSync(marker, 'utf8'), 'end\n');
+	} finally {
+		await agent.endAllSessions();
+		savePreferences(before);
+		rmSync(marker, {force: true});
+		rmSync(other, {recursive: true, force: true});
+	}
+});
+
+test.serial('AcpAgent.extMethod - after trust/revoke of the launch folder, sessions there are refused until it is trusted again', async t => {
+	const launch = freshDir('launch-revoked');
+	const before = loadPreferences();
+	try {
+		savePreferences(grantDirectoryTrust(loadPreferences(), launch));
+		const agent = trustAgent(launch);
+		const {sessionId} = await agent.newSession({cwd: launch});
+		t.like(await agent.extMethod('_nanocoder/trust/revoke', {cwd: launch}), {
+			revoked: true,
+			closedSessions: [sessionId],
+		});
+
+		const error = await t.throwsAsync(agent.newSession({cwd: launch}));
+		t.is((error as {code?: number}).code, ACP_TRUST_REQUIRED_ERROR_CODE);
+
+		const {fingerprint} = await agent.extMethod('_nanocoder/trust/status', {cwd: launch});
+		await agent.extMethod('_nanocoder/trust/grant', {cwd: launch, fingerprint});
+		await t.notThrowsAsync(agent.newSession({cwd: launch}));
+
+		// --trust-directory trusts it for the whole run, whatever is saved.
+		const context = createMockInitContext();
+		context.launchDirectory = launch;
+		context.trustDirectory = true;
+		const bypassed = new AcpAgent(context, createMockConn());
+		await bypassed.extMethod('_nanocoder/trust/revoke', {cwd: launch});
+		await t.notThrowsAsync(bypassed.newSession({cwd: launch}));
+	} finally {
+		savePreferences(before);
+		rmSync(launch, {recursive: true, force: true});
+	}
+});
+
+test.serial('AcpAgent.endAllSessions - a turn still running is stopped and saved', async t => {
+	const {agent} = createAgent();
+	const started = Promise.withResolvers<void>();
+	agent['initContext'].client.chat = (async (
+		_messages: Message[],
+		_tools: unknown,
+		_callbacks: unknown,
+		signal: AbortSignal,
+	) => {
+		started.resolve();
+		await new Promise((_resolve, reject) => {
+			signal.addEventListener('abort', () => reject(new Error('aborted')));
+		});
+	}) as any;
+	const {sessionId} = await agent.newSession({cwd: testConfigDir});
+	const turn = agent.prompt({
+		sessionId,
+		prompt: [{type: 'text', text: 'unfinished work'}],
+	});
+	await started.promise;
+
+	// The process exits as soon as this returns, so the save has to be done.
+	await agent.endAllSessions();
+
+	const saved = await sessionManager.loadSession(sessionId);
+	t.true(saved?.messages.some(m => String(m.content).startsWith('unfinished work')));
+	t.is((await turn).stopReason, 'cancelled');
+	await sessionManager.deleteSession(sessionId);
+});
+
+test.serial('AcpAgent - turns another process added to the saved session are kept as a fork', async t => {
+	const {agent} = createAgent();
+	await sessionManager.initialize();
+	agent['initContext'].client.chat = (async () => ({
+		choices: [{message: {content: 'ok'}}],
+	})) as any;
+	const {sessionId} = await agent.newSession({cwd: testConfigDir});
+	const ask = (text: string) =>
+		agent.prompt({sessionId, prompt: [{type: 'text', text}]});
+	const forks = async () =>
+		(await sessionManager.listSessions()).filter(s => s.parentId === sessionId);
+
+	await ask('first from the editor');
+	await ask('second from the editor');
+	t.deepEqual(await forks(), [], 'own saves are not a conflict');
+
+	const other = new SessionManager(sessionManager.getSessionDirectory());
+	await other.initialize();
+	const theirs = await other.readSession(sessionId);
+	theirs!.messages.push({role: 'user', content: 'from the terminal'});
+	theirs!.messageCount = theirs!.messages.length;
+	await other.saveSession(theirs!);
+
+	await ask('third from the editor');
+	await ask('fourth from the editor');
+
+	const text = (messages: Message[]) => messages.map(m => String(m.content)).join('|');
+	const mine = await sessionManager.readSession(sessionId);
+	t.regex(text(mine!.messages), /fourth from the editor/);
+	const [fork, ...rest] = await forks();
+	t.is(rest.length, 0, 'the same change is kept once');
+	const kept = await sessionManager.readSession(fork!.id);
+	t.regex(text(kept!.messages), /from the terminal/);
+	t.regex(kept!.title, /\(fork\)$/);
+	await sessionManager.deleteSession(fork!.id);
+	await sessionManager.deleteSession(sessionId);
 });

@@ -181,13 +181,16 @@ export async function planRewind(
 /**
  * Restore the before-images of every tool checkpoint from `point` onward, and
  * drop those entries so they cannot be rewound to twice. `filesFailed` reports
- * writes that did not land; the others were still applied.
+ * writes that did not land; the others were still applied. `filesKept` reports
+ * the ones that may hold someone else's changes: those are only written when
+ * the user picked them, by name, in `overwrite`.
  */
 export async function restoreFiles(
 	timeline: TimelineManager,
 	point: RewindPoint,
+	overwrite: readonly string[] = [],
 ): Promise<TimelineRevertResult> {
-	return timeline.revertTo(point.entry.id);
+	return timeline.revertKeepingChanges(point.entry.id, overwrite);
 }
 
 /**

@@ -63,6 +63,15 @@ export function resolveConfigPath(cwd: string, globalDir: string, fileName: stri
 	return path.join(globalDir, fileName); // nosemgrep
 }
 
+/** The modes nanocoder.defaultMode accepts, as in source/config/index.ts. */
+const DEFAULT_MODES = ['normal', 'auto-accept', 'yolo', 'plan', 'architect'];
+
+function parseDefaultMode(value: unknown): string | null {
+	if (typeof value !== 'string') return null;
+	const mode = value.toLowerCase().trim();
+	return DEFAULT_MODES.includes(mode) ? mode : null;
+}
+
 export class SettingsManager {
 	constructor(private outputChannel: { appendLine: (msg: string) => void }) {}
 
@@ -119,13 +128,10 @@ export class SettingsManager {
 			? configuredAllow.filter((x: unknown) => typeof x === 'string')
 			: [];
 
-		// Parse defaultMode
-		const validModes = ['normal', 'auto-accept', 'yolo', 'plan'];
-		const configuredMode = block('defaultMode');
-		let defaultMode: string | null = typeof configuredMode === 'string' ? configuredMode : null;
-		if (defaultMode && !validModes.includes(defaultMode)) {
-			defaultMode = 'normal';
-		}
+		// Parse defaultMode: null means not set. Like the CLI, a value it does
+		// not know is skipped, so the next layer's applies.
+		const defaultMode =
+			layers.map(layer => parseDefaultMode(layer.defaultMode)).find(mode => mode !== null) ?? null;
 
 		// Parse autoCompact
 		const ac = block('autoCompact') ?? {};
@@ -180,9 +186,8 @@ export class SettingsManager {
 				if (value === null) {
 					this.updateAgentsConfig(paths.agentsConfig, 'defaultMode', null);
 				} else if (typeof value === 'string') {
-					const normalized = value.toLowerCase().trim();
-					const validModes = ['normal', 'auto-accept', 'yolo', 'plan'] as const;
-					if (!validModes.includes(normalized as (typeof validModes)[number])) {
+					const normalized = parseDefaultMode(value);
+					if (normalized === null) {
 						return { success: false, error: `Invalid defaultMode: ${value}` };
 					}
 					this.updateAgentsConfig(paths.agentsConfig, 'defaultMode', normalized);
@@ -391,7 +396,11 @@ export class SettingsManager {
 		if (!config.nanocoder || typeof config.nanocoder !== 'object') {
 			config.nanocoder = {};
 		}
-		config.nanocoder[key] = value;
+		if (value === null) {
+			delete config.nanocoder[key];
+		} else {
+			config.nanocoder[key] = value;
+		}
 		this.atomicWrite(configPath, config);
 	}
 

@@ -48,8 +48,12 @@ export interface BaseConfigWizardProps<T> {
 	 * its slice from a larger config object.
 	 */
 	parseConfig: (raw: unknown) => T;
-	/** Build the JSON object to write to disk from the current items. */
-	buildConfig: (items: T) => unknown;
+	/**
+	 * Build the JSON object to write to disk from the current items and the
+	 * file's present contents (undefined for a new file), whose other settings
+	 * must survive.
+	 */
+	buildConfig: (items: T, current?: unknown) => unknown;
 	/** Whether the items value carries any actual entries to save. */
 	hasItems: (items: T) => boolean;
 	/** Render the wizard-specific configure step. */
@@ -133,14 +137,23 @@ export function BaseConfigWizard<T>({
 	}, [configPath, loadExistingConfig]);
 
 	const writeConfigToDisk = (data: T): void => {
-		if (!hasItems(data)) return;
+		const exists = existsSync(configPath);
+		if (!hasItems(data) && !exists) return;
 		if (configCorrupted) {
 			throw new Error(
 				'Cannot save: the existing configuration file contains invalid JSON. ' +
 					'Fix the syntax error or delete the file before saving.',
 			);
 		}
-		const config = buildConfig(data);
+		// Read again rather than reuse what was loaded: the file may have changed
+		// while the wizard was open. The first run leaves an empty placeholder.
+		const content = exists
+			? stripUtf8Bom(readFileSync(configPath, 'utf-8')).trim()
+			: '';
+		const config = buildConfig(
+			data,
+			content ? (JSON.parse(content) as unknown) : undefined,
+		);
 		// Config files can contain plaintext API keys and bearer tokens, so new
 		// files are created owner-only (0600) and existing modes are preserved.
 		// Atomic so an interrupted save cannot truncate the file.

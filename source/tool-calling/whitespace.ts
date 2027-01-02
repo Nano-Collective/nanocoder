@@ -6,15 +6,14 @@
 
 /**
  * Normalize whitespace artifacts left after stripping tool calls: trailing
- * spaces, runs of spaces mid-line, whitespace-only lines, and 3+ blank lines.
+ * spaces, whitespace-only lines, and 3+ blank lines. Runs of spaces inside a
+ * line are kept: they are alignment in tables, code and comments.
  */
 export function normalizeWhitespace(content: string): string {
 	return (
 		content
 			// Remove trailing whitespace from each line
 			.replace(/[ \t]+$/gm, '')
-			// Collapse multiple spaces (but not at start of line for indentation)
-			.replace(/([^ \t\n]) {2,}/g, '$1 ')
 			// Remove lines that are only whitespace
 			.replace(/^[ \t]+$/gm, '')
 			// Collapse 3+ consecutive newlines to exactly 2 (one blank line)

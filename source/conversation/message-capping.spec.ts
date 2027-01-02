@@ -328,3 +328,34 @@ test.serial('a kept failed edit does not keep the visibility receipt', t => {
 	capMessagesForModel(messages, 3);
 	t.false(hasVisibleLines(FILE, STATS, [350]).visible);
 });
+test('capMessagesForModel keeps the request when only its tool calls are left', t => {
+	const messages: Message[] = [
+		{role: 'user', content: 'first'},
+		{role: 'assistant', content: 'ok'},
+		{role: 'user', content: 'the task'},
+	];
+	for (let index = 0; index < 5; index++) {
+		messages.push(
+			{
+				role: 'assistant',
+				content: '',
+				tool_calls: [
+					{id: `c${index}`, function: {name: 'bash', arguments: {}}},
+				],
+			},
+			{role: 'tool', tool_call_id: `c${index}`, name: 'bash', content: 'out'},
+		);
+	}
+	for (const stepped of [false, true]) {
+		const capped = capMessagesForModel(messages, 4, {stepped});
+		t.is(capped[0]?.content, 'the task');
+		t.is(capped[1]?.role, 'assistant');
+		t.is(capped.at(-1), messages.at(-1));
+	}
+	// The harness's own nudge does not stand in for the request.
+	const nudged = capMessagesForModel(
+		[...messages, {role: 'user', content: 'go on', synthetic: true}],
+		3,
+	);
+	t.is(nudged[0]?.content, 'the task');
+});

@@ -30,7 +30,7 @@ const execFileAsync = promisify(execFile);
  * can never be read as a change in the agent. The content hash beside it
  * catches an edit that forgot to bump this.
  */
-export const FIXTURE_PACK_ID = 'agent-eval-2026-09-29';
+export const FIXTURE_PACK_ID = 'agent-eval-2026-12-23';
 
 /** Per-run wall-clock ceiling. A wedged model must not hang the suite. */
 const DEFAULT_RUN_TIMEOUT_MS = 300_000;

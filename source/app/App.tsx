@@ -18,6 +18,7 @@ import type {AppProps} from '@/app/types';
 import {isExitKeyPress} from '@/app/utils/exit-keys';
 import AssistantReasoning from '@/components/assistant-reasoning';
 import {SuccessMessage, WarningMessage} from '@/components/message-box';
+import {warningMsg} from '@/components/message-factory';
 import {setGlobalMessageQueue} from '@/components/message-queue';
 import SecurityDisclaimer from '@/components/security-disclaimer';
 import StreamingMessage from '@/components/streaming-message';
@@ -41,7 +42,10 @@ import {useChatHandler} from '@/hooks/chat-handler';
 import {loadBannerModules} from '@/hooks/use-banner-modules';
 import {useAdditionalDirectories} from '@/hooks/useAdditionalDirectories';
 import {useAppHandlers} from '@/hooks/useAppHandlers';
-import {useAppInitialization} from '@/hooks/useAppInitialization';
+import {
+	attachSubagentExecutor,
+	useAppInitialization,
+} from '@/hooks/useAppInitialization';
 import {useAppState} from '@/hooks/useAppState';
 import {useContextPercentage} from '@/hooks/useContextPercentage';
 import {useDirectoryTrust} from '@/hooks/useDirectoryTrust';
@@ -49,6 +53,7 @@ import {useModeHandlers} from '@/hooks/useModeHandlers';
 import {useNonInteractiveMode} from '@/hooks/useNonInteractiveMode';
 import {useNotifications} from '@/hooks/useNotifications';
 import {useSessionAutosave} from '@/hooks/useSessionAutosave';
+import {useTerminalTitle} from '@/hooks/useTerminalTitle';
 import {useTerminalRows} from '@/hooks/useTerminalWidth';
 import {ThemeContext} from '@/hooks/useTheme';
 import {TitleShapeContext, updateTitleShape} from '@/hooks/useTitleShape';
@@ -60,6 +65,10 @@ import {CheckpointManager} from '@/services/checkpoint-manager';
 import {setNotificationsConfig} from '@/services/notifications';
 import {getProjectRoot} from '@/services/session-cwd';
 import {getAllSubagentProgress} from '@/services/subagent-events';
+import {
+	resolveTerminalTitleEnabled,
+	type TerminalTitleState,
+} from '@/terminal/terminal-title';
 import type {ThemePreset, TitleShape} from '@/types/ui';
 import {generateKey} from '@/utils/key-generator';
 import {createPinoLogger} from '@/utils/logging/pino-logger';
@@ -82,7 +91,9 @@ export default function App({
 	cliMode,
 	trustDirectory = false,
 	altScreenActive = false,
+	terminalTitleDisabled = false,
 	initialSession,
+	startupNotice,
 	openSessionSelectorOnStart = false,
 }: AppProps) {
 	// Resolve the initial development mode with this precedence:
@@ -290,6 +301,7 @@ export default function App({
 	} = useGlobalHandlerQueues({
 		setPendingQuestion: appState.setPendingQuestion,
 		setIsQuestionMode: appState.setIsQuestionMode,
+		nonInteractiveMode,
 	});
 
 	// Detach from SubagentView whenever an approval, confirmation, or question
@@ -314,6 +326,17 @@ export default function App({
 	React.useEffect(() => {
 		setAutoCommitClient(appState.client);
 	}, [appState.client]);
+
+	// Same for the subagents that inherit the session's provider and model.
+	React.useEffect(() => {
+		if (appState.client && appState.toolManager) {
+			attachSubagentExecutor(
+				appState.toolManager,
+				appState.client,
+				appState.developmentModeRef,
+			);
+		}
+	}, [appState.client, appState.toolManager, appState.developmentModeRef]);
 
 	// Initialize notifications config from app config (once)
 	React.useEffect(() => {
@@ -426,6 +449,34 @@ export default function App({
 		isQuestionMode: appState.isQuestionMode,
 		isGenerating: chatHandler.isGenerating,
 		isToolExecuting: false,
+	});
+
+	// Mirror the project/session name and state into the terminal title, so a
+	// tab waiting for approval is visible from the tab bar. Off when the run is
+	// not interactive (the title would flash and be restored immediately) or
+	// when `--no-title` / `NANOCODER_TERMINAL_TITLE` / `nanocoder.terminalTitle`
+	// turns it off.
+	const terminalTitleEnabled = React.useMemo(
+		() =>
+			!nonInteractiveMode &&
+			resolveTerminalTitleEnabled({
+				configured: getAppConfig().terminalTitle,
+				noTitle: terminalTitleDisabled,
+			}),
+		[nonInteractiveMode, terminalTitleDisabled],
+	);
+	const terminalTitleState: TerminalTitleState =
+		pendingToolConfirmation !== null || pendingSubagentApproval !== null
+			? 'needs-approval'
+			: appState.isQuestionMode
+				? 'needs-answer'
+				: chatHandler.isGenerating || appState.isToolExecuting
+					? 'working'
+					: 'idle';
+	useTerminalTitle({
+		enabled: terminalTitleEnabled,
+		sessionName: appState.sessionName,
+		state: terminalTitleState,
 	});
 
 	// Track context window usage percentage
@@ -698,6 +749,8 @@ export default function App({
 		startupSessionAppliedRef.current = true;
 		if (initialSession) {
 			appHandlers.applySession(initialSession);
+		} else if (startupNotice) {
+			appState.addToChatQueue(warningMsg(startupNotice, 'startup-notice'));
 		} else if (openSessionSelectorOnStart) {
 			appState.setActiveMode('sessionSelector');
 		}

@@ -1,5 +1,5 @@
 import test from 'ava';
-import {mkdirSync, writeFileSync, rmSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, writeFileSync, rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {SubagentLoader} from './subagent-loader.js';
@@ -233,6 +233,29 @@ test.serial('concurrent callers share one load', async t => {
 		await Promise.all([loader.reload(), loader.listSubagents()]);
 		t.is(loader.drainLoadErrors().length, 1);
 	} finally {
+		rmSync(root, {recursive: true, force: true});
+	}
+});
+
+test.serial('a load error the chat already showed is marked as reported', async t => {
+	const {setMessageQueueSink} = await import('@/utils/message-queue-core');
+	const root = mkdtempSync(join(tmpdir(), 'subagent-reported-'));
+	const shown: string[] = [];
+	try {
+		const dir = join(root, '.nanocoder', 'agents');
+		mkdirSync(dir, {recursive: true});
+		writeFileSync(join(dir, 'bad.md'), '---\n- a list\n---\nbody');
+		const errorsOf = async () => {
+			const loader = new SubagentLoader(root);
+			await loader.initialize();
+			return loader.drainLoadErrors().map(error => error.reported);
+		};
+		t.deepEqual(await errorsOf(), [false]);
+		setMessageQueueSink((_type, message) => shown.push(message));
+		t.deepEqual(await errorsOf(), [true]);
+		t.is(shown.length, 1);
+	} finally {
+		setMessageQueueSink(null);
 		rmSync(root, {recursive: true, force: true});
 	}
 });

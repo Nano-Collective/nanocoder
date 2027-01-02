@@ -50,6 +50,12 @@ export interface AppProps {
 	 */
 	altScreenActive?: boolean;
 	/**
+	 * Set by `--no-title`: keep the terminal window/tab title untouched for
+	 * this run. The `nanocoder.terminalTitle` config key and the
+	 * `NANOCODER_TERMINAL_TITLE` environment variable turn it off too.
+	 */
+	terminalTitleDisabled?: boolean;
+	/**
 	 * A session resolved by `cli.tsx` from `--continue`/`--resume <id>` before
 	 * render. Applied once on mount via the same `applySession` path used by
 	 * `/resume` (see App.tsx).
@@ -60,6 +66,8 @@ export interface AppProps {
 	 * (activeMode `'sessionSelector'`) as soon as the app mounts.
 	 */
 	openSessionSelectorOnStart?: boolean;
+	/** Why `--continue` could not pick up a session, shown once on mount. */
+	startupNotice?: string;
 }
 
 /**

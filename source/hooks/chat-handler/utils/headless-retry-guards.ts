@@ -169,7 +169,8 @@ export type RetryGuardVerdict =
  * The `nanocoder.retries` caps for a loop with nobody to ask (`--plain`, ACP):
  * consecutive identical tool calls, consecutive empty turns, malformed
  * tool-call retries and truncated-turn continuations. Each kind of failing
- * turn counts its own streak and resets the others; hitting a cap stops the
+ * turn counts its own streak and resets the others, except that truncated
+ * turns are counted over the whole run; hitting a cap stops the
  * run with the message to show, where the interactive loop would ask.
  */
 export function createHeadlessRetryGuards(limits: RetryLimitsConfig) {

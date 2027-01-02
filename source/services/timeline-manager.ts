@@ -1,3 +1,4 @@
+import {createHash} from 'crypto';
 import {existsSync} from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
@@ -12,6 +13,7 @@ import type {
 	TimelineEntryMeta,
 	TimelineIndex,
 	TimelineIndexEntry,
+	TimelineKeptFile,
 	TimelineRevertPlan,
 	TimelineRevertResult,
 	TimelineScanResult,
@@ -68,6 +70,10 @@ function decodeUtf8(content: Buffer): string | null {
 	}
 }
 
+function fingerprint(content: Buffer): string {
+	return createHash('sha256').update(content).digest('hex');
+}
+
 /**
  * Per-session log of before-images captured ahead of mutating tool calls.
  * Stored under `.nanocoder/timeline/<sessionId>/`.
@@ -82,6 +88,11 @@ export class TimelineManager {
 	private lockHeld = false;
 	private index: TimelineIndex | null = null;
 	private prunedStaleSessions = false;
+	/**
+	 * Snapshotted paths whose executable bit was set, so a restore that has to
+	 * recreate the file can put the bit back.
+	 */
+	private readonly executablePaths = new Set<string>();
 
 	constructor(workspaceRoot: string, sessionId: string) {
 		this.assertSafeId(sessionId);
@@ -216,6 +227,11 @@ export class TimelineManager {
 		if (isProbablyBinary(content)) {
 			return {kind: 'binary'};
 		}
+		if (this.fileSnapshotService.isExecutableInHead(relativePath)) {
+			this.executablePaths.add(relativePath);
+		} else {
+			this.executablePaths.delete(relativePath);
+		}
 		return {kind: 'text', content};
 	}
 
@@ -244,16 +260,31 @@ export class TimelineManager {
 			if (!relative) {
 				continue;
 			}
-			if (this.fileExists(relative)) {
-				existing.push(relative);
+			// A tool writes through a symlink, so the file that changes is the
+			// link's target. Restores refuse to write through a link, so record
+			// the target itself. A link that leaves the workspace, dangles or
+			// names a directory has nothing to record.
+			const linked = this.fileSnapshotService.followSymlink(relative);
+			const target = linked === null ? null : this.toRelativePath(linked);
+			if (target === null) {
+				continue;
+			}
+			if (this.fileExists(target)) {
+				existing.push(target);
 			} else {
-				result.set(relative, null);
+				result.set(target, null);
 			}
 		}
 
 		if (existing.length > 0) {
-			const {snapshots: captured} =
+			const {snapshots: captured, executable} =
 				await this.fileSnapshotService.captureFiles(existing);
+			for (const relative of captured.keys()) {
+				this.executablePaths.delete(relative);
+			}
+			for (const relative of executable) {
+				this.executablePaths.add(relative);
+			}
 
 			for (const [relative, snapshot] of captured) {
 				if (isProbablyBinary(snapshot)) {
@@ -268,6 +299,96 @@ export class TimelineManager {
 		}
 
 		return result;
+	}
+
+	/**
+	 * What is at a path right now: a fingerprint of the bytes, null when nothing
+	 * is there, or undefined when it cannot be read. A symlink is identified by
+	 * its target, so swapping a file for a link to identical bytes still counts
+	 * as a change.
+	 */
+	private async currentState(
+		relativePath: string,
+	): Promise<string | null | undefined> {
+		const absolutePath = path.resolve(this.workspaceRoot, relativePath); // nosemgrep
+		try {
+			const stats = await fs.lstat(absolutePath);
+			if (stats.isSymbolicLink()) {
+				return `link:${await fs.readlink(absolutePath)}`;
+			}
+			return fingerprint(await fs.readFile(absolutePath));
+		} catch (error) {
+			// ENOTDIR: a parent is a file now, so the path cannot exist either.
+			const {code} = error as NodeJS.ErrnoException;
+			return code === 'ENOENT' || code === 'ENOTDIR' ? null : undefined;
+		}
+	}
+
+	/** The before-image of one path in an entry, as `currentState` spells it. */
+	private async beforeState(
+		entry: TimelineIndexEntry,
+		relativePath: string,
+	): Promise<string | null | undefined> {
+		if (entry.createdFiles.includes(relativePath)) return null;
+		if (!ENTRY_ID_PATTERN.test(entry.id)) return undefined;
+		if (this.toRelativePath(relativePath) !== relativePath) return undefined;
+		try {
+			const saved = path.join(this.entryFilesDir(entry.id), relativePath); // nosemgrep
+			return fingerprint(await fs.readFile(saved));
+		} catch {
+			return undefined;
+		}
+	}
+
+	private async statesAfter(
+		relativePaths: string[],
+	): Promise<Record<string, string | null>> {
+		const after: Record<string, string | null> = {};
+		for (const relativePath of relativePaths) {
+			const state = await this.currentState(relativePath);
+			if (state !== undefined) after[relativePath] = state;
+		}
+		return after;
+	}
+
+	/**
+	 * Record what a finished tool call left behind, and forget the paths it did
+	 * not change. A failed edit changes nothing, and keeping its before-image
+	 * would make a later revert undo the user's own work on that file. Returns
+	 * null when that leaves nothing to revert, in which case the checkpoint is
+	 * dropped.
+	 */
+	async recordAfter(checkpointId: string): Promise<TimelineEntryMeta | null> {
+		const index = await this.loadIndex();
+		const position = index.entries.findIndex(
+			candidate => candidate.id === checkpointId,
+		);
+		const entry = index.entries[position];
+		if (!entry) return null;
+
+		const after = await this.statesAfter(entry.filesChanged);
+		const changed: string[] = [];
+		for (const relativePath of entry.filesChanged) {
+			const before = await this.beforeState(entry, relativePath);
+			if (before === undefined || before !== after[relativePath]) {
+				changed.push(relativePath);
+			}
+		}
+
+		if (changed.length === 0) {
+			index.entries.splice(position, 1);
+			await this.saveIndex(index);
+			await this.removeEntryDir(entry.id);
+			return null;
+		}
+
+		entry.after = after;
+		entry.filesChanged = changed;
+		entry.createdFiles = entry.createdFiles.filter(file =>
+			changed.includes(file),
+		);
+		await this.saveIndex(index);
+		return this.toMeta(entry);
 	}
 
 	async list(): Promise<TimelineEntryMeta[]> {
@@ -303,15 +424,42 @@ export class TimelineManager {
 			.map(entry => ({...entry}));
 		if (entries.length === 0) return 0;
 
+		// Every path a revert would restore needs its before-image. Check them
+		// all before copying or publishing anything, so a damaged source cannot
+		// leave the fork with index entries whose files are gone.
+		for (const entry of entries) {
+			const created = new Set(entry.createdFiles);
+			for (const relativePath of entry.filesChanged) {
+				if (created.has(relativePath)) continue;
+				if (this.toRelativePath(relativePath) !== relativePath) continue;
+				const saved = path.join(source.entryFilesDir(entry.id), relativePath); // nosemgrep
+				if (!existsSync(saved)) {
+					throw new Error(
+						`Before-image for '${relativePath}' is missing from checkpoint ${entry.id}`,
+					);
+				}
+			}
+		}
+
 		await ensureNanocoderGitignore(this.workspaceRoot);
 		await fs.mkdir(this.timelineDir, {recursive: true});
-		for (const entry of entries) {
-			const sourceDir = source.entryFilesDir(entry.id);
-			if (existsSync(sourceDir)) {
-				await fs.cp(sourceDir, this.entryFilesDir(entry.id), {
-					recursive: true,
-				});
+		try {
+			for (const entry of entries) {
+				const sourceDir = source.entryFilesDir(entry.id);
+				if (existsSync(sourceDir)) {
+					await fs.cp(sourceDir, this.entryFilesDir(entry.id), {
+						recursive: true,
+					});
+				}
 			}
+		} catch (error) {
+			// Do not leave half-copied before-images behind an unpublished index.
+			await Promise.all(
+				entries.map(entry =>
+					fs.rm(this.entryFilesDir(entry.id), {recursive: true, force: true}),
+				),
+			);
+			throw error;
 		}
 
 		const index: TimelineIndex = {
@@ -435,6 +583,9 @@ export class TimelineManager {
 			return null;
 		}
 
+		const executableFiles = [...existing.keys()].filter(file =>
+			this.executablePaths.has(file),
+		);
 		const id = crypto.randomUUID();
 		const entry: TimelineIndexEntry = {
 			id,
@@ -449,6 +600,10 @@ export class TimelineManager {
 			...(input.turnId ? {turnId: input.turnId} : {}),
 			...(input.promptText ? {promptText: input.promptText} : {}),
 			...(input.messageId ? {messageId: input.messageId} : {}),
+			...(executableFiles.length > 0 ? {executableFiles} : {}),
+			...(input.finished
+				? {after: await this.statesAfter([...existing.keys(), ...createdFiles])}
+				: {}),
 		};
 
 		if (existing.size > 0) {
@@ -476,6 +631,10 @@ export class TimelineManager {
 	 * Entries are walked oldest-first: the first entry that mentions a path
 	 * decides whether it is restored or deleted, because `revertTo` applies
 	 * them newest-first and the oldest before-image is the one left on disk.
+	 *
+	 * A path goes to `keep` instead when something other than the agent may have
+	 * changed it, either since the agent's last call or between two of them:
+	 * restoring or deleting it would destroy work no checkpoint holds.
 	 */
 	async describeRevert(checkpointId: string): Promise<TimelineRevertPlan> {
 		const index = await this.loadIndex();
@@ -485,27 +644,86 @@ export class TimelineManager {
 		}
 
 		const targetIndex = this.expandToTurnStart(index, found);
-		const restore: string[] = [];
-		const remove: string[] = [];
-		const classified = new Set<string>();
-
+		const byPath = new Map<string, TimelineIndexEntry[]>();
 		for (const entry of index.entries.slice(targetIndex)) {
-			const created = new Set(entry.createdFiles);
 			for (const filePath of entry.filesChanged) {
-				if (classified.has(filePath)) continue;
-				classified.add(filePath);
-				if (created.has(filePath)) {
-					remove.push(filePath);
-				} else {
-					restore.push(filePath);
-				}
+				const touching = byPath.get(filePath);
+				if (touching) touching.push(entry);
+				else byPath.set(filePath, [entry]);
 			}
 		}
 
-		return {restore, remove};
+		const restore: string[] = [];
+		const remove: string[] = [];
+		const keep: TimelineKeptFile[] = [];
+		for (const [filePath, touching] of byPath) {
+			const action = touching[0].createdFiles.includes(filePath)
+				? 'delete'
+				: 'restore';
+			const reason = await this.foreignChange(filePath, touching);
+			if (reason) keep.push({path: filePath, action, reason});
+			else if (action === 'delete') remove.push(filePath);
+			else restore.push(filePath);
+		}
+
+		return {restore, remove, keep};
 	}
 
-	async revertTo(checkpointId: string): Promise<TimelineRevertResult> {
+	/**
+	 * Whether reverting `touching` (every entry that changed `filePath`, oldest
+	 * first) could discard a change the agent did not make. Each entry must start
+	 * from what the previous one left, and the disk must still hold what the last
+	 * one left.
+	 */
+	private async foreignChange(
+		filePath: string,
+		touching: TimelineIndexEntry[],
+	): Promise<TimelineKeptFile['reason'] | null> {
+		const current = await this.currentState(filePath);
+		// Already as the revert would leave it: nothing to lose.
+		if (
+			current !== undefined &&
+			current === (await this.beforeState(touching[0], filePath))
+		) {
+			return null;
+		}
+
+		let unknown = false;
+		for (const [position, entry] of touching.entries()) {
+			const left =
+				entry.after && Object.hasOwn(entry.after, filePath)
+					? entry.after[filePath]
+					: undefined;
+			const next = touching[position + 1];
+			const found = next ? await this.beforeState(next, filePath) : current;
+			if (left === undefined || found === undefined) unknown = true;
+			else if (left !== found) return 'changed';
+		}
+		return unknown ? 'unknown' : null;
+	}
+
+	/**
+	 * Revert, but leave every file that may hold someone else's work as it is.
+	 * `overwrite` names the ones the user chose to overwrite anyway, or `'all'`.
+	 */
+	async revertKeepingChanges(
+		checkpointId: string,
+		overwrite: readonly string[] | 'all' = [],
+	): Promise<TimelineRevertResult> {
+		const {keep} = await this.describeRevert(checkpointId);
+		return this.revertTo(
+			checkpointId,
+			overwrite === 'all'
+				? []
+				: keep.map(file => file.path).filter(file => !overwrite.includes(file)),
+		);
+	}
+
+	/** Revert every entry from `checkpointId` on, leaving `keep` untouched. */
+	async revertTo(
+		checkpointId: string,
+		keep: readonly string[] = [],
+	): Promise<TimelineRevertResult> {
 		const index = await this.loadIndex();
 		const found = index.entries.findIndex(entry => entry.id === checkpointId);
 
@@ -526,7 +744,7 @@ export class TimelineManager {
 		const filesFailed: string[] = [];
 
 		for (const entry of toRevert) {
-			const result = await this.restoreEntry(entry);
+			const result = await this.restoreEntry(entry, new Set(keep));
 			filesRestored.push(...result.restored);
 			filesFailed.push(...result.failed);
 		}
@@ -542,6 +760,7 @@ export class TimelineManager {
 			revertedTo: this.toMeta(toRevert[toRevert.length - 1]),
 			filesRestored: [...new Set(filesRestored)],
 			filesFailed: [...new Set(filesFailed)],
+			filesKept: [...keep],
 		};
 	}
 
@@ -636,6 +855,7 @@ export class TimelineManager {
 
 	private async restoreEntry(
 		entry: TimelineIndexEntry,
+		keep: ReadonlySet<string>,
 	): Promise<{restored: string[]; failed: string[]}> {
 		const restored: string[] = [];
 		const failed: string[] = [];
@@ -644,6 +864,7 @@ export class TimelineManager {
 		const filesDir = this.entryFilesDir(entry.id);
 
 		for (const indexedPath of entry.filesChanged) {
+			if (keep.has(indexedPath)) continue;
 			// The index is user-writable JSON on disk. Re-validate every path
 			// before it reaches a write or an unlink, rather than trusting the
 			// normalisation that happened at capture time.
@@ -691,8 +912,10 @@ export class TimelineManager {
 		if (snapshots.size > 0) {
 			// Per-path results: a failure part way must report what already
 			// landed, not discard the whole batch.
-			const result =
-				await this.fileSnapshotService.restoreFilesDetailed(snapshots);
+			const result = await this.fileSnapshotService.restoreFilesDetailed(
+				snapshots,
+				entry.executableFiles,
+			);
 			restored.push(...result.restored);
 			failed.push(...result.failed);
 		}
