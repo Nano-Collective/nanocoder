@@ -202,7 +202,7 @@ const executeGetDiagnostics = async (
 	// Fall back to local LSP
 	const lspManager = await getLSPManager();
 
-	if (!lspManager.isInitialized()) {
+	if (!lspManager.hasFinishedStartup()) {
 		return 'No diagnostics source available. Either connect VS Code with --vscode flag, or install a language server.';
 	}
 

@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import test from 'ava';
+import {setMessageQueueSink} from '@/utils/message-queue-core';
 import {
 	LSPManager,
 	type LSPManagerConfig,
@@ -412,9 +413,23 @@ test('LSPManager - getStatus returns correct structure', t => {
 	}
 });
 
-// Note: Tests for initialize with invalid server commands are not included as
-// they cause uncaught exceptions from child_process.spawn that AVA cannot properly catch.
-// Error handling for invalid servers is tested via manual integration testing.
+test.serial('failed startup leaves the manager uninitialized', async t => {
+	const manager = new LSPManager();
+	t.teardown(() => manager.shutdown());
+	const results = await manager.initialize({
+		autoDiscover: false,
+		servers: [{
+			name: 'broken',
+			command: process.execPath,
+			args: ['-e', 'process.exit(1)'],
+			languages: ['ts'],
+		}],
+	});
+	t.false(results[0]!.success);
+	t.false(manager.isInitialized());
+	t.false(manager.getStatus().initialized);
+	t.regex(manager.getUnavailableReason('test.ts') ?? '', /broken/);
+});
 
 // Content parameter in openDocument
 test('LSPManager - openDocument accepts optional content', async t => {
@@ -710,6 +725,8 @@ test.serial(
 				],
 			});
 
+			t.false(manager.isInitialized());
+			t.true(manager.hasLanguageSupport('test.ts'));
 			const status = manager.getStatus();
 			t.falsy(status.servers.find(s => s.name === 'configured-ts'));
 			const discovered = status.servers.find(
@@ -738,6 +755,10 @@ test.serial(
 			rootUri: pathToFileURL(fixtureDir).href,
 		});
 
+		const messages: string[] = [];
+		setMessageQueueSink((_type, message) => messages.push(message));
+		t.teardown(() => setMessageQueueSink(null));
+
 		try {
 			await manager.initialize({
 				autoDiscover: false,
@@ -757,6 +778,9 @@ test.serial(
 				],
 			});
 
+			t.true(manager.isInitialized());
+			t.true(messages.some(message => message.includes('first-ts') &&
+				message.includes('second-ts') && message.includes('.ts')));
 			const status = manager.getStatus();
 			const first = status.servers.find(s => s.name === 'first-ts');
 			const second = status.servers.find(s => s.name === 'second-ts');

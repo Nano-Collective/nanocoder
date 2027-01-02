@@ -18,7 +18,7 @@ const mockVSCodeServer = {
 
 // Mock LSP manager
 const mockLSPManager = {
-	isInitialized: () => true,
+	hasFinishedStartup: () => true,
 	hasLanguageSupport: () => true,
 	openDocument: async () => {},
 	getDiagnostics: async () => [],

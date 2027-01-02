@@ -108,7 +108,7 @@ export class LSPManager extends EventEmitter {
 	// server that does not publish for clean files costs the wait only once.
 	private diagnosticsTimedOut: Set<string> = new Set();
 	private rootUri: string;
-	private initialized: boolean = false;
+	private startup: 'idle' | 'success' | 'failed' = 'idle';
 	private restartCounts: Map<string, number> = new Map(); // serverName -> restarts
 	// extension -> why its server is down, so a diagnostics call can say so
 	// instead of looking like the file type was never supported.
@@ -128,6 +128,7 @@ export class LSPManager extends EventEmitter {
 		const configured: LSPServerConfig[] = [];
 		const discovered: LSPServerConfig[] = [];
 		this.shuttingDown = false;
+		this.startup = 'idle';
 
 		if (config.servers) {
 			for (const server of config.servers) {
@@ -165,6 +166,21 @@ export class LSPManager extends EventEmitter {
 
 		await Promise.all(startPromises);
 		this.registerLanguageMappings(configured, discovered);
+		for (const server of serversToStart) {
+			if (!this.clients.has(server.name)) continue;
+			const conflicts: string[] = [];
+			for (const lang of server.languages) {
+				const owner = this.languageToServer.get(lang);
+				if (owner && owner !== server.name) {
+					conflicts.push(`.${lang} handled by "${owner}"`);
+				}
+			}
+			if (conflicts.length > 0) {
+				notifyInfo(
+					`Language server "${server.name}" skipped overlapping file types: ${conflicts.join(', ')}.`,
+				);
+			}
+		}
 		await this.stopUnclaimedDiscoveredServers(discovered);
 
 		for (const result of results) {
@@ -177,7 +193,9 @@ export class LSPManager extends EventEmitter {
 			);
 		}
 
-		this.initialized = true;
+		this.startup = results.every(result => result.success)
+			? 'success'
+			: 'failed';
 		return results;
 	}
 
@@ -414,7 +432,7 @@ export class LSPManager extends EventEmitter {
 		this.diagnosticsTimedOut.clear();
 		this.restartCounts.clear();
 		this.unavailableReasons.clear();
-		this.initialized = false;
+		this.startup = 'idle';
 	}
 
 	/**
@@ -694,10 +712,15 @@ export class LSPManager extends EventEmitter {
 	}
 
 	/**
-	 * Check if manager is initialized
+	 * Whether every attempted server started successfully.
 	 */
 	isInitialized(): boolean {
-		return this.initialized;
+		return this.startup === 'success';
+	}
+
+	/** Tools can use healthy servers and report startup errors after a failed start. */
+	hasFinishedStartup(): boolean {
+		return this.startup !== 'idle';
 	}
 
 	/**
@@ -725,7 +748,7 @@ export class LSPManager extends EventEmitter {
 		}
 
 		return {
-			initialized: this.initialized,
+			initialized: this.isInitialized(),
 			servers,
 		};
 	}
