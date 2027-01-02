@@ -1,10 +1,19 @@
 import {spawn} from 'node:child_process';
 import {existsSync} from 'node:fs';
-import {mkdtemp, readdir, readFile, rm, unlink, writeFile} from 'node:fs/promises';
+import {
+	mkdir,
+	mkdtemp,
+	readdir,
+	readFile,
+	rm,
+	unlink,
+	writeFile,
+} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import test from 'ava';
+import {reloadAppConfig} from '@/config/index';
 import {type Session, SessionManager} from './session-manager.js';
 
 console.log('\nsession-manager-index.spec.ts');
@@ -251,3 +260,173 @@ test.serial('a file whose inner id differs from its name is not indexed', async 
 	await second.initialize();
 	t.deepEqual(await second.listSessions(), []);
 });
+
+function pauseAfterRead(manager: SessionManager): {
+	readCompleted: Promise<void>;
+	resume: () => void;
+} {
+	let markReadCompleted!: () => void;
+	const readCompleted = new Promise<void>(resolve => {
+		markReadCompleted = resolve;
+	});
+	let resume!: () => void;
+	const gate = new Promise<void>(resolve => {
+		resume = resolve;
+	});
+
+	const originalRead = manager.readSessionResult.bind(manager);
+	manager.readSessionResult = async (id: string) => {
+		const result = await originalRead(id);
+		markReadCompleted();
+		await gate;
+		return result;
+	};
+
+	return {readCompleted, resume};
+}
+
+test.serial(
+	'loadSession does not overwrite a concurrent pin and retention keeps the pinned session',
+	async t => {
+		const managerA = new SessionManager(sessionsDir);
+		const managerB = new SessionManager(sessionsDir);
+		await managerA.initialize();
+		await managerB.initialize();
+
+		const created = await managerA.createSession(sessionData('concurrent-pin'));
+		const {readCompleted, resume} = pauseAfterRead(managerA);
+
+		const loadPromise = managerA.loadSession(created.id);
+		await readCompleted;
+
+		const pinned = await managerB.setPinned(created.id, true);
+		t.true(pinned?.pinned);
+
+		resume();
+		const loaded = await loadPromise;
+		t.truthy(loaded);
+
+		// Session file and index must both still carry the pin.
+		t.true((await managerB.readSession(created.id))?.pinned);
+		t.true((await managerB.getSessionMetadata(created.id))?.pinned);
+
+		// Restart with maxSessions = 1 and create a new unpinned session.
+		const prevConfigDir = process.env.NANOCODER_CONFIG_DIR;
+		const customConfigDir = await mkdtemp(join(tmpdir(), 'session-cfg-test-'));
+		t.teardown(() => rm(customConfigDir, {recursive: true, force: true}));
+		await mkdir(customConfigDir, {recursive: true});
+		process.env.NANOCODER_CONFIG_DIR = customConfigDir;
+
+		try {
+			await writeFile(
+				join(customConfigDir, 'nanocoder-preferences.json'),
+				JSON.stringify({nanocoder: {sessions: {maxSessions: 1}}}),
+				'utf-8',
+			);
+			reloadAppConfig();
+
+			const restarted = new SessionManager(sessionsDir);
+			await restarted.initialize();
+			t.true((await restarted.getSessionMetadata(created.id))?.pinned);
+
+			const newer = await restarted.createSession(sessionData('unpinned-new'));
+			const survivingIds = (await restarted.listSessions())
+				.map(s => s.id)
+				.sort();
+			t.deepEqual(survivingIds, [created.id, newer.id].sort());
+
+			const afterRetention = await restarted.readSessionResult(created.id);
+			t.true(afterRetention.ok);
+			if (afterRetention.ok) {
+				t.true(afterRetention.session.pinned);
+			}
+		} finally {
+			if (prevConfigDir === undefined) {
+				delete process.env.NANOCODER_CONFIG_DIR;
+			} else {
+				process.env.NANOCODER_CONFIG_DIR = prevConfigDir;
+			}
+			reloadAppConfig();
+		}
+	},
+);
+
+test.serial(
+	'loadSession preserves concurrent rename and unpin in the index',
+	async t => {
+		const managerA = new SessionManager(sessionsDir);
+		const managerB = new SessionManager(sessionsDir);
+		await managerA.initialize();
+		await managerB.initialize();
+
+		const created = await managerA.createSession({
+			...sessionData('Original'),
+			pinned: true,
+		});
+		const {readCompleted, resume} = pauseAfterRead(managerA);
+
+		const loadPromise = managerA.loadSession(created.id);
+		await readCompleted;
+
+		await managerB.renameSession(created.id, 'Renamed concurrently');
+		await managerB.setPinned(created.id, false);
+
+		resume();
+		const loaded = await loadPromise;
+		t.truthy(loaded);
+
+		const entry = await managerB.getSessionMetadata(created.id);
+		t.is(entry?.title, 'Renamed concurrently');
+		t.true(entry?.titleManuallySet);
+		t.is(entry?.pinned, undefined);
+	},
+);
+
+test.serial(
+	'loadSession does not re-index a session deleted concurrently',
+	async t => {
+		const managerA = new SessionManager(sessionsDir);
+		const managerB = new SessionManager(sessionsDir);
+		await managerA.initialize();
+		await managerB.initialize();
+
+		const created = await managerA.createSession(sessionData('to-delete'));
+		const {readCompleted, resume} = pauseAfterRead(managerA);
+
+		const loadPromise = managerA.loadSession(created.id);
+		await readCompleted;
+
+		await managerB.deleteSession(created.id);
+
+		resume();
+		const loaded = await loadPromise;
+		t.is(loaded, null);
+		t.deepEqual(await managerB.listSessions(), []);
+	},
+);
+
+test.serial(
+	'loadSession re-reads changed file when re-indexing a missing entry',
+	async t => {
+		const managerA = new SessionManager(sessionsDir);
+		const managerB = new SessionManager(sessionsDir);
+		await managerA.initialize();
+		await managerB.initialize();
+
+		const created = await managerA.createSession(sessionData('missing-entry'));
+		const {readCompleted, resume} = pauseAfterRead(managerA);
+
+		const loadPromise = managerA.loadSession(created.id);
+		await readCompleted;
+
+		await managerB.setPinned(created.id, true);
+		await writeFile(join(sessionsDir, 'sessions.json'), '[]');
+
+		resume();
+		const loaded = await loadPromise;
+		t.truthy(loaded);
+
+		const entry = await managerB.getSessionMetadata(created.id);
+		t.true(entry?.pinned);
+	},
+);
