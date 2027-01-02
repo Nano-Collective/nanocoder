@@ -934,6 +934,80 @@ test.serial(
 	},
 );
 
+test.serial(
+	'getDefaultBranchSync resolves the default branch from a linked worktree',
+	t => {
+		if (!isGitAvailable()) {
+			t.pass('git not available; skipping');
+			return;
+		}
+		const dir = mkdtempSync(join(tmpdir(), 'nanocoder-git-test-'));
+		const repo = join(dir, 'repo');
+		const worktree = join(dir, 'worktree');
+		try {
+			mkdirSync(repo);
+			execSync('git init -q -b main', {cwd: repo});
+			execSync(
+				'git -c user.email=t@t -c user.name=t commit --allow-empty -q -m init',
+				{cwd: repo},
+			);
+			execSync('git worktree add -q -b feature/x ../worktree', {cwd: repo});
+			t.is(getDefaultBranchSync(worktree), 'main');
+
+			execSync('git pack-refs --all', {cwd: repo});
+			t.is(getDefaultBranchSync(worktree), 'main');
+
+			// origin/HEAD wins over a local main, as it does in the main checkout.
+			execSync('git update-ref refs/remotes/origin/develop HEAD', {cwd: repo});
+			execSync(
+				'git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/develop',
+				{cwd: repo},
+			);
+			t.is(getDefaultBranchSync(worktree), 'develop');
+			t.is(getDefaultBranchSync(repo), 'develop');
+		} finally {
+			rmSync(dir, {recursive: true, force: true});
+		}
+	},
+);
+
+test.serial(
+	'getGitStatusSummarySync marks the default branch in a worktree of a bare repo',
+	t => {
+		if (!isGitAvailable()) {
+			t.pass('git not available; skipping');
+			return;
+		}
+		const dir = mkdtempSync(join(tmpdir(), 'nanocoder-git-test-'));
+		const seed = join(dir, 'seed');
+		const bare = join(dir, 'bare.git');
+		try {
+			mkdirSync(seed);
+			execSync('git init -q -b main', {cwd: seed});
+			execSync(
+				'git -c user.email=t@t -c user.name=t commit --allow-empty -q -m init',
+				{cwd: seed},
+			);
+			execSync('git clone -q --bare seed bare.git', {cwd: dir});
+			execSync('git worktree add -q ../main main', {cwd: bare});
+			execSync('git worktree add -q -b feature/x ../feature main', {cwd: bare});
+
+			t.deepEqual(getGitStatusSummarySync(join(dir, 'main')), {
+				branch: 'main',
+				detached: false,
+				isDefault: true,
+			});
+			t.deepEqual(getGitStatusSummarySync(join(dir, 'feature')), {
+				branch: 'feature/x',
+				detached: false,
+				isDefault: false,
+			});
+		} finally {
+			rmSync(dir, {recursive: true, force: true});
+		}
+	},
+);
+
 // ============================================================================
 // pushBranch — real local bare-repo "remote", no network/gh dependency.
 // Mirrors postPrComment/createDraftPr in never being
