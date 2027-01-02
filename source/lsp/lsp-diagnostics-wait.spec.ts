@@ -167,3 +167,22 @@ test.serial(
 		t.regex(text(await execute({path}, {})), /^No diagnostics found/);
 	},
 );
+
+test.serial('diagnostics still work when another server fails to start', async t => {
+	const manager = await getLSPManager({rootUri: pathToFileURL(fixtureDir).href});
+	await manager.initialize({
+		autoDiscover: false,
+		servers: [
+			serverConfig,
+			{
+				...serverConfig,
+				name: 'broken',
+				languages: ['other'],
+				env: {FAKE_LSP_NO_TS: '1'},
+			},
+		],
+	});
+	t.false(manager.isInitialized());
+	const result = text(await execute({path: join(fixtureDir, 'bad.fake')}, {}));
+	t.regex(result, /ERROR at line 1:7: \[fake\]/);
+});

@@ -34,7 +34,7 @@ export type FormatOptions = Pick<FormattingOptions, 'tabSize' | 'insertSpaces'>;
 
 /** Minimal LSP surface used by format orchestration — keeps execute testable. */
 export type FormatLspManager = {
-	isInitialized(): boolean;
+	hasFinishedStartup(): boolean;
 	hasLanguageSupport(filePath: string): boolean;
 	supportsDocumentFormatting(filePath: string): boolean;
 	openDocument(filePath: string): Promise<boolean>;
@@ -309,7 +309,7 @@ export async function formatFileWithLsp(
 ): Promise<string> {
 	const formatResult = validateEditableFormat(absPath);
 	if (!formatResult.valid) throw new Error(formatResult.error);
-	if (!manager.isInitialized()) {
+	if (!manager.hasFinishedStartup()) {
 		return 'No language server available. Install a language server for this file type, or run with --vscode.';
 	}
 

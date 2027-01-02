@@ -39,7 +39,7 @@ function mockManager(
 	overrides: Partial<FormatLspManager> = {},
 ): FormatLspManager {
 	return {
-		isInitialized: () => true,
+		hasFinishedStartup: () => true,
 		hasLanguageSupport: () => true,
 		supportsDocumentFormatting: () => true,
 		openDocument: async () => true,
@@ -322,7 +322,7 @@ test('formatFileWithLsp: returns clear message when LSP not initialized', async 
 	const message = await formatFileWithLsp(
 		'/tmp/unused.ts',
 		'src/unused.ts',
-		mockManager({isInitialized: () => false}),
+		mockManager({hasFinishedStartup: () => false}),
 	);
 	t.regex(message, /No language server available/);
 });
