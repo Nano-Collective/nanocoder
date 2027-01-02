@@ -614,22 +614,78 @@ export class SessionManager {
 		const result = await this.readSessionResult(sessionId);
 		if (!result.ok) return null;
 
-		const updatedSession = {
-			...result.session,
-			lastAccessedAt: new Date().toISOString(),
-		};
+		const readVersion = this.knownFileVersions.get(sessionId);
+		const sessionFilePath = path.join(this.sessionsDir, `${sessionId}.json`); // nosemgrep
 
 		// Record the access in the index only. Rewriting the whole session file
 		// for one timestamp made resuming a large session slow; the file picks up
 		// the new time on its next save. Until then, an index rebuilt from the
 		// session files (rebuildIndex) falls back to the file's older time.
-		await this.withIndexLock(async () =>
-			this.writeIndexEntryLocked(
-				toSessionMetadata(updatedSession),
-				await this.readIndex(),
-			),
-		);
-		return updatedSession;
+		const lastAccessedAt = await this.withIndexLock(async () => {
+			const currentVersion = await getFileVersion(sessionFilePath);
+			if (currentVersion === null) {
+				this.knownFileVersions.delete(sessionId);
+				return null;
+			}
+
+			const sessions = await this.readIndex();
+			const existing = sessions.find(s => s.id === result.session.id);
+			const accessedAt = new Date().toISOString();
+			const accessedTime = Date.parse(accessedAt);
+
+			if (existing) {
+				// Update only lastAccessedAt on the locked index entry so
+				// concurrent metadata updates (such as setPinned or rename)
+				// are never overwritten with the pre-lock snapshot.
+				const existingTime = Date.parse(existing.lastAccessedAt);
+				const nextAccessedAt =
+					Number.isFinite(existingTime) && existingTime > accessedTime
+						? existing.lastAccessedAt
+						: accessedAt;
+				await this.writeIndexEntryLocked(
+					{...existing, lastAccessedAt: nextAccessedAt},
+					sessions,
+				);
+				return nextAccessedAt;
+			}
+
+			// The session file exists on disk but had no index entry. If the
+			// file changed before we acquired the lock, re-read it so we index
+			// the current metadata instead of the stale pre-lock snapshot.
+			let metadataSource = result.session;
+			if (readVersion !== undefined && currentVersion !== readVersion) {
+				try {
+					const freshData = await fs.readFile(sessionFilePath, 'utf-8');
+					const parsed: unknown = JSON.parse(freshData);
+					if (!isValidSession(parsed) || parsed.id !== sessionId) {
+						return null;
+					}
+					metadataSource = parsed;
+				} catch {
+					// If the file disappeared or became unreadable mid-read, do
+					// not write stale metadata into the index.
+					return null;
+				}
+			}
+
+			const sourceTime = Date.parse(metadataSource.lastAccessedAt);
+			const nextAccessedAt =
+				Number.isFinite(sourceTime) && sourceTime > accessedTime
+					? metadataSource.lastAccessedAt
+					: accessedAt;
+			await this.writeIndexEntryLocked(
+				{...toSessionMetadata(metadataSource), lastAccessedAt: nextAccessedAt},
+				sessions,
+			);
+			return nextAccessedAt;
+		});
+
+		if (lastAccessedAt === null) return null;
+
+		return {
+			...result.session,
+			lastAccessedAt,
+		};
 	}
 
 	/** Persist a user-chosen title, marking it so autosave stops overwriting it. */
