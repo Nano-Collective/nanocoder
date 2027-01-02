@@ -332,6 +332,22 @@ shellCase('runScript: zero exit returns stdout with EXIT_CODE prefix', async t =
 	t.is(result, 'EXIT_CODE: 0\nhello');
 });
 
+shellCase('runScript: a script killed by a signal does not report exit code 0', async t => {
+	const run = (script: string) =>
+		runScript(script, {
+			cwd: testDir,
+			env: process.env,
+			shell: '/bin/sh',
+			timeoutMs: 5_000,
+		});
+
+	// The shell itself dies here, as it does when it execs its only command
+	// and that command crashes or is OOM-killed: Node reports a signal and no
+	// exit code.
+	t.is(await run('echo partial; kill -9 $$'), 'EXIT_CODE: 137\npartial');
+	t.is(await run('kill -15 $$'), 'EXIT_CODE: 143\n');
+});
+
 shellCase('runScript: timeout kills long-running script', async t => {
 	await t.throwsAsync(
 		runScript(`sleep 5`, {
