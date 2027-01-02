@@ -1,3 +1,4 @@
+import path from 'node:path';
 import test from 'ava';
 import React from 'react';
 import stripAnsi from 'strip-ansi';
@@ -332,9 +333,10 @@ const stubSessions: SessionMetadata[] = [
 // Serial: these swap the sessionManager singleton's listSessions.
 const renderWithStubbedSessions = (
 	props: Partial<React.ComponentProps<typeof SessionSelector>> = {},
+	fixtures: SessionMetadata[] = stubSessions,
 ) => {
 	const original = sessionManager.listSessions;
-	sessionManager.listSessions = async () => stubSessions;
+	sessionManager.listSessions = async () => fixtures;
 	const rendered = renderWithTheme(
 		React.createElement(SessionSelector, {
 			onSelect: () => {},
@@ -426,6 +428,169 @@ test.serial('session-selector selects the filtered session on Enter', async t =>
 		t.is(selected!.id, 'b');
 	} finally {
 		restore();
+	}
+});
+
+const projectFixtures: SessionMetadata[] = [
+	{
+		...makeSession('client', 'Fix failing tests', 3),
+		workingDirectory: path.resolve('synthetic-projects', 'client', 'api'),
+	},
+	{
+		...makeSession('server', 'Fix failing tests', 2),
+		workingDirectory: path.resolve('synthetic-projects', 'server', 'api'),
+	},
+	{
+		...makeSession('unknown', 'Old session', 1),
+		workingDirectory: '',
+	},
+	{
+		...makeSession('tools', 'Update docs', 1),
+		workingDirectory: path.resolve('synthetic-projects', 'tools'),
+	},
+];
+
+const clientLabel = path.join('client', 'api');
+const serverLabel = path.join('server', 'api');
+
+test.serial('all-projects selector distinguishes same-named folders and shows missing directories', async t => {
+	const { frame, restore } = renderWithStubbedSessions({showAll: true}, projectFixtures);
+	try {
+		await waitUntil(() => frame().includes('Fix failing tests'));
+		t.true(frame().includes(clientLabel));
+		t.true(frame().includes(serverLabel));
+		t.true(frame().includes('Unknown project'));
+		t.true(frame().includes('[tools]'));
+		t.false(frame().includes('synthetic-projects'));
+	} finally {
+		restore();
+	}
+});
+
+test.serial('all-projects sessions in equivalent directories share one project label', async t => {
+	const original = projectFixtures[0]!;
+	const variant = process.platform === 'win32' ? original.workingDirectory.toUpperCase() : original.workingDirectory + path.sep;
+	const fixtures = [original, {...original, id: 'client-other', title: 'Another client thread', workingDirectory: variant}, projectFixtures[1]!];
+	const {frame, restore} = renderWithStubbedSessions({showAll: true}, fixtures);
+	try {
+		await waitUntil(() => frame().includes('Another client thread'));
+		t.is(frame().split(`[${clientLabel}]`).length - 1, 2);
+		t.true(frame().includes(serverLabel));
+	} finally {
+		restore();
+	}
+});
+
+test.serial('all-projects selector searches by folder and keeps the filtered session ID', async t => {
+	let selected: SessionMetadata | null = null;
+	const {stdin, frame, restore} = renderWithStubbedSessions({
+		showAll: true,
+		onSelect: session => { selected = session; },
+	}, projectFixtures);
+	try {
+		await waitUntil(() => frame().includes('Fix failing tests'));
+		await typeFilter(stdin, frame, 'server');
+		t.true(frame().includes(serverLabel));
+		t.false(frame().includes(clientLabel));
+		stdin.write('\r');
+		await waitUntil(() => selected !== null);
+		t.is(selected!.id, 'server');
+	} finally {
+		restore();
+	}
+});
+
+test.serial('all-projects filtering pins and deletes the correct same-titled session', async t => {
+	const pins: Array<[string, boolean]> = [];
+	const deleted: string[] = [];
+	const {stdin, frame, restore} = renderWithStubbedSessions({
+		showAll: true,
+		onPinSession: (id, pinned) => { pins.push([id, pinned]); },
+		onDeleteSession: id => { deleted.push(id); },
+	}, projectFixtures);
+	try {
+		await waitUntil(() => frame().includes('Fix failing tests'));
+		await typeFilter(stdin, frame, 'server');
+		t.true(frame().includes(serverLabel));
+		stdin.write('\u0010');
+		await waitUntil(() => pins.length === 1);
+		await waitUntil(() => frame().includes('[pinned]'));
+		t.deepEqual(pins, [['server', true]]);
+		stdin.write('\u0004');
+		await waitUntil(() => frame().includes('Delete "Fix failing tests"?'));
+		t.deepEqual(deleted, []);
+		stdin.write('y');
+		await waitUntil(() => deleted.length === 1);
+		t.deepEqual(deleted, ['server']);
+	} finally {
+		restore();
+	}
+});
+
+test.serial('project-local selector stays title-only', async t => {
+	const {stdin, frame, restore} = renderWithStubbedSessions({}, projectFixtures);
+	try {
+		await waitUntil(() => frame().includes('Fix failing tests'));
+		t.false(frame().includes(clientLabel));
+		t.false(frame().includes(serverLabel));
+		await typeFilter(stdin, frame, 'server');
+		await waitUntil(() => frame().includes('No matches for "server"'));
+	} finally {
+		restore();
+	}
+});
+
+test.serial('all-projects selector keeps both folder labels readable on narrow terminals', async t => {
+	const previousColumns = process.stdout.columns;
+	process.stdout.columns = 48;
+	let restore: (() => void) | undefined;
+	try {
+		const rendered = renderWithStubbedSessions({showAll: true}, projectFixtures);
+		restore = rendered.restore;
+		await waitUntil(() => rendered.frame().includes('Type to filter'));
+		t.true(rendered.frame().includes(clientLabel));
+		t.true(rendered.frame().includes(serverLabel));
+	} finally {
+		restore?.();
+		process.stdout.columns = previousColumns;
+	}
+});
+
+test.serial('all-projects selector keeps exact titles ahead of prefix matches', async t => {
+	let selected: SessionMetadata | null = null;
+	const fixtures = [
+		{...projectFixtures[0]!, title: 'Fix failing tests next'},
+		projectFixtures[1]!,
+	];
+	const {stdin, frame, restore} = renderWithStubbedSessions({showAll: true, onSelect: session => {selected = session;}}, fixtures);
+	try {
+		await waitUntil(() => frame().includes('Fix failing tests'));
+		await typeFilter(stdin, frame, 'Fix failing tests');
+		stdin.write('\r');
+		await waitUntil(() => selected !== null);
+		t.is(selected!.id, 'server');
+	} finally {
+		restore();
+	}
+});
+
+test.serial('narrow all-projects labels retain the distinguishing part of long folders', async t => {
+	const previousColumns = process.stdout.columns;
+	process.stdout.columns = 48;
+	let restore: (() => void) | undefined;
+	try {
+		const fixtures = [
+			{...projectFixtures[0]!, workingDirectory: path.resolve('synthetic-projects', 'very-long-prefix-for-project-alpha-service-with-extra-long-suffix', 'api')},
+			{...projectFixtures[1]!, workingDirectory: path.resolve('synthetic-projects', 'very-long-prefix-for-project-beta-service-with-extra-long-suffix', 'api')},
+		];
+		const rendered = renderWithStubbedSessions({showAll: true}, fixtures);
+		restore = rendered.restore;
+		await waitUntil(() => rendered.frame().includes('Type to filter'));
+		t.regex(rendered.frame(), /alpha/);
+		t.regex(rendered.frame(), /beta/);
+	} finally {
+		restore?.();
+		process.stdout.columns = previousColumns;
 	}
 });
 

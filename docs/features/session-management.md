@@ -21,6 +21,8 @@ You can also use the aliases `/sessions` or `/history`.
 
 Resuming switches to the provider and model the session was using. If that provider is no longer configured, Nanocoder shows an error and keeps your current model.
 
+Use `/resume --all` to browse sessions across every project. It shows compact project folder labels beside each title and includes the folder name in search. Folders with the same name include enough of their parent path to tell them apart.
+
 In the selector, start typing to filter sessions by title; Backspace edits the filter, arrow keys and Enter pick a result, and Esc cancels. Pinned sessions are marked `[pinned]`. Press Ctrl+D on the highlighted session and then `y` to delete it, or Ctrl+P to pin or unpin it.
 
 ## Deleting or Pinning a Session

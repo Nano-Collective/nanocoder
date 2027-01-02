@@ -1,5 +1,8 @@
+import path from 'node:path';
+import cliTruncate from 'cli-truncate';
 import {Box, Text, useInput} from 'ink';
-import React, {useCallback, useEffect, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useState} from 'react';
+import stringWidth from 'string-width';
 import {FilterableSelectList} from '@/components/filterable-select-list';
 import {TitledBoxWithPreferences} from '@/components/ui/titled-box';
 import {
@@ -9,6 +12,8 @@ import {
 import {useTheme} from '@/hooks/useTheme';
 import type {SessionMetadata} from '@/session/session-manager';
 import {sessionManager} from '@/session/session-manager';
+import {truncateMiddle} from '@/utils/fs/path';
+import {normalizeForCompare} from '@/utils/fs/path-validation';
 
 interface SessionSelectorProps {
 	onSelect: (session: SessionMetadata | null) => void;
@@ -48,6 +53,107 @@ export function formatMessageCount(count: number): string {
 	return `${count} message${count !== 1 ? 's' : ''}`;
 }
 
+// Use the shortest unique directory suffix. Sessions in the same project share a label.
+function projectLabels(
+	sessions: readonly SessionMetadata[],
+): Map<string, string> {
+	const directories = [
+		...new Set(
+			sessions.map(session => session.workingDirectory).filter(Boolean),
+		),
+	];
+	const projects = new Map<string, {display: string; parts: string[]}>();
+	const compare = (label: string) =>
+		process.platform === 'win32' ? label.toLowerCase() : label;
+	for (const directory of directories) {
+		const key = normalizeForCompare(directory);
+		if (!projects.has(key)) {
+			const display = path.resolve(directory);
+			const root = path.parse(display).root;
+			const parts = display.slice(root.length).split(path.sep).filter(Boolean);
+			projects.set(key, {display, parts});
+		}
+	}
+	const byProject = new Map<string, string>();
+	for (const [key, {display, parts}] of projects) {
+		let label = display;
+		for (let depth = 1; depth <= parts.length; depth++) {
+			const suffix = parts.slice(-depth).join(path.sep);
+			if (
+				[...projects].every(
+					([otherKey, other]) =>
+						otherKey === key ||
+						compare(other.parts.slice(-depth).join(path.sep)) !==
+							compare(suffix),
+				)
+			) {
+				label = suffix;
+				break;
+			}
+		}
+		byProject.set(key, label);
+	}
+	return new Map(
+		directories.map(directory => [
+			directory,
+			byProject.get(normalizeForCompare(directory)) ?? directory,
+		]),
+	);
+}
+
+// Remove a shared prefix before truncating colliding long labels, retaining the part that differs.
+function compactProjectLabels(
+	labels: Iterable<string>,
+	width: number,
+): Map<string, string> {
+	const unique = [...new Set(labels)].sort();
+	const groups = new Map<string, string[]>();
+	for (const label of unique) {
+		const short = truncateMiddle(label, width);
+		groups.set(short, [...(groups.get(short) ?? []), label]);
+	}
+	const compact = new Map<string, string>();
+	for (const [short, group] of groups) {
+		const [first] = group;
+		if (group.length === 1 && first !== undefined) {
+			compact.set(first, short);
+			continue;
+		}
+		const characters = group.map(label => Array.from(label));
+		let prefix = 0;
+		while (
+			characters[0]?.[prefix] !== undefined &&
+			characters.every(parts => parts[prefix] === characters[0]?.[prefix])
+		)
+			prefix++;
+		for (const [index, label] of group.entries()) {
+			compact.set(
+				label,
+				truncateMiddle(
+					`…${characters[index]?.slice(prefix).join('') ?? ''}`,
+					width,
+				),
+			);
+		}
+	}
+	// If the terminal is too narrow for meaningful differences, keep stable distinct row labels.
+	if (new Set(compact.values()).size !== unique.length) {
+		for (const [index, label] of unique.entries()) {
+			const marker = `${index + 1}:`;
+			compact.set(
+				label,
+				cliTruncate(
+					marker +
+						truncateMiddle(label, Math.max(0, width - stringWidth(marker))),
+					width,
+					{truncationCharacter: '…'},
+				),
+			);
+		}
+	}
+	return compact;
+}
+
 const SessionSelector: React.FC<SessionSelectorProps> = ({
 	onSelect,
 	onCancel,
@@ -64,6 +170,21 @@ const SessionSelector: React.FC<SessionSelectorProps> = ({
 	const {colors} = useTheme();
 	const boxWidth = useTerminalWidth();
 	const {actualWidth, truncate} = useResponsiveTerminal();
+	const labels = useMemo(
+		() => (showAll ? projectLabels(sessions) : new Map<string, string>()),
+		[sessions, showAll],
+	);
+	const leadingWidth = stringWidth(
+		`[${sessions.length}] ${sessions.some(session => session.pinned) ? '[pinned] ' : ''}`,
+	);
+	const folderColumns = Math.max(
+		1,
+		Math.min(actualWidth, boxWidth) - 8 - leadingWidth - 3 - 8,
+	);
+	const compactLabels = useMemo(
+		() => compactProjectLabels(labels.values(), folderColumns),
+		[labels, folderColumns],
+	);
 
 	const loadSessions = useCallback(async () => {
 		try {
@@ -233,6 +354,37 @@ const SessionSelector: React.FC<SessionSelectorProps> = ({
 			? ` · fork of ${truncate(parentTitle, 24)}`
 			: '';
 		const suffix = ` (${formatMessageCount(session.messageCount)}) - ${formatTimeAgo(session.lastAccessedAt)}${forkSuffix}`;
+		if (showAll) {
+			const label = labels.get(session.workingDirectory);
+			const folder = label
+				? (compactLabels.get(label) ?? label)
+				: truncateMiddle('Unknown project', folderColumns);
+			const beginning = `${prefix}${pinMark}`;
+			// Keep titles and project labels readable before count and age on narrow terminals.
+			const room = Math.max(
+				1,
+				Math.min(actualWidth, boxWidth) -
+					stringWidth(beginning) -
+					8 -
+					3 -
+					stringWidth(folder),
+			);
+			const metadata =
+				room >= Math.min(12, stringWidth(session.title)) + stringWidth(suffix)
+					? suffix
+					: '';
+			const title = cliTruncate(
+				session.title,
+				Math.max(1, room - stringWidth(metadata)),
+				{truncationCharacter: '…'},
+			);
+			return {
+				label: `${beginning}${title} [${folder}]${metadata}`,
+				value: session.id,
+				searchText: session.title,
+				searchAliases: label ? [label] : [],
+			};
+		}
 		// 4 accounts for the `> ` selector indicator + margin
 		const maxTitleLength =
 			actualWidth - prefix.length - pinMark.length - suffix.length - 8;
