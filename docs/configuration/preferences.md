@@ -212,7 +212,7 @@ You can change these via `/settings` → **Input** → **Notifications**. See [D
 | `voice.activationMode` | `"push-to-talk"` \| `"hands-free"` | `"push-to-talk"` | Push-to-talk on `Ctrl+G`, or hands-free speech detection. Hands-free is unavailable in yolo mode |
 | `voice.sttBackend` | `"local"` \| `"cloud"` | `"local"` | Speech-to-text engine: local Whisper, or OpenAI cloud transcription (`/voice stt cloud`). Cloud only works while the current provider is named `OpenAI` (any case) and points at `https://api.openai.com`; it uses that provider's `apiKey`, or `OPENAI_API_KEY` |
 | `voice.ttsBackend` | `"local"` \| `"cloud"` | `"local"` | Text-to-speech engine: local Piper, or OpenAI cloud speech (`/voice tts cloud`), with the same provider requirement as cloud speech-to-text |
-| `voice.voiceName` | string | `alloy` | Voice name passed to cloud text-to-speech |
+| `voice.voiceName` | string | `alloy` | Voice name passed to cloud text-to-speech. `fable`, `nova` and `onyx` fall back to `alloy` |
 
 ```json
 {
