@@ -609,7 +609,10 @@ export class BashExecutor extends EventEmitter {
 					onTrim: (droppedChars: number) => {
 						state.fullOutput = state.fullOutput.slice(droppedChars);
 						const job = this.jobs.get(executionId);
-						if (job) job.readStdout -= droppedChars;
+						// Text dropped before it was read leaves the cursor at the start.
+						if (job) {
+							job.readStdout = Math.max(0, job.readStdout - droppedChars);
+						}
 					},
 				}
 			: undefined;
@@ -619,7 +622,9 @@ export class BashExecutor extends EventEmitter {
 					onTrim: (droppedChars: number) => {
 						state.stderr = state.stderr.slice(droppedChars);
 						const job = this.jobs.get(executionId);
-						if (job) job.readStderr -= droppedChars;
+						if (job) {
+							job.readStderr = Math.max(0, job.readStderr - droppedChars);
+						}
 					},
 				}
 			: undefined;
