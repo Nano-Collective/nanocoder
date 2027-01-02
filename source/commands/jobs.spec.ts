@@ -202,3 +202,21 @@ test('/jobs kill without a target shows usage', async t => {
 	const output = await runJobs(['kill']);
 	t.true(output.includes('Usage: /jobs [id|kill'));
 });
+
+test('/jobs kill all rejects trailing arguments without stopping jobs', async t => {
+	const first = await startJob();
+	const second = await startJob();
+	const output = await runJobs(['kill', 'all', '--dry-run']);
+	t.true(output.includes('Usage: /jobs [id|kill'));
+	t.is(bashExecutor.getRunningJobCount(), 2);
+	t.false(bashExecutor.getState(first)!.isComplete);
+	t.false(bashExecutor.getState(second)!.isComplete);
+});
+
+test('/jobs kill <id> rejects trailing arguments without stopping the job', async t => {
+	const id = await startJob();
+	const output = await runJobs(['kill', id, '--dry-run']);
+	t.true(output.includes('Usage: /jobs [id|kill'));
+	t.is(bashExecutor.getRunningJobCount(), 1);
+	t.false(bashExecutor.getState(id)!.isComplete);
+});

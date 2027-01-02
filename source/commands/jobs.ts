@@ -164,7 +164,9 @@ export const jobsCommand: StatefulCommand = {
 
 		if (first.toLowerCase() === 'kill') {
 			const target = context.args[1];
-			if (!target) return {show: infoMsg(USAGE, 'jobs-usage')};
+			if (!target || context.args.length !== 2) {
+				return {show: infoMsg(USAGE, 'jobs-usage')};
+			}
 
 			if (target.toLowerCase() === 'all') {
 				const running = bashExecutor.listJobs().filter(job => !job.isComplete);
