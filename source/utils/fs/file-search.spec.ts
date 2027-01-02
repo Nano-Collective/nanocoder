@@ -1019,6 +1019,62 @@ test.serial('searchProjectContents respects include, path, wholeWord and context
 	}
 });
 
+test.serial('searchProjectContents keeps the matching line when context exceeds the budget', async t => {
+	const testDir = createTempDir('test-file-search-long-context');
+	try {
+		mkdirSync(testDir, {recursive: true});
+		writeFileSync(
+			join(testDir, 'a.txt'),
+			['a'.repeat(5000), 'const specificMarker = 1;', 'following context'].join('\n'),
+		);
+		const result = await searchProjectContents(
+			'specificMarker',
+			testDir,
+			10,
+			true,
+			undefined,
+			undefined,
+			undefined,
+			1,
+		);
+		t.is(result.matches.length, 1);
+		t.is(result.matches[0]?.line, 2);
+		t.true(result.matches[0]?.content.includes('2: const specificMarker = 1;'));
+		t.true(result.matches[0]?.content.includes('3: following context'));
+		t.true((result.matches[0]?.content.length ?? 0) <= 1501);
+	} finally {
+		rmSync(testDir, {recursive: true, force: true});
+	}
+});
+
+test.serial('searchProjectContents keeps context line numbers when the match itself fills the budget', async t => {
+	const testDir = createTempDir('test-file-search-long-match');
+	try {
+		mkdirSync(testDir, {recursive: true});
+		writeFileSync(
+			join(testDir, 'a.txt'),
+			['before', `specificMarker ${'x'.repeat(5000)}`, 'after'].join('\n'),
+		);
+		const result = await searchProjectContents(
+			'specificMarker',
+			testDir,
+			10,
+			true,
+			undefined,
+			undefined,
+			undefined,
+			1,
+		);
+		t.is(result.matches.length, 1);
+		t.is(result.matches[0]?.line, 2);
+		t.true(result.matches[0]?.content.startsWith('2: specificMarker '));
+		t.true(result.matches[0]?.content.endsWith('…'));
+		t.true((result.matches[0]?.content.length ?? 0) <= 1501);
+	} finally {
+		rmSync(testDir, {recursive: true, force: true});
+	}
+});
+
 test.serial(
 	'searchProjectContents gives each nearby match its own context block even when windows overlap',
 	async t => {
