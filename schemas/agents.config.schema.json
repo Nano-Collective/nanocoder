@@ -251,6 +251,10 @@
 					"$ref": "#/definitions/DiskModeProviders",
 					"description": "Per-mode provider/model overrides (e.g. use a fast model for plan mode)."
 				},
+				"mxcSandbox": {
+					"description": "Windows only: confine execute_bash / !cmd with Microsoft MXC, which is\ninstalled separately and sends telemetry to Microsoft. Off by default.\nRead only from the user-level config.",
+					"type": "boolean"
+				},
 				"nanocoderTools": {
 					"description": "Nanocoder-specific tool configurations.",
 					"properties": {
@@ -465,6 +469,10 @@
 				"model": {
 					"description": "Model name to use for this profile.",
 					"type": "string"
+				},
+				"mxcSandbox": {
+					"description": "Windows only: confine execute_bash / !cmd with Microsoft MXC, which is\ninstalled separately and sends telemetry to Microsoft. Off by default.\nRead only from the user-level config.",
+					"type": "boolean"
 				},
 				"nanocoderTools": {
 					"description": "Nanocoder-specific tool configurations.",

@@ -436,6 +436,7 @@ export class BashExecutor extends EventEmitter {
 		// Share the session cwd so bash and the file tools agree on relative paths.
 		const cwd = getSafeSessionCwd();
 		const sandbox = getAppConfig().sandbox === true;
+		const mxc = isWindows && sandbox && getAppConfig().mxcSandbox === true;
 		const projectRoot = sandbox
 			? resolveJailRoot(getProjectRoot())
 			: getProjectRoot();
@@ -444,7 +445,7 @@ export class BashExecutor extends EventEmitter {
 		// Cwd capture lives here too so it is not interpolated into `sh -c` and
 		// does not land in the user's repo.
 		let jailTmp: string | undefined;
-		if (sandbox && !isWindows) {
+		if (sandbox && (!isWindows || mxc)) {
 			jailTmp = resolveJailRoot(mkdtempSync(join(tmpdir(), 'nc-sbx-')));
 		}
 
@@ -520,9 +521,17 @@ export class BashExecutor extends EventEmitter {
 				tmpDir: jailTmp,
 				hostTmp: resolveJailRoot(tmpdir()),
 				protectedMounts: guard?.mounts,
+				mxc:
+					mxc && windowsShell
+						? {
+								shell: windowsShell,
+								env: {...childEnv, ...shellEnv(windowsShell, spawnCommand)},
+							}
+						: undefined,
 			});
 			if ('error' in planned) {
 				cleanupJailTmp();
+				removeIfExists(windowsCwdEpilogue);
 				releaseProtected?.();
 				state.isComplete = true;
 				state.error = planned.error;

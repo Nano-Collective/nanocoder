@@ -1,4 +1,5 @@
-import {existsSync, mkdirSync, readFileSync, rmSync, writeFileSync,statSync,utimesSync, mkdtempSync} from 'fs';
+import {spawnSync} from 'child_process';
+import {copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync,statSync,utimesSync, mkdtempSync} from 'fs';
 import {tmpdir} from 'os';
 import {join} from 'path';
 import test from 'ava';
@@ -1743,6 +1744,69 @@ test.serial('invalid project sandbox does not fall through to global true', asyn
 		t.false(getAppConfig().sandbox);
 	} finally {
 		process.chdir(originalCwd);
+		if (originalEnv !== undefined) {
+			process.env.NANOCODER_CONFIG_DIR = originalEnv;
+		} else {
+			delete process.env.NANOCODER_CONFIG_DIR;
+		}
+	}
+});
+
+test.serial('mxcSandbox is read from the user-level config only', async t => {
+	const originalCwd = process.cwd();
+	const originalEnv = process.env.NANOCODER_CONFIG_DIR;
+	const originalLookup = process.env.NoDefaultCurrentDirectoryInExePath;
+	delete process.env.NoDefaultCurrentDirectoryInExePath;
+	const projectDir = join(sandboxConfigTestDir, 'mxc-project');
+	const globalDir = join(sandboxConfigTestDir, 'mxc-global');
+	mkdirSync(projectDir, {recursive: true});
+	mkdirSync(globalDir, {recursive: true});
+	const write = (dir: string, nanocoder: object) =>
+		writeFileSync(
+			join(dir, 'agents.config.json'),
+			JSON.stringify({nanocoder}),
+			'utf-8',
+		);
+	try {
+		process.chdir(projectDir);
+		process.env.NANOCODER_CONFIG_DIR = globalDir;
+		const {reloadAppConfig: reload, getAppConfig} = await import('./index.js');
+
+		// A project can turn on the sandbox, but not MXC and its telemetry.
+		write(projectDir, {sandbox: true, mxcSandbox: true});
+		write(globalDir, {});
+		reload();
+		t.true(getAppConfig().sandbox);
+		t.false(getAppConfig().mxcSandbox);
+
+		write(globalDir, {mxcSandbox: 'true'});
+		reload();
+		t.false(getAppConfig().mxcSandbox);
+		t.is(process.env.NoDefaultCurrentDirectoryInExePath, undefined);
+
+		// On its own it turns the sandbox on, on Windows only.
+		write(projectDir, {sandbox: false});
+		write(globalDir, {mxcSandbox: true});
+		reload();
+		t.true(getAppConfig().mxcSandbox);
+		t.is(getAppConfig().sandbox, process.platform === 'win32');
+
+		// A program that a command left in the project must not run by name.
+		if (process.platform === 'win32') {
+			copyFileSync(process.env.ComSpec ?? '', join(projectDir, 'git.exe'));
+			const planted = () =>
+				String(spawnSync('git', ['/c', 'echo planted']).stdout);
+			t.notRegex(planted(), /planted/);
+			delete process.env.NoDefaultCurrentDirectoryInExePath;
+			t.regex(planted(), /planted/);
+		}
+	} finally {
+		process.chdir(originalCwd);
+		if (originalLookup === undefined) {
+			delete process.env.NoDefaultCurrentDirectoryInExePath;
+		} else {
+			process.env.NoDefaultCurrentDirectoryInExePath = originalLookup;
+		}
 		if (originalEnv !== undefined) {
 			process.env.NANOCODER_CONFIG_DIR = originalEnv;
 		} else {

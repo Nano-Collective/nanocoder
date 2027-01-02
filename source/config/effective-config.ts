@@ -616,6 +616,16 @@ function blockSpecs(cwd?: string): BlockSpec[] {
 			file: agents,
 			effective: config.sandbox,
 			leaf: true,
+			// On Windows, mxcSandbox turns the sandbox on over a file that says false.
+			accept: value => value === config.sandbox,
+		},
+		{
+			path: ['nanocoder', 'mxcSandbox'],
+			file: agents,
+			effective: config.mxcSandbox,
+			leaf: true,
+			// Only the user-level file may turn on MXC, which sends telemetry.
+			layers: ['global'],
 		},
 		{
 			path: ['nanocoder', 'autoCommit'],

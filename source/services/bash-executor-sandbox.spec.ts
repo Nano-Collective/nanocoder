@@ -1,4 +1,6 @@
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
+import {createServer} from 'node:http';
+import type {AddressInfo} from 'node:net';
 import {homedir, tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {platform} from 'node:process';
@@ -101,6 +103,176 @@ test.serial('sandbox on windows returns an error', async t => {
 		t.regex(result.error ?? '', /not supported on Windows/i);
 	} finally {
 		getAppConfig().sandbox = previous;
+	}
+});
+
+async function withMxc(run: () => Promise<void>) {
+	const {sandbox, mxcSandbox} = getAppConfig();
+	getAppConfig().sandbox = true;
+	getAppConfig().mxcSandbox = true;
+	try {
+		await run();
+	} finally {
+		getAppConfig().sandbox = sandbox;
+		getAppConfig().mxcSandbox = mxcSandbox;
+	}
+}
+
+test.serial('MXC on windows without wxc-exec.exe does not fall through', async t => {
+	if (platform !== 'win32') {
+		t.pass();
+		return;
+	}
+	const {PATH, MXC_BIN_DIR} = process.env;
+	const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'nc-jail-')));
+	setProjectRoot(base);
+	setSessionCwd(base);
+	process.env.PATH = '';
+	delete process.env.MXC_BIN_DIR;
+	try {
+		await withMxc(async () => {
+			const result = await createExecutor().execute('echo hi> ran.txt').promise;
+			t.regex(result.error ?? '', /wxc-exec\.exe was not found/);
+			t.is(result.exitCode, null);
+			t.false(existsSync(join(base, 'ran.txt')));
+		});
+	} finally {
+		process.env.PATH = PATH;
+		if (MXC_BIN_DIR !== undefined) process.env.MXC_BIN_DIR = MXC_BIN_DIR;
+		rmSync(base, {recursive: true, force: true});
+	}
+});
+
+test.serial('MXC on windows does not run where commands could change the user config', async t => {
+	if (platform !== 'win32') {
+		t.pass();
+		return;
+	}
+	const previous = process.env.NANOCODER_CONFIG_DIR;
+	const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'nc-jail-')));
+	setProjectRoot(base);
+	setSessionCwd(base);
+	process.env.NANOCODER_CONFIG_DIR = join(base, 'settings', 'nanocoder');
+	try {
+		await withMxc(async () => {
+			const result = await createExecutor().execute('echo hi> ran.txt').promise;
+			t.regex(result.error ?? '', /user-level config/);
+			t.is(result.exitCode, null);
+			t.false(existsSync(join(base, 'ran.txt')));
+		});
+	} finally {
+		if (previous === undefined) delete process.env.NANOCODER_CONFIG_DIR;
+		else process.env.NANOCODER_CONFIG_DIR = previous;
+		rmSync(base, {recursive: true, force: true});
+	}
+});
+
+// MXC sends telemetry, so these run only when MXC_BIN_DIR is set on purpose.
+const mxcTest = platform === 'win32' && process.env.MXC_BIN_DIR ? test.serial : test.serial.skip;
+
+mxcTest('MXC keeps writes in the project, protects config and blocks the network', async t => {
+	const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'nc-jail-')));
+	const project = join(base, 'project');
+	const gitConfig = join(project, '.git', 'config');
+	mkdirSync(join(project, '.git', 'hooks'), {recursive: true});
+	mkdirSync(join(project, 'nested'));
+	writeFileSync(gitConfig, '[core]\n');
+	let requests = 0;
+	const server = createServer((_request, response) => {
+		requests++;
+		response.end('ok');
+	});
+	await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+	const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+	setProjectRoot(project);
+	setSessionCwd(project);
+	try {
+		await withMxc(async () => {
+			const executor = createExecutor();
+			// The marker shows that the command itself ran, so a refusal is MXC's.
+			const run = async (command: string) => {
+				const result = await executor.execute(`echo started& ${command}`).promise;
+				t.true(result.fullOutput.includes('started'), `${command}: ${result.error}`);
+				return result;
+			};
+
+			const inside = await run('echo ok> inside.txt');
+			t.is(inside.exitCode, 0, inside.stderr || inside.error || '');
+			t.is(readFileSync(join(project, 'inside.txt'), 'utf8').trim(), 'ok');
+			t.is((await run('cmd /c exit 7')).exitCode, 7);
+
+			const temp = await run('echo tmpok> "%TEMP%\\probe" && type "%TEMP%\\probe"');
+			t.is(temp.exitCode, 0, temp.stderr);
+			t.true(temp.fullOutput.includes('tmpok'));
+
+			// cmd exits 0 after a refused redirect, so check the files instead.
+			await run('echo no> ..\\outside.txt');
+			t.false(existsSync(join(base, 'outside.txt')));
+
+			for (const command of [
+				'echo changed>> .git\\config',
+				'echo exit 0> .git\\hooks\\pre-commit',
+				'ren .git moved',
+				'mkdir .nanocoder',
+				'echo {}> agents.config.json',
+				'echo {}> .mcp.json',
+			]) {
+				await run(command);
+			}
+
+			// curl ships with Windows. The plain fetch shows the server answers.
+			t.is(await (await fetch(url)).text(), 'ok');
+			const {exitCode} = await run(`curl.exe -s -m 5 ${url}`);
+			t.true(exitCode === 7 || exitCode === 28, `could not connect: ${exitCode}`);
+			t.is(requests, 1);
+
+			await run('cd nested');
+			t.is(getSessionCwd(), join(project, 'nested'));
+
+			// MXC rules follow the path, so a protected file must not become
+			// writable by renaming the folder above it.
+			setSessionCwd(base);
+			await run('ren project moved');
+		});
+		t.is(readFileSync(gitConfig, 'utf8'), '[core]\n');
+		t.deepEqual(readdirSync(join(project, '.git', 'hooks')), []);
+		for (const entry of ['.nanocoder', 'agents.config.json', '.mcp.json']) {
+			t.false(existsSync(join(project, entry)), entry);
+		}
+	} finally {
+		server.close();
+		rmSync(base, {recursive: true, force: true});
+	}
+});
+
+mxcTest('cancel stops a command running in MXC', async t => {
+	const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'nc-jail-')));
+	setProjectRoot(base);
+	setSessionCwd(base);
+	try {
+		await withMxc(async () => {
+			const executor = createExecutor();
+			const {executionId, promise} = executor.execute(
+				'node -e "console.log(\'READY:\' + process.pid); setInterval(() => {}, 1000)"',
+			);
+			let pid = 0;
+			for (let tick = 0; tick < 100 && !pid; tick++) {
+				await new Promise(resolve => setTimeout(resolve, 100));
+				const output = executor.getState(executionId)?.fullOutput;
+				pid = Number(output?.match(/READY:(\d+)/)?.[1] ?? 0);
+			}
+			t.truthy(pid, 'Should have captured the node PID');
+			const jailTmp = executor.getJailTmp(executionId);
+
+			executor.cancel(executionId);
+			await promise;
+
+			t.true(await isGoneWithin(pid, 2000), 'the command must be gone');
+			t.false(existsSync(jailTmp ?? base), 'its temp dir is removed');
+		});
+	} finally {
+		resetSessionCwd();
+		rmSync(base, {recursive: true, force: true});
 	}
 });
 

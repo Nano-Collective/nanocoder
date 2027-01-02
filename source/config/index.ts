@@ -488,6 +488,28 @@ function loadSandboxConfig(cwd: string): boolean {
 	);
 }
 
+/**
+ * The opt-in to Microsoft MXC on Windows. Read only from the user-level
+ * config: MXC sends telemetry, which a cloned project must not turn on.
+ */
+function loadMxcSandboxConfig(): boolean {
+	return (
+		tryLoadConfig(
+			join(getConfigPath(), 'agents.config.json'), // nosemgrep
+			'mxcSandbox',
+			config => {
+				const value = config.nanocoder?.mxcSandbox;
+				if (value !== undefined && typeof value !== 'boolean') {
+					notifyWarning(
+						`nanocoder.mxcSandbox must be true or false (got ${JSON.stringify(value)}); treating as off`,
+					);
+				}
+				return value === true;
+			},
+		) ?? false
+	);
+}
+
 function loadAutoCommitConfig(cwd: string): boolean {
 	return (
 		loadHierarchicalConfig(cwd, 'agents.config.json', 'autoCommit', config => {
@@ -1188,7 +1210,16 @@ function loadAppConfig(cwd: string): AppConfig {
 	// Load project-level tune defaults from agents.config.json
 	const tune = loadTuneConfig(cwd);
 
-	const sandbox = loadSandboxConfig(cwd);
+	const mxcSandbox = loadMxcSandboxConfig();
+	if (mxcSandbox && process.platform === 'win32') {
+		// Windows looks for programs in the current folder first. A sandboxed
+		// command could leave a git.exe in the project, which nanocoder would
+		// then run outside the sandbox.
+		process.env.NoDefaultCurrentDirectoryInExePath ??= '1';
+	}
+	// Someone who turned on MXC must not end up with unprotected commands.
+	const sandbox =
+		loadSandboxConfig(cwd) || (mxcSandbox && process.platform === 'win32');
 
 	const autoCommit = loadAutoCommitConfig(cwd);
 
@@ -1229,6 +1260,7 @@ function loadAppConfig(cwd: string): AppConfig {
 		modeProviders,
 		tune,
 		sandbox,
+		mxcSandbox,
 		autoCommit,
 		gitContext,
 		promptLanes,

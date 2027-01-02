@@ -72,6 +72,8 @@ test('planBashSpawn on windows with sandbox returns an error', t => {
 	t.true('error' in plan);
 	if ('error' in plan) {
 		t.regex(plan.error, /not supported on Windows/i);
+		// MXC sends telemetry, so the message must say it is a separate choice.
+		t.regex(plan.error, /nanocoder\.mxcSandbox: a separate opt-in.*telemetry/);
 	}
 });
 
