@@ -388,3 +388,16 @@ for (const beforeRun of [true, false]) {
 		t.deepEqual(props.additionalDirectories, [{path: root, mode: 'read-write'}, {path: root, mode: 'read-only'}]);
 	});
 }
+
+test('run keeps a VS Code port mention in the prompt', t => {
+	for (const words of [
+		['explain', 'the', '--vscode-port', 'option'],
+		['fix it', '--vscode-port', 'abc'],
+	]) {
+		const result = runCli(['run', ...words]);
+		t.is(result.status, 0, result.stderr);
+		const props = JSON.parse(result.stdout);
+		t.is(props.vscodePort, undefined);
+		t.is(props.nonInteractivePrompt, words.join(' '));
+	}
+});

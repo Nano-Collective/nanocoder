@@ -17,6 +17,7 @@ import {applyNoColor} from './color-env.js';
 import {
 	composePromptWithStdin,
 	findSessionFlags,
+	isPortMention,
 	parseRunPrompt,
 	readStdinText,
 	STDIN_PROMPT_FILE,
@@ -512,7 +513,9 @@ async function main(): Promise<void> {
 	// Extract VS Code port if specified
 	let vscodePort: number | undefined;
 	const portArgIndex = args.findIndex(
-		arg => arg === '--vscode-port' || arg.startsWith('--vscode-port='),
+		(arg, index) =>
+			(arg === '--vscode-port' || arg.startsWith('--vscode-port=')) &&
+			!isPortMention(args, index),
 	);
 	if (portArgIndex !== -1) {
 		const value = args[portArgIndex].startsWith('--vscode-port=')

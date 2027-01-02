@@ -561,7 +561,9 @@ test('every flag the parser knows is stripped from the prompt', t => {
 	// version of this test enumerated six flags by hand and would have gone
 	// quiet on the seventh — which is the failure it was written to prevent.
 	for (const flag of RUN_FLAGS_WITH_VALUES) {
-		t.is(parsePrompt(['run', 'x', flag, 'value']), 'x', `${flag} <value>`);
+		// A word after --vscode-port is a prompt mention, so use a real port.
+		const value = flag === '--vscode-port' ? '3000' : 'value';
+		t.is(parsePrompt(['run', 'x', flag, value]), 'x', `${flag} <value>`);
 		t.is(parsePrompt(['run', 'x', `${flag}=value`]), 'x', `${flag}=value`);
 	}
 	for (const flag of RUN_FLAGS_STANDALONE) {
