@@ -7,6 +7,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
 import {MAX_DIRECTORY_ENTRIES, MAX_FILE_TAG_SIZE_BYTES} from '@/constants.js';
+import {buildMinimalPdf} from '@/test-utils/minimal-pdf';
+import {getCachedFileContent} from '@/utils/fs/file-cache';
 import {loadFileContent} from './file-content-loader.js';
 
 console.log(`\nfile-content-loader.spec.ts`);
@@ -364,4 +366,39 @@ test('caps directory listing at MAX_DIRECTORY_ENTRIES and sets truncated metadat
 	t.is(result.metadata.truncated, true);
 	const bodyLines = result.content!.split('\n').slice(2);
 	t.is(bodyLines.length, MAX_DIRECTORY_ENTRIES);
+});
+
+test('PDF mentions include the Markdown transcript instead of PDF bytes', async t => {
+	await writeFile(join(testDir, 'spec.PDF'), buildMinimalPdf('Release notes'));
+	const result = await loadFileContent('spec.PDF');
+	t.true(result.success);
+	t.true(result.content?.startsWith('Path: spec.PDF\n\n'));
+	t.true(result.content?.includes('Release notes'));
+	t.false(result.content?.includes('%PDF-'));
+});
+
+test('large PDF mentions require a range and select transcript lines', async t => {
+	const path = join(testDir, 'large.pdf');
+	// Pad the trailer without changing object offsets in the cross-reference table.
+	const pdf = buildMinimalPdf('Selected text').toString('latin1');
+	await writeFile(path, pdf.replace('startxref', ' '.repeat(MAX_FILE_TAG_SIZE_BYTES) + 'startxref'), 'latin1');
+	const full = await loadFileContent('large.pdf');
+	t.true(full.content?.includes('[Large file: large.pdf]'));
+
+	// The converter can prepend Markdown front matter.
+	const {lines} = await getCachedFileContent(path);
+	const start = lines.findIndex(line => line.includes('Selected text')) + 1;
+	t.true(start > 0);
+	const part = await loadFileContent('large.pdf', {start, end: start});
+	t.is(part.content, `Path: large.pdf (lines ${start}-${start})\n\n${lines[start - 1]}`);
+	t.is(part.metadata.lineCount, 1);
+});
+
+test('failed DOCX conversion keeps the binary notice', async t => {
+	await writeFile(join(testDir, 'broken.docx'), 'PK\x03\x04Invalid DOCX');
+	const result = await loadFileContent('broken.docx');
+	t.true(result.success);
+	t.true(result.content?.includes('[Binary file: broken.docx]'));
+	t.false(result.content?.includes('Invalid DOCX'));
+	t.is(result.metadata.lineCount, 0);
 });
