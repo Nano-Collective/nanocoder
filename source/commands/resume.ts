@@ -129,6 +129,15 @@ export const resumeCommand: StatefulCommand = {
 		}
 
 		if (args[0] === 'delete' || args[0] === 'pin') {
+			if (args.length > 2) {
+				addToChatQueue(
+					errorMsg(
+						`Usage: /resume ${args[0]} <id|index> [--all] [--force]`,
+						'resume-error',
+					),
+				);
+				return 'done';
+			}
 			await runSessionAction(context, args[0], args[1], showAll, force);
 			return 'done';
 		}

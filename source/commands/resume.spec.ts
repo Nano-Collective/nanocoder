@@ -183,6 +183,18 @@ test.serial('/resume delete without a target reports usage', async t => {
 	}
 });
 
+test.serial('/resume delete rejects unexpected extra arguments', async t => {
+	const calls = makeCalls();
+	const restore = stubManager(metadata, calls);
+	try {
+		await resumeCommand.run(makeContext('delete 1 --dry-run', calls));
+		t.deepEqual(calls.deleted, []);
+		t.deepEqual(calls.queue.length, 1);
+	} finally {
+		restore();
+	}
+});
+
 test.serial('/resume still resumes by index when no action is given', async t => {
 	const calls = makeCalls();
 	const restore = stubManager(metadata, calls);
