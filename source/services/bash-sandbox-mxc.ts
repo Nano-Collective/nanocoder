@@ -33,7 +33,8 @@ const PROBE_TIMEOUT_MS = 30_000;
 
 /**
  * `wxc-exec.exe` from `MXC_BIN_DIR` (its `x64` or `arm64` folder, as MXC's own
- * SDK reads it), then from `PATH`. Relative entries are skipped: they would
+ * SDK reads it). Never from `PATH`, where any program that can write to one of
+ * the folders could put its own. A relative `MXC_BIN_DIR` is skipped: it would
  * resolve against the project, which commands can write to.
  */
 export function findWxcExec(
@@ -41,16 +42,14 @@ export function findWxcExec(
 	arch: string = process.arch,
 	isFile: (path: string) => boolean = isExistingFile,
 ): string | undefined {
-	const dirs = (env.PATH ?? '').split(';');
-	const binDir = env.MXC_BIN_DIR?.trim();
-	if (binDir) dirs.unshift(win32.join(binDir, arch === 'arm64' ? arch : 'x64'));
-	for (const entry of dirs) {
-		const dir = entry.trim().replaceAll('"', '');
-		if (!/^[a-z]:[\\/]/i.test(dir)) continue;
-		const candidate = win32.join(dir, 'wxc-exec.exe');
-		if (isFile(candidate)) return candidate;
-	}
-	return undefined;
+	const binDir = env.MXC_BIN_DIR?.trim().replaceAll('"', '') ?? '';
+	if (!/^[a-z]:[\\/]/i.test(binDir)) return undefined;
+	const candidate = win32.join(
+		binDir,
+		arch === 'arm64' ? arch : 'x64',
+		'wxc-exec.exe',
+	);
+	return isFile(candidate) ? candidate : undefined;
 }
 
 function isExistingFile(path: string): boolean {

@@ -95,16 +95,13 @@ test('mxcRequest lets commands run programs in their own folder by name', t => {
 	t.deepEqual(request.process.env, ['A=1']);
 });
 
-test('findWxcExec prefers MXC_BIN_DIR and never looks in a relative folder', t => {
+test('findWxcExec uses only MXC_BIN_DIR and never a relative folder', t => {
 	const all = () => true;
 	const env = {MXC_BIN_DIR: 'C:\\mxc\\bin', PATH: 'C:\\tools'};
 	t.is(findWxcExec(env, 'x64', all), WXC);
 	t.is(findWxcExec(env, 'arm64', all), 'C:\\mxc\\bin\\arm64\\wxc-exec.exe');
-	t.is(
-		findWxcExec({PATH: '.;;bin;"C:\\tools"'}, 'x64', all),
-		'C:\\tools\\wxc-exec.exe',
-	);
-	t.is(findWxcExec({MXC_BIN_DIR: '.\\bin', PATH: '.'}, 'x64', all), undefined);
+	t.is(findWxcExec({PATH: 'C:\\tools'}, 'x64', all), undefined);
+	t.is(findWxcExec({MXC_BIN_DIR: '.\\bin'}, 'x64', all), undefined);
 	t.is(
 		findWxcExec(env, 'x64', () => false),
 		undefined,

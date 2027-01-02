@@ -416,7 +416,7 @@ On Windows the jail is [MXC](https://github.com/microsoft/mxc), Microsoft's open
 
 1. Update Windows 11 to build 26100.9278 (24H2), 26200.9278 (25H2), 26300.9550 or 28000.2804 (26H1), or later.
 2. Get MXC: `mxc-release-binaries.zip` from the [MXC releases](https://github.com/microsoft/mxc/releases), or the npm package `@microsoft/mxc-sdk`. Keep it outside your projects.
-3. Set the `MXC_BIN_DIR` environment variable to the folder that holds `x64\wxc-exec.exe` (or `arm64\wxc-exec.exe`), or put `wxc-exec.exe` on `PATH`.
+3. Set the `MXC_BIN_DIR` environment variable to the folder that holds `x64\wxc-exec.exe` (or `arm64\wxc-exec.exe`). Nanocoder does not look for it on `PATH`.
 4. Turn it on in your **user-level** `agents.config.json`. A project's own config and profiles cannot set it.
 
 ```json
