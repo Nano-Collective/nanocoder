@@ -42,9 +42,51 @@ type GlobToken =
 	| {type: 'literal'; char: string}
 	| {type: 'slash'}
 	| {type: 'qmark'}
+	| {type: 'class'; negated: boolean; ranges: Array<[string, string]>}
 	| {type: 'star'}
 	| {type: 'globstar'}
 	| {type: 'globstarSlash'};
+
+/**
+ * Parses a `[...]` class whose `[` is at `start`. Returns the token and the
+ * index just past the closing `]`, or undefined when the class is never
+ * closed, in which case the `[` is a literal character. A leading `!` or `^`
+ * negates; a `]` straight after the `[` (or the negation mark) is a member;
+ * `a-z` is a range, and a `-` at either end is a literal dash.
+ */
+function parseCharClass(
+	pattern: string,
+	start: number,
+): {token: GlobToken; end: number} | undefined {
+	let index = start + 1;
+	let negated = false;
+	if (pattern[index] === '!' || pattern[index] === '^') {
+		negated = true;
+		index += 1;
+	}
+	const ranges: Array<[string, string]> = [];
+	let first = true;
+	while (index < pattern.length) {
+		const char = pattern[index];
+		if (char === ']' && !first) {
+			return {token: {type: 'class', negated, ranges}, end: index + 1};
+		}
+		first = false;
+		const rangeEnd = pattern[index + 2];
+		if (
+			pattern[index + 1] === '-' &&
+			rangeEnd !== undefined &&
+			rangeEnd !== ']'
+		) {
+			ranges.push([char, rangeEnd]);
+			index += 3;
+		} else {
+			ranges.push([char, char]);
+			index += 1;
+		}
+	}
+	return undefined;
+}
 
 function tokenizeGlob(pattern: string): GlobToken[] {
 	const tokens: GlobToken[] = [];
@@ -75,6 +117,14 @@ function tokenizeGlob(pattern: string): GlobToken[] {
 			tokens.push({type: 'slash'});
 			index += 1;
 			continue;
+		}
+		if (char === '[') {
+			const parsed = parseCharClass(pattern, index);
+			if (parsed) {
+				tokens.push(parsed.token);
+				index = parsed.end;
+				continue;
+			}
 		}
 		tokens.push({type: 'literal', char});
 		index += 1;
@@ -117,6 +167,14 @@ function matchTokens(text: string, tokens: GlobToken[]): boolean {
 					break;
 				case 'qmark':
 					matched = previousRow[tokenIndex - 1] && textChar !== '/';
+					break;
+				case 'class':
+					matched =
+						previousRow[tokenIndex - 1] &&
+						textChar !== '/' &&
+						token.ranges.some(
+							([from, to]) => textChar >= from && textChar <= to,
+						) !== token.negated;
 					break;
 				case 'star':
 					matched =
@@ -183,7 +241,14 @@ function compileGlob(pattern: string): GlobToken[][] {
  *   zero or more whole directories
  * - `{a,b}` alternation, nested or sequential, up to MAX_BRACE_EXPANSIONS
  *   combinations; whitespace around each alternative is trimmed
- * - everything else is literal; there is no `[...]` class or `!` negation
+ * - `[abc]` matches one listed character other than `/`; `[a-z]` is a
+ *   range, `[!a]` or `[^a]` negates, and a `]` first in the class is a
+ *   member; a `[` that is never closed is literal, and `[[]` matches a
+ *   literal `[` (so `app/[[]id]` matches the path `app/[id]`)
+ * - brace expansion runs first and does not know about classes, so a comma
+ *   inside a class within braces splits the alternative: `{[a,b]x,y}` does
+ *   not match `ax` or `bx`
+ * - everything else is literal; there is no `!` pattern negation
  *
  * Throws when the pattern is longer than MAX_GLOB_PATTERN_LENGTH or expands
  * to too many combinations.
