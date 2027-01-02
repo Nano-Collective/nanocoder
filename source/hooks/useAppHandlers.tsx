@@ -29,6 +29,7 @@ import {CheckpointManager} from '@/services/checkpoint-manager';
 import {
 	describeDeletedFiles,
 	describeGapsMessage,
+	formatRestoreCountsSummary,
 } from '@/services/checkpoint-utils';
 import {
 	runLifecycleHooks,
@@ -597,22 +598,27 @@ export function useAppHandlers(props: UseAppHandlersProps): AppHandlers {
 					validateIntegrity: true,
 				});
 
-				const deleted = manager.filesToDelete(checkpointData);
-				const gaps = await manager.restoreFiles(checkpointData);
+				const {gaps, restoredCount, removedCount, deletedPaths} =
+					await manager.restoreWorkspaceFiles(checkpointData);
+
+				const countsSummary = formatRestoreCountsSummary({
+					restoredCount,
+					removedCount,
+				});
 
 				addToChatQueue(
 					<SuccessMessage
 						key={generateKey('restore-success')}
-						message={`✓ Checkpoint '${checkpointName}' restored successfully`}
+						message={`✓ Checkpoint '${checkpointName}' restored successfully${countsSummary}`}
 						hideBox={true}
 					/>,
 				);
 
-				if (deleted.length > 0) {
+				if (deletedPaths.length > 0) {
 					addToChatQueue(
 						<WarningMessage
 							key={generateKey('restore-deleted')}
-							message={describeDeletedFiles(deleted)}
+							message={describeDeletedFiles(deletedPaths)}
 							hideBox={true}
 						/>,
 					);

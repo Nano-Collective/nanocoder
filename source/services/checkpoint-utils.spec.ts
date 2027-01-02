@@ -3,7 +3,9 @@ import type {CheckpointMetadata} from '@/types/checkpoint';
 import {
 	describeCheckpointGaps,
 	describeGapsMessage,
+	formatBaselineSkippedGap,
 	formatRelativeTime,
+	formatRestoreCountsSummary,
 	validateCheckpointName,
 } from './checkpoint-utils';
 
@@ -343,4 +345,51 @@ test('describeCheckpointGaps reports an untracked listing that overflowed', t =>
 	const gaps = gapsFor({untrackedOmitted: true});
 	t.is(gaps.length, 1);
 	t.regex(gaps[0]!, /new \(untracked\) files was too large/);
+});
+
+test('describeCheckpointGaps reports when git was unavailable or workspace scan overflowed', t => {
+	const unavailable = gapsFor({workspaceTracking: 'unavailable'});
+	t.is(unavailable.length, 1);
+	t.regex(unavailable[0]!, /Git was not available/);
+
+	const overflowed = gapsFor({workspaceTracking: 'truncated'});
+	t.is(overflowed.length, 1);
+	t.regex(overflowed[0]!, /overflowed/);
+});
+
+test('formatBaselineSkippedGap formats unreadable baseline entries', t => {
+	t.deepEqual(formatBaselineSkippedGap([]), []);
+	const gaps = formatBaselineSkippedGap([
+		{path: 'submod', reason: 'Git submodule entry is not restored automatically'},
+	]);
+	t.is(gaps.length, 1);
+	t.regex(gaps[0]!, /submod/);
+});
+
+test('formatRestoreCountsSummary renders restored and deleted counts concisely', t => {
+	t.is(formatRestoreCountsSummary({restoredCount: 0, removedCount: 0}), '');
+	t.is(
+		formatRestoreCountsSummary({restoredCount: 3, removedCount: 0}),
+		' (3 file(s) restored)',
+	);
+	t.is(
+		formatRestoreCountsSummary({restoredCount: 1, removedCount: 2}),
+		' (1 file(s) restored, 2 file(s) created after the checkpoint deleted)',
+	);
+});
+
+test('describeCheckpointGaps ignores malformed non-array skippedFiles and filesChanged', t => {
+	const gaps = describeCheckpointGaps({
+		metadata: {
+			name: 'malformed',
+			timestamp: '2026-01-01T00:00:00.000Z',
+			messageCount: 1,
+			filesChanged: 'not-an-array' as unknown as string[],
+			skippedFiles: 5 as unknown as Array<{path: string; reason: string}>,
+			provider: {name: 'test', model: 'test'},
+		},
+		fileSnapshots: new Map(),
+	});
+
+	t.deepEqual(gaps, []);
 });

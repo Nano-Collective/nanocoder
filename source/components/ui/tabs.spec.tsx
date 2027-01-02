@@ -1,6 +1,7 @@
 import test from 'ava';
 import stripAnsi from 'strip-ansi';
 import React, {useState} from 'react';
+import stripAnsi from 'strip-ansi';
 import {renderWithTheme} from '@/test-utils/render-with-theme';
 import {Tabs} from './tabs';
 

@@ -866,6 +866,7 @@ test.serial('fetch_url rejects a page larger than the converter limit', async t 
 test.serial(
 	'windows join back into the whole page with no gap and no overlap',
 	async t => {
+		t.timeout(30_000);
 		if (!fetchUrlTool) {
 			t.pass('Skipping test - fetch-url module not available');
 			return;

@@ -2,6 +2,7 @@ import test from 'ava';
 import stripAnsi from 'strip-ansi';
 import type {BashExecutionState} from '../services/bash-executor';
 import React from 'react';
+import stripAnsi from 'strip-ansi';
 import {ErrorMessage} from './message-box.js';
 import ToolMessage from './tool-message.js';
 import type {ToolManager} from '../tools/tool-manager.js';

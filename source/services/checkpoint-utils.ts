@@ -1,5 +1,5 @@
 import {MAX_CHECKPOINT_FILES} from '@/constants';
-import type {CheckpointData} from '@/types/checkpoint';
+import type {CheckpointData, SkippedFile} from '@/types/checkpoint';
 
 /**
  * The bullet describeGapsMessage puts in front of each gap, and the indent
@@ -120,51 +120,90 @@ export function validateCheckpointName(name: string): {
 }
 
 /**
+ * Format a list of skipped files into a single gap line using the shared detail
+ * bullet layout.
+ */
+export function formatSkippedGap(
+	skipped: SkippedFile[],
+	summaryPrefix: string,
+): string[] {
+	if (skipped.length === 0) {
+		return [];
+	}
+
+	const detail = formatGapDetail(
+		skipped.map(file => `${file.path} (${file.reason})`),
+	);
+	return [`${skipped.length} ${summaryPrefix}:\n${detail}`];
+}
+
+/**
  * Describe every way a restore of this checkpoint puts back less than the whole
  * workspace.
  *
- * Four ways, three recorded when the checkpoint was taken and one discovered
- * when it is read back: a file was unreadable at capture, the file cap dropped
- * files before capture began, the untracked listing overflowed, or a file that was captured could not be read out
- * of the checkpoint again. Returns one line per gap and nothing at all when the
- * restore is complete, so callers are expected to surface every line they get -
- * a partial restore reporting plain success is what this exists to prevent.
+ * Covers gaps recorded when the checkpoint was taken (unreadable files, file-cap
+ * or scan-overflow/untracked-overflow truncation, or git unavailability) and
+ * captured files whose stored content could not be read back out of the
+ * checkpoint. Returns one line per gap and nothing at all when complete, so
+ * callers are expected to surface every line they get.
  */
 export function describeCheckpointGaps(
 	checkpoint: Pick<CheckpointData, 'metadata' | 'fileSnapshots'>,
 ): string[] {
 	const {metadata, fileSnapshots} = checkpoint;
 	const gaps: string[] = [];
-	const skipped = metadata.skippedFiles ?? [];
+	const rawSkipped = Array.isArray(metadata.skippedFiles)
+		? metadata.skippedFiles
+		: [];
+	const skipped = rawSkipped.filter(
+		(entry): entry is SkippedFile =>
+			typeof entry === 'object' &&
+			entry !== null &&
+			typeof entry.path === 'string' &&
+			typeof entry.reason === 'string',
+	);
 
-	if (skipped.length > 0) {
-		const detail = formatGapDetail(
-			skipped.map(file => `${file.path} (${file.reason})`),
-		);
-		gaps.push(
-			`${skipped.length} file(s) could not be read when this checkpoint was taken, so they were never captured and have NOT been restored:\n${detail}`,
-		);
-	}
+	gaps.push(
+		...formatSkippedGap(
+			skipped,
+			'file(s) could not be read when this checkpoint was taken, so they were never captured and have NOT been restored',
+		),
+	);
 
 	const truncatedCount = metadata.truncatedFileCount ?? 0;
 	if (truncatedCount > 0) {
+		const baselineNote =
+			metadata.workspaceTracking === 'truncated'
+				? ' Clean tracked files and newly created files were also left untouched.'
+				: '';
 		gaps.push(
-			`${truncatedCount} further modified file(s) exceeded the ${MAX_CHECKPOINT_FILES}-file limit and were never captured, so they have NOT been restored.`,
+			`${truncatedCount} further modified file(s) exceeded the ${MAX_CHECKPOINT_FILES}-file limit and were never captured, so they have NOT been restored.${baselineNote}`,
+		);
+	} else if (metadata.workspaceTracking === 'truncated') {
+		gaps.push(
+			'The workspace file scan overflowed when this checkpoint was taken, so untracked and clean files could not be tracked and have NOT been restored.',
+		);
+	} else if (metadata.untrackedOmitted) {
+		gaps.push(
+			'The list of new (untracked) files was too large to read when this checkpoint was taken, so none of them were captured and they have NOT been restored.',
 		);
 	}
 
-	if (metadata.untrackedOmitted) {
+	if (metadata.workspaceTracking === 'unavailable') {
 		gaps.push(
-			'The list of new (untracked) files was too large to read when this checkpoint was taken, so none of them were captured and they have NOT been restored.',
+			'Git was not available when this checkpoint was taken, so workspace files were not captured and have NOT been restored.',
 		);
 	}
 
 	// Captured at the time, but gone or unreadable now: the stored copy was
 	// deleted, or the whole files/ directory is missing. loadCheckpoint logs and
 	// carries on, so without this the restore would report only its lower count.
-	const unreadable = metadata.filesChanged.filter(
-		file => !fileSnapshots.has(file),
-	);
+	const filesChanged = Array.isArray(metadata.filesChanged)
+		? metadata.filesChanged.filter(
+				(file): file is string => typeof file === 'string',
+			)
+		: [];
+	const unreadable = filesChanged.filter(file => !fileSnapshots.has(file));
 	if (unreadable.length > 0) {
 		const detail = formatGapDetail(unreadable);
 		gaps.push(
@@ -173,6 +212,35 @@ export function describeCheckpointGaps(
 	}
 
 	return gaps;
+}
+
+/**
+ * Format a compact parenthetical summary of restored/deleted counts for restore
+ * confirmation banners.
+ */
+export function formatRestoreCountsSummary(counts: {
+	restoredCount: number;
+	removedCount: number;
+}): string {
+	const {restoredCount, removedCount} = counts;
+	if (removedCount > 0) {
+		return ` (${restoredCount} file(s) restored, ${removedCount} file(s) created after the checkpoint deleted)`;
+	}
+	if (restoredCount > 0) {
+		return ` (${restoredCount} file(s) restored)`;
+	}
+	return '';
+}
+
+/**
+ * Format restore-time gaps discovered when reverting clean tracked files or
+ * deleting post-checkpoint files relative to git HEAD.
+ */
+export function formatBaselineSkippedGap(skipped: SkippedFile[]): string[] {
+	return formatSkippedGap(
+		skipped,
+		'baseline file(s) could not be read or restored from git and have NOT been restored',
+	);
 }
 
 /**

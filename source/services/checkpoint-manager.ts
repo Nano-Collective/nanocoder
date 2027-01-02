@@ -4,6 +4,8 @@ import * as path from 'path';
 import {TRUNCATION_DESCRIPTION_LENGTH} from '@/constants';
 import {
 	describeCheckpointGaps,
+	formatBaselineSkippedGap,
+	formatSkippedGap,
 	validateCheckpointName,
 } from '@/services/checkpoint-utils';
 import {getSafeSessionCwd} from '@/services/session-cwd';
@@ -13,7 +15,10 @@ import type {
 	CheckpointListItem,
 	CheckpointMetadata,
 	CheckpointRestoreOptions,
+	CheckpointRestoreResult,
 	CheckpointValidationResult,
+	SkippedFile,
+	WorkspaceTrackingMode,
 } from '@/types/checkpoint';
 import type {Message} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
@@ -22,6 +27,7 @@ import {isPathInside, realResolvedPrefix} from '@/utils/fs/path-validation';
 import {notifyWarning} from '@/utils/message-queue-core';
 import {stripTurnContext} from '@/utils/turn-context';
 import {FileSnapshotService} from './file-snapshot';
+import {collectBaselineRestoreChanges, getHeadCommitHash} from './git-baseline';
 /**
  * Service for managing conversation checkpoints.
  * Checkpoints are stored in .nanocoder/checkpoints/ within the workspace root.
@@ -195,17 +201,36 @@ export class CheckpointManager {
 		// against the session cwd so keys match captureFiles and filesMissing
 		// stays consistent across path spellings.
 		const baseCwd = this.resolveBaseCwd(cwd);
-		const {
-			files: filesToSnapshot,
-			truncated,
-			truncatedCount,
-		} = modifiedFiles
-			? {
+		const isWorkspaceCapture = modifiedFiles === undefined;
+		const scan = isWorkspaceCapture
+			? this.fileSnapshotService.getModifiedFilesResult()
+			: {
 					files: this.normalizeModifiedPaths(modifiedFiles, baseCwd),
 					truncated: false,
 					truncatedCount: 0,
+					available: true,
+				};
+		const filesToSnapshot = scan.files;
+		const truncated = scan.truncated;
+		const truncatedCount = scan.truncatedCount;
+
+		let gitCommitHash: string | undefined;
+		let workspaceTracking: WorkspaceTrackingMode | undefined;
+		if (isWorkspaceCapture) {
+			if (!scan.available) {
+				workspaceTracking = 'unavailable';
+			} else if (scan.truncated) {
+				workspaceTracking = 'truncated';
+			} else {
+				const headCommit = getHeadCommitHash(this.workspaceRoot);
+				if (headCommit) {
+					gitCommitHash = headCommit;
+					workspaceTracking = 'git-head';
+				} else {
+					workspaceTracking = 'git-unborn';
 				}
-			: this.fileSnapshotService.getModifiedFilesResult();
+			}
+		}
 
 		// Capture file snapshots
 		const {
@@ -227,6 +252,8 @@ export class CheckpointManager {
 			),
 			provider: {name: provider, model},
 			description: this.generateDescription(messages),
+			...(gitCommitHash && {gitCommitHash}),
+			...(workspaceTracking && {workspaceTracking}),
 			// Only recorded when the checkpoint really is incomplete, so a clean
 			// capture writes the same metadata it always did.
 			...(skipped.length > 0 && {skippedFiles: skipped}),
@@ -419,14 +446,46 @@ export class CheckpointManager {
 		// Load file snapshots
 		const fileSnapshots = new Map<string, Buffer>();
 		const filesDir = path.join(checkpointDir, 'files'); // nosemgrep
+		const realFilesDir = existsSync(filesDir)
+			? await fs.realpath(filesDir).catch(() => null)
+			: null;
 
-		for (const relativePath of metadata.filesChanged) {
-			if (!existsSync(filesDir)) {
+		const filesChanged = Array.isArray(metadata.filesChanged)
+			? metadata.filesChanged
+			: [];
+		for (const relativePath of filesChanged) {
+			if (!realFilesDir) {
 				continue;
 			}
 
+			if (
+				typeof relativePath !== 'string' ||
+				!this.fileSnapshotService.isRelativePathSafe(relativePath)
+			) {
+				notifyWarning('Ignoring unsafe path in checkpoint metadata', true, {
+					context: {relativePath},
+				});
+				continue;
+			}
+
+			const filePath = path.resolve(filesDir, relativePath); // nosemgrep
+			const realFilePath = await fs.realpath(filePath).catch(() => null);
+			if (realFilePath) {
+				const realRel = path.relative(realFilesDir, realFilePath);
+				if (
+					!realRel ||
+					realRel === '..' ||
+					realRel.startsWith(`..${path.sep}`) ||
+					path.isAbsolute(realRel)
+				) {
+					notifyWarning('Ignoring unsafe path in checkpoint metadata', true, {
+						context: {relativePath},
+					});
+					continue;
+				}
+			}
+
 			try {
-				const filePath = path.join(filesDir, relativePath); // nosemgrep
 				const content = await fs.readFile(filePath);
 
 				fileSnapshots.set(relativePath, content);
@@ -587,6 +646,44 @@ export class CheckpointManager {
 				) {
 					errors.push('Invalid metadata structure');
 				}
+				for (const field of ['filesChanged', 'filesMissing'] as const) {
+					const value = metadata[field];
+					if (value === undefined) {
+						continue;
+					}
+					if (!Array.isArray(value)) {
+						errors.push(`Invalid metadata.${field}: expected an array`);
+						continue;
+					}
+					for (const entry of value) {
+						if (
+							typeof entry !== 'string' ||
+							!this.fileSnapshotService.isRelativePathSafe(entry)
+						) {
+							warnings.push(
+								`Unsafe or invalid path in metadata.${field}: ${String(entry)}`,
+							);
+						}
+					}
+				}
+				if (metadata.skippedFiles !== undefined) {
+					if (!Array.isArray(metadata.skippedFiles)) {
+						errors.push('Invalid metadata.skippedFiles: expected an array');
+					} else {
+						for (const entry of metadata.skippedFiles) {
+							if (
+								typeof entry !== 'object' ||
+								entry === null ||
+								typeof entry.path !== 'string' ||
+								typeof entry.reason !== 'string'
+							) {
+								warnings.push(
+									`Invalid entry in metadata.skippedFiles: ${String(entry)}`,
+								);
+							}
+						}
+					}
+				}
 			} catch (error) {
 				errors.push(`Invalid metadata.json: ${formatError(error)}`);
 			}
@@ -622,24 +719,106 @@ export class CheckpointManager {
 		};
 	}
 
+	private normalizeRelative(relativePath: string): string {
+		const slashNormalized =
+			path.sep === '\\' ? relativePath.replace(/\\/g, '/') : relativePath;
+		return path.posix.normalize(slashNormalized).replace(/^\.\//, '');
+	}
+
 	/**
-	 * Restore files from a checkpoint.
+	 * Restore files from a checkpoint and return both any completeness gaps and
+	 * counts of restored/removed files.
 	 *
 	 * Returns every way this restore put back less than the whole workspace, so
 	 * a caller cannot report plain success over an incomplete one. Derived here
 	 * rather than left to each restore path: there are three of them today and
 	 * the fourth would have to remember.
 	 */
-	async restoreFiles(checkpointData: CheckpointData): Promise<string[]> {
+	async restoreWorkspaceFiles(
+		checkpointData: CheckpointData,
+	): Promise<CheckpointRestoreResult> {
+		const {metadata} = checkpointData;
 		// Independent of whether there is anything to write back - a checkpoint
 		// whose every file was skipped at capture has no snapshots and nothing
 		// but gaps.
 		const gaps = describeCheckpointGaps(checkpointData);
 
-		if (checkpointData.fileSnapshots.size > 0) {
-			const validation = await this.fileSnapshotService.validateRestorePath(
-				checkpointData.fileSnapshots,
-			);
+		const allSnapshots = new Map<string, Buffer>(checkpointData.fileSnapshots);
+		const allRemovals = new Set<string>(
+			(Array.isArray(metadata.filesMissing) ? metadata.filesMissing : [])
+				.filter((file): file is string => typeof file === 'string')
+				.map(file => this.normalizeRelative(file)),
+		);
+		let modeOverrides: ReadonlyMap<string, number> | undefined;
+
+		const tracking = metadata.workspaceTracking;
+		if (tracking === 'git-head' || tracking === 'git-unborn') {
+			const coveredPaths = new Set<string>([
+				...(Array.isArray(metadata.filesChanged) ? metadata.filesChanged : [])
+					.filter((file): file is string => typeof file === 'string')
+					.map(file => this.normalizeRelative(file)),
+				...allRemovals,
+				...(Array.isArray(metadata.skippedFiles) ? metadata.skippedFiles : [])
+					.filter(
+						(file): file is {path: string; reason: string} =>
+							typeof file?.path === 'string',
+					)
+					.map(file => this.normalizeRelative(file.path)),
+			]);
+
+			if (tracking === 'git-head' && !metadata.gitCommitHash) {
+				gaps.push(
+					'Checkpoint is missing its recorded git commit hash, so clean tracked files and newly created files could not be verified or restored.',
+				);
+			} else {
+				const baseline = collectBaselineRestoreChanges({
+					workspaceRoot: this.workspaceRoot,
+					commitHash:
+						tracking === 'git-head' ? (metadata.gitCommitHash ?? null) : null,
+					excludedPaths: coveredPaths,
+					isRelativePathSafe: relativePath =>
+						this.fileSnapshotService.isRelativePathSafe(relativePath),
+				});
+				for (const [relativePath, content] of baseline.snapshots) {
+					if (!allSnapshots.has(relativePath)) {
+						allSnapshots.set(relativePath, content);
+					}
+				}
+				for (const removePath of baseline.removePaths) {
+					allRemovals.add(this.normalizeRelative(removePath));
+				}
+				modeOverrides = baseline.modeOverrides;
+				gaps.push(
+					...baseline.gaps,
+					...formatBaselineSkippedGap(baseline.skipped),
+				);
+			}
+		}
+
+		const safeRemovals: string[] = [];
+		const unsafeRemovals: SkippedFile[] = [];
+		for (const relativePath of allRemovals) {
+			if (this.fileSnapshotService.isRelativePathSafe(relativePath)) {
+				safeRemovals.push(relativePath);
+			} else {
+				unsafeRemovals.push({
+					path: relativePath,
+					reason: 'Outside the workspace',
+				});
+			}
+		}
+		gaps.push(
+			...formatSkippedGap(
+				unsafeRemovals,
+				'post-checkpoint deletion path(s) resolved outside the workspace and were NOT deleted',
+			),
+		);
+
+		// Validate snapshot destinations before deleting post-checkpoint files so
+		// a validation failure never leaves the workspace partially deleted.
+		if (allSnapshots.size > 0) {
+			const validation =
+				await this.fileSnapshotService.validateRestorePath(allSnapshots);
 			if (!validation.valid) {
 				throw new Error(
 					`Cannot restore files: ${validation.errors.join(', ')}`,
@@ -647,18 +826,28 @@ export class CheckpointManager {
 			}
 
 			await this.fileSnapshotService.restoreFiles(
-				checkpointData.fileSnapshots,
-				checkpointData.metadata.executableFiles,
+				allSnapshots,
+				metadata.executableFiles,
+				modeOverrides,
 			);
 		}
 
 		// Files absent at capture are restored by being absent again, also when
-		// there was nothing to write back: a turn that only created files has no
-		// snapshots. Last, so a restore that cannot go ahead deletes nothing.
-		await this.fileSnapshotService.removeFiles(
-			checkpointData.metadata.filesMissing ?? [],
-		);
+		// there was nothing to write back. Last, so a restore that cannot go ahead
+		// deletes nothing.
+		const {removedCount, removedPaths} =
+			await this.fileSnapshotService.removeFiles(safeRemovals);
 
+		return {
+			gaps,
+			restoredCount: allSnapshots.size,
+			removedCount,
+			deletedPaths: removedPaths,
+		};
+	}
+
+	async restoreFiles(checkpointData: CheckpointData): Promise<string[]> {
+		const {gaps} = await this.restoreWorkspaceFiles(checkpointData);
 		return gaps;
 	}
 

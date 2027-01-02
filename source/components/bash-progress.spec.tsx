@@ -1,6 +1,7 @@
 import test from 'ava';
 import stripAnsi from 'strip-ansi';
 import React from 'react';
+import stripAnsi from 'strip-ansi';
 import type {BashExecutionState} from '@/services/bash-executor';
 import {renderWithTheme} from '../test-utils/render-with-theme.js';
 import BashProgress from './bash-progress';

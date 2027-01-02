@@ -25,24 +25,28 @@ Checkpointing lets you save a snapshot of your current session - conversation hi
 ## What Gets Saved
 
 - Complete conversation history (stored for reference; see the note below)
-- Modified files with their content (detected via git)
+- Modified and untracked files with their content (detected via git)
+- The current git `HEAD` commit hash so clean tracked files edited or deleted later, and untracked or newly committed files created after the checkpoint, are reverted or deleted on restore
 - Active provider and model configuration
 - Timestamp and metadata
 
+> **Scope note:** Restoring a workspace checkpoint reverts any tracked file that differs from the recorded checkpoint state and deletes non-ignored files created after the checkpoint (empty directories, `.gitignore`d untracked files, pre-existing symlinks, and nested git repositories/submodules are left in place).
+
 Files are saved and restored byte for byte, so binaries — images, fonts, compiled artifacts — survive a round trip intact alongside text.
 
-Nanocoder's own runtime state under `.nanocoder/` (earlier checkpoints, the action timeline, daemon files) is never captured, so checkpoints don't snapshot each other. Your own content there, such as `.nanocoder/commands`, `agents`, `tools` and `skills`, is still captured.
+Nanocoder's own runtime state under `.nanocoder/` (earlier checkpoints, the action timeline, daemon files) is never captured, so checkpoints don't snapshot each other. Your own content there, such as `.nanocoder/commands`, `agents`, `tools` and `skills`, is still captured and restored or removed on load like other workspace files.
 
 ## Incomplete Checkpoints
 
 A checkpoint can cover less than your whole workspace:
 
-- A file that could not be read when the checkpoint was taken — an editor or antivirus holding a lock, or permissions — was never captured
-- At most 50 modified files are captured; anything beyond that is left out
+- A file that could not be read when the checkpoint was taken — an editor or antivirus holding a lock, permissions, or a symbolic link — was never captured
+- At most 50 modified files are captured at save time; anything beyond that is left out, and clean-file tracking is skipped so uncaptured dirty files are never overwritten
 - A changed file outside the workspace is skipped rather than captured
 - A file that was captured but whose stored copy has since gone missing cannot be restored
-- A symbolic link is never captured. When a tool edits a file through a link, the file behind it is
+- A symbolic link is never captured. When a tool edits a file through a link, the file behind it is captured instead
 - When the list of new files is too large to read (64 MB of paths), only changes to tracked files are captured
+- Git was unavailable, the scan overflowed, or the recorded baseline `HEAD` commit is no longer present in git, leaving clean tracked files or post-checkpoint files unrestored
 
 Any of these are reported when you restore, naming the files that were not put back, so a partial restore never looks like a complete one.
 
@@ -76,7 +80,7 @@ If the ignore file cannot be updated, Nanocoder logs a warning and continues ope
 
 Even if the ignore rules cannot be updated, checkpoints never capture the checkpoint store or the action timeline.
 
-Snapshots skip anything matched by `.gitignore`, but deliberately ignore [`.nanocoderignore`](../configuration/index.md#ignoring-files). Hiding a file from the model's listings shouldn't quietly exclude it from restore, so a file in `.nanocoderignore` is still snapshotted and still reverted.
+Untracked snapshots skip anything matched by `.gitignore` (files already tracked by git remain covered), but deliberately ignore [`.nanocoderignore`](../configuration/index.md#ignoring-files). Hiding a file from the model's listings shouldn't quietly exclude it from restore, so a file in `.nanocoderignore` is still snapshotted and still reverted.
 
 > **Note:** Loading a checkpoint restores files only. The conversation history saved in the checkpoint is not restored into the chat, even after a restart. To go back to an earlier conversation, use [`/resume`](session-management.md).
 

@@ -561,16 +561,13 @@ export async function execGitReadOnly(
 }
 
 /**
- * Synchronous execGitReadOnly for the few callers that cannot await, such as
- * the session-start git snapshot in the system prompt. Bounded by a short
- * timeout and an output cap so a huge repository degrades to an error the
- * caller can drop instead of a slow start. GIT_OPTIONAL_LOCKS=0 keeps
- * `git status` from taking the index lock to refresh it.
+ * Synchronous execGitReadOnly returning raw stdout bytes without trimming,
+ * for callers (such as baseline snapshot restoration) that read binary blobs.
  */
-export function execGitReadOnlySync(
+export function execGitReadOnlyBufferSync(
 	args: string[],
 	{cwd = getProjectRoot(), timeoutMs = 2_000, maxBuffer = 1024 * 1024} = {},
-): string {
+): Buffer {
 	const effectiveCwd = resolveGitCommandCwd(cwd, args);
 	const filterOverrides = getFilterDisableArgsSync(effectiveCwd, timeoutMs);
 	return execFileSync(
@@ -582,14 +579,27 @@ export function execGitReadOnlySync(
 		],
 		{
 			cwd,
-			encoding: 'utf8',
 			stdio: ['ignore', 'pipe', 'ignore'],
 			env: {...GIT_ENV, GIT_OPTIONAL_LOCKS: '0'},
 			timeout: timeoutMs,
 			maxBuffer,
 			windowsHide: true,
 		},
-	).trimEnd();
+	);
+}
+
+/**
+ * Synchronous execGitReadOnly for the few callers that cannot await, such as
+ * the session-start git snapshot in the system prompt. Bounded by a short
+ * timeout and an output cap so a huge repository degrades to an error the
+ * caller can drop instead of a slow start. GIT_OPTIONAL_LOCKS=0 keeps
+ * `git status` from taking the index lock to refresh it.
+ */
+export function execGitReadOnlySync(
+	args: string[],
+	options?: {cwd?: string; timeoutMs?: number; maxBuffer?: number},
+): string {
+	return execGitReadOnlyBufferSync(args, options).toString('utf8').trimEnd();
 }
 
 /** Execute git and preserve stdout bytes exactly for target file snapshots. */
