@@ -43,6 +43,38 @@ test('isEmptyAssistantMessage returns true for empty assistant message with empt
 	t.true(isEmptyAssistantMessage(message));
 });
 
+test('isEmptyAssistantMessage returns true for assistant array content with only empty text', t => {
+	const message: TestableMessage = {
+		role: 'assistant',
+		content: [{type: 'text', text: ''}],
+	};
+	t.true(isEmptyAssistantMessage(message));
+});
+
+test('isEmptyAssistantMessage returns true for assistant array content with only whitespace text', t => {
+	const message: TestableMessage = {
+		role: 'assistant',
+		content: [{type: 'text', text: '   '}],
+	};
+	t.true(isEmptyAssistantMessage(message));
+});
+
+test('isEmptyAssistantMessage returns false for assistant array content with a tool-call part', t => {
+	const message: TestableMessage = {
+		role: 'assistant',
+		content: [
+			{type: 'text', text: ''},
+			{
+				type: 'tool-call',
+				toolCallId: 'call_1',
+				toolName: 'read_file',
+				input: {path: 'a.ts'},
+			},
+		],
+	};
+	t.false(isEmptyAssistantMessage(message));
+});
+
 test('isEmptyAssistantMessage returns false for assistant message with content', t => {
 	const message: TestableMessage = {
 		role: 'assistant',

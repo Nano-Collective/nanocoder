@@ -13,6 +13,32 @@ import type {ImageAttachment, Message, ToolCall} from '@/types/index';
 import {getLogger} from '@/utils/logging';
 import type {TestableMessage} from '../types.js';
 
+function assistantContentHasPayload(
+	content: TestableMessage['content'],
+): boolean {
+	if (typeof content === 'string') {
+		return content.trim().length > 0;
+	}
+	if (!Array.isArray(content)) {
+		return false;
+	}
+	// convertToModelMessages always emits assistant content as an array, and
+	// fills a fully empty turn with `{type: 'text', text: ''}`. A non-empty
+	// array is therefore not enough: empty or whitespace-only text parts are
+	// still rejected by providers, while tool-call / reasoning / file parts
+	// are real payload.
+	return content.some(part => {
+		if (!part || typeof part !== 'object') {
+			return true;
+		}
+		const typed = part as {type?: unknown; text?: unknown};
+		if (typed.type === 'text') {
+			return typeof typed.text === 'string' && typed.text.trim().length > 0;
+		}
+		return true;
+	});
+}
+
 /**
  * Checks if an assistant message is empty (no content and no tool calls).
  * Empty assistant messages cause API errors:
@@ -24,10 +50,7 @@ export function isEmptyAssistantMessage(message: TestableMessage): boolean {
 	if (message.role !== 'assistant') {
 		return false;
 	}
-	// Check for content - handle both string and array content formats
-	const hasContent = Array.isArray(message.content)
-		? message.content.length > 0
-		: typeof message.content === 'string' && message.content.trim().length > 0;
+	const hasContent = assistantContentHasPayload(message.content);
 	// Tool calls are in a separate property for AI SDK messages
 	const hasToolCalls =
 		'toolCalls' in message &&

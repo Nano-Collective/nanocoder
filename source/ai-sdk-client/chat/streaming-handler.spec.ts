@@ -1,5 +1,6 @@
 import test from 'ava';
 import type {StreamCallbacks} from '@/types/index';
+import {convertToModelMessages} from '../converters/message-converter.js';
 import {createOnStepFinishHandler, createPrepareStepHandler} from './streaming-handler.js';
 import type {TestableMessage} from '../types.js';
 
@@ -124,4 +125,23 @@ test('createPrepareStepHandler keeps non-empty assistant messages', t => {
 	const result = handler({messages: messages as any});
 
 	t.deepEqual(result, {});
+});
+
+test('createPrepareStepHandler filters converted empty assistant messages', t => {
+	// chat() converts history first, so prepareStep sees ModelMessage arrays.
+	// convertToModelMessages turns an empty assistant turn into
+	// [{type: 'text', text: ''}], which providers reject.
+	const handler = createPrepareStepHandler();
+	const messages = convertToModelMessages([
+		{role: 'user', content: 'Hello'},
+		{role: 'assistant', content: ''},
+		{role: 'user', content: 'Are you there?'},
+	]);
+
+	const result = handler({messages});
+
+	t.truthy(result.messages);
+	t.is(result.messages?.length, 2);
+	t.is(result.messages?.[0]?.role, 'user');
+	t.is(result.messages?.[1]?.role, 'user');
 });
