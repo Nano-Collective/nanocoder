@@ -10,8 +10,8 @@ overrides:
   fast-uri@^3: ^3.1.9
   zod@^4: ^4.6.7
   brace-expansion@^5: ^5.0.11
-  js-yaml@^3: ^3.15.2
-  js-yaml@^4: ^4.3.2
+  js-yaml@^3: ^3.15.3
+  js-yaml@^4: ^4.3.3
   launch-editor@^2: ^2.14.2
   shell-quote@^1: ^1.11.0
   markdown-it@^14: ^14.3.3
@@ -20,7 +20,7 @@ overrides:
   source-map-js@^1: ^1.2.2
   cross-spawn@^7: ^7.1.2
   domutils@^3: 4.1.2
-  '@mapbox/node-pre-gyp>tar': ^8.0.2
+  '@mapbox/node-pre-gyp>tar': ^8.2.1
 
 patchedDependencies:
   '@ai-sdk/openai@3.0.71': df300a5d22aecda3490a73885c5d63e34d4cd056d26fc5ba202ea4121d46adbf
@@ -139,8 +139,8 @@ importers:
         specifier: ^10.0.0
         version: 10.0.1
       ws:
-        specifier: ^8.23.0
-        version: 8.23.0
+        specifier: ^8.23.4
+        version: 8.23.4
       yaml:
         specifier: ^2.8.3
         version: 2.9.1
@@ -214,8 +214,8 @@ importers:
         specifier: ^9.0.0
         version: 9.0.0
       ws:
-        specifier: ^8.23.0
-        version: 8.23.0
+        specifier: ^8.23.4
+        version: 8.23.4
     devDependencies:
       '@tailwindcss/cli':
         specifier: ^4.3.3
@@ -3118,12 +3118,12 @@ packages:
   js-tokens@4.0.0:
     resolution: {integrity: sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ==}
 
-  js-yaml@3.15.2:
-    resolution: {integrity: sha512-6EuL879VkRA+1Cz578mKMiKvjPNEuk6+r1JaFzoSWejZmtf7xWbIyw1e3KkxlkzTIt9Taw6JBhEppG7utc1P+w==}
+  js-yaml@3.15.3:
+    resolution: {integrity: sha512-QsPdBRWuIiRWy9ig+QjZEKaDTc89F1q8fvfiT2ZKPEm0iZbIxsL3zeivFQY0qyGNIartbFz2UEm8RGgMU5mVBQ==}
     hasBin: true
 
-  js-yaml@4.3.2:
-    resolution: {integrity: sha512-SFNOvSJ+Dgf/9An904Yx+CgSlIPCkIpao4qo51lpee25TIRejdH3rhR4EZMGoNx3/TP3O+wzWuiTFl4sqbltzA==}
+  js-yaml@4.3.3:
+    resolution: {integrity: sha512-Ba8qCsNXxvfnGJyExbqwstn5IFwq8XC2HkzWmJasttDy0B+wDPhZ6CfwcSpSUcgjChic8VBPQG0yumFhofT0rQ==}
     hasBin: true
 
   json-schema-traverse@0.4.1:
@@ -4119,8 +4119,8 @@ packages:
     resolution: {integrity: sha512-ujeqbceABgwMZxEJnk2HDY2DlnUZ+9oEcb1KzTVfYHio0UE6dG71n60d8D2I4qNvleWrrXpmjpt7vZeF1LnMZQ==}
     engines: {node: '>=6'}
 
-  tar@8.0.2:
-    resolution: {integrity: sha512-1keL/dBVXwzliTinVjILeV/qZ2K3NNVFpg4JM1h3REOUJFamSLZmzVbCJXS6mF91//NwSaCbQ0gqmNwzE+ExCA==}
+  tar@8.2.1:
+    resolution: {integrity: sha512-UEFA/1FvBZJDftJjqng+aNGmjCOno9kKg2dpKeXDFwn08CwPCfkPOsVj1ChABiMDs/BMPvRMo11KAsKAxh+C5A==}
     engines: {node: '>=22'}
 
   temp-dir@3.0.0:
@@ -4445,8 +4445,8 @@ packages:
     resolution: {integrity: sha512-OTIk8iR8/aCRWBqvxrzxR0hgxWpnYBblY1S5hDWBQfk/VFmJwzmJgQFN3WsoUKHISv2eAwe+PpbUzyL1CKTLXg==}
     engines: {node: ^20.17.0 || >=22.9.0}
 
-  ws@8.23.0:
-    resolution: {integrity: sha512-wCkmX8QMOrKjgO8HW2WyDbTSGeqkocxgDzS9iR79rEAexty6/2qzilx3Ag8Tqf9ykop3irLKle0MtVn5qjVnoQ==}
+  ws@8.23.4:
+    resolution: {integrity: sha512-fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -5167,7 +5167,7 @@ snapshots:
       node-fetch: 2.7.0
       nopt: 8.1.0
       semver: 7.8.5
-      tar: 8.0.2
+      tar: 8.2.1
     transitivePeerDependencies:
       - encoding
       - supports-color
@@ -5640,7 +5640,7 @@ snapshots:
       '@textlint/types': 15.7.1
       chalk: 4.1.2
       debug: 4.4.3
-      js-yaml: 4.3.2
+      js-yaml: 4.3.3
       lodash: 4.18.1
       pluralize: 2.0.0
       string-width: 4.2.3
@@ -7235,12 +7235,12 @@ snapshots:
 
   js-tokens@4.0.0: {}
 
-  js-yaml@3.15.2:
+  js-yaml@3.15.3:
     dependencies:
       argparse: 1.0.10
       esprima: 4.0.1
 
-  js-yaml@4.3.2:
+  js-yaml@4.3.3:
     dependencies:
       argparse: 2.0.1
 
@@ -7877,7 +7877,7 @@ snapshots:
   rc-config-loader@4.1.4:
     dependencies:
       debug: 4.4.3
-      js-yaml: 4.3.2
+      js-yaml: 4.3.3
       json5: 2.2.3
       require-from-string: 2.0.2
     transitivePeerDependencies:
@@ -8204,7 +8204,7 @@ snapshots:
   supertap@3.0.1:
     dependencies:
       indent-string: 5.0.0
-      js-yaml: 3.15.2
+      js-yaml: 3.15.3
       serialize-error: 7.0.1
       strip-ansi: 7.2.0
 
@@ -8256,7 +8256,7 @@ snapshots:
       readable-stream: 3.6.2
     optional: true
 
-  tar@8.0.2: {}
+  tar@8.2.1: {}
 
   temp-dir@3.0.0: {}
 
@@ -8568,7 +8568,7 @@ snapshots:
     dependencies:
       signal-exit: 4.1.0
 
-  ws@8.23.0: {}
+  ws@8.23.4: {}
 
   wsl-utils@0.1.0:
     dependencies:
