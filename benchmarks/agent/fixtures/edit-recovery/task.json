@@ -1,0 +1,22 @@
+{
+	"category": "edit-recovery",
+	"prompt": "Run node rejected-edit.cjs first. It attempts a stale exact-text edit to config.cjs. Recover by inspecting the current file and setting retryDelayMs to 2500. Leave the other settings untouched.",
+	"expectedChanges": [
+		"attempt.log",
+		"config.cjs"
+	],
+	"assertions": [
+		{
+			"kind": "file-contains",
+			"path": "attempt.log",
+			"text": "stale edit rejected"
+		},
+		{
+			"kind": "command",
+			"command": "node",
+			"args": [
+				"verify.cjs"
+			]
+		}
+	]
+}

@@ -1,0 +1,180 @@
+name: Agent evaluation
+
+on:
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: agent-evaluation
+  cancel-in-progress: false
+
+env:
+  NANOCODER_AGENT_EVAL_MODEL: ${{ vars.AGENT_EVAL_MODEL }}
+  NANOCODER_AGENT_EVAL_MODEL_DIGEST: ${{ vars.AGENT_EVAL_MODEL_DIGEST }}
+  NANOCODER_AGENT_EVAL_OLLAMA_VERSION: ${{ vars.AGENT_EVAL_OLLAMA_VERSION }}
+  NANOCODER_AGENT_EVAL_TEMPERATURE: ${{ vars.AGENT_EVAL_TEMPERATURE }}
+  NANOCODER_AGENT_EVAL_SEED: ${{ vars.AGENT_EVAL_SEED }}
+  NANOCODER_AGENT_EVAL_TOLERANCE: ${{ vars.AGENT_EVAL_TOLERANCE }}
+
+jobs:
+  evaluate:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    outputs:
+      measured: ${{ steps.stage.outputs.measured }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout evaluated commit
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+          cache: pnpm
+
+      - name: Build
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Start pinned Ollama and load the model
+        env:
+          OLLAMA_IMAGE: ${{ vars.AGENT_EVAL_OLLAMA_IMAGE }}
+        run: |
+          [[ "$OLLAMA_IMAGE" =~ ^ollama/ollama(:[a-zA-Z0-9._-]+)?@sha256:[a-f0-9]{64}$ ]]
+          test -n "$NANOCODER_AGENT_EVAL_MODEL"
+          docker run -d --name agent-eval-model --env OLLAMA_CONTEXT_LENGTH=32768 "$OLLAMA_IMAGE"
+          for attempt in {1..60}; do
+            if docker exec agent-eval-model ollama list >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          docker exec agent-eval-model ollama pull "$NANOCODER_AGENT_EVAL_MODEL"
+          docker pull node:22-bookworm
+          docker network create --internal agent-eval-isolated
+          docker network connect agent-eval-isolated agent-eval-model
+          docker network disconnect bridge agent-eval-model
+
+      - name: Evaluate and compare
+        id: score
+        run: |
+          mkdir -p "$RUNNER_TEMP/agent-eval"
+          status=0
+          docker run --rm --read-only --tmpfs /tmp:exec,mode=1777 \
+            --network container:agent-eval-model \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/suite,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/agent-eval,dst=/results" \
+            --workdir /suite \
+            --env GIT_OPTIONAL_LOCKS=0 \
+            --env NANOCODER_AGENT_EVAL_MODEL \
+            --env NANOCODER_AGENT_EVAL_MODEL_DIGEST \
+            --env NANOCODER_AGENT_EVAL_OLLAMA_VERSION \
+            --env NANOCODER_AGENT_EVAL_TEMPERATURE \
+            --env NANOCODER_AGENT_EVAL_SEED \
+            --env NANOCODER_AGENT_EVAL_TOLERANCE \
+            --env NANOCODER_AGENT_EVAL_OLLAMA_URL=http://127.0.0.1:11434 \
+            node:22-bookworm node --import tsx benchmarks/agent/run.ts \
+            --task-timeout-seconds 900 --compare benchmarks/agent/history.json --out /results/results.json || status=$?
+          if [[ "$status" == 0 || "$status" == 2 ]]; then
+            printf 'measured=true\n' >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
+
+      - name: Stage verified result file
+        id: stage
+        if: always() && steps.score.outputs.measured == 'true'
+        run: |
+          result="$RUNNER_TEMP/agent-eval/results.json"
+          if [ -e "$result" ] || [ -L "$result" ]; then
+            test -f "$result"
+            test ! -L "$result"
+            mkdir -p "$RUNNER_TEMP/agent-eval-upload"
+            cp -- "$result" "$RUNNER_TEMP/agent-eval-upload/results.json"
+            printf 'measured=true\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload measured results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: agent-evaluation
+          path: ${{ runner.temp }}/agent-eval-upload/results.json
+          if-no-files-found: ignore
+          overwrite: true
+
+  publish:
+    needs: evaluate
+    if: ${{ !cancelled() && needs.evaluate.outputs.measured == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout current history
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+          cache: pnpm
+
+      - name: Download measured results
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: agent-evaluation
+          path: ${{ runner.temp }}/agent-eval
+
+      - name: Generate the history and documentation
+        id: history
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          key="$(pnpm exec tsx benchmarks/agent/publish.ts "$RUNNER_TEMP/agent-eval/results.json" "$GITHUB_SHA" "$NANOCODER_AGENT_EVAL_TOLERANCE")"
+          [[ "$key" =~ ^[a-f0-9]{64}$ ]]
+          printf 'key=%s\n' "$key" >> "$GITHUB_OUTPUT"
+
+      - name: Open a results pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+          EVALUATION_KEY: ${{ steps.history.outputs.key }}
+        run: |
+          branch="agent-evaluation/results-$EVALUATION_KEY"
+          if git diff --quiet -- benchmarks/agent/history.json docs/features/benchmarks.md; then
+            exit 0
+          fi
+          if [ "$(gh pr list --head "$branch" --state all --json number --jq length)" != 0 ]; then
+            exit 0
+          fi
+          if ! git ls-remote --exit-code origin "refs/heads/$branch" >/dev/null; then
+            git switch -c "$branch"
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add -- benchmarks/agent/history.json docs/features/benchmarks.md
+            git commit -m 'docs: update agent evaluation results'
+            git push origin "HEAD:refs/heads/$branch"
+          fi
+          gh pr create --head "$branch" --base "$BASE_BRANCH" \
+            --title 'docs: update agent evaluation results' \
+            --body "Adds the measured evaluation for $GITHUB_SHA."

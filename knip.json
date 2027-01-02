@@ -5,7 +5,7 @@
 			"entry": [
 				"scripts/**/*.{js,ts}!",
 				"benchmarks/{measure,report}.ts!",
-				"benchmarks/agent/{run,harness}.ts!",
+				"benchmarks/agent/{run,harness,publish}.ts!",
 				"source/vscode/cli-path-discovery.ts!"
 			],
 			"project": [

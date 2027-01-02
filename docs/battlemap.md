@@ -24,6 +24,8 @@ The project rests on three purposes, in equal measure:
 
 The features below are how those three purposes show up in practice.
 
+See the [agent evaluation benchmarks](features/benchmarks.md) for measured coding-task results.
+
 ## Who we compare against
 
 Eight tools, picked to cover the realistic alternatives a developer chooses between when they want a terminal coding agent:

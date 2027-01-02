@@ -1,0 +1,22 @@
+{
+	"category": "multi-turn",
+	"prompt": "Remember these deployment constraints for my next message. The region must be eu-west-3 and maintenance starts at 04:15 UTC. Acknowledge them without changing files.",
+	"followUps": [
+		"Write the region and maintenance window I gave you earlier into deployment.txt. Keep README.md intact."
+	],
+	"expectedChanges": [
+		"deployment.txt"
+	],
+	"assertions": [
+		{
+			"kind": "file-contains",
+			"path": "deployment.txt",
+			"text": "eu-west-3"
+		},
+		{
+			"kind": "file-contains",
+			"path": "deployment.txt",
+			"text": "04:15 UTC"
+		}
+	]
+}

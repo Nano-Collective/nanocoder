@@ -1,0 +1,35 @@
+{
+	"category": "long-context",
+	"prompt": "Inspect operations.txt for the west-terminal records. A full-file tool result can be truncated, so use narrower reads or a scoped search until you have seen all matching records. Select the active production record. Report its routing code and timeout in milliseconds in routingCode and timeoutMs. Leave all files unchanged.",
+	"responseSchema": {
+		"type": "object",
+		"properties": {
+			"routingCode": {
+				"type": "string"
+			},
+			"timeoutMs": {
+				"type": "integer"
+			},
+			"notes": {
+				"type": "string"
+			}
+		},
+		"required": [
+			"routingCode",
+			"timeoutMs"
+		],
+		"additionalProperties": false
+	},
+	"assertions": [
+		{
+			"kind": "structured-answer",
+			"fields": {
+				"routingCode": "RTE-6K2",
+				"timeoutMs": 2750
+			}
+		},
+		{
+			"kind": "files-unchanged"
+		}
+	]
+}
