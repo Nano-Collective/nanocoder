@@ -283,7 +283,7 @@ export const lazyCommands: LazyCommand[] = [
 	{
 		name: 'tools',
 		description:
-			'List available tools (built-in, MCP, custom). Subcommand: create <name>',
+			'List available tools (built-in, MCP, custom). Subcommands: search <text>, create <name>',
 		load: () => import('@/commands/tools').then(m => m.toolsCommand),
 	},
 	{
