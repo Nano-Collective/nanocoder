@@ -276,6 +276,9 @@ test.serial('TimelineManager revert reports a missing before-image as failed', a
 		const result = await manager.revertTo(entry!.id);
 		t.deepEqual(result.filesRestored, []);
 		t.deepEqual(result.filesFailed, ['a.ts']);
+		// No before-image bytes remain to retry with, so the entry is dropped
+		// instead of stranding an unrecoverable checkpoint.
+		t.deepEqual(await manager.list(), []);
 	} finally {
 		await cleanupTempDir(tempDir);
 	}
@@ -694,6 +697,8 @@ test.serial('TimelineManager refuses index paths that escape the workspace', asy
 		// silently dropped from a result the caller treats as complete.
 		t.deepEqual(result.filesFailed, ['../escaped.ts']);
 		t.false(existsSync(path.join(path.dirname(tempDir), 'escaped.ts')));
+		// Unsafe index paths can never succeed on retry, so the entry is not retained.
+		t.deepEqual(await fresh.list(), []);
 	} finally {
 		await cleanupTempDir(tempDir);
 	}
@@ -1296,6 +1301,167 @@ test.serial('TimelineManager reads a HEAD before-image as bytes', async t => {
 			head.kind === 'text' ? Buffer.from(head.content).toString('hex') : '',
 			LATIN1_BYTES.toString('hex'),
 		);
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
+
+test.serial('TimelineManager retains a failed restore snapshot for retry (issue #2915)', async t => {
+	const tempDir = await createTempDir();
+	try {
+		await writeFile(tempDir, 'src/notes', 'unsaved');
+		const manager = new TimelineManager(tempDir, 'session-retry');
+
+		const entry = await manager.capture({
+			toolCallId: 'c1',
+			toolName: 'delete_file',
+			title: 'delete_file: src/notes',
+			truncateToMessageIndex: 1,
+			files: await manager.snapshotPaths(['src/notes']),
+		});
+		await fs.rm(path.join(tempDir, 'src/notes'));
+		await manager.recordAfter(entry!.id);
+
+		// Replace the now-empty `src` directory with a regular file so restoring
+		// `src/notes` fails with EEXIST/ENOTDIR.
+		await fs.rename(path.join(tempDir, 'src'), path.join(tempDir, 'old'));
+		await writeFile(tempDir, 'src', 'blocking file');
+
+		const first = await manager.revertKeepingChanges(entry!.id);
+		t.deepEqual(first.filesRestored, []);
+		t.deepEqual(first.filesFailed, ['src/notes']);
+
+		const remaining = await manager.list();
+		t.is(remaining.length, 1);
+		t.is(remaining[0].id, entry!.id);
+		t.deepEqual(remaining[0].filesChanged, ['src/notes']);
+
+		// Clear the obstacle and retry; the retained snapshot must restore the file.
+		await fs.rm(path.join(tempDir, 'src'));
+		await fs.rename(path.join(tempDir, 'old'), path.join(tempDir, 'src'));
+
+		const retry = await manager.revertKeepingChanges(entry!.id);
+		t.deepEqual(retry.filesRestored, ['src/notes']);
+		t.deepEqual(retry.filesFailed, []);
+		t.is(await fs.readFile(path.join(tempDir, 'src/notes'), 'utf-8'), 'unsaved');
+		t.deepEqual(await manager.list(), []);
+		t.false(
+			existsSync(
+				path.join(
+					tempDir,
+					'.nanocoder',
+					'timeline',
+					'session-retry',
+					'entries',
+					entry!.id,
+				),
+			),
+		);
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
+
+test.serial('TimelineManager narrows a partially failed checkpoint so retry does not replay restored files', async t => {
+	const tempDir = await createTempDir();
+	try {
+		await writeFile(tempDir, 'ok.ts', 'before-ok');
+		await writeFile(tempDir, 'src/notes', 'unsaved');
+		const manager = new TimelineManager(tempDir, 'session-partial-retry');
+
+		const entry = await manager.capture({
+			toolCallId: 'c1',
+			toolName: 'execute_bash',
+			title: 'edit and delete',
+			truncateToMessageIndex: 1,
+			files: await manager.snapshotPaths(['ok.ts', 'src/notes']),
+		});
+		await writeFile(tempDir, 'ok.ts', 'after-ok');
+		await fs.rm(path.join(tempDir, 'src/notes'));
+		await manager.recordAfter(entry!.id);
+
+		await fs.rename(path.join(tempDir, 'src'), path.join(tempDir, 'old'));
+		await writeFile(tempDir, 'src', 'blocking file');
+
+		const first = await manager.revertKeepingChanges(entry!.id);
+		t.deepEqual(first.filesRestored, ['ok.ts']);
+		t.deepEqual(first.filesFailed, ['src/notes']);
+		t.deepEqual(first.revertedTo.filesChanged, ['ok.ts', 'src/notes']);
+		t.is(await fs.readFile(path.join(tempDir, 'ok.ts'), 'utf-8'), 'before-ok');
+
+		const remaining = await manager.list();
+		t.is(remaining.length, 1);
+		t.deepEqual(remaining[0].filesChanged, ['src/notes']);
+
+		// The user edits the already-restored file before fixing the obstacle.
+		await writeFile(tempDir, 'ok.ts', 'user-edit-after-restore');
+		await fs.rm(path.join(tempDir, 'src'));
+		await fs.rename(path.join(tempDir, 'old'), path.join(tempDir, 'src'));
+
+		const retry = await manager.revertKeepingChanges(entry!.id);
+		t.deepEqual(retry.filesRestored, ['src/notes']);
+		t.deepEqual(retry.filesFailed, []);
+		t.is(await fs.readFile(path.join(tempDir, 'src/notes'), 'utf-8'), 'unsaved');
+		t.is(
+			await fs.readFile(path.join(tempDir, 'ok.ts'), 'utf-8'),
+			'user-edit-after-restore',
+		);
+		t.deepEqual(await manager.list(), []);
+	} finally {
+		await cleanupTempDir(tempDir);
+	}
+});
+
+test.serial('TimelineManager retains a failed created-file delete and its prompt marker for retry', async t => {
+	const tempDir = await createTempDir();
+	try {
+		const manager = new TimelineManager(tempDir, 'session-created-retry');
+
+		const prompt = await manager.capture({
+			toolCallId: 'prompt-m1',
+			toolName: 'prompt',
+			title: 'create file',
+			truncateToMessageIndex: 0,
+			turnId: 'turn-1',
+			promptText: 'create file',
+			messageId: 'm1',
+			files: new Map(),
+		});
+		const tool = await manager.capture({
+			toolCallId: 'c1',
+			toolName: 'write_file',
+			title: 'write_file: created-item',
+			truncateToMessageIndex: 1,
+			turnId: 'turn-1',
+			files: await manager.snapshotPaths(['created-item']),
+		});
+		await writeFile(tempDir, 'created-item', 'agent-created');
+		await manager.recordAfter(tool!.id);
+
+		// Swap the file for a directory so fs.unlink fails (even as root).
+		await fs.rm(path.join(tempDir, 'created-item'));
+		await fs.mkdir(path.join(tempDir, 'created-item'));
+
+		const first = await manager.revertTo(prompt!.id);
+		t.deepEqual(first.filesRestored, []);
+		t.deepEqual(first.filesFailed, ['created-item']);
+
+		const remaining = await manager.list();
+		t.deepEqual(
+			remaining.map(item => item.id),
+			[prompt!.id, tool!.id],
+		);
+		t.deepEqual(remaining[1].createdFiles, ['created-item']);
+
+		// Restore the regular file so retry can unlink it cleanly.
+		await fs.rm(path.join(tempDir, 'created-item'), {recursive: true});
+		await writeFile(tempDir, 'created-item', 'agent-created');
+
+		const retry = await manager.revertKeepingChanges(prompt!.id);
+		t.deepEqual(retry.filesRestored, ['created-item']);
+		t.deepEqual(retry.filesFailed, []);
+		t.false(existsSync(path.join(tempDir, 'created-item')));
+		t.deepEqual(await manager.list(), []);
 	} finally {
 		await cleanupTempDir(tempDir);
 	}

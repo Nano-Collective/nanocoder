@@ -180,7 +180,9 @@ export async function planRewind(
 
 /**
  * Restore the before-images of every tool checkpoint from `point` onward, and
- * drop those entries so they cannot be rewound to twice. `filesFailed` reports
+ * drop those entries so they cannot be rewound to twice — except checkpoints
+ * whose restore failed retryably, which are retained (narrowed to the failed
+ * paths) so the rewind can be retried. `filesFailed` reports
  * writes that did not land; the others were still applied. `filesKept` reports
  * the ones that may hold someone else's changes: those are only written when
  * the user picked them, by name, in `overwrite`.

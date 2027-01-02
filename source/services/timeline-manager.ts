@@ -659,24 +659,68 @@ export class TimelineManager {
 		const targetIndex = this.expandToTurnStart(index, found);
 
 		const toRevert = index.entries.slice(targetIndex).reverse();
+		const revertedTo = this.toMeta(toRevert[toRevert.length - 1]);
+		const keepSet = new Set(keep);
 		const filesRestored: string[] = [];
 		const filesFailed: string[] = [];
+		// Retryable failures keyed by entry, so snapshots for blocked writes or
+		// deletes survive for a later retry instead of being discarded (#2915).
+		const retryableByEntry = new Map<TimelineIndexEntry, Set<string>>();
 
 		for (const entry of toRevert) {
-			const result = await this.restoreEntry(entry, new Set(keep));
+			const result = await this.restoreEntry(entry, keepSet);
 			filesRestored.push(...result.restored);
 			filesFailed.push(...result.failed);
+
+			// Entries run newest-first, so once an older entry succeeds on a
+			// path, the file is already at an earlier state and any newer
+			// entry's failure on that path is superseded.
+			for (const pending of retryableByEntry.values()) {
+				for (const restoredPath of result.restored) {
+					pending.delete(restoredPath);
+				}
+			}
+
+			if (result.retryableFailed.length > 0) {
+				retryableByEntry.set(entry, new Set(result.retryableFailed));
+			}
 		}
 
-		index.entries = index.entries.slice(0, targetIndex);
-		await this.saveIndex(index);
+		// Narrow retained entries to only their retryable-failed paths so a
+		// retry never replays already-restored or kept files. Keep a prompt
+		// marker when a tool checkpoint under it is retained so `/rewind` can
+		// still list and retry that prompt.
+		const retainedReversed: TimelineIndexEntry[] = [];
+		const dirsToRemove: string[] = [];
+		let hasRetainedSincePrompt = false;
 
 		for (const entry of toRevert) {
-			await this.removeEntryDir(entry.id);
+			const retryable = retryableByEntry.get(entry);
+			const isPromptMarker = typeof entry.promptText === 'string';
+			if (retryable && retryable.size > 0) {
+				retainedReversed.push(this.narrowEntry(entry, retryable));
+				hasRetainedSincePrompt = !isPromptMarker;
+			} else if (isPromptMarker && hasRetainedSincePrompt) {
+				retainedReversed.push(this.narrowEntry(entry, new Set()));
+				hasRetainedSincePrompt = false;
+				dirsToRemove.push(entry.id);
+			} else {
+				dirsToRemove.push(entry.id);
+			}
+		}
+
+		index.entries = [
+			...index.entries.slice(0, targetIndex),
+			...retainedReversed.reverse(),
+		];
+		await this.saveIndex(index);
+
+		for (const id of dirsToRemove) {
+			await this.removeEntryDir(id);
 		}
 
 		return {
-			revertedTo: this.toMeta(toRevert[toRevert.length - 1]),
+			revertedTo,
 			filesRestored: [...new Set(filesRestored)],
 			filesFailed: [...new Set(filesFailed)],
 			filesKept: [...keep],
@@ -772,12 +816,60 @@ export class TimelineManager {
 		return start;
 	}
 
+	/**
+	 * Narrow a retained entry to only its retryable-failed paths. Dropping
+	 * restored, kept and permanently failed paths prevents a retry from
+	 * replaying them, while preserving `after` fingerprints for the remaining
+	 * paths so `describeRevert` can still distinguish user edits on retry.
+	 */
+	private narrowEntry(
+		entry: TimelineIndexEntry,
+		paths: ReadonlySet<string>,
+	): TimelineIndexEntry {
+		const filesChanged = entry.filesChanged.filter(file => paths.has(file));
+		const createdFiles = entry.createdFiles.filter(file => paths.has(file));
+		const executableFiles = entry.executableFiles?.filter(file =>
+			paths.has(file),
+		);
+		const after = entry.after
+			? Object.fromEntries(
+					Object.entries(entry.after).filter(([file]) => paths.has(file)),
+				)
+			: undefined;
+
+		const narrowed: TimelineIndexEntry = {
+			...entry,
+			filesChanged,
+			createdFiles,
+		};
+		if (executableFiles && executableFiles.length > 0) {
+			narrowed.executableFiles = executableFiles;
+		} else {
+			delete narrowed.executableFiles;
+		}
+		if (after && Object.keys(after).length > 0) {
+			narrowed.after = after;
+		} else {
+			delete narrowed.after;
+		}
+		return narrowed;
+	}
+
 	private async restoreEntry(
 		entry: TimelineIndexEntry,
 		keep: ReadonlySet<string>,
-	): Promise<{restored: string[]; failed: string[]}> {
+	): Promise<{
+		restored: string[];
+		failed: string[];
+		retryableFailed: string[];
+	}> {
 		const restored: string[] = [];
 		const failed: string[] = [];
+		// Failures that still have recovery data (a readable snapshot or a
+		// created-file deletion) can succeed once the workspace obstacle is
+		// cleared. Unsafe paths and missing/unreadable snapshots are permanent:
+		// retaining them would strand an entry that can never succeed.
+		const retryableFailed: string[] = [];
 		const created = new Set(entry.createdFiles);
 		const snapshots = new Map<string, Buffer>();
 		const filesDir = this.entryFilesDir(entry.id);
@@ -802,6 +894,7 @@ export class TimelineManager {
 					restored.push(relativePath);
 				} catch (error) {
 					failed.push(relativePath);
+					retryableFailed.push(relativePath);
 					notifyWarning('Could not delete created timeline file', true, {
 						context: {
 							relativePath,
@@ -837,9 +930,10 @@ export class TimelineManager {
 			);
 			restored.push(...result.restored);
 			failed.push(...result.failed);
+			retryableFailed.push(...result.failed);
 		}
 
-		return {restored, failed};
+		return {restored, failed, retryableFailed};
 	}
 
 	private async pruneOldest(index: TimelineIndex): Promise<void> {
