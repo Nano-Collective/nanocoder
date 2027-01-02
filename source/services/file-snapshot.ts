@@ -69,6 +69,12 @@ function isMaxBufferError(error: unknown): boolean {
  */
 export class FileSnapshotService {
 	private readonly workspaceRoot: string;
+	// A later snapshot of the same path can have different permissions.
+	private readonly capturedModes = new WeakMap<Buffer, number>();
+
+	getCapturedMode(snapshot: Buffer): number | undefined {
+		return this.capturedModes.get(snapshot);
+	}
 
 	constructor(workspaceRoot: string = process.cwd()) {
 		this.workspaceRoot = workspaceRoot;
@@ -260,6 +266,9 @@ export class FileSnapshotService {
 				}
 				const content = await fs.readFile(absolutePath);
 				snapshots.set(normalizedPath, content);
+				if (process.platform !== 'win32') {
+					this.capturedModes.set(content, stats.mode & 0o777);
+				}
 				if ((stats.mode & 0o111) !== 0) executable.push(normalizedPath);
 			} catch (error) {
 				const reason = formatError(error);
@@ -297,12 +306,12 @@ export class FileSnapshotService {
 	 * instead of only throwing once the loop is over. A bulk rewind needs to
 	 * tell the user exactly what it wrote when one file fails part way.
 	 *
-	 * `executable` lists the paths that had their executable bit set. It only
-	 * matters for a file that has to be recreated; an existing one keeps its mode.
+	 * Older snapshots only record executability for newly created files.
 	 */
 	async restoreFilesDetailed(
 		snapshots: Map<string, Buffer>,
 		executable: readonly string[] = [],
+		fileModes?: Record<string, number>,
 	): Promise<{restored: string[]; failed: string[]; errors: string[]}> {
 		const restored: string[] = [];
 		const failed: string[] = [];
@@ -325,9 +334,28 @@ export class FileSnapshotService {
 				const directory = path.dirname(absolutePath);
 
 				await fs.mkdir(directory, {recursive: true});
-				await fs.writeFile(absolutePath, snapshot, {
-					mode: executable.includes(relativePath) ? 0o777 : 0o666,
-				});
+				const mode =
+					fileModes?.[relativePath] ?? this.getCapturedMode(snapshot);
+				if (
+					typeof mode === 'number' &&
+					Number.isInteger(mode) &&
+					mode >= 0 &&
+					mode <= 0o777 &&
+					process.platform !== 'win32'
+				) {
+					// Creation mode is masked by umask and ignored for existing files.
+					const file = await fs.open(absolutePath, 'w', mode);
+					try {
+						await file.chmod(mode);
+						await file.writeFile(snapshot);
+					} finally {
+						await file.close();
+					}
+				} else {
+					await fs.writeFile(absolutePath, snapshot, {
+						mode: executable.includes(relativePath) ? 0o777 : 0o666,
+					});
+				}
 				restored.push(relativePath);
 			} catch (error) {
 				const reason = formatError(error);

@@ -1300,3 +1300,43 @@ test.serial('TimelineManager reads a HEAD before-image as bytes', async t => {
 		await cleanupTempDir(tempDir);
 	}
 });
+
+if (process.platform !== 'win32') {
+	for (const overwrite of [true, false]) {
+		test.serial(`rewind restores file permissions after a move (overwrite: ${overwrite})`, async t => {
+			const dir = await createTempDir();
+			t.teardown(() => cleanupTempDir(dir));
+			const from = path.join(dir, 'from');
+			const to = path.join(dir, 'to');
+			const mode = overwrite ? 0o644 : 0o600;
+			await fs.writeFile(from, 'source');
+			await fs.chmod(from, mode);
+			if (overwrite) {
+				await fs.writeFile(to, 'script');
+				await fs.chmod(to, 0o755);
+			}
+
+			const manager = new TimelineManager(dir, 'move');
+			const entry = await manager.capture({
+				toolCallId: 'move-1',
+				toolName: 'file_op',
+				title: 'file_op: move',
+				truncateToMessageIndex: 2,
+				files: await manager.snapshotPaths(['from', 'to']),
+			});
+			await fs.rename(from, to);
+			await manager.recordAfter(entry!.id);
+
+			const result = await new TimelineManager(dir, 'move').revertKeepingChanges(entry!.id);
+			t.deepEqual(result.filesFailed, []);
+			t.is(await fs.readFile(from, 'utf8'), 'source');
+			t.is((await fs.stat(from)).mode & 0o777, mode);
+			if (overwrite) {
+				t.is(await fs.readFile(to, 'utf8'), 'script');
+				t.is((await fs.stat(to)).mode & 0o777, 0o755);
+			} else {
+				t.false(existsSync(to));
+			}
+		});
+	}
+}
