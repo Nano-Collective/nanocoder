@@ -1,3 +1,6 @@
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
 import test from 'ava';
 import type {CiJobFailedPayload} from '@/events/types';
 import type {SubagentTask} from '@/subagents/types';
@@ -431,8 +434,11 @@ test('the staged failed-step log path is handed to the runner', async t => {
 
 test('publishFromClone fetches into the project repo and pushes from there, never from the clone', async t => {
 	const commands: string[][] = [];
+	// pathToFileURL gives file:///C:/... on Windows and file:///... on POSIX, so
+	// derive the expected URL from the same path instead of hard-coding it.
+	const clonePath = join(tmpdir(), 'nanocoder-ci-clone');
 	await publishFromClone(
-		{projectRoot: '/repo', clonePath: '/tmp/clone', branch: 'fix-b', runId: 7},
+		{projectRoot: '/repo', clonePath, branch: 'fix-b', runId: 7},
 		async args => {
 			commands.push(args);
 			return '';
@@ -449,7 +455,7 @@ test('publishFromClone fetches into the project repo and pushes from there, neve
 		'fetch',
 		'--no-tags',
 		'--no-write-fetch-head',
-		'file:///tmp/clone',
+		pathToFileURL(clonePath).href,
 		'+refs/heads/fix-b:refs/nanocoder/ci-fix/7',
 	]);
 	t.deepEqual(commands[1], [
