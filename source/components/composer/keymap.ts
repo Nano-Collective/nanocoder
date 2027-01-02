@@ -172,6 +172,31 @@ export const KEYMAP_LEGEND: readonly LegendRow[] = [
 		handledBy: {component: 'ChatHistory'},
 	},
 	{
+		keys: 'Ctrl+/',
+		label: 'Toggle transcript mode (fullscreen)',
+		handledBy: {component: 'ChatHistory'},
+	},
+	{
+		keys: 'Home/End or g/G',
+		label: 'Jump to top / bottom (transcript mode)',
+		handledBy: {component: 'ChatHistory'},
+	},
+	{
+		keys: '{ / }',
+		label: 'Jump to previous / next prompt (transcript mode)',
+		handledBy: {component: 'ChatHistory'},
+	},
+	{
+		keys: '/ then n / N',
+		label: 'Search the transcript, cycle matches (transcript mode)',
+		handledBy: {component: 'ChatHistory'},
+	},
+	{
+		keys: 'v / [',
+		label: 'Open transcript in $EDITOR / dump to scrollback (transcript mode)',
+		handledBy: {component: 'ChatHistory'},
+	},
+	{
 		keys: 'Ctrl+C',
 		label: 'Cancel response or clear the prompt; twice to exit',
 		handledBy: {component: 'App'},
